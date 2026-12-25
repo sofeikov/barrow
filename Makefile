@@ -1,5 +1,5 @@
 # make            build/libbarrow.dylib (or .so), what Python loads
-# make test       C tests, then Python tests
+# make test       C tests, then Python tests; add -j4 to run them side by side
 # make asan       the C tests under AddressSanitizer and UndefinedBehaviorSanitizer
 # make asan-lib   build/asan/libbarrow, for Python tests: see tests/README.md
 CC ?= cc
@@ -24,7 +24,7 @@ $(LIB): $(OBJ)
 	$(CC) -shared -pthread -o $@ $^ -lm
 build/asan/libbarrow.$(EXT): $(AOBJ)
 	$(CC) -shared -pthread -fsanitize=address,undefined -o $@ $^ -lm
-asan-lib: build/asan/libbarrow.$(EXT)
+asan-lib: build/asan/libbarrow.$(EXT) build/asan/tests/libhelper.$(EXT)
 
 build/o/src/kernels/%.o: src/kernels/%.c
 	@mkdir -p $(@D)
@@ -47,15 +47,28 @@ build/asan/tests/%: tests/c/%.c $(AOBJ)
 	@mkdir -p $(@D)
 	$(CC) $(BASE) $(WARN) $(ASAN) -Isrc -o $@ $< $(AOBJ) -lm
 
-test-c: $(TESTS:tests/c/%.c=build/tests/%)
-	@for t in $^; do echo "== $$t"; $$t || exit 1; done
-asan: $(TESTS:tests/c/%.c=build/asan/tests/%)
-	@for t in $^; do echo "== $$t"; $$t || exit 1; done
-test-py: $(LIB)
+# tests/c/helper.c for the Python tests, with its own copy of the library.
+build/tests/libhelper.$(EXT): tests/c/helper.c $(OBJ)
+	@mkdir -p $(@D)
+	$(CC) $(BASE) $(WARN) $(CFLAGS) -Isrc -shared -o $@ $< $(OBJ) -lm
+build/asan/tests/libhelper.$(EXT): tests/c/helper.c $(AOBJ)
+	@mkdir -p $(@D)
+	$(CC) $(BASE) $(WARN) $(ASAN) -Isrc -shared -o $@ $< $(AOBJ) -lm
+
+# Every test program is a target of its own, so that `make -j4 test-c` runs them side by side.
+CRUN := $(TESTS:tests/c/%.c=run/%)
+ARUN := $(TESTS:tests/c/%.c=run-asan/%)
+$(CRUN): run/%: build/tests/%
+	@$< > build/tests/$*.log 2>&1 && echo "ok   $*" || { cat build/tests/$*.log; echo "FAIL $*"; exit 1; }
+$(ARUN): run-asan/%: build/asan/tests/%
+	@$< > build/asan/tests/$*.log 2>&1 && echo "ok   $* (asan)" || { cat build/asan/tests/$*.log; echo "FAIL $* (asan)"; exit 1; }
+test-c: $(CRUN)
+asan: $(ARUN)
+test-py: $(LIB) build/tests/libhelper.$(EXT)
 	.venv/bin/python -m pytest -q tests/py
 test: test-c test-py
 
 clean:
 	rm -rf build
-.PHONY: all test test-c test-py asan asan-lib clean
+.PHONY: all test test-c test-py asan asan-lib clean $(CRUN) $(ARUN)
 -include $(OBJ:.o=.d) $(AOBJ:.o=.d)

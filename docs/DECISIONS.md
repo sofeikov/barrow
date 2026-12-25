@@ -20,3 +20,5 @@ Decisions made while building this proof of concept without supervision. Each en
 11. **Logical types are Arrow format strings.** This saves a type system and makes the export trivial.
 12. **A null keeps a slot that repeats the previous value.** The alternative, storing only the values that are not null, is smaller for sparse columns but makes every row lookup a rank query.
 13. **Checksums are verified on request, not by default.** This matches the default of pyarrow and DuckDB, so benchmarks compare like with like.
+14. **Integers with a common divisor are divided by it (SCALE).** Example: the taxi timestamps are milliseconds that fall on full seconds. They take 13.4 bits instead of 23.4, and the file is 10% smaller. Comparisons divide the constant once and lose no speed. Decoding costs one multiplication for each value.
+15. **Dictionaries of strings leave out shared prefixes.** The entries are sorted, so neighbours often start alike. This makes the ClickBench file 17% smaller, and a chunk opens in about the same time, because there is less text to decompress. It is not used outside dictionaries, where reading one string would mean reading those before it.

@@ -58,7 +58,7 @@ brw_node *brw_kid_open(brw_in *in, brw_arena *a)
 int brw_node_describe(const brw_node *nd, char *out, size_t cap)
 {
     static const char *const NAME[BRW_ENC_COUNT] = {
-        "const", "raw", "bitpack", "decimal", "dict", "rle", "sparse", "str", "fsst",
+        "const", "raw", "bitpack", "decimal", "dict", "rle", "sparse", "str", "fsst", "scale", "front",
     };
     size_t len = 0;
 #define ADD(...) do { \
@@ -69,6 +69,7 @@ int brw_node_describe(const brw_node *nd, char *out, size_t cap)
     if (nd->enc == BRW_ENC_DICT) ADD("[%u]", nd->u.dict.size);
     if (nd->enc == BRW_ENC_RLE) ADD("[%u]", nd->u.rle.runs);
     if (nd->enc == BRW_ENC_SPARSE) ADD("[%u]", nd->u.sparse.count);
+    if (nd->enc == BRW_ENC_SCALE) ADD("[%llu]", (unsigned long long)nd->u.scale.factor);
     if (nd->enc == BRW_ENC_RAW) ADD("%u", nd->u.raw.width * 8);
     if (nd->enc == BRW_ENC_BITPACK) {
         size_t nb = brw_blocks(nd->n), deltas = 0, bits = 0;
@@ -79,6 +80,7 @@ int brw_node_describe(const brw_node *nd, char *out, size_t cap)
     for (int k = 0; k < 2; k++) {
         if (!nd->kid[k]) continue;
         ADD(k == 0 ? "(" : ", ");
+        if (k == 1 && nd->cls == BRW_CLS_STR && nd->flags & BRW_DICT_FRONT) ADD("%s ", NAME[BRW_ENC_FRONT]);
         int w = brw_node_describe(nd->kid[k], len < cap ? out + len : NULL, len < cap ? cap - len : 0);
         len += w > 0 ? (size_t)w : 0;
     }

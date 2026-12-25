@@ -5,6 +5,7 @@
  *   node_num.c  integer and float nodes, and the choice between them
  *   node_str.c  string nodes, and the choice between them;  fsst.c  the FSST codec
  *   file.c      footer, column chunks, validity, reader;  writer.c  Arrow input, writer
+ *   format.h    the fixed records that both use
  *   scan.c      Arrow output, take, streams
  *   exec.c      queries
  *
@@ -200,7 +201,8 @@ enum {
     BRW_P_CMP = 1,        /* F64, F32: x op1 c1 */
     BRW_P_CMP2 = 2,       /* F64, F32: x op1 c1 and x op2 c2 */
     BRW_P_SET = 3,        /* any: x is in the set, or not, when `invert` */
-    BRW_P_STR = 4,        /* STR: x `op1` str[0]; BRW_OP_GT..NE, BETWEEN, PREFIX, CONTAINS */
+    BRW_P_STR = 4,        /* STR: x `op1` str[0], or not, when `invert`; BRW_OP_GT..NE, BETWEEN,
+                           * PREFIX, CONTAINS */
     BRW_P_ALL = 5,        /* every value, or none, when `invert` */
 };
 /* A predicate on the values of a node, as file.c builds it from a brw_pred. NULLs are not its
@@ -229,6 +231,9 @@ typedef struct {
 _Static_assert(sizeof(brw_node_hdr) == 16, "the header takes 16 bytes");
 
 typedef struct brw_fsst brw_fsst;       /* a symbol table, fsst.c */
+
+/* Flag of a DICT node of strings: its entries leave out what they share with the one before. */
+#define BRW_DICT_FRONT 1
 
 /* An opened node: pointers into the file where its bytes can be used as they are, arena memory
  * where they had to be expanded. Read-only once opened, so any number of threads may use it. */
@@ -263,6 +268,10 @@ struct brw_node {
             const uint32_t *first;                        /* entries before each block, and the total at the end */
         } sparse;
         struct { const uint8_t *data; uint64_t len; const brw_fsst *table; } str;   /* STR_RAW, FSST */
+        struct {
+            uint64_t base, factor;                        /* value = base + factor * the kid's */
+            bool small;                                   /* the factor and the kid's values fit uint32 */
+        } scale;
     } u;
 };
 
@@ -282,8 +291,11 @@ brw_node *brw_kid_open(brw_in *in, brw_arena *a);
 /* What the encoder may do. */
 typedef struct {
     int depth;            /* levels of kids still allowed below this node */
-    uint32_t disable;
+    uint32_t disable;     /* bit (1 << BRW_ENC_x) forbids an encoding */
 } brw_enc_opts;
+/* Bit of `disable` for tests: take what is left even where RAW or STR_RAW would be smaller. It
+ * holds for the node itself, not for its kids. */
+#define BRW_FORCE (1u << 31)
 
 /* Choose an encoding for v[0 .. n), n >= 1, and append the node. 0 or -1. */
 int brw_enc_num(int cls, const uint64_t *v, size_t n, const brw_enc_opts *o, brw_buf *out);
@@ -303,7 +315,8 @@ void brw_num_gather(const brw_node *nd, const uint32_t *idx, size_t m, uint64_t 
 /* One bit for each row that satisfies `p`, with zeros above the last row: nb * 16 words, or fewer
  * for a short last block, brw_words(rows). Where `sel` is given, a block whose 16 words of `sel`
  * are all zero is skipped and its words are zero; bits outside `sel` are otherwise unspecified, so
- * the caller combines the two. */
+ * the caller combines the two. `sel` starts at block b0 as `words` does, spans whole blocks
+ * (nb * 16 words, also when the last one is short), and has zeros above the last row. */
 void brw_num_mask(const brw_node *nd, const brw_cpred *p, size_t b0, size_t nb, const uint64_t *sel, uint64_t *words);
 /* `p` on n plain values. */
 void brw_num_test(const brw_cpred *p, const uint64_t *v, size_t n, uint64_t *words);
@@ -317,6 +330,10 @@ void brw_codes_decode(const brw_node *codes, size_t b0, size_t nb, uint16_t *out
 /* As brw_num_mask, for "hit[code] != 0", with `size` entries in `hit`. */
 void brw_codes_mask(const brw_node *codes, const uint8_t *hit, size_t size, size_t b0, size_t nb,
                     const uint64_t *sel, uint64_t *words);
+/* Check that no read of `codes` can give a value outside [0, size): not a decoded value, not a
+ * stored bound, not a packed field that a patch hides. The kernels index with all of them. Every
+ * dictionary node calls this when it is opened. 0 or -1. */
+int brw_codes_check(const brw_node *codes, uint64_t size);
 
 /* ---- string nodes, node_str.c ---- */
 
@@ -326,10 +343,14 @@ typedef struct {
     uint8_t *cur;
     size_t left;
 } brw_heap;
-uint8_t *brw_heap_get(brw_heap *h, size_t n);    /* n bytes, not aligned */
+uint8_t *brw_heap_get(brw_heap *h, size_t n);    /* n bytes, not aligned; NULL when out of memory */
 void brw_heap_free(brw_heap *h);
 
-/* As for numbers. Views point into the file, the chunk's arena or `heap`. */
+/* As for numbers. Views point into the file, the chunk's arena or `heap`. These functions cannot
+ * report an error, so they end the process when memory runs out.
+ *
+ * A mask of CONTAINS on a dictionary searches all of its entries once for each call. So ask for a
+ * whole row group at once, with `sel`, not block by block. It takes about 110 KB of stack. */
 void brw_str_decode(const brw_node *nd, size_t b0, size_t nb, brw_sv *out, brw_heap *heap);
 void brw_str_gather(const brw_node *nd, const uint32_t *idx, size_t m, brw_sv *out, brw_heap *heap);
 void brw_str_mask(const brw_node *nd, const brw_cpred *p, size_t b0, size_t nb, const uint64_t *sel, uint64_t *words);
@@ -369,17 +390,22 @@ typedef struct {
     const brw_node *root;        /* NULL when every value is null */
     uint32_t n;
     uint32_t nulls;
-    const uint64_t *valid;       /* one bit for each row; NULL when no value is null, or all are */
+    const uint64_t *valid;       /* one bit for each row, in whole blocks of 16 words with zeros
+                                  * above the last row; NULL when no value is null, or all are */
 } brw_chunk;
 
 uint32_t brw_rg_rows(const brw_file *f, uint32_t rg);
+/* Never NULL. A column whose record in the footer is corrupt has the format "", and then
+ * brw_file_chunk and brw_pred_compile report the error. */
 const brw_col *brw_file_col(const brw_file *f, uint32_t col);
 const brw_zone *brw_file_zone(const brw_file *f, uint32_t rg, uint32_t col);
 /* Open a chunk, or return the opened one. Any thread may call this. NULL on error. */
 const brw_chunk *brw_file_chunk(brw_file *f, uint32_t rg, uint32_t col);
 void brw_file_retain(brw_file *f);     /* brw_close drops one reference */
 
-/* A brw_pred made ready for a file: validated, with its constants copied into `a`. */
+/* A brw_pred made ready for a file: validated, with its constants copied into `a`, and in the
+ * simplest form: an IN list without gaps is a RANGE, one of a single string is EQ, a NaN constant
+ * or an empty range is ALL, and NOT_CONTAINS is CONTAINS with `invert`. */
 typedef struct {
     int32_t col;
     int32_t op;                  /* BRW_OP_IS_NULL and NOT_NULL use no node */

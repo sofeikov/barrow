@@ -72,7 +72,9 @@ enum {
     BRW_ENC_SPARSE = 6,   /* one frequent value; kid 0: positions (i64) of the others, kid 1: them */
     BRW_ENC_STR_RAW = 7,  /* strings: kid 0: n + 1 offsets (i64), then the bytes */
     BRW_ENC_FSST = 8,     /* strings: symbol table, kid 0: n + 1 offsets into the compressed bytes */
-    BRW_ENC_COUNT = 9
+    BRW_ENC_SCALE = 9,    /* i64: base + factor * the values of kid 0, which is RAW or BITPACK */
+    BRW_ENC_FRONT = 10,   /* not a node: the shared prefixes in a DICT of strings, for `disable` */
+    BRW_ENC_COUNT = 11
 };
 
 /* ---- writing ---- */
@@ -96,8 +98,12 @@ brw_writer *brw_writer_open(const char *path, const struct ArrowSchema *schema, 
  * and releases it. */
 int brw_writer_write(brw_writer *w, const struct ArrowArray *batch);
 
-/* Write the footer, close the file and free `w`, also after an error. */
+/* Write the footer, close the file and free `w`, also after an error. The file appears at `path`
+ * only now; until then it is at `path`.tmp, and what was at `path` stays as it was. */
 int brw_writer_close(brw_writer *w);
+
+/* Give up: remove the unfinished file and free `w`. For a caller whose data ended with an error. */
+void brw_writer_abort(brw_writer *w);
 
 /* ---- reading ---- */
 

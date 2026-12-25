@@ -1,0 +1,217 @@
+"""write_table: what goes in comes out bit for bit, in exact row groups, from every kind of input."""
+
+import ctypes as C
+import datetime as dt
+from pathlib import Path
+
+import duckdb
+import numpy as np
+import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from helper import assert_same, layout
+
+import barrow
+from barrow import _lib
+from barrow._lib import lib
+
+DATA = Path(__file__).resolve().parents[2] / "data"
+
+STRUCTS = {
+    "ArrowSchema": _lib.ArrowSchema, "ArrowArray": _lib.ArrowArray, "ArrowArrayStream": _lib.ArrowArrayStream,
+    "brw_write_opts": _lib.WriteOpts, "brw_bytes": _lib.Bytes, "brw_pred": _lib.Pred, "brw_expr": _lib.Expr,
+    "brw_agg": _lib.Agg, "brw_key": _lib.Key, "brw_query": _lib.Query, "brw_query_stats": _lib.QueryStats,
+}
+
+
+@pytest.mark.parametrize("name", STRUCTS)
+def test_layout(name):
+    struct = STRUCTS[name]
+    assert [C.sizeof(struct)] + [getattr(struct, f).offset for f, _ in struct._fields_] == layout(name)
+
+
+def test_constants():
+    """The numbers of _lib are those of barrow.h."""
+    header = (DATA.parent / "include" / "barrow.h").read_text()
+    for name, value in _lib.ENCODINGS.items():
+        assert f"BRW_ENC_{name.upper()} = {value}," in header
+    for name in dir(_lib):
+        if name.startswith(("OP_", "STR_", "AGG_", "X_")):
+            assert f"BRW_{name} = {getattr(_lib, name)}" in header, name
+        if name.startswith("Q_"):
+            assert f"#define BRW_{name} {getattr(_lib, name)} " in header, name
+
+
+def mixed(n: int, seed: int = 0) -> pa.Table:
+    """One column of each type, with nulls and extreme values."""
+    rng = np.random.default_rng(seed)
+    columns = {}
+    for t in (pa.int8(), pa.int16(), pa.int32(), pa.int64(), pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()):
+        info = np.iinfo(t.to_pandas_dtype())
+        v = rng.integers(info.min, info.max, n, dtype=info.dtype, endpoint=True)
+        v[: n // 2] = v[: n // 2] % 100
+        columns[str(t)] = pa.array(v, mask=rng.random(n) < 0.1)
+    with np.errstate(all="ignore"):
+        floats = np.frombuffer(rng.bytes(8 * n), np.float64).copy()
+    floats[: n // 2] = np.round(rng.normal(0, 50, n // 2), 2)
+    columns["double"] = pa.array(floats, mask=rng.random(n) < 0.1, from_pandas=False)
+    columns["float"] = pa.array(np.frombuffer(rng.bytes(4 * n), np.float32))
+    columns["bool"] = pa.array(rng.random(n) < 0.3, mask=rng.random(n) < 0.5)
+    words = np.array(["", "a", "naïve", "a longer string than a view holds", "x" * 300])[rng.integers(0, 5, n)]
+    columns["string"] = pa.array(words, pa.string(), mask=rng.random(n) < 0.2)
+    columns["large"] = columns["string"].cast(pa.large_string())
+    columns["binary"] = pa.array([bytes(rng.integers(0, 256, k, dtype=np.uint8)) for k in rng.integers(0, 40, n)], pa.binary())
+    columns["ts"] = pa.array(np.cumsum(rng.integers(0, 5000, n)), pa.timestamp("us", "Europe/London"))
+    columns["date"] = pa.array(rng.integers(0, 20000, n, dtype=np.int32), pa.date32())
+    columns["nothing"] = pa.nulls(n, pa.int32())
+    return pa.table(columns)
+
+
+@pytest.mark.parametrize("n", [1, 1023, 1024, 2048, 5000, 9217])
+def test_types(tmp_path, n):
+    table = mixed(n)
+    barrow.write_table(table, tmp_path / "t.brw", rg_rows=2048)
+    assert_same(tmp_path / "t.brw", table, 2048)
+
+
+@pytest.mark.parametrize("depth", [0, 1, 6])
+def test_depth(tmp_path, depth):
+    table = mixed(5000)
+    barrow.write_table(table, tmp_path / "t.brw", max_depth=depth, threads=1)
+    assert_same(tmp_path / "t.brw", table)
+
+
+def test_differences_are_seen(tmp_path):
+    """The comparison that the other tests rest on finds one changed value, null or bit."""
+    n, row = 3000, 2500
+    table = mixed(n).drop_columns("nothing")
+    barrow.write_table(table, tmp_path / "t.brw", rg_rows=2048)
+    for i, field in enumerate(table.schema):
+        values = table.column(i).chunk(0)
+        others = [k for k in range(n) if values[k].is_valid and not values[k].equals(values[row])]
+        for new in (values.slice(others[0], 1), pa.nulls(1, field.type) if values[row].is_valid else None):
+            if new is None:
+                continue
+            changed = pa.concat_arrays([values.slice(0, row), new, values.slice(row + 1)])
+            with pytest.raises(AssertionError, match=f"row group 1: .*'{field.name}': {row - 2048}}}"):
+                assert_same(tmp_path / "t.brw", table.set_column(i, field, changed), 2048)
+    barrow.write_table(pa.table({"z": [1.5, 0.0]}), tmp_path / "z.brw")
+    with pytest.raises(AssertionError, match="'z': 1"):
+        assert_same(tmp_path / "z.brw", pa.table({"z": [1.5, -0.0]}))
+
+
+def every_encoding(n: int = 20000) -> pa.Table:
+    """Columns that make the encoder use each encoding at least once."""
+    rng = np.random.default_rng(3)
+    rare = np.zeros(n, np.int64)
+    rare[rng.integers(0, n, n // 200)] = rng.integers(1, 1 << 40, n // 200)
+    return pa.table({
+        "const": np.full(n, 7), "raw": rng.integers(-1 << 62, 1 << 62, n), "bitpack": rng.integers(0, 1000, n),
+        "decimal": np.round(rng.uniform(0, 1e6, n), 2), "dict": (rng.integers(0, 50, n) ** 9).astype(np.float64),
+        "rle": np.repeat(rng.integers(0, 1 << 40, n // 100), 100), "sparse": rare,
+        "scale": 1_500_000_000_000 + 1000 * rng.integers(0, 1 << 20, n),
+        "text": [f"https://example.com/{'shop' if k % 3 else 'news'}/item?id={k}" for k in rng.integers(0, n, n)],
+        "paths": [f"/usr/share/documentation/section-{k % 40}/page-{k}.html" for k in rng.integers(0, 2000, n)],
+    })
+
+
+def encodings(path) -> str:
+    file = lib.brw_open(bytes(path), 0)
+    out = " ".join(_lib.describe(file, 0, c) for c in range(lib.brw_num_cols(file)))
+    lib.brw_close(file)
+    return out
+
+
+@pytest.mark.parametrize("name", _lib.ENCODINGS)
+def test_disable(tmp_path, name):
+    table = every_encoding()
+    shown = {"str_raw": "str"}.get(name, name)
+    barrow.write_table(table, tmp_path / "all.brw")
+    assert_same(tmp_path / "all.brw", table)
+    if name != "str_raw":                   # nothing here is that hard to compress
+        assert shown in encodings(tmp_path / "all.brw")
+    barrow.write_table(table, tmp_path / "t.brw", disable=[name])
+    assert_same(tmp_path / "t.brw", table)
+    if name not in ("raw", "str_raw"):      # these two are always there as the last resort
+        assert shown not in encodings(tmp_path / "t.brw")
+
+
+def test_chunks(tmp_path):
+    """Chunks that end anywhere, and at other rows in each column."""
+    whole = mixed(7000)
+    rng = np.random.default_rng(1)
+    def cut(array):
+        at = np.sort(rng.integers(0, 7000, 9)).tolist()
+        return pa.chunked_array([array.chunk(0).slice(a, b - a) for a, b in zip([0] + at, at + [7000])])
+    table = pa.table([cut(c) for c in whole.columns], names=whole.column_names)
+    barrow.write_table(table, tmp_path / "t.brw", rg_rows=1024)
+    assert_same(tmp_path / "t.brw", whole, 1024)
+    barrow.write_table(table.to_reader(max_chunksize=300), tmp_path / "s.brw", rg_rows=1024)
+    assert (tmp_path / "s.brw").read_bytes() == (tmp_path / "t.brw").read_bytes()
+    barrow.write_table(whole.slice(100, 3000), tmp_path / "part.brw", rg_rows=1024)
+    assert_same(tmp_path / "part.brw", whole.slice(100, 3000), 1024)
+
+
+def test_dictionaries(tmp_path):
+    plain = pa.table({"s": pa.array(["x", None, "yy", "x"] * 1000), "i": pa.array([5, 6, None, 5] * 1000)})
+    coded = pa.table({n: c.dictionary_encode() for n, c in zip(plain.column_names, plain.columns)})
+    barrow.write_table(coded, tmp_path / "t.brw", rg_rows=1024)
+    assert_same(tmp_path / "t.brw", plain, 1024)
+    frame = pl.DataFrame({"c": pl.Series(["u", "v", None] * 700, dtype=pl.Categorical)})
+    barrow.write_table(frame, tmp_path / "c.brw", rg_rows=1024)
+    assert_same(tmp_path / "c.brw", frame.with_columns(pl.col("c").cast(pl.String)).to_arrow(), 1024)
+
+
+def test_other_libraries(tmp_path):
+    relation = duckdb.sql("select i, 'row ' || i s, i % 7 = 0 b, date '2020-01-01' + (i % 900)::int d from range(300000) r(i)")
+    barrow.write_table(relation, tmp_path / "d.brw")
+    assert_same(tmp_path / "d.brw", relation.to_arrow_table())
+    frame = pl.DataFrame({"x": [1.5, None, 3.0], "s": ["a", "a string that is longer than twelve bytes", None],
+                          "t": [dt.datetime(2020, 1, 1), None, dt.datetime(1960, 5, 5)]})
+    barrow.write_table(frame, tmp_path / "p.brw")
+    assert_same(tmp_path / "p.brw", frame.to_arrow())
+    batch = mixed(100).to_batches()[0]
+    barrow.write_table(batch, tmp_path / "b.brw")
+    assert_same(tmp_path / "b.brw", pa.Table.from_batches([batch]))
+
+
+def test_no_rows(tmp_path):
+    table = mixed(10).slice(0, 0)
+    barrow.write_table(table, tmp_path / "t.brw")
+    assert_same(tmp_path / "t.brw", table)
+
+
+def test_errors(tmp_path):
+    path = tmp_path / "t.brw"
+    good = pa.table({"a": [1, 2]})
+    barrow.write_table(good, path)
+    with pytest.raises(barrow.BarrowError, match="'odd'"):
+        barrow.write_table(pa.table({"odd": [[1]]}), path)
+    with pytest.raises(barrow.BarrowError, match="max_depth"):
+        barrow.write_table(good, path, max_depth=7)
+    with pytest.raises(barrow.BarrowError, match="1000 rows"):
+        barrow.write_table(good, path, rg_rows=1000)
+    with pytest.raises(ValueError, match="zstd"):
+        barrow.write_table(good, path, disable=["zstd"])
+    with pytest.raises(TypeError):
+        barrow.write_table([1, 2], path)
+
+    def broken():
+        yield from pa.table({"a": np.arange(5000)}).to_batches()
+        raise KeyError("the source failed")
+
+    with pytest.raises(KeyError):
+        barrow.write_table(pa.RecordBatchReader.from_batches(good.schema, broken()), path, rg_rows=1024)
+    assert_same(path, good)                                     # the old file is still there
+    assert [p.name for p in tmp_path.iterdir()] == ["t.brw"]    # and nothing else
+
+
+@pytest.mark.parametrize("name", ["taxi_2019_01", "hits_0"])
+def test_real_data(tmp_path, name):
+    source = DATA / f"{name}.parquet"
+    if not source.exists():
+        pytest.skip(f"{source} is not there")
+    table = pq.read_table(source)
+    barrow.write_table(table, tmp_path / "t.brw")
+    assert_same(tmp_path / "t.brw", table)

@@ -105,7 +105,7 @@ Example: `[1000, 1003, 1001]` is base 1000, width 1, and the bytes `0, 3, 1`.
 
 ## Nodes
 
-Every node starts with 16 bytes: uint8 encoding, uint8 class, uint16 flags, uint32 values `n`, uint64 length of the whole node. The length includes the header and all kids, and is a multiple of 8. A block is 1,024 values.
+Every node starts with 16 bytes: uint8 encoding, uint8 class, uint16 flags, uint32 values `n`, uint64 length of the whole node. Flags are 0 where the encoding defines none, and a reader refuses flags that it does not know. The length includes the header and all kids, and is a multiple of 8. A block is 1,024 values.
 
 Kids are nodes inside a node. An encoding that produces integers (codes, positions, run ends, offsets) stores them as a kid of class I64, and the kid picks its own encoding. This is the cascade. Example: a status column can be `dict(rle(raw, raw), str)`: string to code, codes to runs.
 
@@ -115,7 +115,7 @@ One value for every row. Body: the 8 bytes of the value. Strings: uint64 length,
 
 ### RAW (1)
 
-- **I64:** a narrow array of `n` values.
+- **I64:** a narrow array of `n` values. At width 8 the base must be 0.
 - **F64:** `n * 8` bytes.
 
 ### BITPACK (2), class I64
@@ -153,7 +153,9 @@ Scaled integers with exceptions as `src/kernels/_decimal.h` defines them.
 
 ### DICT (4), all classes
 
-Body: uint64 number of distinct values, 1 to 65,536. Kid 0 holds the codes, kid 1 the distinct values in rising order (integers as int64, floats by their bits as uint64, strings by bytes). A comparison on sorted values is a range of codes, so it runs on the packed codes and uses their block bounds as zone maps.
+Body: uint64 number of distinct values, 1 to 65,536. Kid 0 holds the codes, kid 1 the distinct values in rising order (integers as int64, floats by their bits as uint64, strings by bytes). A comparison on sorted values is a range of codes, so it runs on the packed codes and uses their block bounds as zone maps. The codes may not be a SCALE node.
+
+**Shared prefixes.** Sorted strings often start as the one before does. With flag 1, which only a dictionary of strings may have, each entry leaves out these bytes. Kid 1 then holds what is left of each string, as STR_RAW or FSST, and one uint8 for each entry follows it, padded: how many bytes the entry shares with the one before, 0 for the first. Example: `["http://a.com", "http://a.com/x", "http://b.com"]` is stored as the strings `"http://a.com", "/x", "b.com"` and the bytes `0, 12, 7`. A reader puts the entries together once, when it opens the chunk. So this costs nothing later. Opening takes about as long as without it, because there is less to decompress.
 
 ### RLE (5), classes I64 and F64
 
@@ -162,6 +164,8 @@ Body: uint64 number of runs. Kid 0 holds the run ends (rising, the last is `n`),
 ### SPARSE (6), classes I64 and F64
 
 One frequent value and a list of the others. Body: uint64 number of others, then the 8 bytes of the frequent value. Kid 0 holds the rising positions, kid 1 the values there. When there are no others the node is a CONST instead.
+
+The entries of a dictionary, run ends and positions never repeat. The writer therefore stores them without kids of their own, except that a SCALE has one. Readers do not rely on this.
 
 ### STR_RAW (7), class STR
 
@@ -172,3 +176,9 @@ Body: uint64 length of the bytes, the bytes (padded), then kid 0: `n + 1` rising
 Body: uint64 length of the symbol table, the table (padded), uint64 length of the compressed bytes, the bytes (padded), then kid 0: `n + 1` rising offsets into the compressed bytes.
 
 The symbol table is one byte for the number of symbols `s`, 0 to 255, then `s` bytes of symbol lengths (1 to 8), then the symbols one after another. Code `c < s` stands for symbol `c`. Code 255 means that the next byte stands for itself. Strings are compressed one by one, so each can be decompressed alone.
+
+Symbols are distinct. At each position the encoder must take the longest symbol that matches, and code 255 only where none does. Equal strings then have equal compressed bytes, and a reader relies on that: it answers `=` and `IN` by comparing compressed bytes.
+
+### SCALE (9), class I64
+
+Integers with a common divisor. Body: int64 base, uint64 factor, at least 2. Kid 0 holds the quotients and is a RAW or BITPACK node. A value is `base + factor * quotient`. No quotient is negative, and no value wraps around. Example: timestamps in milliseconds that all fall on full seconds have the factor 1,000 and take 10 bits less each. A comparison divides its constants once, and then runs on the packed quotients.

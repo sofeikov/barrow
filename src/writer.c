@@ -1,0 +1,568 @@
+/* The writer: Arrow arrays in, encoded column chunks and the footer out. */
+#include "format.h"
+
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <unistd.h>
+
+/* The deepest cascade: every leaf may need one more level, and node.c opens 8. */
+#define MAX_DEPTH 6
+
+/* How the Arrow buffers of a column are laid out. */
+enum { SRC_FIXED, SRC_BOOL, SRC_OFFSETS32, SRC_OFFSETS64, SRC_VIEWS };
+
+typedef struct {
+    brw_col col;               /* its name and format are owned */
+    int src;
+    brw_buf buf;               /* the chunk of the row group being written */
+    rec_chunk rec;
+    bool failed;
+    char error[300];
+} wcol;
+
+/* Memory of one worker, kept from one row group to the next. */
+typedef struct {
+    void *values;              /* uint64_t or brw_sv, for a full row group */
+    uint64_t *valid;           /* whole blocks of words */
+} scratch;
+
+struct brw_writer {
+    FILE *out;
+    char *path, *tmp;
+    uint64_t at;               /* bytes written */
+    uint64_t rows;
+    uint32_t rg_rows, ncols, nrgs;
+    int nthreads;
+    brw_enc_opts enc;
+    wcol *cols;
+    scratch *scratch;          /* one for each worker */
+    int workers;
+    brw_buf chunks;            /* rec_chunk of every chunk so far */
+    bool failed;
+    char error[400];           /* the first error: the file cannot be finished after it */
+};
+
+/* ---- opening ---- */
+
+/* The type as it is stored: the variants of a string type differ in memory only. */
+static const char *stored_format(const char *format, int *src)
+{
+    static const struct { char given[4], stored[2]; int src; } VARIANTS[] = {
+        { "u", "u", SRC_OFFSETS32 }, { "z", "z", SRC_OFFSETS32 }, { "U", "u", SRC_OFFSETS64 },
+        { "Z", "z", SRC_OFFSETS64 }, { "vu", "u", SRC_VIEWS },    { "vz", "z", SRC_VIEWS },
+        { "b", "b", SRC_BOOL },
+    };
+    for (size_t i = 0; i < sizeof VARIANTS / sizeof *VARIANTS; i++) {
+        if (strcmp(format, VARIANTS[i].given) != 0) continue;
+        *src = VARIANTS[i].src;
+        return VARIANTS[i].stored;
+    }
+    *src = SRC_FIXED;
+    return format;
+}
+
+static int add_column(wcol *c, const struct ArrowSchema *s, uint32_t i)
+{
+    if (!s || !s->format) return brw_fail("column %u has no type", i);
+    const char *name = s->name ? s->name : "";
+    if (s->dictionary) return brw_fail("column '%.80s' is dictionary-encoded; decode it first", name);
+    const char *format = stored_format(s->format, &c->src);
+    brw_col parsed;            /* c->col owns its strings, so it must not see the caller's */
+    if (brw_col_parse(format, &parsed)) return brw_fail("column '%.80s': the Arrow type '%.80s' is not supported", name, s->format);
+    c->col = parsed;
+    c->col.name = strdup(name);
+    c->col.format = strdup(format);
+    return c->col.name && c->col.format ? 0 : brw_fail("out of memory");
+}
+
+static void writer_free(brw_writer *w)
+{
+    if (w->out) fclose(w->out);
+    for (uint32_t c = 0; w->cols && c < w->ncols; c++) {
+        free((char *)w->cols[c].col.name);
+        free((char *)w->cols[c].col.format);
+        brw_buf_free(&w->cols[c].buf);
+    }
+    for (int i = 0; w->scratch && i < w->workers; i++) {
+        free(w->scratch[i].values);
+        free(w->scratch[i].valid);
+    }
+    free(w->cols);
+    free(w->scratch);
+    free(w->path);
+    free(w->tmp);
+    brw_buf_free(&w->chunks);
+    free(w);
+}
+
+static int put(brw_writer *w, const void *p, size_t n)
+{
+    if (n && fwrite(p, 1, n, w->out) != n) return brw_fail("%s: %s", w->tmp, strerror(errno));
+    w->at += n;
+    return 0;
+}
+
+static int writer_init(brw_writer *w, const char *path, const struct ArrowSchema *schema, const brw_write_opts *o)
+{
+    if (!schema->format || strcmp(schema->format, "+s") != 0) return brw_fail("the schema of a table must be a struct");
+    if (schema->n_children < 0 || schema->n_children > INT32_MAX) return brw_fail("%lld columns", (long long)schema->n_children);
+    w->rg_rows = o && o->rg_rows ? o->rg_rows : BRW_DEFAULT_RG;
+    if (w->rg_rows % BRW_BLOCK || w->rg_rows > BRW_MAX_RG)
+        return brw_fail("a row group of %u rows; it must be a multiple of %d, up to %u", w->rg_rows, BRW_BLOCK, BRW_MAX_RG);
+    w->enc.depth = !o || o->max_depth == -1 ? 2 : o->max_depth;
+    if (w->enc.depth < 0 || w->enc.depth > MAX_DEPTH) return brw_fail("max_depth is %d; it must be 0 to %d, or -1", w->enc.depth, MAX_DEPTH);
+    w->enc.disable = o ? o->disable & ((1u << BRW_ENC_COUNT) - 1) & ~(1u << BRW_ENC_RAW | 1u << BRW_ENC_STR_RAW) : 0;
+    w->nthreads = o ? o->nthreads : 0;
+    w->workers = brw_workers(w->nthreads);
+
+    size_t len = strlen(path);
+    w->path = strdup(path);
+    w->tmp = malloc(len + 5);
+    w->cols = calloc(brw_max((size_t)schema->n_children, 1), sizeof *w->cols);
+    w->scratch = calloc((size_t)w->workers, sizeof *w->scratch);
+    if (!w->path || !w->tmp || !w->cols || !w->scratch) return brw_fail("out of memory");
+    memcpy(w->tmp, path, len);
+    memcpy(w->tmp + len, ".tmp", 5);
+    w->ncols = (uint32_t)schema->n_children;
+    for (uint32_t c = 0; c < w->ncols; c++) if (add_column(&w->cols[c], schema->children[c], c)) return -1;
+
+    w->out = fopen(w->tmp, "wb");
+    if (!w->out) return brw_fail("%s: %s", w->tmp, strerror(errno));
+    uint32_t head[FILE_HEAD / 4] = { MAGIC, VERSION };
+    return put(w, head, sizeof head);
+}
+
+brw_writer *brw_writer_open(const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts)
+{
+    brw_writer *w = calloc(1, sizeof *w);
+    if (!w) { brw_fail("out of memory"); return NULL; }
+    if (writer_init(w, path, schema, opts) == 0) return w;
+    if (w->out) unlink(w->tmp);
+    writer_free(w);
+    return NULL;
+}
+
+/* ---- from Arrow to one array of values ---- */
+
+/* The bits [from, from + n) of an Arrow bitmap, moved to bit 0, with zeros above n. Reads no byte
+ * past the last bit. */
+static void copy_bits(const uint8_t *src, size_t from, size_t n, uint64_t *out)
+{
+    src += from / 8;
+    unsigned shift = from % 8;
+    size_t bytes = (shift + n + 7) / 8, nw = brw_words(n);
+    for (size_t i = 0; i < nw; i++) {
+        uint64_t w = 0;
+        size_t left = bytes - 8 * i;
+        memcpy(&w, src + 8 * i, brw_min(left, 8));
+        if (shift) w = w >> shift | (left > 8 ? (uint64_t)src[8 * i + 8] << (64 - shift) : 0);
+        out[i] = w;
+    }
+    out[nw - 1] &= bm_tail_mask(n);
+}
+
+static inline bool bit_at(const uint64_t *words, size_t i) { return words[i / 64] >> (i % 64) & 1; }
+
+/* The first set bit. There is one. */
+static size_t first_bit(const uint64_t *words)
+{
+    size_t i = 0;
+    while (words[i] == 0) i++;
+    return i * 64 + (size_t)__builtin_ctzll(words[i]);
+}
+
+/* Give every null slot the value before it, and those before the first value that one. */
+static void fill_nulls(uint64_t *v, const uint64_t *valid, size_t n)
+{
+    size_t first = first_bit(valid);
+    for (size_t i = 0; i < first; i++) v[i] = v[first];
+    for (size_t w = first / 64; w < brw_words(n); w++) {
+        uint64_t null = ~valid[w];
+        if (w == first / 64) null &= ~UINT64_C(0) << (first % 64);
+        if (w == n / 64) null &= bm_tail_mask(n);
+        for (; null; null &= null - 1) {
+            size_t i = w * 64 + (size_t)__builtin_ctzll(null);
+            v[i] = v[i - 1];
+        }
+    }
+}
+
+/* The n values from slot `from` on. Uses the Arrow buffer itself where it holds them already. */
+static const uint64_t *gather_num(const wcol *c, const uint8_t *data, size_t from, size_t n, const uint64_t *valid, uint64_t *out)
+{
+#define WIDEN(T, EXPR) do { \
+        const uint8_t *p = data + from * sizeof(T); \
+        for (size_t i = 0; i < n; i++) { T x; memcpy(&x, p + i * sizeof x, sizeof x); out[i] = (EXPR); } \
+    } while (0)
+    if (c->src == SRC_BOOL) {
+        for (size_t i = 0; i < n; i++) out[i] = data[(from + i) / 8] >> ((from + i) % 8) & 1;
+    } else if (c->col.width == 8) {
+        const uint8_t *p = data + from * 8;
+        if (c->col.xform == BRW_XF_U64) WIDEN(uint64_t, x ^ UINT64_C(1) << 63);
+        else if (!valid && (uintptr_t)p % 8 == 0) return (const uint64_t *)p;
+        else memcpy(out, p, n * 8);
+    } else if (c->col.is_signed) {
+        switch (c->col.width) {
+        case 1: WIDEN(int8_t, (uint64_t)(int64_t)x); break;
+        case 2: WIDEN(int16_t, (uint64_t)(int64_t)x); break;
+        default: WIDEN(int32_t, (uint64_t)(int64_t)x); break;
+        }
+    } else {                   /* a float32 is its bits */
+        switch (c->col.width) {
+        case 1: WIDEN(uint8_t, x); break;
+        case 2: WIDEN(uint16_t, x); break;
+        default: WIDEN(uint32_t, x); break;
+        }
+    }
+#undef WIDEN
+    if (valid) fill_nulls(out, valid, n);
+    return out;
+}
+
+static int string_at_offsets(const struct ArrowArray *a, size_t i, bool wide, brw_sv *out)
+{
+    int64_t start, end;
+    const uint8_t *offsets = a->buffers[1], *data = a->buffers[2];
+    if (wide) {
+        memcpy(&start, offsets + 8 * i, 8);
+        memcpy(&end, offsets + 8 * i + 8, 8);
+    } else {
+        int32_t o[2];
+        memcpy(o, offsets + 4 * i, 8);
+        start = o[0];
+        end = o[1];
+    }
+    if (start < 0 || end < start || end - start > UINT32_MAX) return brw_fail("string %zu has offsets %lld and %lld", i, (long long)start, (long long)end);
+    if (end > start && !data) return brw_fail("the buffer with the bytes is missing");
+    *out = brw_sv_make(end > start ? data + start : NULL, (size_t)(end - start));
+    return 0;
+}
+
+static int string_at_view(const struct ArrowArray *a, size_t i, brw_sv *out)
+{
+    struct { int32_t len; uint8_t prefix[4]; int32_t buffer, offset; } v;
+    const uint8_t *at = (const uint8_t *)a->buffers[1] + 16 * i;
+    memcpy(&v, at, 16);
+    if (v.len < 0) return brw_fail("string %zu has the length %d", i, v.len);
+    if (v.len <= 12) { *out = brw_sv_make(at + 4, (size_t)v.len); return 0; }
+    /* Buffers: validity, views, any number with bytes, and the lengths of those. */
+    int64_t nbytes = a->n_buffers - 3, len = 0;
+    const uint8_t *lens = a->buffers[a->n_buffers - 1];
+    if (v.buffer < 0 || v.buffer >= nbytes || v.offset < 0 || !a->buffers[2 + v.buffer] || !lens)
+        return brw_fail("string %zu is in buffer %d of %lld", i, v.buffer, (long long)nbytes);
+    memcpy(&len, lens + 8 * v.buffer, 8);
+    if ((int64_t)v.offset + v.len > len) return brw_fail("string %zu ends after its buffer", i);
+    *out = brw_sv_make((const uint8_t *)a->buffers[2 + v.buffer] + v.offset, (size_t)v.len);
+    return 0;
+}
+
+/* The slots of nulls are not looked at: a view there may hold anything. */
+static int gather_str(const wcol *c, const struct ArrowArray *a, size_t from, size_t n, const uint64_t *valid, brw_sv *out)
+{
+    size_t first = valid ? first_bit(valid) : 0;
+    for (size_t i = first; i < n; i++) {
+        if (valid && !bit_at(valid, i)) out[i] = out[i - 1];
+        else if (c->src == SRC_VIEWS ? string_at_view(a, from + i, &out[i])
+                                     : string_at_offsets(a, from + i, c->src == SRC_OFFSETS64, &out[i])) return -1;
+    }
+    for (size_t i = 0; i < first; i++) out[i] = out[first];
+    return 0;
+}
+
+/* ---- zone maps ----
+ *
+ * The slot of a null repeats a value, so the bounds of all slots are the bounds of the values. */
+
+static void zone_i64(const int64_t *v, size_t n, brw_zone *z)
+{
+    int64_t mn = v[0], mx = v[0];
+    for (size_t i = 0; i < n; i++) {
+        mn = v[i] < mn ? v[i] : mn;
+        mx = v[i] > mx ? v[i] : mx;
+    }
+    unsigned falls = 0;
+    for (size_t at = 1; at < n && !falls; at += BRW_BLOCK) {
+        size_t end = brw_min(n, at + BRW_BLOCK);
+        for (size_t i = at; i < end; i++) falls |= v[i] < v[i - 1];
+    }
+    z->min = (uint64_t)mn;
+    z->max = (uint64_t)mx;
+    z->flags = BRW_ZONE_VALID | (falls ? 0 : BRW_ZONE_SORTED);
+}
+
+#define LANES 8
+static void zone_float(const uint64_t *v, size_t n, bool f32, brw_zone *z)
+{
+    double x[BRW_BLOCK], mn[LANES], mx[LANES], before = -INFINITY;
+    size_t nans = 0;
+    unsigned falls = 0;
+    for (int j = 0; j < LANES; j++) { mn[j] = INFINITY; mx[j] = -INFINITY; }
+    for (size_t at = 0; at < n; at += BRW_BLOCK) {
+        size_t m = brw_min(n - at, BRW_BLOCK), i = 0;
+        if (f32) for (size_t k = 0; k < m; k++) x[k] = brw_bits_f32(v[at + k]);
+        else memcpy(x, v + at, m * 8);
+        /* A NaN fails every comparison, so the bounds leave it out. */
+        for (; i + LANES <= m; i += LANES)
+            for (int j = 0; j < LANES; j++) {
+                mn[j] = x[i + j] < mn[j] ? x[i + j] : mn[j];
+                mx[j] = x[i + j] > mx[j] ? x[i + j] : mx[j];
+            }
+        for (; i < m; i++) {
+            mn[0] = x[i] < mn[0] ? x[i] : mn[0];
+            mx[0] = x[i] > mx[0] ? x[i] : mx[0];
+        }
+        for (i = 0; i < m; i++) nans += x[i] != x[i];
+        falls |= x[0] < before;
+        for (i = 1; i < m; i++) falls |= x[i] < x[i - 1];
+        before = x[m - 1];
+    }
+    for (int j = 1; j < LANES; j++) {
+        mn[0] = mn[j] < mn[0] ? mn[j] : mn[0];
+        mx[0] = mx[j] > mx[0] ? mx[j] : mx[0];
+    }
+    if (nans < n) {
+        z->min = brw_f64_bits(mn[0]);
+        z->max = brw_f64_bits(mx[0]);
+        z->flags = BRW_ZONE_VALID;
+    }
+    if (nans > 0) z->flags |= BRW_ZONE_NAN;
+    else if (!falls) z->flags |= BRW_ZONE_SORTED;
+}
+
+static void zone_str(const brw_sv *v, size_t n, brw_zone *z)
+{
+    uint64_t mn = UINT64_MAX, mx = 0, before = 0;
+    bool falls = false;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t head;
+        memcpy(&head, brw_sv_data(&v[i]), 8);      /* a short string has zeros behind it */
+        head = __builtin_bswap64(head);
+        mn = head < mn ? head : mn;
+        mx = head > mx ? head : mx;
+        if (!falls && i > 0) falls = head < before || (head == before && brw_sv_cmp(&v[i - 1], &v[i]) > 0);
+        before = head;
+    }
+    z->min = mn;
+    z->max = mx;
+    z->flags = BRW_ZONE_VALID | (falls ? 0 : BRW_ZONE_SORTED);
+}
+
+/* ---- one column chunk ---- */
+
+static void put_validity(brw_buf *out, const uint64_t *valid, size_t n)
+{
+    size_t nb = brw_blocks(n), at = out->len, own = 0;
+    uint8_t *tags = brw_buf_grow(out, brw_align8(nb));
+    if (!tags) return;
+    memset(tags, 0, brw_align8(nb));
+    for (size_t b = 0; b < nb; b++) {
+        size_t len = brw_block_len(n, b), set = bm_count(valid + b * BRW_BLOCK_WORDS, len);
+        tags[b] = set == len ? 0 : set == 0 ? 1 : 2;
+        own += tags[b] == 2;
+    }
+    uint8_t *to = brw_buf_grow(out, own * BRW_BLOCK / 8);
+    if (!to) return;
+    tags = out->p + at;                            /* the buffer may have moved */
+    for (size_t b = 0; b < nb; b++) {
+        if (tags[b] != 2) continue;
+        memcpy(to, valid + b * BRW_BLOCK_WORDS, BRW_BLOCK / 8);
+        to += BRW_BLOCK / 8;
+    }
+}
+
+static int check_child(const wcol *c, const struct ArrowArray *a, const struct ArrowArray *batch)
+{
+    if (!a || a->offset < 0 || a->length < batch->offset + batch->length)
+        return brw_fail("the column is shorter than the batch");
+    bool strings = c->col.cls == BRW_CLS_STR;
+    if (a->dictionary || !a->buffers || (c->src == SRC_VIEWS ? a->n_buffers < 3 : a->n_buffers != (strings ? 3 : 2)))
+        return brw_fail("the array does not have the type of the schema");
+    return 0;
+}
+
+/* Make sure that worker memory for a full row group exists. */
+static int scratch_get(const brw_writer *w, scratch *s)
+{
+    size_t rows = brw_blocks(w->rg_rows) * BRW_BLOCK;
+    if (!s->values) s->values = malloc(rows * sizeof(brw_sv));
+    if (!s->valid) s->valid = malloc(rows / 8);
+    return s->values && s->valid ? 0 : brw_fail("out of memory");
+}
+
+static int encode_chunk(const brw_writer *w, wcol *c, const struct ArrowArray *a, const struct ArrowArray *batch, scratch *s)
+{
+    if (check_child(c, a, batch) || scratch_get(w, s)) return -1;
+    size_t n = (size_t)batch->length, from = (size_t)(batch->offset + a->offset);
+    brw_buf *out = &c->buf;
+    brw_zone *z = &c->rec.zone;
+    memset(&c->rec, 0, sizeof c->rec);
+    out->len = 0;
+
+    const uint64_t *valid = NULL;
+    size_t nulls = 0;
+    if (a->buffers[0] && a->null_count != 0) {
+        memset(s->valid + brw_words(n), 0, (brw_blocks(n) * BRW_BLOCK_WORDS - brw_words(n)) * 8);
+        copy_bits(a->buffers[0], from, n, s->valid);
+        nulls = n - bm_count(s->valid, n);
+        if (nulls > 0) valid = s->valid;
+    }
+    rec_chunk_head h = { .n = (uint32_t)n, .nulls = (uint32_t)nulls };
+    h.validity = nulls == 0 ? VALIDITY_NONE : nulls == n ? VALIDITY_ALL_NULL : VALIDITY_MIXED;
+    brw_buf_put(out, &h, sizeof h);
+    if (h.validity == VALIDITY_MIXED) put_validity(out, valid, n);
+
+    if (nulls < n) {
+        if (!a->buffers[1]) return brw_fail("the buffer with the values is missing");
+        if (c->col.cls == BRW_CLS_STR) {
+            brw_sv *v = s->values;
+            if (gather_str(c, a, from, n, valid, v)) return -1;
+            zone_str(v, n, z);
+            if (brw_enc_str((brw_strs){ v, n }, &w->enc, out)) return -1;
+        } else {
+            const uint64_t *v = gather_num(c, a->buffers[1], from, n, valid, s->values);
+            if (c->col.cls == BRW_CLS_F64 || c->col.xform == BRW_XF_F32) zone_float(v, n, c->col.xform == BRW_XF_F32, z);
+            else zone_i64((const int64_t *)v, n, z);
+            if (brw_enc_num(c->col.cls, v, n, &w->enc, out)) return -1;
+        }
+    }
+    if (out->oom) return brw_fail("out of memory");
+    z->nulls = (uint32_t)nulls;
+    if (nulls > 0) z->flags &= ~(uint32_t)BRW_ZONE_SORTED;
+    c->rec.len = out->len;
+    c->rec.sum = brw_xxh64(out->p, out->len, 0);
+    return 0;
+}
+
+/* ---- row groups ---- */
+
+typedef struct {
+    brw_writer *w;
+    const struct ArrowArray *batch;
+    atomic_bool failed;
+} write_job;
+
+static void encode_task(void *ctx, size_t task, int worker)
+{
+    write_job *j = ctx;
+    wcol *c = &j->w->cols[task];
+    c->failed = false;
+    if (atomic_load_explicit(&j->failed, memory_order_relaxed)) return;
+    if (encode_chunk(j->w, c, j->batch->children[task], j->batch, &j->w->scratch[worker]) == 0) return;
+    c->failed = true;
+    snprintf(c->error, sizeof c->error, "%s", brw_last_error());     /* errors belong to a thread */
+    atomic_store_explicit(&j->failed, true, memory_order_relaxed);
+}
+
+static int check_batch(const brw_writer *w, const struct ArrowArray *a)
+{
+    if (a->n_children != w->ncols) return brw_fail("the batch has %lld columns, the schema %u", (long long)a->n_children, w->ncols);
+    if (a->offset < 0 || a->length < 1 || a->length > w->rg_rows)
+        return brw_fail("a row group of %lld rows; it must have 1 to %u", (long long)a->length, w->rg_rows);
+    if (w->rows % w->rg_rows) return brw_fail("only the last row group may have fewer than %u rows", w->rg_rows);
+    if (w->nrgs == UINT32_MAX) return brw_fail("too many row groups");
+    if (a->null_count != 0 && a->n_buffers > 0 && a->buffers && a->buffers[0]) {
+        const uint8_t *bits = a->buffers[0];
+        for (int64_t i = a->offset; i < a->offset + a->length; i++)
+            if (!(bits[i / 8] >> (i % 8) & 1)) return brw_fail("row %lld of the struct is null; only columns can have nulls", (long long)(i - a->offset));
+    }
+    return 0;
+}
+
+static int write_batch(brw_writer *w, const struct ArrowArray *batch)
+{
+    if (check_batch(w, batch)) return -1;
+    write_job j = { .w = w, .batch = batch };
+    atomic_init(&j.failed, false);
+    brw_parallel(w->nthreads, w->ncols, encode_task, &j);
+    for (uint32_t i = 0; i < w->ncols; i++) {
+        const wcol *c = &w->cols[i];
+        if (c->failed) return brw_fail("column '%.80s': %s", c->col.name, c->error);
+    }
+    static const uint8_t zeros[CHUNK_ALIGN];
+    for (uint32_t i = 0; i < w->ncols; i++) {
+        wcol *c = &w->cols[i];
+        if (put(w, zeros, (size_t)(-w->at % CHUNK_ALIGN))) return -1;
+        c->rec.at = w->at;
+        if (put(w, c->buf.p, c->buf.len)) return -1;
+        brw_buf_put(&w->chunks, &c->rec, sizeof c->rec);
+    }
+    if (w->chunks.oom) return brw_fail("out of memory");
+    w->rows += (uint64_t)batch->length;
+    w->nrgs++;
+    return 0;
+}
+
+int brw_writer_write(brw_writer *w, const struct ArrowArray *batch)
+{
+    if (w->failed) return brw_fail("an earlier row group could not be written: %s", w->error);
+    if (write_batch(w, batch) == 0) return 0;
+    w->failed = true;
+    snprintf(w->error, sizeof w->error, "%s", brw_last_error());
+    return -1;
+}
+
+/* ---- closing ---- */
+
+static int put_text(brw_buf *strings, const char *s, uint32_t *at, uint32_t *len)
+{
+    size_t n = strlen(s);
+    if (strings->len + n > UINT32_MAX) return brw_fail("the names of the columns are too long");
+    *at = (uint32_t)strings->len;
+    *len = (uint32_t)n;
+    brw_buf_put(strings, s, n + 1);
+    return 0;
+}
+
+static int build_footer(const brw_writer *w, brw_buf *out, brw_buf *strings)
+{
+    size_t cols_at = sizeof(rec_head);
+    brw_buf_grow(out, cols_at + w->ncols * sizeof(rec_col));
+    if (out->oom) return -1;
+    for (uint32_t c = 0; c < w->ncols; c++) {
+        rec_col r;
+        if (put_text(strings, w->cols[c].col.name, &r.name, &r.name_len)
+            || put_text(strings, w->cols[c].col.format, &r.format, &r.format_len)) return -1;
+        memcpy(out->p + cols_at + c * sizeof r, &r, sizeof r);
+    }
+    brw_buf_pad8(strings);
+    rec_head h = { .rows = w->rows, .cols = w->ncols, .rgs = w->nrgs, .rg_rows = w->rg_rows, .strings = strings->len };
+    memcpy(out->p, &h, sizeof h);
+    brw_buf_put(out, w->chunks.p, w->chunks.len);
+    brw_buf_put(out, strings->p, strings->len);
+    return out->oom || strings->oom ? -1 : 0;
+}
+
+static int finish(brw_writer *w)
+{
+    if (w->failed) return brw_fail("%s was not written: %s", w->path, w->error);
+    brw_buf footer = { 0 }, strings = { 0 };
+    int bad = build_footer(w, &footer, &strings);
+    if (!bad) {
+        rec_tail t = { w->at, footer.len, brw_xxh64(footer.p, footer.len, 0), VERSION, MAGIC };
+        bad = put(w, footer.p, footer.len) || put(w, &t, sizeof t) ? -1 : 0;
+    }
+    brw_buf_free(&footer);
+    brw_buf_free(&strings);
+    if (bad) return -1;
+    int closed = fclose(w->out);
+    w->out = NULL;
+    if (closed != 0 || rename(w->tmp, w->path) != 0) return brw_fail("%s: %s", w->path, strerror(errno));
+    return 0;
+}
+
+int brw_writer_close(brw_writer *w)
+{
+    if (!w) return 0;
+    int bad = finish(w);
+    if (bad) unlink(w->tmp);
+    writer_free(w);
+    return bad;
+}
+
+void brw_writer_abort(brw_writer *w)
+{
+    if (!w) return;
+    unlink(w->tmp);
+    writer_free(w);
+}

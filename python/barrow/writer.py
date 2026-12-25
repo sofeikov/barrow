@@ -1,0 +1,130 @@
+"""Writing Arrow data to a barrow file."""
+
+import ctypes as C
+import os
+from collections.abc import Iterable, Iterator
+
+import pyarrow as pa
+
+from ._lib import ENCODINGS, ArrowArray, ArrowSchema, WriteOpts, lib, release
+
+
+def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disable: Iterable[str] = (), threads: int = 0) -> None:
+    """Write `data` to `path`.
+
+    `data` is a pyarrow Table, RecordBatch or RecordBatchReader, or any object with
+    `__arrow_c_stream__` or `__arrow_c_array__`, such as a polars DataFrame or a DuckDB relation. A
+    stream is written as it arrives, so it may be larger than memory.
+
+    rg_rows    rows in a row group, a multiple of 1,024
+    max_depth  how many levels of encodings may lie below the first one
+    disable    encodings that the writer must not use, by name: see `barrow._lib.ENCODINGS`
+    threads    threads that encode the columns of a row group; 0 takes all performance cores
+
+    The file appears at `path` when all of it is written. After an error nothing is left of it, and
+    a file that was there before stays.
+    """
+    if rg_rows <= 0:
+        raise ValueError(f"rg_rows is {rg_rows}; it must be positive")
+    opts = WriteOpts(rg_rows, max_depth, _mask(disable), threads)
+    schema, groups = _row_groups(data, rg_rows)
+    exported = ArrowSchema()
+    schema._export_to_c(C.addressof(exported))
+    try:
+        writer = lib.brw_writer_open(os.fsencode(path), C.byref(exported), C.byref(opts))
+    finally:
+        release(exported)
+    try:
+        for batch in groups:
+            _write(writer, batch)
+    except BaseException:
+        lib.brw_writer_abort(writer)
+        raise
+    lib.brw_writer_close(writer)
+
+
+def _write(writer, batch: pa.RecordBatch) -> None:
+    exported = ArrowArray()
+    batch._export_to_c(C.addressof(exported))
+    try:
+        lib.brw_writer_write(writer, C.byref(exported))
+    finally:
+        release(exported)
+
+
+def _mask(names: Iterable[str]) -> int:
+    mask = 0
+    for name in [names] if isinstance(names, str) else names:
+        if name not in ENCODINGS:
+            raise ValueError(f"there is no encoding '{name}'; there are {', '.join(ENCODINGS)}")
+        mask |= 1 << ENCODINGS[name]
+    return mask
+
+
+# ---- row groups ----
+
+def _row_groups(data, rows: int) -> tuple[pa.Schema, Iterator[pa.RecordBatch]]:
+    """The schema without dictionaries, and batches of exactly `rows` rows, the last one excepted."""
+    if isinstance(data, pa.RecordBatch):
+        data = pa.Table.from_batches([data])
+    if isinstance(data, pa.Table):
+        schema = _plain(data.schema)
+        return schema, _of_table(data, schema, rows)
+    if not isinstance(data, pa.RecordBatchReader):
+        if hasattr(data, "__arrow_c_stream__"):
+            data = pa.RecordBatchReader.from_stream(data)
+        elif hasattr(data, "__arrow_c_array__"):
+            return _row_groups(pa.record_batch(data), rows)
+        else:
+            raise TypeError(f"cannot write a {type(data).__name__}: it is not Arrow data and has no __arrow_c_stream__")
+    schema = _plain(data.schema)
+    return schema, _of_stream(data, schema, rows)
+
+
+def _plain(schema: pa.Schema) -> pa.Schema:
+    return pa.schema([pa.field(f.name, _decoded(f.type), f.nullable) for f in schema])
+
+
+# pyarrow cannot look up views in a dictionary. All forms of a string type are stored alike.
+_NOT_VIEWS = {pa.string_view(): pa.large_string(), pa.binary_view(): pa.large_binary()}
+
+
+def _decoded(t: pa.DataType) -> pa.DataType:
+    return _NOT_VIEWS.get(t.value_type, t.value_type) if pa.types.is_dictionary(t) else t
+
+
+def _of_table(table: pa.Table, schema: pa.Schema, rows: int) -> Iterator[pa.RecordBatch]:
+    for at in range(0, table.num_rows, rows):
+        part = table.slice(at, rows)
+        # Column by column, because chunks may end at other rows in each: only those that are cut
+        # inside this row group are copied.
+        yield pa.RecordBatch.from_arrays([_join(c.chunks) for c in part.columns], schema=schema)
+
+
+def _of_stream(reader: pa.RecordBatchReader, schema: pa.Schema, rows: int) -> Iterator[pa.RecordBatch]:
+    parts, have = [], 0
+    for batch in reader:
+        while have + batch.num_rows >= rows:
+            head = batch.slice(0, rows - have)
+            yield _stack(parts + [head], schema)
+            batch = batch.slice(rows - have)
+            parts, have = [], 0
+        if batch.num_rows:
+            parts.append(batch)
+            have += batch.num_rows
+    if parts:
+        yield _stack(parts, schema)
+
+
+def _stack(parts: list[pa.RecordBatch], schema: pa.Schema) -> pa.RecordBatch:
+    columns = [_join([p.column(i) for p in parts]) for i in range(len(schema))]
+    return pa.RecordBatch.from_arrays(columns, schema=schema)
+
+
+def _join(chunks: list[pa.Array]) -> pa.Array:
+    chunks = [_decode(c) if pa.types.is_dictionary(c.type) else c for c in chunks if len(c)]
+    return chunks[0] if len(chunks) == 1 else pa.concat_arrays(chunks)
+
+
+def _decode(array: pa.DictionaryArray) -> pa.Array:
+    return array.dictionary.cast(_decoded(array.type)).take(array.indices)
