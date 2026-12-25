@@ -1,0 +1,174 @@
+# The barrow file format
+
+A barrow file stores one table. Each column is cut into row groups, and each piece is stored as a tree of encodings that kernels can scan without decoding it first.
+
+All numbers are little-endian. "Padded" means zero bytes up to the next multiple of 8. Offsets are from the start of the file unless the text says otherwise.
+
+## File
+
+```
+magic "BRW1", uint32 version = 1, zeros up to byte 64
+row group 0:  column chunk 0, column chunk 1, ...
+row group 1:  ...
+footer
+tail (32 bytes)
+```
+
+Each column chunk starts at a multiple of 64 bytes.
+
+The tail is the last 32 bytes of the file:
+
+| Bytes | Field |
+|---|---|
+| 0 to 7 | offset of the footer |
+| 8 to 15 | length of the footer |
+| 16 to 23 | XXH64 of the footer, seed 0 |
+| 24 to 27 | version |
+| 28 to 31 | magic `BRW1` |
+
+A reader maps the file, reads the tail, checks the footer, and then touches only the chunks it needs.
+
+## Footer
+
+The footer has fixed-size records, so a reader finds the record of any chunk by arithmetic. It does not parse the records of other columns. Example: in a table of 10,000 columns, opening one column reads one column record and one chunk record for each row group.
+
+| Part | Content |
+|---|---|
+| head, 40 bytes | uint64 rows, uint32 columns, uint32 row groups, uint32 rows in a full group, uint32 zero, uint64 length of the string area, uint64 zero |
+| columns, 16 bytes each | uint32 offset and uint32 length of the name, uint32 offset and uint32 length of the Arrow format string, in the string area |
+| chunks, 64 bytes each | row group by row group, and column by column inside one |
+| string area | names and format strings, each ended by a zero byte, padded |
+
+One chunk record:
+
+| Bytes | Field |
+|---|---|
+| 0 to 7 | offset of the chunk |
+| 8 to 15 | length of the chunk |
+| 16 to 23 | XXH64 of the chunk, seed 0 |
+| 24 to 31 | zone minimum |
+| 32 to 39 | zone maximum |
+| 40 to 43 | nulls |
+| 44 to 47 | zone flags: 1 bounds are valid, 2 there are NaNs, 4 sorted without nulls |
+| 48 to 63 | zero |
+
+Zone bounds cover the values that are not null:
+
+- **Integers:** the smallest and largest value as int64. A uint64 is stored as `value ^ 2^63`, which keeps the order.
+- **Floats:** the bits of a float64. NaNs are left out and set flag 2.
+- **Strings:** the first 8 bytes as a big-endian number, padded with zeros. The maximum stands for every string that starts with it. Example: for `["apple", "watermelon"]` the maximum is `"watermel"`, so a search for `"watermelons"` must still read the chunk.
+
+## Logical types
+
+The type of a column is its Arrow format string, such as `l` for int64, `tsu:UTC` for a timestamp, or `u` for text. Three classes of values are stored:
+
+| Class | Types | Value in a node |
+|---|---|---|
+| I64 | bool, all integers, date, time, timestamp, duration | the value as int64; uint64 as `value ^ 2^63` |
+| I64 | float32 | the 32 bits, extended with zeros |
+| F64 | float64 | the 64 bits |
+| STR | utf8, binary | bytes |
+
+## Column chunk
+
+| Part | Content |
+|---|---|
+| head, 16 bytes | uint32 rows, uint32 nulls, uint32 validity kind, uint32 zero |
+| validity | see below |
+| root node | absent when every value is null |
+
+Validity kinds:
+
+| Kind | Meaning | Bytes |
+|---|---|---|
+| 0 | no nulls | none |
+| 1 | all null | none |
+| 2 | mixed | one tag byte for each block, padded, then 128 bytes for each block with tag 2 |
+
+A tag is 0 for a block without nulls, 1 for a block of nulls only, and 2 for a block with its own 1,024 bits. A set bit means "not null", as in Arrow. Bits above the last row are zero.
+
+A row that is null still has a slot in the root node. The writer puts the previous value there, so a null does not widen a block or end a run. Zone bounds and block bounds stay those of real values.
+
+## Narrow array
+
+Metadata is stored as narrow arrays. A narrow array holds `n` int64 values as unsigned offsets from one base.
+
+| Part | Content |
+|---|---|
+| base | int64 |
+| width | uint64: 0, 1, 2, 4 or 8 bytes |
+| offsets | `n * width` bytes, padded |
+
+Value `i` is `base + offset[i]`, modulo 2^64. At width 0 every value is the base. At width 8 the base is 0.
+
+Example: `[1000, 1003, 1001]` is base 1000, width 1, and the bytes `0, 3, 1`.
+
+## Nodes
+
+Every node starts with 16 bytes: uint8 encoding, uint8 class, uint16 flags, uint32 values `n`, uint64 length of the whole node. The length includes the header and all kids, and is a multiple of 8. A block is 1,024 values.
+
+Kids are nodes inside a node. An encoding that produces integers (codes, positions, run ends, offsets) stores them as a kid of class I64, and the kid picks its own encoding. This is the cascade. Example: a status column can be `dict(rle(raw, raw), str)`: string to code, codes to runs.
+
+### CONST (0)
+
+One value for every row. Body: the 8 bytes of the value. Strings: uint64 length, then the bytes, padded.
+
+### RAW (1)
+
+- **I64:** a narrow array of `n` values.
+- **F64:** `n * 8` bytes.
+
+### BITPACK (2), class I64
+
+FOR and DELTA blocks as `src/kernels/_bitpacked.h` defines them. Let `B` be the number of blocks.
+
+| Part | Present | Content |
+|---|---|---|
+| widths | always | `B` bytes, padded |
+| minimums | always | narrow array of `B` |
+| spans | always | narrow array of `B`: maximum - minimum |
+| modes | flag 1 | `B` bytes, padded; without it every block is FOR |
+| steps | flag 1 | narrow array of `B` |
+| bases | flag 2 | narrow array of `B`: base - minimum; without it every base is the minimum |
+| patch counts | flag 4 | narrow array of `B` |
+| patch positions | flag 4 | uint16 for each patch, padded |
+| patch values | flag 4 | narrow array, one for each patch |
+| payload | always | `32 * width` bytes for each group of 256 values, block after block |
+
+Payload offsets are not stored. They follow from the widths. The block minimum and maximum are the second level of zone maps: they decide most blocks of a comparison without reading the payload.
+
+### DECIMAL (3), class F64
+
+Scaled integers with exceptions as `src/kernels/_decimal.h` defines them.
+
+| Part | Content |
+|---|---|
+| widths, modes, scales | `B` bytes each, each padded |
+| bases | narrow array of `B` |
+| spans | narrow array of `B`: largest scaled integer - base |
+| exception counts | narrow array of `B` |
+| exception positions | uint16 for each exception, padded |
+| exception bits | uint64 for each exception |
+| payload | block after block: 8 bytes a value for a raw block, otherwise as in BITPACK |
+
+### DICT (4), all classes
+
+Body: uint64 number of distinct values, 1 to 65,536. Kid 0 holds the codes, kid 1 the distinct values in rising order (integers as int64, floats by their bits as uint64, strings by bytes). A comparison on sorted values is a range of codes, so it runs on the packed codes and uses their block bounds as zone maps.
+
+### RLE (5), classes I64 and F64
+
+Body: uint64 number of runs. Kid 0 holds the run ends (rising, the last is `n`), kid 1 the value of each run.
+
+### SPARSE (6), classes I64 and F64
+
+One frequent value and a list of the others. Body: uint64 number of others, then the 8 bytes of the frequent value. Kid 0 holds the rising positions, kid 1 the values there. When there are no others the node is a CONST instead.
+
+### STR_RAW (7), class STR
+
+Body: uint64 length of the bytes, the bytes (padded), then kid 0: `n + 1` rising offsets, the first 0.
+
+### FSST (8), class STR
+
+Body: uint64 length of the symbol table, the table (padded), uint64 length of the compressed bytes, the bytes (padded), then kid 0: `n + 1` rising offsets into the compressed bytes.
+
+The symbol table is one byte for the number of symbols `s`, 0 to 255, then `s` bytes of symbol lengths (1 to 8), then the symbols one after another. Code `c < s` stands for symbol `c`. Code 255 means that the next byte stands for itself. Strings are compressed one by one, so each can be decompressed alone.

@@ -1,0 +1,22 @@
+# Decisions
+
+Decisions made while building this proof of concept without supervision. Each entry says what was chosen, why, and what it costs.
+
+## Scope and setup
+
+1. **The core is C11, with Python on top through `ctypes`.** The kernels are C already. `ctypes` needs no build step for each Python version. A call costs about a microsecond, which only matters for lookups of single rows.
+2. **Kernels are copied from hotkernels without changes** (`src/kernels/VENDORED.md` names the commit). A fix belongs in hotkernels first.
+3. **`_decimal` replaces `_alp_spike`.** Your note names the ALP spike. Since then hotkernels gained `_decimal`, which covers the same data and also compares without decoding. The spike decodes first, and its packing has no SIMD code.
+4. **`_bp256` replaces the FastLanes lane order in your note.** hotkernels moved to a layout that decodes in array order. This matters here: packed dictionary codes unpack straight into `uint8` or `uint16` rows that the dictionary kernels read.
+5. **The repository is local.** Nothing was pushed, and no GitHub repository was created. That is yours to decide.
+6. **NYC taxi data comes from the Apache Arrow project's public bucket.** The official download host answers scripts with a bot challenge, which I did not try to get around. The ClickBench files come from the official ClickHouse host.
+
+## Format
+
+7. **Row groups have 131,072 rows by default, and all but the last are full.** A row number then names its group by division. Dictionaries have at most 65,536 entries, so a code always fits `uint16`.
+8. **Integers of every size are encoded as int64.** One set of kernels serves all types. The cost is a widening pass when writing.
+9. **The footer has fixed-size records, not Thrift or FlatBuffers.** Opening one column of a very wide table does not parse the others.
+10. **Block headers are stored compactly and expanded when a chunk is opened.** The in-memory form takes 50 bytes for 1,024 values, which is much for a column of 2-bit codes. On disk it is usually 3 to 5.
+11. **Logical types are Arrow format strings.** This saves a type system and makes the export trivial.
+12. **A null keeps a slot that repeats the previous value.** The alternative, storing only the values that are not null, is smaller for sparse columns but makes every row lookup a rank query.
+13. **Checksums are verified on request, not by default.** This matches the default of pyarrow and DuckDB, so benchmarks compare like with like.

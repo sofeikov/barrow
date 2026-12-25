@@ -1,0 +1,10 @@
+build/
+data/
+.venv/
+__pycache__/
+*.dylib
+*.so
+.hypothesis/
+.pytest_cache/
+*.brw
+.DS_Store

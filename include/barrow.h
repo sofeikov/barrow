@@ -1,0 +1,256 @@
+/* barrow: a small columnar file format and query engine on SIMD blocks of 1,024 values.
+ *
+ * This is the whole public interface. Python calls it through ctypes, so every struct here has a
+ * plain C layout and every function takes plain arguments.
+ *
+ * Functions that return int return 0 on success and -1 on error; functions that return a pointer
+ * return NULL on error. `brw_last_error()` then holds the message for the calling thread.
+ */
+#ifndef BARROW_H
+#define BARROW_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- Arrow C data interface (https://arrow.apache.org/docs/format/CDataInterface.html) ---- */
+
+#ifndef ARROW_C_DATA_INTERFACE
+#define ARROW_C_DATA_INTERFACE
+#define ARROW_FLAG_DICTIONARY_ORDERED 1
+#define ARROW_FLAG_NULLABLE 2
+#define ARROW_FLAG_MAP_KEYS_SORTED 4
+struct ArrowSchema {
+    const char *format;
+    const char *name;
+    const char *metadata;
+    int64_t flags;
+    int64_t n_children;
+    struct ArrowSchema **children;
+    struct ArrowSchema *dictionary;
+    void (*release)(struct ArrowSchema *);
+    void *private_data;
+};
+struct ArrowArray {
+    int64_t length;
+    int64_t null_count;
+    int64_t offset;
+    int64_t n_buffers;
+    int64_t n_children;
+    const void **buffers;
+    struct ArrowArray **children;
+    struct ArrowArray *dictionary;
+    void (*release)(struct ArrowArray *);
+    void *private_data;
+};
+#endif
+#ifndef ARROW_C_STREAM_INTERFACE
+#define ARROW_C_STREAM_INTERFACE
+struct ArrowArrayStream {
+    int (*get_schema)(struct ArrowArrayStream *, struct ArrowSchema *out);
+    int (*get_next)(struct ArrowArrayStream *, struct ArrowArray *out);
+    const char *(*get_last_error)(struct ArrowArrayStream *);
+    void (*release)(struct ArrowArrayStream *);
+    void *private_data;
+};
+#endif
+
+const char *brw_last_error(void);
+
+/* ---- encodings ---- */
+
+enum {
+    BRW_ENC_CONST = 0,    /* one value for every row */
+    BRW_ENC_RAW = 1,      /* i64: offsets of 0, 1, 2, 4 or 8 bytes from one base; f64: 8 bytes */
+    BRW_ENC_BITPACK = 2,  /* i64 only: FOR or DELTA blocks with patches (_bitpacked.h) */
+    BRW_ENC_DECIMAL = 3,  /* f64 only: scaled integers with exceptions (_decimal.h) */
+    BRW_ENC_DICT = 4,     /* kid 0: codes (i64), kid 1: sorted distinct values */
+    BRW_ENC_RLE = 5,      /* kid 0: run ends (i64), kid 1: run values */
+    BRW_ENC_SPARSE = 6,   /* one frequent value; kid 0: positions (i64) of the others, kid 1: them */
+    BRW_ENC_STR_RAW = 7,  /* strings: kid 0: n + 1 offsets (i64), then the bytes */
+    BRW_ENC_FSST = 8,     /* strings: symbol table, kid 0: n + 1 offsets into the compressed bytes */
+    BRW_ENC_COUNT = 9
+};
+
+/* ---- writing ---- */
+
+typedef struct brw_writer brw_writer;
+
+typedef struct {
+    uint32_t rg_rows;     /* rows in a row group, a multiple of 1,024; 0 = 131,072 */
+    int32_t max_depth;    /* levels below the root an encoding may cascade; -1 = 2 */
+    uint32_t disable;     /* bit (1 << BRW_ENC_x) forbids an encoding; RAW and STR_RAW stay allowed */
+    int32_t nthreads;     /* threads that encode the columns of a row group; 0 = all cores */
+} brw_write_opts;
+
+/* `schema` is a struct ("+s"). Column types: ints and uints of 8 to 64 bits, float, double, bool,
+ * utf8, binary, date32, date64, time, timestamp and duration. Others are refused. `opts` may be
+ * NULL. The caller keeps `schema` and releases it. */
+brw_writer *brw_writer_open(const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts);
+
+/* Write one row group: a struct array of 1 to rg_rows rows. Every group but the last must have
+ * exactly rg_rows rows, so that a row number names its group by division. The caller keeps `batch`
+ * and releases it. */
+int brw_writer_write(brw_writer *w, const struct ArrowArray *batch);
+
+/* Write the footer, close the file and free `w`, also after an error. */
+int brw_writer_close(brw_writer *w);
+
+/* ---- reading ---- */
+
+typedef struct brw_file brw_file;
+
+#define BRW_OPEN_VERIFY 1   /* check the checksum of a column chunk before its first use */
+
+brw_file *brw_open(const char *path, int flags);
+void brw_close(brw_file *f);
+/* Drop every opened chunk, so that the next use parses it again. For benchmarks. No other call may
+ * run on `f` meanwhile. */
+void brw_drop_cache(brw_file *f);
+
+uint64_t brw_num_rows(const brw_file *f);
+uint32_t brw_num_cols(const brw_file *f);
+uint32_t brw_num_rgs(const brw_file *f);
+uint32_t brw_rg_size(const brw_file *f);                      /* rows in every group but the last */
+const char *brw_col_name(const brw_file *f, uint32_t col);
+const char *brw_col_format(const brw_file *f, uint32_t col);  /* Arrow format string */
+int brw_col_index(const brw_file *f, const char *name);       /* -1 when there is none */
+uint64_t brw_chunk_bytes(const brw_file *f, uint32_t rg, uint32_t col);
+/* The encoding tree of a chunk as text, such as "dict[23](bitpack, fsst)". Returns its length. */
+int brw_describe(brw_file *f, uint32_t rg, uint32_t col, char *out, size_t cap);
+/* Check every checksum in the file. */
+int brw_verify(brw_file *f);
+
+/* ---- predicates ---- */
+
+enum {
+    BRW_OP_GT = 0, BRW_OP_GE = 1, BRW_OP_LT = 2, BRW_OP_LE = 3, BRW_OP_EQ = 4, BRW_OP_NE = 5,
+    BRW_OP_BETWEEN = 6,      /* v[0] <= x <= v[1] */
+    BRW_OP_IN = 7,           /* x is one of v[0 .. nvals) */
+    BRW_OP_PREFIX = 8,       /* strings: x starts with v[0] */
+    BRW_OP_CONTAINS = 9,     /* strings: v[0] is somewhere in x */
+    BRW_OP_NOT_CONTAINS = 10,
+    BRW_OP_IS_NULL = 11,
+    BRW_OP_NOT_NULL = 12
+};
+
+typedef struct {
+    const uint8_t *p;
+    uint64_t len;
+} brw_bytes;
+
+/* One condition on one column. A null value never satisfies a condition, except IS_NULL. The
+ * constants are in the array of the column's class: i64 for integers, bool, date and time (uint64
+ * as its bit pattern), f64 for float and double, str for strings. Floats compare as IEEE 754 does:
+ * a NaN satisfies NE and nothing else. */
+typedef struct {
+    int32_t col;
+    int32_t op;
+    int32_t nvals;
+    int32_t pad;
+    const int64_t *i64;
+    const double *f64;
+    const brw_bytes *str;
+} brw_pred;
+
+/* ---- results as Arrow data ---- */
+
+/* How string columns are exported. */
+enum {
+    BRW_STR_VIEW = 0,   /* utf8_view / binary_view: 16-byte views; dictionary values are not copied per row */
+    BRW_STR_UTF8 = 1,   /* utf8 / binary: 32-bit offsets and bytes */
+    BRW_STR_DICT = 2    /* dictionary<uint32, utf8> where the chunk has a dictionary; same schema for all chunks */
+};
+
+/* A stream with one batch for each row group, of the columns `cols` (all when ncols < 0) of the
+ * rows that satisfy every predicate. Row groups are pruned by their zone maps. The stream decodes
+ * ahead on `nthreads` threads (0 = all cores, 1 = none) and delivers batches in file order. It
+ * keeps its own reference to the file, so `f` may be closed before the stream is released. */
+int brw_scan(brw_file *f, const int32_t *cols, int32_t ncols, const brw_pred *preds, int32_t npreds,
+             int strings, int nthreads, struct ArrowArrayStream *out);
+
+/* The rows numbered rows[0 .. nrows), in that order, as one struct array and its schema. Reads
+ * only the blocks that hold them. */
+int brw_take(brw_file *f, const int32_t *cols, int32_t ncols, const int64_t *rows, size_t nrows,
+             int strings, int nthreads, struct ArrowArray *out, struct ArrowSchema *out_schema);
+
+/* ---- queries ---- */
+
+enum { BRW_AGG_COUNT_STAR = 0, BRW_AGG_COUNT = 1, BRW_AGG_SUM = 2, BRW_AGG_MIN = 3, BRW_AGG_MAX = 4, BRW_AGG_AVG = 5 };
+
+/* An aggregate reads one column, or an expression over numeric columns in postfix order that is
+ * computed in float64. Example: price * (1 - discount) is COL price, CONST 1, COL discount, SUB, MUL.
+ * A row where any column of the expression is null is null. */
+enum { BRW_X_COL = 0, BRW_X_CONST = 1, BRW_X_ADD = 2, BRW_X_SUB = 3, BRW_X_MUL = 4, BRW_X_DIV = 5 };
+typedef struct {
+    int32_t op;
+    int32_t col;
+    double value;
+} brw_expr;
+
+typedef struct {
+    int32_t kind;
+    int32_t col;              /* -1 for COUNT_STAR, and when `expr` is used */
+    const brw_expr *expr;     /* NULL when `col` is used */
+    int32_t nexpr;
+    int32_t pad;
+} brw_agg;
+
+/* A group key: a column of the fact table, or with `dim` one of the joined dimension table. */
+typedef struct {
+    int32_t dim;
+    int32_t col;
+} brw_key;
+
+/* Switches that turn off one idea each, to measure what it is worth. */
+#define BRW_Q_NO_ZONEMAP 1    /* do not skip row groups or blocks by minimum and maximum */
+#define BRW_Q_NO_PUSHDOWN 2   /* decode a column before comparing it */
+#define BRW_Q_NO_LATE 4       /* decode every needed column for all rows before filtering */
+#define BRW_Q_NO_DICT_GROUP 8 /* hash decoded values instead of using dictionary codes as groups */
+
+/* SELECT keys, aggs FROM file [JOIN dim ON file.fact_col = dim.dim_col] WHERE preds [AND dim_preds]
+ * GROUP BY keys ORDER BY order_by LIMIT limit.
+ *
+ * The join is an inner equi-join on an integer or string column. A dimension row that matches is
+ * repeated for each match, as in SQL. */
+typedef struct {
+    brw_file *file;
+    const brw_pred *preds;
+    int32_t npreds;
+    int32_t nkeys;
+    const brw_key *keys;
+    const brw_agg *aggs;
+    int32_t naggs;
+    int32_t order_by;     /* output column to sort by (keys first, then aggregates), or -1 */
+    int32_t descending;
+    int32_t nthreads;     /* 0 = all cores */
+    int64_t limit;        /* -1 = all */
+    brw_file *dim;        /* NULL without a join */
+    int32_t fact_col;
+    int32_t dim_col;
+    const brw_pred *dim_preds;
+    int32_t ndim_preds;
+    uint32_t flags;       /* BRW_Q_* */
+} brw_query;
+
+/* What a query touched. */
+typedef struct {
+    uint64_t rows_scanned;     /* rows of the row groups that were not pruned */
+    uint64_t rows_passed;      /* rows that satisfied the predicates (before the join) */
+    uint64_t rgs_total;
+    uint64_t rgs_pruned;       /* by the zone maps in the footer: no byte of them is read */
+    uint64_t bytes_touched;    /* file size of the column chunks that were used */
+} brw_query_stats;
+
+/* The result as one struct array: keys k0, k1, ... in their column's type, then aggregates a0,
+ * a1, ...: COUNT int64; SUM int64 for integers (an overflow is an error) and float64 for floats and
+ * expressions; MIN and MAX the column's type; AVG float64. `stats` may be NULL. */
+int brw_query_run(const brw_query *q, struct ArrowArray *out, struct ArrowSchema *out_schema, brw_query_stats *stats);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
