@@ -1,0 +1,9 @@
+# Versions used for the numbers in docs/REPORT.md. Building and using barrow needs only numpy and pyarrow.
+numpy==2.5.5
+pyarrow==27.0.0
+pytest==9.2.0
+hypothesis==6.179.0
+duckdb==2.0.1
+polars==2.2.0
+vortex-data==0.99.0   # benchmarks only
+pylance==15.0.0   # benchmarks only

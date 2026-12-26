@@ -53,15 +53,33 @@ Measured on an Apple M1 Pro with a new file handle for each query and files in m
 
 ## Test
 
+The C tests need nothing else:
+
 ```bash
 make -j3 test-c
+```
+
+The Python tests need a virtual environment in `.venv`:
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 ```
 
 ```bash
 make test-py
 ```
 
-The Python tests need a `.venv` with `pytest`, `hypothesis`, `duckdb` and `polars` as well. `make -j3 asan` runs the C tests with address checking. `make test-long` runs many more random cases and takes several minutes.
+`make -j3 asan` runs the C tests with address checking. `make test-long` runs many more random cases and takes several minutes.
+
+## Benchmark
+
+The benchmarks and some of the tests use two public data sets: two files of ClickBench and two months of NYC taxi trips, 0.6 GB in all. Tests that need them are skipped when they are missing.
+
+```bash
+bench/get_data.sh
+```
+
+Then run a script, for example `.venv/bin/python bench/query_times.py`. Each one writes its numbers to `bench/results/`, and `bench/summary.py` computes the means. The scripts write about 12 GB to `build/bench`.
 
 ## Documents
 
