@@ -14,7 +14,7 @@ footer
 tail (32 bytes)
 ```
 
-Each column chunk starts at a multiple of 64 bytes.
+Each column chunk starts at a multiple of 64 bytes. The bytes in between are zero.
 
 The tail is the last 32 bytes of the file:
 
@@ -26,7 +26,9 @@ The tail is the last 32 bytes of the file:
 | 24 to 27 | version |
 | 28 to 31 | magic `BRW1` |
 
-A reader maps the file, reads the tail, checks the footer, and then touches only the chunks it needs.
+A reader maps the file, reads the tail, checks the footer, and then touches only the chunks it needs. It compares each of them with its checksum before it uses a value of it.
+
+Every byte is covered. The footer and the chunks have checksums. The magic number, the version and the tail are compared with what they must be. The other bytes are the zeros before the first chunk and between chunks. No reader needs them, and a check of the whole file can test that they are zero.
 
 The version is 2 when any node of the file is a ZSTD node, and 1 otherwise. It is the same in the head and in the tail. Everything else is equal in both versions. So a reader that knows only version 1 says that the file is too new for it, instead of that it is damaged. And files without ZSTD nodes stay readable for it.
 

@@ -1129,8 +1129,8 @@ static void test_damaged_frames(void)
     rewind(file);
     fwrite(bytes, 1, size, file);
     fclose(file);
-    brw_file *bad = brw_open(FACTS, 0), *good = brw_open(DIM, 0);
-    NEED(bad && good, "%s", brw_last_error());
+    brw_file *checked = brw_open(FACTS, 0), *bad = brw_open(FACTS, BRW_OPEN_NO_VERIFY), *good = brw_open(DIM, 0);
+    NEED(checked && bad && good, "%s", brw_last_error());
     const brw_agg count = { .kind = BRW_AGG_COUNT_STAR, .col = -1 }, least = { .kind = BRW_AGG_MIN, .col = 1 };
     const brw_key key = { 0, 1 }, dim_key = { 1, 1 };
     const brw_bytes seven = { (const uint8_t *)"7", 1 };
@@ -1155,7 +1155,9 @@ static void test_damaged_frames(void)
         q.naggs = 1;
         q.order_by = q.limit = -1;
         q.nthreads = i % 2 ? 8 : 1;
-        CHECK(fails(&q, "column 'c1', row group ") && strstr(brw_last_error(), "does not decompress"), "query %zu: %s", i / 2, brw_last_error());
+        CHECK(fails(&q, "column 1 'c1', row group ") && strstr(brw_last_error(), "does not decompress"), "query %zu: %s", i / 2, brw_last_error());
+        if (q.file == bad) q.file = checked; else q.dim = checked;
+        CHECK(fails(&q, "checksum"), "query %zu: %s", i / 2, brw_last_error());
     }
     brw_query q = { .file = bad, .aggs = &count, .naggs = 1, .order_by = -1, .limit = -1, .preds = &few, .npreds = 1 };
     struct ArrowArray a;
@@ -1163,6 +1165,7 @@ static void test_damaged_frames(void)
     CHECK(brw_query_run(&q, &a, &s, NULL) == 0, "a query that reads no text: %s", brw_last_error());
     a.release(&a);
     s.release(&s);
+    brw_close(checked);
     brw_close(bad);
     brw_close(good);
     table_free(&t);

@@ -4,7 +4,7 @@ A columnar file format and a small query engine, written to learn how such syste
 
 The main idea: do the work on the encoded data. Filters run on packed integers, group-bys run on dictionary codes, and blocks where no row passes are never decoded.
 
-This is a proof of concept. Do not keep your only copy of any data in it. Damage to a file is noticed only with `bw.open(path, verify=True)` or `f.verify()`.
+This is a proof of concept. Do not keep your only copy of any data in it. A file that was damaged before you open it gives an error and not a wrong result, because each column chunk is compared with its checksum before its first use. `bw.open(path, verify=False)` switches that off. See [Damaged files](docs/PYTHON_API.md#damaged-files) for the cost.
 
 ## Build
 
