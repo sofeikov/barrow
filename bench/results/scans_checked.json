@@ -1,0 +1,657 @@
+{
+ "machine": {
+  "cpu": "Apple M1 Pro",
+  "cores": 10,
+  "versions": {
+   "python": "3.13.12",
+   "numpy": "2.5.5",
+   "pyarrow": "27.0.0",
+   "duckdb": "2.0.1",
+   "polars": "2.2.0",
+   "vortex": "0.99.0",
+   "lance": "15.0.0"
+  }
+ },
+ "rows": [
+  {
+   "data": "hits",
+   "columns": "all",
+   "threads": 1,
+   "reader": "barrow",
+   "ms": 427.4415001273155,
+   "ms_median": 461.3786665722728,
+   "busy": 0.9998706776524454,
+   "arrow_bytes": 1457236732
+  },
+  {
+   "data": "hits",
+   "columns": "all",
+   "threads": 1,
+   "reader": "parquet snappy",
+   "ms": 774.2616250179708,
+   "ms_median": 776.5213961247355,
+   "busy": 1.0377544057659873,
+   "arrow_bytes": 1457236732
+  },
+  {
+   "data": "hits",
+   "columns": "all",
+   "threads": 1,
+   "reader": "parquet zstd",
+   "ms": 921.8797921203077,
+   "ms_median": 932.9836040269583,
+   "busy": 1.0190425596938235,
+   "arrow_bytes": 1457236732
+  },
+  {
+   "data": "hits",
+   "columns": "all",
+   "threads": 1,
+   "reader": "polars snappy",
+   "ms": 1120.2578749507666,
+   "ms_median": 1125.5230624228716,
+   "busy": 1.0637956164332696,
+   "arrow_bytes": 1457236732
+  },
+  {
+   "data": "hits",
+   "columns": "all",
+   "threads": 1,
+   "reader": "polars zstd",
+   "ms": 1109.0427502058446,
+   "ms_median": 1122.0650209579617,
+   "busy": 1.0423901272685876,
+   "arrow_bytes": 1457236732
+  },
+  {
+   "data": "hits",
+   "columns": "all",
+   "threads": 1,
+   "reader": "vortex",
+   "ms": 551.6399592161179,
+   "ms_median": 561.785563128069,
+   "busy": 1.0841218428768316,
+   "arrow_bytes": 1457236732
+  },
+  {
+   "data": "hits",
+   "columns": "all",
+   "threads": 1,
+   "reader": "vortex mmap",
+   "ms": 507.67570827156305,
+   "ms_median": 514.604770578444,
+   "busy": 1.0000383389791234,
+   "arrow_bytes": 1457236732
+  },
+  {
+   "data": "hits",
+   "columns": "all",
+   "threads": 1,
+   "reader": "lance",
+   "ms": 1318.6944159679115,
+   "ms_median": 1336.85891632922,
+   "busy": 1.0227556425731983,
+   "arrow_bytes": 1457236732
+  },
+  {
+   "data": "hits",
+   "columns": "3 columns",
+   "threads": 1,
+   "reader": "barrow",
+   "ms": 72.51633331179619,
+   "ms_median": 73.98304110392928,
+   "busy": 0.9988369019712363,
+   "arrow_bytes": 219288723
+  },
+  {
+   "data": "hits",
+   "columns": "3 columns",
+   "threads": 1,
+   "reader": "parquet snappy",
+   "ms": 85.7804580591619,
+   "ms_median": 85.99683409556746,
+   "busy": 1.0704059475666536,
+   "arrow_bytes": 219288723
+  },
+  {
+   "data": "hits",
+   "columns": "3 columns",
+   "threads": 1,
+   "reader": "parquet zstd",
+   "ms": 126.91804161295295,
+   "ms_median": 127.22712475806475,
+   "busy": 1.0305915173648157,
+   "arrow_bytes": 219288723
+  },
+  {
+   "data": "hits",
+   "columns": "3 columns",
+   "threads": 1,
+   "reader": "polars snappy",
+   "ms": 157.3958331719041,
+   "ms_median": 158.57566706836224,
+   "busy": 1.0401517711478645,
+   "arrow_bytes": 219288723
+  },
+  {
+   "data": "hits",
+   "columns": "3 columns",
+   "threads": 1,
+   "reader": "polars zstd",
+   "ms": 163.52454200387,
+   "ms_median": 165.96749983727932,
+   "busy": 1.0248446643578466,
+   "arrow_bytes": 219288723
+  },
+  {
+   "data": "hits",
+   "columns": "3 columns",
+   "threads": 1,
+   "reader": "vortex",
+   "ms": 48.471041955053806,
+   "ms_median": 48.488583881407976,
+   "busy": 1.1976029832153057,
+   "arrow_bytes": 219288723
+  },
+  {
+   "data": "hits",
+   "columns": "3 columns",
+   "threads": 1,
+   "reader": "vortex mmap",
+   "ms": 49.33999991044402,
+   "ms_median": 49.61766581982374,
+   "busy": 1.000259614486992,
+   "arrow_bytes": 219288723
+  },
+  {
+   "data": "hits",
+   "columns": "3 columns",
+   "threads": 1,
+   "reader": "lance",
+   "ms": 143.14049994572997,
+   "ms_median": 143.40670825913548,
+   "busy": 1.0841347619500266,
+   "arrow_bytes": 219288723
+  },
+  {
+   "data": "hits",
+   "columns": "all",
+   "threads": 8,
+   "reader": "barrow",
+   "ms": 78.3410002477467,
+   "ms_median": 89.51747906394303,
+   "busy": 6.455705701756891,
+   "arrow_bytes": 1457236732
+  },
+  {
+   "data": "hits",
+   "columns": "all",
+   "threads": 8,
+   "reader": "parquet snappy",
+   "ms": 116.66950024664402,
+   "ms_median": 118.92012506723404,
+   "busy": 7.3243700299470165,
+   "arrow_bytes": 1457236732
+  },
+  {
+   "data": "hits",
+   "columns": "all",
+   "threads": 8,
+   "reader": "parquet zstd",
+   "ms": 131.98079215362668,
+   "ms_median": 133.8264171499759,
+   "busy": 7.577808788406187,
+   "arrow_bytes": 1457236732
+  },
+  {
+   "data": "hits",
+   "columns": "all",
+   "threads": 8,
+   "reader": "polars snappy",
+   "ms": 296.4124996215105,
+   "ms_median": 326.095208292827,
+   "busy": 4.476873510784773,
+   "arrow_bytes": 1457236732
+  },
+  {
+   "data": "hits",
+   "columns": "all",
+   "threads": 8,
+   "reader": "polars zstd",
+   "ms": 286.49116633459926,
+   "ms_median": 286.5217705257237,
+   "busy": 4.680785678307095,
+   "arrow_bytes": 1457236732
+  },
+  {
+   "data": "hits",
+   "columns": "all",
+   "threads": 8,
+   "reader": "vortex",
+   "ms": 116.43699975684285,
+   "ms_median": 127.86018755286932,
+   "busy": 6.367814841999478,
+   "arrow_bytes": 1457236732
+  },
+  {
+   "data": "hits",
+   "columns": "all",
+   "threads": 8,
+   "reader": "vortex mmap",
+   "ms": 104.30245799943805,
+   "ms_median": 104.69241649843752,
+   "busy": 6.258939490710673,
+   "arrow_bytes": 1457236732
+  },
+  {
+   "data": "hits",
+   "columns": "all",
+   "threads": 8,
+   "reader": "lance",
+   "ms": 333.22058292105794,
+   "ms_median": 346.3174579665065,
+   "busy": 4.673013048497591,
+   "arrow_bytes": 1457236732
+  },
+  {
+   "data": "hits",
+   "columns": "3 columns",
+   "threads": 8,
+   "reader": "barrow",
+   "ms": 13.884458225220442,
+   "ms_median": 13.992208987474442,
+   "busy": 6.652577124811298,
+   "arrow_bytes": 219288723
+  },
+  {
+   "data": "hits",
+   "columns": "3 columns",
+   "threads": 8,
+   "reader": "parquet snappy",
+   "ms": 46.363667119294405,
+   "ms_median": 48.000958282500505,
+   "busy": 2.1112020607182354,
+   "arrow_bytes": 219288723
+  },
+  {
+   "data": "hits",
+   "columns": "3 columns",
+   "threads": 8,
+   "reader": "parquet zstd",
+   "ms": 63.705042004585266,
+   "ms_median": 64.32633427903056,
+   "busy": 2.1302840187955567,
+   "arrow_bytes": 219288723
+  },
+  {
+   "data": "hits",
+   "columns": "3 columns",
+   "threads": 8,
+   "reader": "polars snappy",
+   "ms": 100.9846250526607,
+   "ms_median": 101.74366692081094,
+   "busy": 1.660414326867411,
+   "arrow_bytes": 219288723
+  },
+  {
+   "data": "hits",
+   "columns": "3 columns",
+   "threads": 8,
+   "reader": "polars zstd",
+   "ms": 105.19783291965723,
+   "ms_median": 106.28983285278082,
+   "busy": 1.6567895392611593,
+   "arrow_bytes": 219288723
+  },
+  {
+   "data": "hits",
+   "columns": "3 columns",
+   "threads": 8,
+   "reader": "vortex",
+   "ms": 11.296374723315239,
+   "ms_median": 11.490375269204378,
+   "busy": 6.145772028726919,
+   "arrow_bytes": 219288723
+  },
+  {
+   "data": "hits",
+   "columns": "3 columns",
+   "threads": 8,
+   "reader": "vortex mmap",
+   "ms": 10.95258304849267,
+   "ms_median": 11.549833230674267,
+   "busy": 5.530571721540961,
+   "arrow_bytes": 219288723
+  },
+  {
+   "data": "hits",
+   "columns": "3 columns",
+   "threads": 8,
+   "reader": "lance",
+   "ms": 52.94000031426549,
+   "ms_median": 53.14304120838642,
+   "busy": 3.20890105540796,
+   "arrow_bytes": 219288723
+  },
+  {
+   "data": "taxi",
+   "columns": "all",
+   "threads": 1,
+   "reader": "barrow",
+   "ms": 303.0218333005905,
+   "ms_median": 346.8415206298232,
+   "busy": 0.9999855247151095,
+   "arrow_bytes": 2279552527
+  },
+  {
+   "data": "taxi",
+   "columns": "all",
+   "threads": 1,
+   "reader": "parquet snappy",
+   "ms": 936.5037498064339,
+   "ms_median": 947.9154373984784,
+   "busy": 1.042106142622871,
+   "arrow_bytes": 2279552527
+  },
+  {
+   "data": "taxi",
+   "columns": "all",
+   "threads": 1,
+   "reader": "parquet zstd",
+   "ms": 1160.825707949698,
+   "ms_median": 1167.3752705100924,
+   "busy": 1.0253964858078184,
+   "arrow_bytes": 2279552527
+  },
+  {
+   "data": "taxi",
+   "columns": "all",
+   "threads": 1,
+   "reader": "polars snappy",
+   "ms": 1037.7927087247372,
+   "ms_median": 1048.318583285436,
+   "busy": 1.0383775670450075,
+   "arrow_bytes": 2279552527
+  },
+  {
+   "data": "taxi",
+   "columns": "all",
+   "threads": 1,
+   "reader": "polars zstd",
+   "ms": 1244.321458041668,
+   "ms_median": 1245.2585834544152,
+   "busy": 1.0273697503461787,
+   "arrow_bytes": 2279552527
+  },
+  {
+   "data": "taxi",
+   "columns": "all",
+   "threads": 1,
+   "reader": "vortex",
+   "ms": 545.2450844459236,
+   "ms_median": 555.1843547727913,
+   "busy": 1.0680056001265754,
+   "arrow_bytes": 2279552527
+  },
+  {
+   "data": "taxi",
+   "columns": "all",
+   "threads": 1,
+   "reader": "vortex mmap",
+   "ms": 498.8115420565009,
+   "ms_median": 499.6256250888109,
+   "busy": 0.99990968219694,
+   "arrow_bytes": 2279552527
+  },
+  {
+   "data": "taxi",
+   "columns": "all",
+   "threads": 1,
+   "reader": "lance",
+   "ms": 557.8460423275828,
+   "ms_median": 614.1533334739506,
+   "busy": 1.1550910193506088,
+   "arrow_bytes": 2279552527
+  },
+  {
+   "data": "taxi",
+   "columns": "3 columns",
+   "threads": 1,
+   "reader": "barrow",
+   "ms": 51.35179217904806,
+   "ms_median": 52.041041664779186,
+   "busy": 1.0001882004008325,
+   "arrow_bytes": 427564737
+  },
+  {
+   "data": "taxi",
+   "columns": "3 columns",
+   "threads": 1,
+   "reader": "parquet snappy",
+   "ms": 214.3137501552701,
+   "ms_median": 215.04516573622823,
+   "busy": 1.0743163505354527,
+   "arrow_bytes": 427564737
+  },
+  {
+   "data": "taxi",
+   "columns": "3 columns",
+   "threads": 1,
+   "reader": "parquet zstd",
+   "ms": 295.8818329498172,
+   "ms_median": 296.6496245935559,
+   "busy": 1.0431171137971944,
+   "arrow_bytes": 427564737
+  },
+  {
+   "data": "taxi",
+   "columns": "3 columns",
+   "threads": 1,
+   "reader": "polars snappy",
+   "ms": 269.06645810231566,
+   "ms_median": 273.9964169450104,
+   "busy": 1.0637382447007773,
+   "arrow_bytes": 427564737
+  },
+  {
+   "data": "taxi",
+   "columns": "3 columns",
+   "threads": 1,
+   "reader": "polars zstd",
+   "ms": 340.93054104596376,
+   "ms_median": 341.1568747833371,
+   "busy": 1.0428170708713242,
+   "arrow_bytes": 427564737
+  },
+  {
+   "data": "taxi",
+   "columns": "3 columns",
+   "threads": 1,
+   "reader": "vortex",
+   "ms": 142.62229204177856,
+   "ms_median": 142.7490832284093,
+   "busy": 1.0357945473943635,
+   "arrow_bytes": 427564737
+  },
+  {
+   "data": "taxi",
+   "columns": "3 columns",
+   "threads": 1,
+   "reader": "vortex mmap",
+   "ms": 137.6883750781417,
+   "ms_median": 138.17050028592348,
+   "busy": 1.0001296817993075,
+   "arrow_bytes": 427564737
+  },
+  {
+   "data": "taxi",
+   "columns": "3 columns",
+   "threads": 1,
+   "reader": "lance",
+   "ms": 139.95112525299191,
+   "ms_median": 140.34783327952027,
+   "busy": 1.2944453040990935,
+   "arrow_bytes": 427564737
+  },
+  {
+   "data": "taxi",
+   "columns": "all",
+   "threads": 8,
+   "reader": "barrow",
+   "ms": 58.675916865468025,
+   "ms_median": 68.82264581508934,
+   "busy": 6.8759998165639455,
+   "arrow_bytes": 2279552527
+  },
+  {
+   "data": "taxi",
+   "columns": "all",
+   "threads": 8,
+   "reader": "parquet snappy",
+   "ms": 148.3147917315364,
+   "ms_median": 155.8996457606554,
+   "busy": 6.648033066035127,
+   "arrow_bytes": 2279552527
+  },
+  {
+   "data": "taxi",
+   "columns": "all",
+   "threads": 8,
+   "reader": "parquet zstd",
+   "ms": 188.40079242363572,
+   "ms_median": 198.1809171847999,
+   "busy": 6.668538115441534,
+   "arrow_bytes": 2279552527
+  },
+  {
+   "data": "taxi",
+   "columns": "all",
+   "threads": 8,
+   "reader": "polars snappy",
+   "ms": 303.3349998295307,
+   "ms_median": 314.0565208159387,
+   "busy": 4.297635650084235,
+   "arrow_bytes": 2279552527
+  },
+  {
+   "data": "taxi",
+   "columns": "all",
+   "threads": 8,
+   "reader": "polars zstd",
+   "ms": 323.90025025233626,
+   "ms_median": 323.9464375656098,
+   "busy": 4.610127869356581,
+   "arrow_bytes": 2279552527
+  },
+  {
+   "data": "taxi",
+   "columns": "all",
+   "threads": 8,
+   "reader": "vortex",
+   "ms": 90.92699969187379,
+   "ms_median": 92.69729163497686,
+   "busy": 7.153590879561265,
+   "arrow_bytes": 2279552527
+  },
+  {
+   "data": "taxi",
+   "columns": "all",
+   "threads": 8,
+   "reader": "vortex mmap",
+   "ms": 83.76608276739717,
+   "ms_median": 83.8672078680247,
+   "busy": 7.186181766637536,
+   "arrow_bytes": 2279552527
+  },
+  {
+   "data": "taxi",
+   "columns": "all",
+   "threads": 8,
+   "reader": "lance",
+   "ms": 137.77508260682225,
+   "ms_median": 150.41079139336944,
+   "busy": 6.984149809122728,
+   "arrow_bytes": 2279552527
+  },
+  {
+   "data": "taxi",
+   "columns": "3 columns",
+   "threads": 8,
+   "reader": "barrow",
+   "ms": 11.002916842699051,
+   "ms_median": 11.713124811649323,
+   "busy": 6.21941382317123,
+   "arrow_bytes": 427564737
+  },
+  {
+   "data": "taxi",
+   "columns": "3 columns",
+   "threads": 8,
+   "reader": "parquet snappy",
+   "ms": 86.50375017896295,
+   "ms_median": 86.81420795619488,
+   "busy": 2.8527884495340916,
+   "arrow_bytes": 427564737
+  },
+  {
+   "data": "taxi",
+   "columns": "3 columns",
+   "threads": 8,
+   "reader": "parquet zstd",
+   "ms": 86.65025001391768,
+   "ms_median": 86.9544162414968,
+   "busy": 3.7193046843984487,
+   "arrow_bytes": 427564737
+  },
+  {
+   "data": "taxi",
+   "columns": "3 columns",
+   "threads": 8,
+   "reader": "polars snappy",
+   "ms": 153.52504234761,
+   "ms_median": 158.80862483754754,
+   "busy": 2.0327500627562713,
+   "arrow_bytes": 427564737
+  },
+  {
+   "data": "taxi",
+   "columns": "3 columns",
+   "threads": 8,
+   "reader": "polars zstd",
+   "ms": 162.84908400848508,
+   "ms_median": 168.6200420372188,
+   "busy": 2.3156396546086038,
+   "arrow_bytes": 427564737
+  },
+  {
+   "data": "taxi",
+   "columns": "3 columns",
+   "threads": 8,
+   "reader": "vortex",
+   "ms": 24.957458022981882,
+   "ms_median": 25.08475026115775,
+   "busy": 6.675251654487982,
+   "arrow_bytes": 427564737
+  },
+  {
+   "data": "taxi",
+   "columns": "3 columns",
+   "threads": 8,
+   "reader": "vortex mmap",
+   "ms": 22.15062500908971,
+   "ms_median": 22.60233322158456,
+   "busy": 6.955930730420448,
+   "arrow_bytes": 427564737
+  },
+  {
+   "data": "taxi",
+   "columns": "3 columns",
+   "threads": 8,
+   "reader": "lance",
+   "ms": 44.34995912015438,
+   "ms_median": 44.35391677543521,
+   "busy": 5.642000738460251,
+   "arrow_bytes": 427564737
+  }
+ ]
+}

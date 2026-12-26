@@ -50,6 +50,7 @@ Measured on an Apple M1 Pro with a new file handle for each query and files in m
 - Against zstd Parquet from pyarrow / DuckDB with their default settings, taxi files are 8% / 5% smaller. ClickBench files are 7% / 19% **larger**.
 - `write_table(..., text="small")` compresses all long text with zstd. Then ClickBench files are 20% / 10% smaller than Parquet, but the first query on such a column is slower.
 - On an x86-64 desktop the wins are smaller: the means are 1.9x and 1.5x.
+- These numbers are without comparing checksums. With it, which is the default, the means on the M1 Pro are 1.8x and 1.7x.
 
 [docs/REPORT.md](docs/REPORT.md) has all numbers, the losses, and what is not tested.
 
