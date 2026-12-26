@@ -77,6 +77,7 @@ struct brw_file {
     const char *strings;
     _Atomic(opened *) *slots;  /* nrgs * ncols */
     _Atomic(opened *) list;    /* those that are not NULL */
+    opened *dropped;           /* by brw_drop_cache, while results may still point into them */
     _Atomic(parsed_col *) *parsed;
     pthread_mutex_t lock;      /* for `arena`, which holds what `parsed` points to */
     brw_arena arena;
@@ -121,9 +122,25 @@ static int check_file(brw_file *f, const char *path)
     return 0;
 }
 
+static void opened_free(opened *o)
+{
+    brw_arena_free(&o->c.arena);
+    free(o);
+}
+
+static void free_list(opened *o)
+{
+    while (o) {
+        opened *next = o->next;
+        opened_free(o);
+        o = next;
+    }
+}
+
 static void file_free(brw_file *f)
 {
-    brw_drop_cache(f);
+    free_list(atomic_load_explicit(&f->list, memory_order_acquire));
+    free_list(f->dropped);
     if (f->map) munmap((void *)f->map, f->size);
     free(f->slots);
     free(f->parsed);
@@ -332,12 +349,6 @@ static int open_chunk(const brw_file *f, uint32_t rg, uint32_t col, brw_chunk *c
     return in.p == in.end ? 0 : brw_fail("corrupt chunk: bytes after its end");
 }
 
-static void opened_free(opened *o)
-{
-    brw_arena_free(&o->c.arena);
-    free(o);
-}
-
 /* Say in the error where it happened. */
 static void locate_error(const brw_file *f, uint32_t rg, uint32_t col)
 {
@@ -376,9 +387,14 @@ void brw_drop_cache(brw_file *f)
     while (o) {
         opened *next = o->next;
         atomic_store_explicit(o->slot, NULL, memory_order_relaxed);
-        opened_free(o);
+        o->next = f->dropped;
+        f->dropped = o;
         o = next;
     }
+    /* Streams and arrays have references of their own, and views may point into a chunk. */
+    if (atomic_load_explicit(&f->refs, memory_order_acquire) > 1) return;
+    free_list(f->dropped);
+    f->dropped = NULL;
 }
 
 int brw_describe(brw_file *f, uint32_t rg, uint32_t col, char *out, size_t cap)

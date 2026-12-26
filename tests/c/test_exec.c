@@ -1,0 +1,923 @@
+/* Queries against a naive evaluator that looks at one row after the other.
+ *
+ * Random tables are written to files. Each random query runs with 1 and with 8 threads and with
+ * its ideas switched off in several ways, and must give what the evaluator gives. */
+#include "internal.h"
+
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <unistd.h>
+
+static int failures;
+static char FACTS[600], DIM[600];       /* files next to this program */
+
+#define CHECK(cond, ...) do { \
+        if (!(cond)) { \
+            if (failures++ < 20) { printf("%s:%d: %s: ", __FILE__, __LINE__, #cond); printf(__VA_ARGS__); printf("\n"); } \
+        } \
+    } while (0)
+#define NEED(cond, ...) do { \
+        if (!(cond)) { printf("%s:%d: %s: ", __FILE__, __LINE__, #cond); printf(__VA_ARGS__); printf("\n"); exit(1); } \
+    } while (0)
+
+static uint64_t rng_state = 88172645463325252ull;
+static uint64_t rnd(void)
+{
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 7;
+    rng_state ^= rng_state << 17;
+    return rng_state * UINT64_C(0x2545F4914F6CDD1D);
+}
+static size_t below(size_t n) { return (size_t)((rnd() >> 16) % n); }
+static void *mem(size_t n) { void *p = calloc(n ? n : 1, 1); NEED(p, "memory"); return p; }
+
+/* ---- tables ---- */
+
+typedef struct {
+    char name[8];
+    const char *format;
+    brw_col type;
+    size_t n;
+    uint64_t *num;             /* integers as int64, uint64 as they are, floats as their bits */
+    brw_sv *str;               /* long ones point into `bytes` */
+    uint8_t *bytes;
+    uint8_t *valid;            /* NULL: no nulls */
+    bool exact;                /* sums of the values are exact in any order */
+} column;
+
+typedef struct {
+    column *col;
+    size_t ncols, n;
+} table;
+
+static bool is_str(const column *c) { return c->type.cls == BRW_CLS_STR; }
+static bool is_f64(const column *c) { return c->type.cls == BRW_CLS_F64; }
+static bool is_f32(const column *c) { return c->type.xform == BRW_XF_F32; }
+static bool is_u64(const column *c) { return c->type.xform == BRW_XF_U64; }
+static bool is_number(const column *c) { return strlen(c->format) == 1 && strchr("cCsSiIlLfgb", c->format[0]); }
+
+enum { KIND_CONST, KIND_SMALL, KIND_RUNS, KIND_SORTED, KIND_RARE, KIND_WIDE, KIND_SPECIAL, KIND_COUNT };
+
+static uint64_t to_type(const column *c, int64_t x)
+{
+    switch (c->type.width) {
+    case 0: return (uint64_t)x & 1;
+    case 1: return c->type.is_signed ? (uint64_t)(int64_t)(int8_t)x : (uint8_t)x;
+    case 2: return c->type.is_signed ? (uint64_t)(int64_t)(int16_t)x : (uint16_t)x;
+    case 4: return c->type.is_signed ? (uint64_t)(int64_t)(int32_t)x : (uint32_t)x;
+    default: return (uint64_t)x;
+    }
+}
+
+static uint64_t float_bits(const column *c, double x)
+{
+    float f = (float)x;
+    uint32_t b;
+    if (is_f64(c)) return brw_f64_bits(x);
+    memcpy(&b, &f, 4);
+    return b;
+}
+
+static uint64_t random_num(const column *c, int kind, size_t i, uint64_t before)
+{
+    static const double SPECIAL[] = { 0.0, -0.0, INFINITY, -INFINITY, NAN, -NAN, 1.5, -1.5, 1e-310, 3.25 };
+    static const int64_t EXTREME[] = { INT64_MIN, INT64_MIN + 1, -1, 0, 1, INT64_MAX - 1, INT64_MAX };
+    if (kind == KIND_RUNS && i > 0 && below(20)) return before;
+    if (kind == KIND_RARE) kind = below(50) ? KIND_CONST : KIND_SMALL;
+    if (is_f64(c) || is_f32(c)) {
+        switch (kind) {
+        case KIND_CONST: return float_bits(c, 2.5);
+        case KIND_SMALL: case KIND_RUNS: return float_bits(c, (double)below(9) / 4 - 1);
+        case KIND_SORTED: return float_bits(c, (double)(i / 3) - 20);
+        case KIND_SPECIAL: return float_bits(c, SPECIAL[below(10)]);
+        default: return float_bits(c, (double)(int64_t)rnd() / 1e13);
+        }
+    }
+    switch (kind) {
+    case KIND_CONST: return to_type(c, 7);
+    case KIND_SMALL: case KIND_RUNS: return to_type(c, (int64_t)below(9) - (c->type.is_signed ? 4 : 0));
+    case KIND_SORTED: return to_type(c, c->type.width == 1 ? 1 : (int64_t)(i / 3));
+    case KIND_SPECIAL: return to_type(c, EXTREME[below(7)]);
+    default: return to_type(c, (int64_t)rnd());
+    }
+}
+
+static size_t random_str(int kind, size_t i, uint8_t *to)
+{
+    static const char *const STEM[] = { "", "a", "ab", "apple", "watermel", "watermelon", "watermelons and pears" };
+    if (kind == KIND_CONST || (kind == KIND_RARE && below(50))) { memcpy(to, "constant value", 14); return 14; }
+    if (kind == KIND_SORTED) return (size_t)snprintf((char *)to, 48, "number %09zu", i / 2);
+    if (kind == KIND_WIDE) {
+        size_t len = below(40);
+        for (size_t k = 0; k < len; k++) to[k] = (uint8_t)rnd();
+        return len;
+    }
+    const char *stem = STEM[below(7)];
+    size_t len = strlen(stem);
+    memcpy(to, stem, len);
+    if (kind == KIND_SPECIAL) for (size_t k = below(3); k > 0; k--) to[len++] = below(2) ? 0 : 0xff;
+    return len;
+}
+
+/* nulls: 0 none, 1 a few, 2 many, 3 all, 4 whole blocks of them */
+static void random_column(column *c, const char *format, size_t n, int kind, int nulls)
+{
+    c->format = format;
+    c->n = n;
+    c->exact = kind != KIND_WIDE && kind != KIND_SPECIAL;
+    NEED(brw_col_parse(format, &c->type) == 0, "%s", brw_last_error());
+    if (is_str(c)) {
+        c->str = mem(n * sizeof *c->str);
+        c->bytes = mem(n * 48);
+        for (size_t i = 0; i < n; i++) {
+            if (kind == KIND_RUNS && i > 0 && below(20)) { c->str[i] = c->str[i - 1]; continue; }
+            c->str[i] = brw_sv_make(c->bytes + i * 48, random_str(kind, i, c->bytes + i * 48));
+        }
+    } else {
+        c->num = mem(n * 8);
+        for (size_t i = 0; i < n; i++) c->num[i] = random_num(c, kind, i, i ? c->num[i - 1] : 0);
+    }
+    if (nulls == 0) return;
+    c->valid = mem(n);
+    for (size_t i = 0; i < n; i++)
+        c->valid[i] = nulls == 1 ? below(50) != 0 : nulls == 2 ? below(3) == 0 : nulls == 3 ? 0 : i / 1024 % 3 == 0 || (i / 1024 % 3 == 1 && below(2));
+}
+
+static void table_free(table *t)
+{
+    for (size_t c = 0; c < t->ncols; c++) { free(t->col[c].num); free(t->col[c].str); free(t->col[c].bytes); free(t->col[c].valid); }
+    free(t->col);
+}
+
+/* ---- writing them ---- */
+
+static void put_bit(uint8_t *bits, size_t i, bool on) { if (on) bits[i / 8] |= (uint8_t)(1u << (i % 8)); }
+
+static void fill_array(const column *c, size_t from, size_t n, struct ArrowArray *a)
+{
+    uint8_t *bits = c->valid ? mem((n + 7) / 8) : NULL;
+    size_t w = c->type.width;
+    *a = (struct ArrowArray){ .length = (int64_t)n, .null_count = c->valid ? -1 : 0, .n_buffers = is_str(c) ? 3 : 2, .buffers = mem(24) };
+    for (size_t i = 0; bits && i < n; i++) put_bit(bits, i, c->valid[from + i]);
+    a->buffers[0] = bits;
+    if (!is_str(c)) {
+        uint8_t *data = mem(w ? n * w : (n + 7) / 8);
+        for (size_t i = 0; i < n; i++) if (w) memcpy(data + i * w, &c->num[from + i], w); else put_bit(data, i, c->num[from + i] & 1);
+        a->buffers[1] = data;
+        return;
+    }
+    size_t total = 0;
+    for (size_t i = 0; i < n; i++) total += c->str[from + i].len;
+    int32_t *off = mem((n + 1) * 4);
+    uint8_t *data = mem(total);
+    for (size_t i = 0; i < n; i++) {
+        const brw_sv *s = &c->str[from + i];
+        if (s->len) memcpy(data + off[i], brw_sv_data(s), s->len);
+        off[i + 1] = off[i] + (int32_t)s->len;
+    }
+    a->buffers[1] = off;
+    a->buffers[2] = data;
+}
+
+static uint32_t disable;       /* encodings that the writer may not use */
+
+static void write_table(const table *t, const char *path, uint32_t rg_rows)
+{
+    size_t nc = t->ncols;
+    struct ArrowSchema *fields = mem(nc * sizeof *fields), **fp = mem(nc * sizeof *fp);
+    struct ArrowArray *arrays = mem(nc * sizeof *arrays), **ap = mem(nc * sizeof *ap);
+    for (size_t c = 0; c < nc; c++) {
+        fields[c] = (struct ArrowSchema){ .format = t->col[c].format, .name = t->col[c].name, .flags = ARROW_FLAG_NULLABLE };
+        fp[c] = &fields[c];
+        ap[c] = &arrays[c];
+    }
+    struct ArrowSchema schema = { .format = "+s", .n_children = (int64_t)nc, .children = fp };
+    brw_writer *w = brw_writer_open(path, &schema, &(brw_write_opts){ .rg_rows = rg_rows, .max_depth = -1, .disable = disable });
+    NEED(w, "%s", brw_last_error());
+    size_t step = rg_rows ? rg_rows : BRW_DEFAULT_RG;
+    for (size_t at = 0; at < t->n; at += step) {
+        size_t n = brw_min(step, t->n - at);
+        const void *none[1] = { NULL };
+        struct ArrowArray batch = { .length = (int64_t)n, .n_buffers = 1, .buffers = none, .n_children = (int64_t)nc, .children = ap };
+        for (size_t c = 0; c < nc; c++) fill_array(&t->col[c], at, n, &arrays[c]);
+        NEED(brw_writer_write(w, &batch) == 0, "%s", brw_last_error());
+        for (size_t c = 0; c < nc; c++) {
+            for (int64_t b = 0; b < arrays[c].n_buffers; b++) free((void *)arrays[c].buffers[b]);
+            free(arrays[c].buffers);
+        }
+    }
+    NEED(brw_writer_close(w) == 0, "%s", brw_last_error());
+    free(fields); free(fp); free(arrays); free(ap);
+}
+
+/* ---- values ---- */
+
+typedef struct {
+    enum { V_NULL, V_INT, V_FLOAT, V_STR } kind;
+    brw_i128 i;
+    double f;
+    brw_sv s;
+} val;
+
+static val value_at(const column *c, size_t row)
+{
+    val v = { .kind = V_NULL };
+    if (c->valid && !c->valid[row]) return v;
+    if (is_str(c)) { v.kind = V_STR; v.s = c->str[row]; }
+    else if (is_f64(c)) { v.kind = V_FLOAT; v.f = brw_bits_f64(c->num[row]); }
+    else if (is_f32(c)) { v.kind = V_FLOAT; v.f = brw_bits_f32(c->num[row]); }
+    else { v.kind = V_INT; v.i = is_u64(c) ? (brw_i128)c->num[row] : (brw_i128)(int64_t)c->num[row]; }
+    return v;
+}
+
+static double as_double(const val *v) { return v->kind == V_INT ? (double)v->i : v->f; }
+
+/* The order of a result: NaN above all numbers, and nulls last. */
+static int compare(const val *a, const val *b)
+{
+    if (a->kind == V_NULL || b->kind == V_NULL) return (a->kind == V_NULL) - (b->kind == V_NULL);
+    if (a->kind == V_STR) return brw_sv_cmp(&a->s, &b->s);
+    if (a->kind == V_INT) return (a->i > b->i) - (a->i < b->i);
+    if (isnan(a->f) || isnan(b->f)) return !!isnan(a->f) - !!isnan(b->f);
+    return (a->f > b->f) - (a->f < b->f);
+}
+
+/* ---- the naive evaluator ---- */
+
+static bool satisfies(const column *c, size_t row, const brw_pred *p)
+{
+    val v = value_at(c, row);
+    if (p->op == BRW_OP_IS_NULL) return v.kind == V_NULL;
+    if (v.kind == V_NULL) return false;
+    if (p->op == BRW_OP_NOT_NULL) return true;
+    bool found = false;
+    int sign[2] = { 0, 0 };
+    bool nan = v.kind == V_FLOAT && isnan(v.f);
+    for (int k = 0; k < p->nvals; k++) {
+        val x = { .kind = v.kind };
+        if (v.kind == V_STR) x.s = brw_sv_make(p->str[k].p, p->str[k].len);
+        else if (v.kind == V_FLOAT) { x.f = p->f64[k]; nan |= isnan(x.f) && p->op != BRW_OP_IN; }
+        else x.i = is_u64(c) ? (brw_i128)(uint64_t)p->i64[k] : (brw_i128)p->i64[k];
+        int s = compare(&v, &x);
+        if (k < 2) sign[k] = s;
+        found |= s == 0 && !(v.kind == V_FLOAT && isnan(v.f));
+        if (p->op < BRW_OP_PREFIX) continue;
+        const uint8_t *hay = brw_sv_data(&v.s), *needle = p->str[k].p;
+        size_t n = v.s.len, m = p->str[k].len;
+        if (p->op == BRW_OP_PREFIX) return n >= m && memcmp(hay, needle, m) == 0;
+        for (size_t i = 0; i + m <= n; i++) if (memcmp(hay + i, needle, m) == 0) return p->op == BRW_OP_CONTAINS;
+        return p->op == BRW_OP_NOT_CONTAINS;
+    }
+    if (nan) return p->op == BRW_OP_NE;
+    switch (p->op) {
+    case BRW_OP_GT: return sign[0] > 0;
+    case BRW_OP_GE: return sign[0] >= 0;
+    case BRW_OP_LT: return sign[0] < 0;
+    case BRW_OP_LE: return sign[0] <= 0;
+    case BRW_OP_EQ: return sign[0] == 0;
+    case BRW_OP_NE: return sign[0] != 0;
+    case BRW_OP_BETWEEN: return sign[0] >= 0 && sign[1] <= 0;
+    default: return found;
+    }
+}
+
+typedef struct {
+    uint64_t count;
+    brw_i128 sum;
+    double fsum, size;         /* `size`: the sum of the magnitudes, for the tolerance */
+    val min, max;
+} acc;
+
+typedef struct {
+    val *key;
+    acc *acc;
+} group;
+
+typedef struct {
+    int ncols;
+    size_t n;
+    val *cell;                 /* row by row */
+    double *size;              /* what a float sum may be off by, in units of 1e-9 */
+    bool overflow;
+    uint64_t passed;
+} answer;
+
+typedef struct {
+    const brw_query *q;
+    const table *facts, *dim;
+    group *g;
+    size_t n, cap, slots, *slot;    /* a hash table of numbers + 1 */
+} evaluator;
+
+static uint64_t hash_key(const val *v)
+{
+    if (v->kind == V_NULL) return 77;
+    if (v->kind == V_STR) return brw_sv_hash(&v->s);
+    if (v->kind == V_INT) return brw_mix((uint64_t)v->i + 5);
+    return isnan(v->f) ? 99 : v->f == 0 ? 98 : brw_mix(brw_f64_bits(v->f));
+}
+
+static group *find_group(evaluator *e, const val *key)
+{
+    int nk = e->q->nkeys;
+    uint64_t h = 1;
+    for (int k = 0; k < nk; k++) h = brw_mix(h * 31 + hash_key(&key[k]));
+    for (size_t at = h % e->slots;; at = (at + 1) % e->slots) {
+        if (e->slot[at] == 0) {
+            NEED(e->n < e->cap, "groups");
+            group *g = &e->g[e->n++];
+            e->slot[at] = e->n;
+            g->key = mem((size_t)nk * sizeof *key);
+            if (nk) memcpy(g->key, key, (size_t)nk * sizeof *key);
+            g->acc = mem((size_t)e->q->naggs * sizeof *g->acc);
+            return g;
+        }
+        group *g = &e->g[e->slot[at] - 1];
+        bool same = true;
+        for (int k = 0; k < nk && same; k++) same = compare(&g->key[k], &key[k]) == 0;
+        if (same) return g;
+    }
+}
+
+static val evaluate(const table *t, const brw_agg *a, size_t row)
+{
+    if (!a->expr) return value_at(&t->col[a->col], row);
+    double stack[70];
+    int top = 0;
+    for (int i = 0; i < a->nexpr; i++) {
+        const brw_expr *x = &a->expr[i];
+        if (x->op == BRW_X_CONST) { stack[top++] = x->value; continue; }
+        if (x->op == BRW_X_COL) {
+            val v = value_at(&t->col[x->col], row);
+            if (v.kind == V_NULL) return v;
+            stack[top++] = as_double(&v);
+            continue;
+        }
+        double b = stack[--top], *y = &stack[top - 1];
+        *y = x->op == BRW_X_ADD ? *y + b : x->op == BRW_X_SUB ? *y - b : x->op == BRW_X_MUL ? *y * b : *y / b;
+    }
+    return (val){ .kind = V_FLOAT, .f = stack[0] };
+}
+
+static void add_row(evaluator *e, size_t row, size_t dim_row)
+{
+    const brw_query *q = e->q;
+    val key[8];
+    for (int k = 0; k < q->nkeys; k++)
+        key[k] = q->keys[k].dim ? value_at(&e->dim->col[q->keys[k].col], dim_row) : value_at(&e->facts->col[q->keys[k].col], row);
+    group *g = find_group(e, key);
+    for (int i = 0; i < q->naggs; i++) {
+        acc *a = &g->acc[i];
+        if (q->aggs[i].kind == BRW_AGG_COUNT_STAR) { a->count++; continue; }
+        val v = evaluate(e->facts, &q->aggs[i], row);
+        if (v.kind == V_NULL) continue;
+        if (a->count++ == 0) a->min = a->max = v;
+        if (compare(&v, &a->min) < 0) a->min = v;
+        if (compare(&v, &a->max) > 0) a->max = v;
+        if (v.kind == V_INT) a->sum += v.i;
+        if (v.kind == V_FLOAT) { a->fsum += v.f; a->size += fabs(v.f); }
+    }
+}
+
+static val finish(const acc *a, int kind, bool *overflow)
+{
+    val v = { .kind = V_INT, .i = a->count };
+    if (kind == BRW_AGG_COUNT_STAR || kind == BRW_AGG_COUNT) return v;
+    if (a->count == 0) return (val){ .kind = V_NULL };
+    if (kind == BRW_AGG_MIN) return a->min;
+    if (kind == BRW_AGG_MAX) return a->max;
+    bool ints = a->min.kind == V_INT;
+    if (kind == BRW_AGG_AVG) return (val){ .kind = V_FLOAT, .f = (ints ? (double)a->sum : a->fsum) / (double)a->count };
+    if (!ints) return (val){ .kind = V_FLOAT, .f = a->fsum };
+    *overflow |= a->sum > INT64_MAX || a->sum < INT64_MIN;
+    v.i = a->sum;
+    return v;
+}
+
+static const brw_query *sort_query;        /* for the comparison below: order_by, or by keys only */
+static int sort_by;
+static int row_order(const void *a, const void *b)
+{
+    const val *x = a, *y = b;
+    int c = 0;
+    if (sort_by >= 0) {
+        c = compare(&x[sort_by], &y[sort_by]);
+        if (sort_query->descending && x[sort_by].kind != V_NULL && y[sort_by].kind != V_NULL) c = -c;
+    }
+    for (int k = 0; c == 0 && k < sort_query->nkeys; k++) c = compare(&x[k], &y[k]);
+    return c;
+}
+static void sort_rows(const brw_query *q, val *cell, size_t n, int by)
+{
+    sort_query = q;
+    sort_by = by;
+    qsort(cell, n, (size_t)(q->nkeys + q->naggs + 1) * sizeof *cell, row_order);
+}
+
+/* The rows have one cell more: the magnitude of what was added up, as a tolerance. */
+static answer solve(const brw_query *q, const table *facts, const table *dim, size_t most)
+{
+    evaluator e = { .q = q, .facts = facts, .dim = dim, .cap = most, .slots = 2 * most + 1 };
+    answer r = { .ncols = q->nkeys + q->naggs };
+    e.g = mem(e.cap * sizeof *e.g);
+    e.slot = mem(e.slots * sizeof *e.slot);
+    if (q->nkeys == 0) find_group(&e, NULL);
+    for (size_t row = 0; row < facts->n; row++) {
+        bool pass = true;
+        for (int p = 0; p < q->npreds && pass; p++) pass = satisfies(&facts->col[q->preds[p].col], row, &q->preds[p]);
+        if (!pass) continue;
+        r.passed++;
+        if (!dim) { add_row(&e, row, 0); continue; }
+        val k = value_at(&facts->col[q->fact_col], row);
+        for (size_t d = 0; d < dim->n && k.kind != V_NULL; d++) {
+            val x = value_at(&dim->col[q->dim_col], d);
+            if (x.kind == V_NULL || compare(&k, &x) != 0) continue;
+            pass = true;
+            for (int p = 0; p < q->ndim_preds && pass; p++) pass = satisfies(&dim->col[q->dim_preds[p].col], d, &q->dim_preds[p]);
+            if (pass) add_row(&e, row, d);
+        }
+    }
+    r.cell = mem(e.n * (size_t)(r.ncols + 1) * sizeof *r.cell);
+    for (size_t g = 0; g < e.n; g++) {
+        val *to = r.cell + g * (size_t)(r.ncols + 1);
+        for (int k = 0; k < q->nkeys; k++) to[k] = e.g[g].key[k];
+        for (int i = 0; i < q->naggs; i++) {
+            to[q->nkeys + i] = finish(&e.g[g].acc[i], q->aggs[i].kind, &r.overflow);
+            to[r.ncols].f = fmax(to[r.ncols].f, isfinite(e.g[g].acc[i].size) ? e.g[g].acc[i].size : 0);
+        }
+        free(e.g[g].key);
+        free(e.g[g].acc);
+    }
+    sort_rows(q, r.cell, e.n, q->order_by);
+    r.n = q->limit >= 0 && (size_t)q->limit < e.n ? (size_t)q->limit : e.n;
+    free(e.g);
+    free(e.slot);
+    return r;
+}
+
+/* ---- reading a result ---- */
+
+static val cell_of(const struct ArrowArray *a, const char *format, size_t row)
+{
+    val v = { .kind = V_NULL };
+    brw_col type;
+    NEED(brw_col_parse(format, &type) == 0, "%s", brw_last_error());
+    const uint8_t *bits = a->buffers[0], *data = a->buffers[1];
+    if (bits && !(bits[row / 8] >> (row % 8) & 1)) return v;
+    if (type.cls == BRW_CLS_STR) {
+        const int32_t *off = a->buffers[1];
+        v.kind = V_STR;
+        v.s = brw_sv_make((const uint8_t *)a->buffers[2] + off[row], (size_t)(off[row + 1] - off[row]));
+        return v;
+    }
+    uint64_t x = 0;
+    if (type.width) memcpy(&x, data + row * type.width, type.width); else x = data[row / 8] >> (row % 8) & 1;
+    column one = { .format = format, .type = type, .num = &x };
+    uint64_t wide = type.is_signed ? to_type(&one, (int64_t)x) : x;
+    one.num = &wide;
+    return value_at(&one, 0);
+}
+
+static bool close_enough(const val *a, const val *b, double size)
+{
+    if (a->kind != b->kind) return false;
+    if (a->kind != V_FLOAT || compare(a, b) == 0) return compare(a, b) == 0;
+    return fabs(a->f - b->f) <= 1e-12 * size + 1e-300;
+}
+
+static void print_val(const val *v)
+{
+    if (v->kind == V_NULL) printf("null ");
+    else if (v->kind == V_INT) printf("%lld ", (long long)v->i);
+    else if (v->kind == V_FLOAT) printf("%.17g ", v->f);
+    else printf("'%.*s' ", (int)v->s.len, brw_sv_data(&v->s));
+}
+
+static void describe(const brw_query *q)
+{
+    printf("  query: threads %d, flags %u, order %d%s, limit %lld;", q->nthreads, q->flags, q->order_by, q->descending ? " desc" : "", (long long)q->limit);
+    for (int i = 0; i < q->npreds; i++) printf(" pred(%s %s op %d, %d values)", brw_col_name(q->file, (uint32_t)q->preds[i].col), brw_col_format(q->file, (uint32_t)q->preds[i].col), q->preds[i].op, q->preds[i].nvals);
+    for (int i = 0; i < q->nkeys; i++) printf(" key(%s%d %s)", q->keys[i].dim ? "dim " : "", q->keys[i].col, brw_col_format(q->keys[i].dim ? q->dim : q->file, (uint32_t)q->keys[i].col));
+    for (int i = 0; i < q->naggs; i++) printf(" agg(%d of %d %s)", q->aggs[i].kind, q->aggs[i].col, q->aggs[i].col >= 0 ? brw_col_format(q->file, (uint32_t)q->aggs[i].col) : "");
+    if (q->dim) printf(" join %d = %d, %d preds", q->fact_col, q->dim_col, q->ndim_preds);
+    printf("\n");
+}
+
+/* Run q and compare. Returns the cells in order, for a comparison between runs. */
+static val *run_and_check(const brw_query *q, const answer *want, struct ArrowArray *out)
+{
+    struct ArrowSchema schema;
+    brw_query_stats st;
+    int before = failures, nc = want->ncols;
+    int bad = brw_query_run(q, out, &schema, &st);
+    CHECK((bad != 0) == want->overflow, "%s", bad ? brw_last_error() : "no error");
+    if (bad) {
+        CHECK(strstr(brw_last_error(), "fit into int64") && !out->release && !schema.release, "%s", brw_last_error());
+        if (failures != before) describe(q);
+        return NULL;
+    }
+    CHECK(out->n_children == nc && schema.n_children == nc, "columns");
+    CHECK(st.rows_passed == want->passed || q->file == NULL, "%llu rows passed, not %llu", (unsigned long long)st.rows_passed, (unsigned long long)want->passed);
+    CHECK(st.rgs_total == brw_num_rgs(q->file) && (!(q->flags & BRW_Q_NO_ZONEMAP) || st.rgs_pruned == 0) && st.rows_scanned <= brw_num_rows(q->file), "statistics");
+    size_t n = (size_t)out->length;
+    CHECK(n == want->n, "%zu rows, not %zu", n, want->n);
+    val *cell = mem(n * (size_t)(nc + 1) * sizeof *cell);
+    for (int c = 0; c < nc; c++) {
+        CHECK(out->children[c]->length == out->length, "length");
+        for (size_t i = 0; i < n; i++) cell[i * (size_t)(nc + 1) + (size_t)c] = cell_of(out->children[c], schema.children[c]->format, i);
+    }
+    if (n == want->n) {
+        if (q->order_by < 0 && q->limit < 0) sort_rows(q, cell, n, -1);
+        for (size_t i = 0; i < n && failures - before < 3; i++) {
+            const val *a = cell + i * (size_t)(nc + 1), *b = want->cell + i * (size_t)(nc + 1);
+            for (int c = 0; c < nc; c++) {
+                if (close_enough(&a[c], &b[c], b[nc].f)) continue;
+                CHECK(false, "row %zu, column %d", i, c);
+                printf("    got ");
+                for (int k = 0; k < nc; k++) print_val(&a[k]);
+                printf("\n   want ");
+                for (int k = 0; k < nc; k++) print_val(&b[k]);
+                printf("\n");
+                break;
+            }
+        }
+    }
+    if (failures != before) describe(q);
+    schema.release(&schema);
+    return cell;
+}
+
+/* The same query with 1 and 8 threads, which must agree to the last bit, and with switches. */
+static void check_query(brw_query *q, const table *facts, const table *dim, size_t most)
+{
+    answer want = solve(q, facts, dim, most);
+    static const uint32_t FLAGS[] = { 0, 0, 1, 2, 4, 8, 3, 6, 12, 15 };
+    uint32_t some = (uint32_t)below(16);
+    for (size_t i = 0; i < sizeof FLAGS / sizeof *FLAGS + 1; i++) {
+        struct ArrowArray one, many;
+        q->flags = i < sizeof FLAGS / sizeof *FLAGS ? FLAGS[i] : some;
+        if (i > 1 && i % 3 != rnd() % 3) continue;
+        q->nthreads = 1;
+        val *a = run_and_check(q, &want, &one);
+        q->nthreads = 8;
+        val *b = run_and_check(q, &want, &many);
+        for (size_t k = 0; a && b && k < want.n * (size_t)(want.ncols + 1); k++) {
+            bool same = a[k].kind == b[k].kind && (a[k].kind != V_FLOAT || brw_f64_bits(a[k].f) == brw_f64_bits(b[k].f));
+            CHECK(same, "cell %zu depends on the threads: %.17g, %.17g", k, a[k].f, b[k].f);
+            if (!same) { describe(q); break; }
+        }
+        free(a);
+        free(b);
+        if (a) one.release(&one);
+        if (b) many.release(&many);
+    }
+    free(want.cell);
+}
+
+/* ---- random queries ---- */
+
+static const char *const FORMATS[] = { "l", "u", "i", "g", "s", "z", "L", "f", "b", "tdD", "c", "tsu:UTC", "I", "ttn", "C", "S", "tdm" };
+#define NFORMATS (sizeof FORMATS / sizeof *FORMATS)
+
+static table random_table(size_t ncols, size_t n)
+{
+    table t = { mem(ncols * sizeof(column)), ncols, n };
+    for (size_t c = 0; c < ncols; c++) {
+        int nulls = below(2) ? 0 : (int)below(5);
+        snprintf(t.col[c].name, sizeof t.col[c].name, "c%zu", c);
+        random_column(&t.col[c], FORMATS[c < NFORMATS && below(4) ? c : below(NFORMATS)], n, (int)below(KIND_COUNT), nulls);
+    }
+    return t;
+}
+
+/* Room for the constants of a predicate. */
+typedef struct { int64_t i[20]; double f[20]; brw_bytes s[20]; uint8_t bytes[20][48]; } constants;
+
+static void random_pred(const table *t, int32_t col, brw_pred *p, constants *k)
+{
+    const column *c = &t->col[col];
+    int op = (int)below(is_str(c) ? 13 : 10);
+    if (!is_str(c) && op >= 8) op += 3;
+    int n = op == BRW_OP_IN ? (int)below(20) : op == BRW_OP_BETWEEN ? 2 : op >= BRW_OP_IS_NULL ? 0 : 1;
+    *p = (brw_pred){ .col = col, .op = op, .nvals = n, .i64 = k->i, .f64 = k->f, .str = k->s };
+    for (int i = 0; i < n; i++) {
+        size_t row = t->n ? below(t->n) : 0;
+        int64_t shift = (int64_t)below(3) - 1;
+        if (t->n == 0) { k->i[i] = shift; k->f[i] = 0.5; k->s[i] = (brw_bytes){ k->bytes[i], 1 }; continue; }
+        if (is_str(c)) {
+            const brw_sv *s = &c->str[row];
+            size_t from = op == BRW_OP_CONTAINS || op == BRW_OP_NOT_CONTAINS ? below(s->len + 1) : 0, len = s->len - from;
+            if (op >= BRW_OP_PREFIX) len = below(len + 1);
+            memcpy(k->bytes[i], brw_sv_data(s) + from, len);
+            k->s[i] = (brw_bytes){ k->bytes[i], len };
+        } else if (is_f64(c) || is_f32(c)) {
+            k->f[i] = (is_f64(c) ? brw_bits_f64(c->num[row]) : brw_bits_f32(c->num[row])) + (double)shift / 4;
+        } else {
+            k->i[i] = (int64_t)(c->num[row] + (uint64_t)shift);
+        }
+    }
+    if (op == BRW_OP_BETWEEN && !is_str(c) && k->i[0] > k->i[1] && below(4) && !is_u64(c)) { int64_t x = k->i[0]; k->i[0] = k->i[1]; k->i[1] = x; }
+    if (op == BRW_OP_BETWEEN && k->f[0] > k->f[1] && below(4)) { double x = k->f[0]; k->f[0] = k->f[1]; k->f[1] = x; }
+}
+
+static int random_expr(const table *t, brw_expr *e, bool *exact)
+{
+    int n = 0, depth = 0;
+    int32_t cols[32], nc = 0;
+    for (size_t c = 0; c < t->ncols; c++) if (is_number(&t->col[c])) cols[nc++] = (int32_t)c;
+    *exact = false;
+    if (nc == 0) return 0;
+    do {
+        if (depth >= 2 && below(2)) { e[n++] = (brw_expr){ .op = BRW_X_ADD + (int)below(4) }; depth--; }
+        else if (below(3) == 0) { e[n++] = (brw_expr){ .op = BRW_X_CONST, .value = (double)below(5) / 2 - 1 }; depth++; }
+        else { e[n++] = (brw_expr){ .op = BRW_X_COL, .col = cols[below((size_t)nc)] }; depth++; }
+    } while (n < 8);
+    while (depth > 1) { e[n++] = (brw_expr){ .op = BRW_X_ADD + (int)below(3) }; depth--; }
+    return n;
+}
+
+static void random_query(const table *facts, const table *dim, brw_file *f, brw_file *d)
+{
+    brw_pred preds[3], dim_preds[2];
+    constants consts[5];
+    brw_key keys[4];
+    brw_agg aggs[5];
+    brw_expr exprs[5][16];
+    bool sortable[9];
+    brw_query q = { .file = f, .preds = preds, .keys = keys, .aggs = aggs, .limit = -1, .order_by = -1 };
+    memset(consts, 0, sizeof consts);
+    q.npreds = (int)below(4);
+    for (int i = 0; i < q.npreds; i++) random_pred(facts, (int32_t)below(facts->ncols), &preds[i], &consts[i]);
+    if (d && below(2)) {
+        for (int tries = 0; tries < 50 && !q.dim; tries++) {
+            size_t a = below(facts->ncols), b = below(dim->ncols);
+            const column *x = &facts->col[a], *y = &dim->col[b];
+            if (x->type.cls != y->type.cls || is_f64(x) || is_f32(x) || is_f32(y) || x->type.is_bool != y->type.is_bool) continue;
+            if ((x->format[0] == 't' || y->format[0] == 't') && strcmp(x->format, y->format)) continue;
+            q.dim = d;
+            q.fact_col = (int32_t)a;
+            q.dim_col = (int32_t)b;
+        }
+        q.dim_preds = dim_preds;
+        if (q.dim) q.ndim_preds = (int)below(3);
+        for (int i = 0; i < q.ndim_preds; i++) random_pred(dim, (int32_t)below(dim->ncols), &dim_preds[i], &consts[3 + i]);
+    }
+    q.nkeys = (int)below(4);
+    for (int i = 0; i < q.nkeys; i++) {
+        keys[i].dim = q.dim && below(2);
+        keys[i].col = (int32_t)below(keys[i].dim ? dim->ncols : facts->ncols);
+        sortable[i] = true;
+    }
+    q.naggs = (int)below(5) + (q.nkeys == 0);
+    for (int i = 0; i < q.naggs; i++) {
+        int kind = (int)below(6), n = 0;
+        size_t col = below(facts->ncols);
+        bool exact = facts->col[col].exact || !(is_f64(&facts->col[col]) || is_f32(&facts->col[col]));
+        if ((kind == BRW_AGG_SUM || kind == BRW_AGG_AVG) && !is_number(&facts->col[col])) kind = BRW_AGG_MIN;
+        if (kind == BRW_AGG_SUM && facts->col[col].type.width == 8 && !facts->col[col].exact && below(8)) kind = BRW_AGG_AVG;      /* or most would overflow */
+        if (kind != BRW_AGG_COUNT_STAR && below(4) == 0) n = random_expr(facts, exprs[i], &exact);
+        aggs[i] = (brw_agg){ .kind = kind, .col = kind == BRW_AGG_COUNT_STAR || n ? -1 : (int32_t)col, .expr = n ? exprs[i] : NULL, .nexpr = n };
+        sortable[q.nkeys + i] = exact || (kind != BRW_AGG_SUM && kind != BRW_AGG_AVG);
+    }
+    int by = (int)below((size_t)(q.nkeys + q.naggs) + 1) - 1;
+    if (q.nkeys + q.naggs == 0) { q.naggs = 1; aggs[0] = (brw_agg){ .kind = BRW_AGG_COUNT_STAR, .col = -1 }; sortable[0] = true; }
+    if (by >= 0 && sortable[by]) q.order_by = by;
+    q.descending = (int)below(2);
+    if (below(2)) q.limit = (int64_t)below(12);
+    check_query(&q, facts, q.dim ? dim : NULL, (facts->n + 1) * (q.dim ? dim->n + 1 : 1));
+}
+
+static int rounds = 60;
+
+static void test_random(void)
+{
+    static const size_t SIZES[] = { 0, 1, 700, 1024, 2500, 5000, 9000 };
+    for (int round = 0; round < rounds; round++) {
+        table facts = random_table(NFORMATS, SIZES[round % 7]), dim = random_table(5, below(40));
+        disable = below(2) ? 0 : (uint32_t)rnd() | 1u << BRW_ENC_DICT;       /* a dictionary mostly wins */
+        disable &= (1u << BRW_ENC_COUNT) - 1;
+        write_table(&facts, FACTS, (uint32_t)(1 + below(4)) * 1024);
+        disable = 0;
+        write_table(&dim, DIM, 1024);
+        brw_file *f = brw_open(FACTS, 0), *d = brw_open(DIM, 0);
+        NEED(f && d, "%s", brw_last_error());
+        for (int i = 0; i < 25; i++) random_query(&facts, &dim, f, d);
+        brw_close(f);
+        brw_close(d);
+        table_free(&facts);
+        table_free(&dim);
+    }
+}
+
+/* ---- many groups ---- */
+
+static void test_many_groups(void)
+{
+    enum { N = 200000 };
+    table t = { mem(6 * sizeof(column)), 6, N };
+    static const char *const FORMAT[] = { "l", "u", "i", "g", "l", "u" };
+    for (int c = 0; c < 6; c++) {
+        snprintf(t.col[c].name, sizeof t.col[c].name, "c%d", c);
+        random_column(&t.col[c], FORMAT[c], N, KIND_SMALL, c == 2 ? 1 : 0);
+        t.col[c].exact = c != 3;
+    }
+    for (size_t i = 0; i < N; i++) {
+        t.col[0].num[i] = rnd() % 180000 * UINT64_C(0x123456789abc);            /* anywhere in 64 bits */
+        t.col[1].str[i] = brw_sv_make(t.col[1].bytes + i * 48, (size_t)snprintf((char *)t.col[1].bytes + i * 48, 48, "a longer string %zu", below(120000)));
+        t.col[2].num[i] = i / 7;                                                /* runs */
+        t.col[3].num[i] = brw_f64_bits((double)(int64_t)rnd() / 1e15);
+        t.col[4].num[i] = i / 100;
+        t.col[5].str[i] = brw_sv_make(t.col[5].bytes + i * 48, (size_t)snprintf((char *)t.col[5].bytes + i * 48, 48, "s%zu", i / 11 % 5000));
+    }
+    write_table(&t, FACTS, 65536);
+    brw_file *f = brw_open(FACTS, 0);
+    NEED(f, "%s", brw_last_error());
+    const brw_agg aggs[] = { { .kind = BRW_AGG_COUNT_STAR, .col = -1 }, { .kind = BRW_AGG_SUM, .col = 2 }, { .kind = BRW_AGG_SUM, .col = 3 },
+                             { .kind = BRW_AGG_MIN, .col = 1 }, { .kind = BRW_AGG_AVG, .col = 3 } };
+    static const brw_key KEYS[][2] = { { { 0, 0 } }, { { 0, 1 } }, { { 0, 0 }, { 0, 1 } }, { { 0, 2 }, { 0, 4 } }, { { 0, 5 }, { 0, 2 } }, { { 0, 3 } }, { { 0, 4 }, { 0, 0 } } };
+    static const int NKEYS[] = { 1, 1, 2, 2, 2, 1, 2 };
+    for (int i = 0; i < 7; i++) {
+        for (int naggs = i % 3 ? 5 : 1; naggs <= 5; naggs += 4) {
+            brw_query q = { .file = f, .keys = KEYS[i], .nkeys = NKEYS[i], .aggs = aggs, .naggs = naggs, .order_by = -1, .limit = -1 };
+            if (i % 2) { q.order_by = NKEYS[i]; q.descending = 1; q.limit = 1000; }
+            check_query(&q, &t, NULL, N);
+        }
+    }
+    brw_close(f);
+    table_free(&t);
+}
+
+/* ---- errors ---- */
+
+static bool fails(const brw_query *q, const char *why)
+{
+    struct ArrowArray a;
+    struct ArrowSchema s;
+    if (brw_query_run(q, &a, &s, NULL) == 0) { a.release(&a); s.release(&s); return false; }
+    return strstr(brw_last_error(), why) && !a.release && !s.release;
+}
+
+static void test_errors(void)
+{
+    static const char *const FORMAT[] = { "l", "u", "tdD", "g", "L" };
+    table t = { mem(5 * sizeof(column)), 5, 5000 };
+    for (int c = 0; c < 5; c++) {
+        snprintf(t.col[c].name, sizeof t.col[c].name, "c%d", c);
+        random_column(&t.col[c], FORMAT[c], 5000, KIND_SMALL, 0);
+    }
+    for (size_t i = 0; i < 5000; i++) t.col[0].num[i] = INT64_MAX - i % 3;
+    write_table(&t, FACTS, 1024);
+    brw_file *f = brw_open(FACTS, 0);
+    NEED(f, "%s", brw_last_error());
+    brw_agg agg = { .kind = BRW_AGG_COUNT_STAR, .col = -1 };
+    brw_key key = { 0, 1 };
+    brw_pred pred = { .col = 0, .op = BRW_OP_NOT_NULL };
+    const brw_query good = { .file = f, .aggs = &agg, .naggs = 1, .keys = &key, .nkeys = 1, .order_by = -1, .limit = -1 };
+    brw_query q = good;
+#define FAILS(CHANGE, WHY) do { q = good; CHANGE; CHECK(fails(&q, WHY), "%s", brw_last_error()); } while (0)
+    FAILS(q.file = NULL, "without a file");
+    FAILS(q.nkeys = q.naggs = 0, "without output");
+    FAILS(q.naggs = -1, "negative");
+    FAILS(q.keys = NULL, "without the array");
+    FAILS(q.order_by = 2, "order_by");
+    FAILS(q.limit = -2, "limit");
+    FAILS(q.flags = 16, "flags");
+    FAILS((q.preds = &pred, q.npreds = 1, pred.col = 9), "column 9");
+    pred.col = 0;
+    FAILS((q.preds = &pred, q.npreds = 1, pred.op = BRW_OP_PREFIX, pred.nvals = 1), "PREFIX");
+    FAILS((q.dim_preds = &pred, q.ndim_preds = 1), "no join");
+    brw_key bad_key = { 1, 0 };
+    FAILS(q.keys = &bad_key, "no join");
+    bad_key = (brw_key){ 0, -1 };
+    FAILS(q.keys = &bad_key, "column -1");
+    FAILS((q.dim = f, q.fact_col = 0, q.dim_col = 1), "do not go together");
+    FAILS((q.dim = f, q.fact_col = 3, q.dim_col = 3), "do not go together");
+    FAILS((q.dim = f, q.fact_col = 0, q.dim_col = 2), "do not go together");
+    FAILS((q.dim = f, q.fact_col = 0, q.dim_col = 5), "column 5");
+    static const struct { brw_agg a; const char *why; } AGG[] = {
+        { { .kind = 6, .col = 0 }, "unknown kind" }, { { .kind = -1, .col = 0 }, "unknown kind" }, { { .kind = BRW_AGG_SUM, .col = 1 }, "not a number" },
+        { { .kind = BRW_AGG_AVG, .col = 2 }, "not a number" }, { { .kind = BRW_AGG_MIN, .col = 5 }, "column 5" }, { { .kind = BRW_AGG_SUM, .col = -1 }, "column -1" },
+        { { .kind = BRW_AGG_SUM, .col = 0 }, "fit into int64" },
+    };
+    for (size_t i = 0; i < sizeof AGG / sizeof *AGG; i++) FAILS(q.aggs = &AGG[i].a, AGG[i].why);
+    static const brw_expr LONELY[] = { { BRW_X_COL, 0, 0 }, { BRW_X_ADD, 0, 0 } }, TWO[] = { { BRW_X_COL, 0, 0 }, { BRW_X_COL, 3, 0 } },
+                          TEXT[] = { { BRW_X_COL, 1, 0 } }, ODD[] = { { 9, 0, 0 } };
+    static const struct { const brw_expr *e; int n; const char *why; } EXPR[] = {
+        { LONELY, 2, "too few operands" }, { TWO, 2, "leaves 2 values" }, { TEXT, 1, "not a number" }, { ODD, 1, "unknown operation" }, { ODD, 0, "without steps" },
+    };
+    for (size_t i = 0; i < sizeof EXPR / sizeof *EXPR; i++) {
+        agg = (brw_agg){ .kind = BRW_AGG_SUM, .col = -1, .expr = EXPR[i].e, .nexpr = EXPR[i].n };
+        FAILS((void)0, EXPR[i].why);
+    }
+    brw_expr deep[200];
+    for (int i = 0; i < 200; i++) deep[i] = (brw_expr){ i < 100 ? BRW_X_CONST : BRW_X_ADD, 0, 1 };
+    agg = (brw_agg){ .kind = BRW_AGG_SUM, .col = -1, .expr = deep, .nexpr = 199 };
+    FAILS((void)0, "at once");
+
+    /* A sum that leaves int64 on the way but not in the end, and one that is just too large. */
+    for (size_t i = 0; i < 5000; i++) t.col[0].num[i] = i % 2 ? (uint64_t)INT64_MIN : INT64_MAX;
+    brw_close(f);
+    write_table(&t, FACTS, 1024);
+    f = brw_open(FACTS, 0);
+    NEED(f, "%s", brw_last_error());
+    agg = (brw_agg){ .kind = BRW_AGG_SUM, .col = 0 };
+    q = (brw_query){ .file = f, .aggs = &agg, .naggs = 1, .order_by = -1, .limit = -1 };
+    check_query(&q, &t, NULL, 1);
+    q.keys = &key;
+    q.nkeys = 1;
+    check_query(&q, &t, NULL, 100);
+    brw_close(f);
+    table_free(&t);
+}
+
+/* An error in a worker reaches the caller: a chunk whose bytes were overwritten. */
+static void test_corrupt(void)
+{
+    table t = { mem(2 * sizeof(column)), 2, 20000 };
+    for (int c = 0; c < 2; c++) {
+        snprintf(t.col[c].name, sizeof t.col[c].name, "c%d", c);
+        random_column(&t.col[c], c ? "u" : "l", t.n, KIND_WIDE, 0);
+    }
+    write_table(&t, FACTS, 1024);
+    FILE *file = fopen(FACTS, "r+b");
+    NEED(file, "open");
+    char junk[4096];
+    memset(junk, 0xee, sizeof junk);
+    fseek(file, 60000, SEEK_SET);
+    fwrite(junk, 1, sizeof junk, file);
+    fclose(file);
+    brw_file *f = brw_open(FACTS, BRW_OPEN_VERIFY);
+    NEED(f, "%s", brw_last_error());
+    const brw_agg aggs[] = { { .kind = BRW_AGG_AVG, .col = 0 }, { .kind = BRW_AGG_MIN, .col = 1 } };
+    const brw_key key = { 0, 1 };
+    for (int nkeys = 0; nkeys < 2; nkeys++) {
+        for (int threads = 1; threads <= 8; threads += 7) {
+            brw_query q = { .file = f, .aggs = aggs, .naggs = 2, .keys = &key, .nkeys = nkeys, .order_by = -1, .limit = -1, .nthreads = threads };
+            CHECK(fails(&q, "checksum"), "%s", brw_last_error());
+        }
+    }
+    brw_close(f);
+    table_free(&t);
+}
+
+/* Several threads ask at the same time, each for eight workers. */
+static const brw_query *shared_query;
+static void *ask(void *ctx)
+{
+    int64_t *sum = ctx;
+    for (int i = 0; i < 20; i++) {
+        struct ArrowArray a;
+        struct ArrowSchema s;
+        if (brw_query_run(shared_query, &a, &s, NULL)) { *sum = -1; return NULL; }
+        for (int64_t g = 0; g < a.length; g++) *sum += ((const int64_t *)a.children[1]->buffers[1])[g];
+        a.release(&a);
+        s.release(&s);
+    }
+    return NULL;
+}
+
+static void test_callers(void)
+{
+    table t = { mem(sizeof(column)), 1, 50000 };
+    snprintf(t.col[0].name, sizeof t.col[0].name, "c");
+    random_column(&t.col[0], "u", t.n, KIND_SORTED, 0);
+    write_table(&t, FACTS, 4096);
+    brw_file *f = brw_open(FACTS, 0);
+    NEED(f, "%s", brw_last_error());
+    const brw_agg agg = { .kind = BRW_AGG_COUNT_STAR, .col = -1 };
+    const brw_key key = { 0, 0 };
+    const brw_query q = { .file = f, .aggs = &agg, .naggs = 1, .keys = &key, .nkeys = 1, .order_by = -1, .limit = -1, .nthreads = 8 };
+    shared_query = &q;
+    pthread_t thread[4];
+    int64_t sum[4] = { 0 };
+    for (int i = 0; i < 4; i++) NEED(pthread_create(&thread[i], NULL, ask, &sum[i]) == 0, "a thread");
+    for (int i = 0; i < 4; i++) {
+        pthread_join(thread[i], NULL);
+        CHECK(sum[i] == 20 * (int64_t)t.n, "%lld rows", (long long)sum[i]);
+    }
+    brw_close(f);
+    table_free(&t);
+}
+
+int main(int argc, char **argv)
+{
+    snprintf(FACTS, sizeof FACTS, "%s.%d.brw", argv[0], (int)getpid());
+    snprintf(DIM, sizeof DIM, "%s.%d.dim.brw", argv[0], (int)getpid());
+    if (argc > 2) rounds = atoi(argv[2]);
+    if (argc > 3) rng_state = strtoull(argv[3], NULL, 10) * 0x9E3779B97F4A7C15u + 1;
+    static const struct { const char *name; void (*run)(void); } TESTS[] = {
+        { "errors", test_errors }, { "corrupt", test_corrupt }, { "random", test_random }, { "callers", test_callers }, { "groups", test_many_groups },
+    };
+    for (size_t i = 0; i < sizeof TESTS / sizeof *TESTS; i++) {
+        if (argc > 1 && strcmp(argv[1], TESTS[i].name) != 0 && strcmp(argv[1], "all") != 0) continue;     /* the first argument: one test */
+        int before = failures;
+        TESTS[i].run();
+        printf("%-10s %s\n", TESTS[i].name, failures == before ? "ok" : "FAILED");
+        fflush(stdout);
+    }
+    unlink(FACTS);
+    unlink(DIM);
+    printf("%d failures\n", failures);
+    return failures != 0;
+}

@@ -63,7 +63,19 @@ def load_sensors(n: int = 8_000_000) -> pa.Table:
     })
 
 
-DATASETS = {"hits": load_hits, "taxi": load_taxi, "sensors": load_sensors}
+def load_zones() -> pa.Table:
+    """SYNTHETIC: 265 zone ids as in the taxi data, each with a made-up borough and name. The real lookup
+    table is on the taxi host, which does not answer scripts. The shares of the boroughs are about right."""
+    names, shares = ["Queens", "Manhattan", "Brooklyn", "Bronx", "Staten Island"], [0.26, 0.26, 0.23, 0.17, 0.08]
+    borough = np.random.default_rng(265).choice(names, 265, p=shares)
+    borough[0] = "EWR"
+    return pa.table({
+        "zone_id": np.arange(1, 266, dtype=np.int64), "borough": pa.array(borough.tolist()),
+        "zone": [f"{b} zone {i + 1}" for i, b in enumerate(borough)],
+    })
+
+
+DATASETS = {"hits": load_hits, "taxi": load_taxi, "sensors": load_sensors, "zones": load_zones}
 _loaded: dict[str, pa.Table] = {}
 
 

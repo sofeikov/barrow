@@ -1,0 +1,296 @@
+"""An open barrow file: scan, take and query."""
+
+import ctypes as C
+import os
+from array import array
+from collections.abc import Iterable
+from functools import cached_property
+from typing import NamedTuple
+
+import numpy as np
+import pyarrow as pa
+
+from . import _lib
+from ._lib import ArrowArray, ArrowArrayStream, ArrowSchema, BarrowError, Pred, lib
+from .convert import Type, make_pred, parse_type
+from .expr import Agg, Column, Condition, Dim, Join
+
+_STRINGS = {"view": _lib.STR_VIEW, "utf8": _lib.STR_UTF8, "dict": _lib.STR_DICT}
+
+
+class Stats(NamedTuple):
+    """What a query touched."""
+    rows_scanned: int       # rows of the row groups that were not pruned
+    rows_passed: int        # rows that satisfied the condition, before the join
+    rgs_total: int
+    rgs_pruned: int         # by the zone maps in the footer
+    bytes_touched: int      # size in the file of the column chunks that were used
+
+
+class File:
+    """A barrow file that is open for reading. Several threads may use it, but not while one closes it.
+
+    Chunks stay open once they were used, so later queries on the same columns are faster.
+    """
+
+    def __init__(self, path, *, verify: bool = False):
+        self._file = None
+        self._columns: dict[str, tuple[int, Type]] = {}
+        self._stats = None
+        self._file = lib.brw_open(os.fsencode(path), _lib.OPEN_VERIFY if verify else 0)
+        self.path = os.fspath(path)
+        self.num_rows: int = lib.brw_num_rows(self._file)
+        self.num_columns: int = lib.brw_num_cols(self._file)
+        self.num_row_groups: int = lib.brw_num_rgs(self._file)
+
+    def close(self) -> None:
+        """Close the file. Results and streams that were made from it stay valid."""
+        file, self._file = self._file, None
+        if file:
+            lib.brw_close(file)
+
+    def __del__(self): self.close()
+    def __enter__(self): return self
+    def __exit__(self, *error): self.close()
+
+    def __repr__(self):
+        return f"<barrow.File {self.path!r}: {self.num_rows:,} rows, {self.num_columns} columns, {self.num_row_groups} row groups>"
+
+    # ---- what is in it ----
+
+    @cached_property
+    def column_names(self) -> list[str]:
+        return [lib.brw_col_name(self._handle(), i) for i in range(self.num_columns)]
+
+    @cached_property
+    def schema(self) -> pa.Schema:
+        file = self._handle()
+        return pa.schema([(name, _type_at(file, i).arrow) for i, name in enumerate(self.column_names)])
+
+    def describe(self, column: str) -> list[str]:
+        """The encoding tree of a column in each row group, such as 'dict[23](bitpack, fsst)'."""
+        index, _ = self._column(column)
+        return [_lib.describe(self._handle(), rg, index) for rg in range(self.num_row_groups)]
+
+    def sizes(self) -> dict[str, int]:
+        """The bytes that each column takes in the file."""
+        file, rgs = self._handle(), range(self.num_row_groups)
+        return {name: sum(lib.brw_chunk_bytes(file, rg, i) for rg in rgs) for i, name in enumerate(self.column_names)}
+
+    def verify(self) -> None:
+        """Compare all bytes with their checksums. Raises BarrowError when some differ."""
+        lib.brw_verify(self._handle())
+
+    def drop_cache(self) -> None:
+        """Close the chunks that were opened, as if the file was new. No other thread may use it meanwhile."""
+        lib.brw_drop_cache(self._handle())
+
+    # ---- reading ----
+
+    def scan(self, columns: Iterable[str] | None = None, where: Condition | None = None, *, strings: str | None = None,
+             threads: int = 0) -> "Scan":
+        """The given columns, or all, of the rows that satisfy `where`.
+
+        The result has `__arrow_c_stream__`, so polars, DuckDB and pyarrow read it. Each use reads
+        the file again.
+
+        strings    how text columns are handed over: 'view' (utf8_view), 'utf8', or 'dict' (codes
+                   into a dictionary). By default other libraries get views, which are the fastest,
+                   and to_arrow() gives utf8, because pyarrow cannot sort or filter views.
+        threads    that decode; 0 takes all performance cores
+        """
+        self._handle()
+        if strings is not None:
+            _mode(strings)
+        return Scan(self, self._indexes(columns), self._preds(where), strings, threads)
+
+    def take(self, rows, columns: Iterable[str] | None = None, *, strings: str = "utf8", threads: int = 0) -> pa.Table:
+        """The rows with the given numbers, from 0, in that order. Numbers may repeat."""
+        numbers, n = _row_numbers(rows)
+        cols, ncols = self._indexes(columns)
+        out, schema = ArrowArray(), ArrowSchema()
+        lib.brw_take(self._handle(), cols, ncols, numbers, n, _mode(strings), threads, out, schema)
+        return pa.Table.from_batches([_import(out, schema)])
+
+    def query(self, select: Iterable[Agg] | Agg = (), where: Condition | None = None, group_by: Iterable[str | Dim] = (), *,
+              order_by: int | str | None = None, descending: bool = False, limit: int | None = None, join: Join | None = None,
+              threads: int = 0, zonemap: bool = True, pushdown: bool = True, late: bool = True, dict_group: bool = True) -> pa.Table:
+        """Aggregates of the rows that satisfy `where`, for each group: first the keys, then `select`.
+
+        order_by   the index of an aggregate in `select`, or the name of a column of the result.
+                   Nulls come last in both directions, and ties go by the keys.
+        threads    0 takes all performance cores
+
+        Without `order_by` and `limit` the order of many groups is not defined. The switches from
+        `zonemap` on turn off one idea each, to measure what it is worth. What the query touched is
+        in `last_stats`.
+        """
+        select = [select] if isinstance(select, Agg) else list(select)
+        group_by = [group_by] if isinstance(group_by, (str, Column, Dim)) else list(group_by)
+        q = _lib.Query(file=self._handle(), nthreads=threads, descending=descending, limit=-1 if limit is None else _limit(limit))
+        q.flags = (not zonemap) * _lib.Q_NO_ZONEMAP | (not pushdown) * _lib.Q_NO_PUSHDOWN \
+            | (not late) * _lib.Q_NO_LATE | (not dict_group) * _lib.Q_NO_DICT_GROUP
+        q.preds, q.npreds = self._preds(where)
+        if join is not None:
+            self._add_join(q, join)
+        q.nkeys, q.naggs = len(group_by), len(select)
+        q.keys = (_lib.Key * len(group_by))(*[self._key(k, join) for k in group_by])
+        q.aggs = (_lib.Agg * len(select))(*[self._agg(a) for a in select])
+        names = _distinct([_name(k) for k in group_by] + [a.name for a in select])
+        q.order_by = -1 if order_by is None else _order(order_by, names, len(group_by))
+        out, schema, stats = ArrowArray(), ArrowSchema(), _lib.QueryStats()
+        lib.brw_query_run(q, out, schema, stats)
+        self._stats = stats
+        return pa.Table.from_arrays(_import(out, schema).columns, names=names)
+
+    @property
+    def last_stats(self) -> Stats | None:
+        """What the last query touched."""
+        s = self._stats
+        return s and Stats(*(getattr(s, f) for f in Stats._fields))
+
+    # ---- from names to the structs of the library ----
+
+    def _handle(self) -> int:
+        if self._file is None:
+            raise ValueError(f"{self.path}: the file is closed")
+        return self._file
+
+    def _column(self, name: str) -> tuple[int, Type]:
+        found = self._columns.get(name)
+        if found is None:
+            file, index = self._handle(), lib.brw_col_index(self._handle(), name.encode())
+            found = self._columns[name] = index, _type_at(file, index)
+        return found
+
+    def _indexes(self, columns):
+        if columns is None:
+            return None, -1
+        indexes = [self._column(_name(c))[0] for c in ([columns] if isinstance(columns, (str, Column)) else columns)]
+        return (C.c_int32 * len(indexes))(*indexes), len(indexes)
+
+    def _preds(self, where: Condition | None):
+        if where is None:
+            return None, 0
+        if not isinstance(where, Condition):
+            raise TypeError(f"a condition is made with col, such as col('x') > 5, not {where!r}")
+        preds = [make_pred(*self._column(name), name, op, constants) for name, op, constants in where.tests]
+        return (Pred * len(preds))(*preds), len(preds)
+
+    def _add_join(self, q: _lib.Query, join: Join) -> None:
+        if not isinstance(join, Join) or not isinstance(join.file, File):
+            raise TypeError("join takes a barrow.Join of an open file")
+        fact, other = (join.on, join.on) if isinstance(join.on, str) else join.on
+        q.dim = join.file._handle()
+        q.fact_col, q.dim_col = self._column(fact)[0], join.file._column(other)[0]
+        q.dim_preds, q.ndim_preds = join.file._preds(join.where)
+
+    def _key(self, key, join: Join | None) -> _lib.Key:
+        if not isinstance(key, Dim):
+            return _lib.Key(0, self._column(_name(key))[0])
+        if join is None:
+            raise ValueError(f"{key} is a column of a joined table, but there is no join")
+        return _lib.Key(1, join.file._column(key.name)[0])
+
+    def _agg(self, agg: Agg) -> _lib.Agg:
+        if not isinstance(agg, Agg):
+            raise TypeError(f"select takes aggregates such as barrow.sum('x'), not {agg!r}; group keys are in the result by themselves")
+        if agg.expr is None:
+            return _lib.Agg(agg.kind, -1)
+        if isinstance(agg.expr, Column):
+            return _lib.Agg(agg.kind, self._column(agg.expr.name)[0])
+        steps = [_lib.Expr(op, self._column(x)[0]) if op == _lib.X_COL else _lib.Expr(op, 0, x or 0) for op, x in agg.expr.steps]
+        return _lib.Agg(agg.kind, -1, (_lib.Expr * len(steps))(*steps), len(steps))
+
+
+class Scan:
+    """Columns and rows of a file, read when another library asks for them: see File.scan."""
+
+    def __init__(self, file: File, columns, preds, strings: str | None, threads: int):
+        self._file, self._columns, self._preds, self._strings, self._threads = file, columns, preds, strings, threads
+
+    def reader(self, strings: str = "view") -> pa.RecordBatchReader:
+        """A new stream with a batch for each row group that has rows."""
+        out = ArrowArrayStream()
+        lib.brw_scan(self._file._handle(), *self._columns, *self._preds, _mode(self._strings or strings), self._threads, out)
+        return pa.RecordBatchReader._import_from_c(C.addressof(out))
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        return self.reader().__arrow_c_stream__(requested_schema)
+
+    def to_arrow(self) -> pa.Table:
+        reader = self.reader("utf8")
+        try:
+            return reader.read_all()
+        except (pa.ArrowException, OSError) as e:
+            raise BarrowError(str(e)) from None
+
+
+def open(path, *, verify: bool = False) -> File:
+    """Open a barrow file. With `verify`, a column chunk is compared with its checksum before its first use."""
+    return File(path, verify=verify)
+
+
+def _type_at(file: int, index: int) -> Type:
+    format = lib.brw_col_format(file, index)
+    if not format:
+        raise BarrowError(f"column {index}: the footer describes the column wrongly")
+    return parse_type(format)
+
+
+def _import(array: ArrowArray, schema: ArrowSchema) -> pa.RecordBatch:
+    return pa.RecordBatch._import_from_c(C.addressof(array), C.addressof(schema))
+
+
+def _row_numbers(rows):
+    """The numbers as int64 in memory that stays while the result is alive, and how many there are."""
+    if isinstance(rows, (list, tuple, range)):
+        rows = array("q", rows)
+    else:
+        rows = np.asarray(rows)
+        if rows.dtype.kind not in "iu" or rows.ndim != 1:
+            raise TypeError(f"rows are given by their numbers, not as {rows.ndim}-dimensional {rows.dtype}")
+        rows = np.require(rows, np.int64, ["C", "W"])
+    return (C.c_int64 * len(rows)).from_buffer(rows), len(rows)
+
+
+def _name(column) -> str:
+    if isinstance(column, (Column, Dim)):
+        return column.name
+    if isinstance(column, str):
+        return column
+    raise TypeError(f"{column!r} is not the name of a column")
+
+
+def _distinct(names: list[str]) -> list[str]:
+    """Number the names that are there more than once: sum_expr, sum_expr_2."""
+    out = []
+    for name in names:
+        new, k = name, 1
+        while new in out:
+            new, k = f"{name}_{k + 1}", k + 1
+        out.append(new)
+    return out
+
+
+def _mode(strings: str) -> int:
+    if strings not in _STRINGS:
+        raise ValueError(f"strings is {strings!r}; it can be {', '.join(_STRINGS)}")
+    return _STRINGS[strings]
+
+
+def _limit(limit: int) -> int:
+    if limit < 0:
+        raise ValueError(f"the limit is {limit}")
+    return min(limit, (1 << 63) - 1)
+
+
+def _order(order_by: int | str, names: list[str], nkeys: int) -> int:
+    """The output column to sort by."""
+    if isinstance(order_by, str):
+        if order_by not in names:
+            raise ValueError(f"order_by is {order_by!r}; the result has {', '.join(names)}")
+        return names.index(order_by)
+    if not 0 <= order_by < len(names) - nkeys:
+        raise ValueError(f"order_by is {order_by}, and there are {len(names) - nkeys} aggregates")
+    return nkeys + order_by

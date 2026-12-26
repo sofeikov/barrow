@@ -22,3 +22,17 @@ Decisions made while building this proof of concept without supervision. Each en
 13. **Checksums are verified on request, not by default.** This matches the default of pyarrow and DuckDB, so benchmarks compare like with like.
 14. **Integers with a common divisor are divided by it (SCALE).** Example: the taxi timestamps are milliseconds that fall on full seconds. They take 13.4 bits instead of 23.4, and the file is 10% smaller. Comparisons divide the constant once and lose no speed. Decoding costs one multiplication for each value.
 15. **Dictionaries of strings leave out shared prefixes.** The entries are sorted, so neighbours often start alike. This makes the ClickBench file 17% smaller, and a chunk opens in about the same time, because there is less text to decompress. It is not used outside dictionaries, where reading one string would mean reading those before it.
+
+## Queries
+
+16. **Comparisons of floats follow IEEE 754.** NaN is not equal, smaller or larger than anything, and only `!=` is true for it. DuckDB and polars treat NaN as equal to itself and larger than all numbers. Example: for the values 1, 7 and NaN, `x > 5` finds 7 here, and 7 and NaN in DuckDB. The tests write the DuckDB filter so that it means the same: see `Test.sql` in `tests/py/tables.py`.
+17. **MIN, MAX, groups and `order_by` do have a total order.** There, NaN is the largest number, all NaNs are one group, and 0.0 and -0.0 are one group, as in DuckDB. `==` also finds -0.0 for 0.0.
+18. **Nulls are last, ascending or descending, and ties go by the keys.** With the same file and query, the result is the same to the last bit for every number of threads. Sums of floats are therefore added up for each row group first, and then in the order of the row groups. They can differ from DuckDB in the last digits.
+19. **A sum of integers that does not fit into int64 is an error.** DuckDB returns a 128-bit integer. The check is on the final value, so a sum may leave the range on the way.
+20. **A constant keeps its meaning, or is refused.** `n > 2.5` on integers becomes `n >= 3`. A mix of times with and without a zone, an int on a timestamp column, or a decimal that is no float64 are errors. The cost is some 200 lines of Python, and the C interface takes only constants of the type of the column.
+21. **float32 columns are compared by their exact values.** `x == 0.1` finds nothing in a float32 column, because no float32 is equal to the float64 0.1. DuckDB rounds the constant to float32 first, and finds rows.
+22. **pyarrow gets `string`, other readers get `string_view`.** Views need no copy, but pyarrow 27 cannot sort, filter or take them.
+23. **The polars reader passes on only what means the same in both.** With `head()` before a filter, polars does the whole filter, because `n_rows` counts the rows before it.
+24. **`brw_drop_cache` keeps the memory of dropped chunks while a result or stream of the file is alive.** Views point into it. The first version freed it, and arrays that were still in use pointed to freed memory.
+25. **Threads take the largest row groups first.** A row group is the unit of parallel work. When a large one starts last, all other threads wait for it. The results are still put together in the order of the file.
+26. **The switches turn off one idea, not every use of it.** `zonemap=False` reads all row groups, but the bounds of the blocks inside are still used. `late=False` changes nothing without a filter. `pushdown=False` decodes the values and then compares them.

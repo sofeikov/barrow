@@ -114,7 +114,8 @@ typedef struct brw_file brw_file;
 brw_file *brw_open(const char *path, int flags);
 void brw_close(brw_file *f);
 /* Drop every opened chunk, so that the next use parses it again. For benchmarks. No other call may
- * run on `f` meanwhile. */
+ * run on `f` meanwhile. Arrays and streams made from `f` stay valid: while there are any, the memory
+ * of the chunks is kept, until a later call or until the file is closed. */
 void brw_drop_cache(brw_file *f);
 
 uint64_t brw_num_rows(const brw_file *f);

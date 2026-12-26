@@ -1,0 +1,218 @@
+"""Random tables and conditions for the oracle tests, drawn by Hypothesis.
+
+Dates and times are compared as the integers that they are stored as. So the oracles need not know
+them, and values beyond the calendar of Python can be tested too.
+"""
+
+import datetime as dt
+from dataclasses import dataclass, field
+
+import numpy as np
+import pyarrow as pa
+from hypothesis import strategies as st
+
+import barrow as bw
+from barrow import col
+
+INTS = [pa.int8(), pa.int16(), pa.int32(), pa.int64(), pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()]
+FLOATS = [pa.float64(), pa.float32()]
+TEXTS = [pa.string(), pa.binary()]
+TIMES = [
+    pa.date32(), pa.date64(), pa.time32("s"), pa.time32("ms"), pa.time64("us"), pa.time64("ns"),
+    *[pa.timestamp(u) for u in ("s", "ms", "us", "ns")], pa.timestamp("us", "Asia/Tokyo"), pa.timestamp("ms", "UTC"),
+    *[pa.duration(u) for u in ("s", "ms", "us", "ns")],
+]
+TYPES = st.sampled_from([*INTS, pa.int64(), pa.uint64(), pa.int64()]) | st.sampled_from(FLOATS) | st.sampled_from(TEXTS) | st.sampled_from([pa.bool_(), *TIMES])
+OPS = {"gt": ">", "ge": ">=", "lt": "<", "le": "<=", "eq": "=", "ne": "<>"}
+
+
+def int_range(t: pa.DataType) -> tuple[int, int]:
+    """Of the integers that a column of the type stores."""
+    if pa.types.is_time(t):
+        return 0, 86_400 * {"s": 1, "ms": 1000, "us": 10**6, "ns": 10**9}[t.unit] - 1
+    if t in INTS:
+        info = np.iinfo(t.to_pandas_dtype())
+        return int(info.min), int(info.max)
+    return (-(1 << 31), (1 << 31) - 1) if t == pa.date32() else (-(1 << 62), 1 << 62)
+
+
+def values(t: pa.DataType):
+    """Values as they are stored: bool, int, float, str or bytes."""
+    if t == pa.bool_():
+        return st.booleans()
+    if t in FLOATS:
+        width = t.bit_width
+        cents = st.integers(-10**5, 10**5).map(lambda i: float(np.dtype(f"f{width // 8}").type(i / 100)))
+        return cents | st.floats(width=width) | st.sampled_from([0.0, -0.0, np.nan, np.inf, -np.inf])
+    if t == pa.string():
+        return st.text(max_size=4) | st.text("ab/é", max_size=30).map(lambda s: "https://" + s)
+    if t == pa.binary():
+        return st.binary(max_size=20)
+    low, high = int_range(t)
+    return st.integers(max(low, -100), min(high, 100)) | st.integers(low, high) | st.sampled_from([low, high])
+
+
+def stored(array) -> pa.Array | pa.ChunkedArray:
+    """Dates and times as the integers that they are."""
+    t = array.type
+    if t in TIMES:
+        array = array.cast(pa.int32() if t.bit_width == 32 else pa.int64())
+    return array.cast(pa.string()) if t == pa.string_view() else array.cast(pa.binary()) if t == pa.binary_view() else array
+
+
+def stored_table(table: pa.Table) -> pa.Table:
+    return pa.table([stored(c) for c in table.columns], names=table.column_names)
+
+
+@dataclass
+class Column:
+    type: pa.DataType
+    pool: list                      # values that are in it often
+    array: pa.Array = field(repr=False)
+
+
+def _numbers(rng, n: int, size: int, shape: str) -> np.ndarray:
+    """Which value of the pool each row has."""
+    if shape == "runs":
+        return np.repeat(rng.integers(0, size, n // 20 + 1), 20)[:n]
+    if shape == "rare":
+        return np.where(rng.random(n) < 0.01, rng.integers(0, size, n), 0)
+    at = rng.integers(0, size, n)
+    return np.sort(at) if shape == "sorted" else at
+
+
+def _wide(rng, t: pa.DataType, n: int) -> pa.Array:
+    """Nearly every value is another one."""
+    if t in FLOATS:
+        return pa.array(np.round(rng.normal(0, 1000, n), 2).astype(t.to_pandas_dtype()))
+    if t in TEXTS:
+        return pa.array([f"/a/path/{i}" for i in rng.integers(0, 10 * n + 1, n)], pa.string()).cast(t)
+    low, high = int_range(t)
+    if rng.random() < 0.7:
+        low, high = max(low, -5 * n), min(high, 5 * n)
+    v = rng.integers(low, high, n, endpoint=True, dtype=np.uint64 if t == pa.uint64() else np.int64)
+    return pa.array(v.tolist(), t)
+
+
+@st.composite
+def columns(draw, n: int, types=TYPES, pool=None, shapes=("random", "runs", "sorted", "rare", "wide")):
+    """A column of n rows. Its seed and shape are drawn, not its rows, so that large ones are quick."""
+    t = draw(types)
+    pool = pool or draw(st.lists(values(t), min_size=1, max_size=6))
+    shape, nulls, seed = draw(st.sampled_from(shapes)), draw(st.sampled_from([0, 0, 0.1, 0.9, 1])), draw(st.integers(0, 1 << 16))
+    rng = np.random.default_rng(seed)
+    mask = rng.random(n) < nulls
+    if shape == "wide" and t != pa.bool_():
+        array = _wide(rng, t, n).take(pa.array(np.arange(n), mask=mask))
+    else:
+        array = pa.array(pool, t, from_pandas=False).take(pa.array(_numbers(rng, n, len(pool), shape), mask=mask))
+    return Column(t, pool, array)
+
+
+ROWS = st.sampled_from([0, 1, 100, 1023, 1024, 1025, 3000, 6000]) | st.integers(100, 6000)
+RG_ROWS = st.sampled_from([1024, 2048, 4096, 131072])
+
+
+def table_of(cols: list[Column], prefix: str) -> pa.Table:
+    return pa.table([c.array for c in cols], names=[f"{prefix}{i}" for i in range(len(cols))])
+
+
+# ---- conditions ----
+
+@dataclass
+class Test:
+    """A condition in three forms: for barrow, for DuckDB, and what it compares."""
+    column: str
+    op: str
+    constants: list                 # as they are stored
+    condition: bw.Condition
+
+    def sql(self, floats: bool, params: dict) -> str:
+        """For a table whose dates and times are integers. DuckDB says that NaN = NaN, and that NaN is
+        above all other numbers. barrow compares as IEEE 754 does, so NaNs need care here."""
+        x = self.column
+        if self.op in ("is_null", "not_null"):
+            return f"{x} IS {'NOT ' if self.op == 'not_null' else ''}NULL"
+        if self.op == "isin":
+            names = [_param(params, c) for c in self.constants if c == c]
+            return f"{x} IN ({', '.join(names)})" if names else "false"
+        if floats and any(c != c for c in self.constants):
+            return f"{x} IS NOT NULL" if self.op == "ne" else "false"
+        names = [_param(params, c) for c in self.constants]
+        if self.op in ("startswith", "contains", "not_contains"):
+            return {"startswith": "starts_with({}, {})", "contains": "contains({}, {})", "not_contains": "NOT contains({}, {})"}[self.op].format(x, names[0])
+        if self.op == "between":
+            return f"{x} BETWEEN {names[0]} AND {names[1]}"
+        return f"{x} {OPS[self.op]} {names[0]}" + (f" AND NOT isnan({x})" if floats and self.op in ("gt", "ge") else "")
+
+    def holds(self, v) -> bool:
+        """The same for one value, as Python sees it."""
+        c = self.constants
+        if v is None or self.op in ("is_null", "not_null"):
+            return (v is None) == (self.op == "is_null")
+        return {
+            "gt": lambda: v > c[0], "ge": lambda: v >= c[0], "lt": lambda: v < c[0], "le": lambda: v <= c[0], "eq": lambda: v == c[0],
+            "ne": lambda: v != c[0], "between": lambda: c[0] <= v <= c[1], "isin": lambda: any(v == x for x in c),
+            "startswith": lambda: v.startswith(c[0]), "contains": lambda: c[0] in v, "not_contains": lambda: c[0] not in v,
+        }[self.op]()
+
+
+def _param(params: dict, value) -> str:
+    params[f"p{len(params)}"] = value
+    return f"$p{len(params) - 1}"
+
+
+def condition(column: str, op: str, constants: list) -> bw.Condition:
+    x = col(column)
+    if op in OPS:
+        return getattr(x, f"__{op}__")(constants[0])
+    return x.isin(constants) if op == "isin" else getattr(x, op)(*constants)
+
+
+def as_python(t: pa.DataType, v):
+    """A stored value as a user writes it, and the value stored for that: they differ for times below a microsecond."""
+    if t not in TIMES:
+        return v, v
+    if pa.types.is_date32(t):
+        return np.datetime64(v, "D"), v
+    if pa.types.is_date64(t):
+        return np.datetime64(v, "ms"), v
+    if pa.types.is_duration(t):
+        return np.timedelta64(v, t.unit), v
+    per_second = {"s": 1, "ms": 1000, "us": 10**6, "ns": 10**9}[t.unit]
+    if pa.types.is_time(t):
+        micros = v * 10**6 // per_second
+        moment = (dt.datetime(2000, 1, 1) + dt.timedelta(microseconds=micros)).time()
+        return moment, micros * per_second // 10**6
+    if t.tz is None:
+        return np.datetime64(v, t.unit), v
+    v = max(min(v, 10**11 * per_second // 10), -10**10 * per_second)            # the years 1653 to 2286
+    zone = dt.timezone(dt.timedelta(hours=v % 24 - 12))
+    return (dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc) + dt.timedelta(microseconds=v * 10**6 // per_second)).astimezone(zone), v
+
+
+@st.composite
+def tests(draw, name: str, c: Column):
+    """A condition with constants of the column's type, mostly from its values."""
+    ops = [*OPS, "between", "isin", "is_null", "not_null"] + (["startswith", "contains", "not_contains"] if c.type == pa.string() else [])
+    op = draw(st.sampled_from(ops))
+    count = {"is_null": 0, "not_null": 0, "between": 2}.get(op, 1)
+    constant = st.sampled_from(c.pool) | values(c.type)
+    given = draw(st.lists(constant, max_size=5) if op == "isin" else st.lists(constant, min_size=count, max_size=count))
+    if op in ("startswith", "contains", "not_contains") and draw(st.booleans()):
+        given = [given[0][:draw(st.integers(0, 9))]]
+    pairs = [as_python(c.type, v) for v in given]
+    return Test(name, op, [p[1] for p in pairs], condition(name, op, [p[0] for p in pairs]))
+
+
+@st.composite
+def all_tests(draw, cols: list[Column], prefix: str, most: int = 3):
+    picked = draw(st.lists(st.sampled_from(range(len(cols))), max_size=most))
+    return [draw(tests(f"{prefix}{i}", cols[i])) for i in picked]
+
+
+def join(tests: list[Test]) -> bw.Condition | None:
+    where = None
+    for t in tests:
+        where = t.condition if where is None else where & t.condition
+    return where

@@ -1,0 +1,237 @@
+"""Column types, and conditions in the values that a column stores.
+
+A constant need not be a value of the column's type: `x > 2.5` on integers, a `datetime` with
+microseconds on a column of seconds, 300 on an int8. The comparison is then changed so that it
+keeps its meaning. What has no exact meaning is an error.
+"""
+
+import ctypes as C
+import datetime as dt
+import math
+from dataclasses import dataclass
+from decimal import Decimal
+from fractions import Fraction
+from functools import lru_cache
+
+import numpy as np
+import pyarrow as pa
+
+from . import _lib
+from ._lib import Bytes, Pred
+
+_NS = {"D": 86_400 * 10**9, "h": 3600 * 10**9, "m": 60 * 10**9, "s": 10**9, "ms": 10**6, "us": 1000, "ns": 1}
+_UNITS = {"s": "s", "m": "ms", "u": "us", "n": "ns"}       # as Arrow format strings write them
+_INT64 = (-(1 << 63), (1 << 63) - 1)
+
+
+@dataclass(frozen=True, slots=True)
+class Type:
+    arrow: pa.DataType
+    kind: str                   # int, float, str, bytes, date, timestamp, time or duration
+    low: int = _INT64[0]        # the range of what is stored as an integer
+    high: int = _INT64[1]
+    step: int = 1               # nanoseconds in 1, for date and time types
+    aware: bool = False         # a timestamp with a time zone
+
+
+@lru_cache(maxsize=None)
+def parse_type(format: str) -> Type:
+    """The type that an Arrow format string stands for."""
+    if format[:2] == "ts":
+        unit, zone = _UNITS[format[2]], format[4:]
+        return Type(pa.timestamp(unit, zone or None), "timestamp", step=_NS[unit], aware=bool(zone))
+    if format[:2] == "tD":
+        return Type(pa.duration(_UNITS[format[2]]), "duration", step=_NS[_UNITS[format[2]]])
+    if format[:2] == "tt":
+        unit = _UNITS[format[2]]
+        return Type(pa.time32(unit) if unit in ("s", "ms") else pa.time64(unit), "time", step=_NS[unit])
+    return _TYPES[format]
+
+
+def _int(arrow: pa.DataType) -> Type:
+    bits, signed = arrow.bit_width, pa.types.is_signed_integer(arrow)
+    return Type(arrow, "int", -(1 << bits - 1) if signed else 0, (1 << bits - signed) - 1)
+
+
+_TYPES = {
+    "b": Type(pa.bool_(), "int", 0, 1), "f": Type(pa.float32(), "float"), "g": Type(pa.float64(), "float"),
+    "u": Type(pa.string(), "str"), "z": Type(pa.binary(), "bytes"),
+    "tdD": Type(pa.date32(), "date", step=_NS["D"]), "tdm": Type(pa.date64(), "date", step=_NS["ms"]),
+    **{f: _int(t) for f, t in zip("cCsSiIlL", (pa.int8(), pa.uint8(), pa.int16(), pa.uint16(), pa.int32(), pa.uint32(), pa.int64(), pa.uint64()))},
+}
+
+
+def make_pred(column: int, t: Type, name: str, op: int, constants: tuple) -> Pred:
+    """The condition as the library takes it. Raises TypeError or ValueError for constants that do
+    not go with the column."""
+    pred = Pred(column, op, len(constants))
+    if op in (_lib.OP_IS_NULL, _lib.OP_NOT_NULL):
+        return pred
+    try:
+        if t.kind in ("str", "bytes"):
+            pred.str = (Bytes * len(constants))(*[_bytes(t, c) for c in constants])
+            return pred
+        if op in (_lib.OP_PREFIX, _lib.OP_CONTAINS, _lib.OP_NOT_CONTAINS):
+            raise TypeError("only text can start with something or contain it")
+        constants = [_plain(c) for c in constants]
+        if t.kind == "float":
+            pred.op, values = _on_doubles(op, constants)
+            pred.f64 = (C.c_double * len(values))(*values)
+        else:
+            pred.op, values = _on_integers(t, op, constants)
+            pred.i64 = (C.c_int64 * len(values))(*values)      # a uint64 becomes its bit pattern
+        pred.nvals = len(values)
+        return pred
+    except (TypeError, ValueError) as e:
+        kind = TypeError if isinstance(e, TypeError) else ValueError
+        raise kind(f"column '{name}' of type {t.arrow}: {e}") from None
+
+
+# A test that no row passes, and one that every row passes that is not null.
+_NEVER = (_lib.OP_IN, ())
+_ALWAYS = (_lib.OP_NOT_NULL, ())
+
+
+def _bytes(t: Type, value) -> Bytes:
+    if t.kind == "str" and isinstance(value, str):
+        value = value.encode()
+    elif t.kind == "str" or not isinstance(value, (bytes, bytearray)):
+        raise TypeError(f"{value!r} is not {'a str' if t.kind == 'str' else 'bytes'}")
+    return Bytes(bytes(value), len(value))
+
+
+def _plain(value):
+    """Scalars of numpy and pyarrow as Python objects, except numpy's dates, which would lose digits."""
+    if isinstance(value, pa.Scalar):
+        value = value.as_py()
+    if isinstance(value, np.generic) and not isinstance(value, (np.datetime64, np.timedelta64)):
+        value = value.item()
+    if value is None:
+        raise TypeError("a constant is null")
+    return value
+
+
+# ---- columns stored as integers ----
+
+def _on_integers(t: Type, op: int, constants: list) -> tuple[int, tuple]:
+    """Every constant lies between two integers, which are the same when it is one."""
+    around = [_around(t, c) for c in constants]
+    if op == _lib.OP_IN:
+        return op, tuple(a[0] for a in around if a and a[0] == a[1] and t.low <= a[0] <= t.high)
+    if None in around:                      # a NaN is unequal to every number
+        return _ALWAYS if op == _lib.OP_NE else _NEVER
+    below, above = around[0]
+    if op == _lib.OP_NE:
+        return (op, (below,)) if below == above and t.low <= below <= t.high else _ALWAYS
+    low, high = t.low, t.high
+    if op == _lib.OP_GT:
+        low = below + 1
+    elif op == _lib.OP_LT:
+        high = above - 1
+    elif op == _lib.OP_LE:
+        high = below
+    else:                                   # GE, EQ, BETWEEN
+        low = above
+        high = high if op == _lib.OP_GE else around[-1][0]
+    low, high = max(low, t.low), min(high, t.high)
+    return (_lib.OP_BETWEEN, (low, high)) if low <= high else _NEVER
+
+
+def _around(t: Type, value) -> tuple[int, int] | None:
+    """The integers next to a constant, in steps of the column. None for a NaN."""
+    if t.kind != "int":
+        ns = _nanoseconds(t, value)
+        return ns // t.step, -(-ns // t.step)
+    if isinstance(value, int):
+        return int(value), int(value)
+    if not isinstance(value, (float, Decimal, Fraction)):
+        raise TypeError(f"{value!r} is not a number")
+    if value != value:
+        return None
+    if math.isinf(value):
+        value = 1 << 80 if value > 0 else -(1 << 80)       # beyond every type
+    return math.floor(value), math.ceil(value)
+
+
+_EPOCH = dt.datetime(1970, 1, 1)
+_EPOCH_UTC = _EPOCH.replace(tzinfo=dt.timezone.utc)
+
+
+def _nanoseconds(t: Type, value) -> int:
+    """A date or time since 1970, a time of day since midnight, or a duration."""
+    if t.kind == "duration":
+        if isinstance(value, dt.timedelta):
+            return _of_delta(value)
+        if isinstance(value, np.timedelta64):
+            return _of_numpy(value)
+        raise TypeError(f"{value!r} is not a timedelta")
+    if t.kind == "time":
+        if not isinstance(value, dt.time):
+            raise TypeError(f"{value!r} is not a time")
+        if value.tzinfo is not None:
+            raise ValueError(f"{value!r} has a time zone, and the column has none")
+        return ((value.hour * 60 + value.minute) * 60 + value.second) * 10**9 + value.microsecond * 1000
+    aware = False
+    if isinstance(value, dt.datetime):
+        aware = value.utcoffset() is not None
+        ns = _of_delta(value - (_EPOCH_UTC if aware else _EPOCH)) if aware or value.tzinfo is None else None
+    elif isinstance(value, dt.date):
+        ns = (value - _EPOCH.date()).days * _NS["D"]
+    elif isinstance(value, np.datetime64):
+        ns = _of_numpy(value)
+    else:
+        raise TypeError(f"{value!r} is not a date or datetime")
+    if ns is None or aware != t.aware:
+        raise ValueError(f"{value!r} has {'a' if aware else 'no'} time zone, and the column has {'one' if t.aware else 'none'}")
+    return ns
+
+
+def _of_delta(d: dt.timedelta) -> int:
+    # The subclass of pandas has nanoseconds too.
+    return ((d.days * 86_400 + d.seconds) * 10**6 + d.microseconds) * 1000 + getattr(d, "nanoseconds", 0)
+
+
+def _of_numpy(value) -> int:
+    if np.isnat(value):
+        raise ValueError("a constant is NaT")
+    unit, count = np.datetime_data(value.dtype)
+    if unit in ("Y", "M", "W") and isinstance(value, np.datetime64):
+        value, unit, count = value.astype("M8[D]"), "D", 1
+    if unit not in _NS:
+        raise ValueError(f"{value!r} is not a whole number of nanoseconds")
+    return int(value.astype(np.int64)) * count * _NS[unit]
+
+
+# ---- columns of floats ----
+
+def _on_doubles(op: int, constants: list) -> tuple[int, tuple]:
+    """The library compares as doubles. An integer that is none lies between two of them."""
+    around = [_doubles(c) for c in constants]
+    exact = [a == b or a != a for a, b in around]
+    if op == _lib.OP_IN:
+        return op, tuple(a[0] for a, e in zip(around, exact) if e)
+    if op == _lib.OP_BETWEEN:
+        return op, (around[0][1], around[1][0])
+    if exact[0]:
+        return op, (around[0][0],)
+    if op in (_lib.OP_GT, _lib.OP_GE):
+        return _lib.OP_GE, (around[0][1],)
+    if op in (_lib.OP_LT, _lib.OP_LE):
+        return _lib.OP_LE, (around[0][0],)
+    return _NEVER if op == _lib.OP_EQ else _ALWAYS
+
+
+def _doubles(value) -> tuple[float, float]:
+    if isinstance(value, float):
+        return value, value
+    if not isinstance(value, (int, Decimal, Fraction)):
+        raise TypeError(f"{value!r} is not a number")
+    try:
+        near = float(value)
+    except OverflowError:
+        near = math.inf if value > 0 else -math.inf
+    if near == value or value != value:
+        return near, near
+    if not isinstance(value, int):
+        raise ValueError(f"{value!r} is not a float64; float() rounds it to {near!r}")
+    return (near, math.nextafter(near, math.inf)) if near < value else (math.nextafter(near, -math.inf), near)

@@ -1,0 +1,829 @@
+/* Queries: check what was asked, run the row groups, then sort and write the result. */
+#include "exec.h"
+
+#include <stdio.h>
+
+void brw_x_fail(x_query *x)
+{
+    pthread_mutex_lock(&x->lock);
+    if (!atomic_load(&x->failed)) snprintf(x->error, sizeof x->error, "%s", brw_last_error());
+    atomic_store(&x->failed, 1);
+    pthread_mutex_unlock(&x->lock);
+}
+
+/* ---- columns ---- */
+
+static int check_column(const brw_file *f, int32_t col, const char *what)
+{
+    if (col < 0 || (uint32_t)col >= brw_num_cols(f)) return brw_fail("%s column %d; the file has %u columns", what, col, brw_num_cols(f));
+    if (brw_file_col(f, (uint32_t)col)->format[0] == 0) return brw_fail("column %d: the footer describes the column wrongly", col);
+    return 0;
+}
+
+/* The index of a column of the fact table in x->col, or -1. */
+static int use_column(x_query *x, int32_t col, const char *what)
+{
+    if (check_column(x->f, col, what)) return -1;
+    for (int c = 0; c < x->ncols; c++) if (x->col[c].col == (uint32_t)col) return c;
+    x_col *c = &x->col[x->ncols];
+    c->col = (uint32_t)col;
+    c->type = brw_file_col(x->f, (uint32_t)col);
+    for (uint32_t i = 0; i < x->nrgs; i++) c->nullable |= brw_file_zone(x->f, x->rgs[i], c->col)->nulls > 0;
+    return x->ncols++;
+}
+
+static bool is_number(const brw_col *c) { return c->format[1] == 0 && strchr("cCsSiIlLfgb", c->format[0]); }
+static bool is_float(const brw_col *c) { return c->cls == BRW_CLS_F64 || c->xform == BRW_XF_F32; }
+
+/* The smallest and the largest int64 in the row groups that are read. False when there is none. */
+static bool int_range(const x_query *x, const x_col *c, int64_t *min, int64_t *max)
+{
+    bool any = false;
+    for (uint32_t i = 0; i < x->nrgs; i++) {
+        const brw_zone *z = brw_file_zone(x->f, x->rgs[i], c->col);
+        if (!(z->flags & BRW_ZONE_VALID)) continue;
+        int64_t mn = (int64_t)z->min, mx = (int64_t)z->max;
+        *min = any && *min < mn ? *min : mn;
+        *max = any && *max > mx ? *max : mx;
+        any = true;
+    }
+    return any;
+}
+
+/* ---- checking the query ---- */
+
+static int check_shape(const brw_query *q)
+{
+    if (!q->file) return brw_fail("a query without a file");
+    if (q->npreds < 0 || q->nkeys < 0 || q->naggs < 0 || q->ndim_preds < 0) return brw_fail("a query with a negative count");
+    if ((q->npreds && !q->preds) || (q->nkeys && !q->keys) || (q->naggs && !q->aggs) || (q->ndim_preds && !q->dim_preds))
+        return brw_fail("a query with a count, but without the array for it");
+    if (q->nkeys + q->naggs == 0) return brw_fail("a query without output: it has no keys and no aggregates");
+    if (q->order_by < -1 || q->order_by >= q->nkeys + q->naggs)
+        return brw_fail("order_by is %d, and there are %d output columns", q->order_by, q->nkeys + q->naggs);
+    if (q->limit < -1) return brw_fail("the limit is %lld", (long long)q->limit);
+    if (q->flags & ~(uint32_t)(BRW_Q_NO_ZONEMAP | BRW_Q_NO_PUSHDOWN | BRW_Q_NO_LATE | BRW_Q_NO_DICT_GROUP))
+        return brw_fail("unknown flags %#x", q->flags);
+    if (!q->dim && q->ndim_preds) return brw_fail("predicates on a second table, but there is no join");
+    for (int i = 0; i < q->nkeys; i++) {
+        if (q->keys[i].dim && !q->dim) return brw_fail("key %d is in a second table, but there is no join", i);
+        if (check_column(q->keys[i].dim ? q->dim : q->file, q->keys[i].col, "a key on")) return -1;
+    }
+    if (q->dim && (check_column(q->file, q->fact_col, "a join on") || check_column(q->dim, q->dim_col, "a join on"))) return -1;
+    return 0;
+}
+
+/* The row groups that may have rows for the result. */
+static int choose_rgs(x_query *x)
+{
+    uint32_t n = brw_num_rgs(x->f);
+    x->rgs = brw_alloc_raw(&x->arena, n * sizeof *x->rgs);
+    if (!x->rgs) return -1;
+    for (uint32_t rg = 0; rg < n; rg++) {
+        bool never = false;
+        for (int i = 0; i < x->npreds && !never && !(x->q->flags & BRW_Q_NO_ZONEMAP); i++) never = brw_zone_test(x->f, rg, &x->pred[i]) == 0;
+        if (never) continue;
+        x->rgs[x->nrgs++] = rg;
+        x->rows += brw_rg_rows(x->f, rg);
+    }
+    return 0;
+}
+
+static int add_preds(x_query *x)
+{
+    const brw_query *q = x->q;
+    x->pred = brw_alloc(&x->arena, (size_t)q->npreds * sizeof *x->pred);
+    x->pred_col = brw_alloc(&x->arena, (size_t)q->npreds * sizeof *x->pred_col);
+    if (!x->pred || !x->pred_col) return -1;
+    x->npreds = q->npreds;
+    for (int i = 0; i < q->npreds; i++) if (brw_pred_compile(x->f, &q->preds[i], &x->pred[i], &x->arena)) return -1;
+    if (choose_rgs(x)) return -1;
+    for (int i = 0; i < q->npreds; i++) if ((x->pred_col[i] = use_column(x, q->preds[i].col, "a predicate on")) < 0) return -1;
+    return 0;
+}
+
+/* ---- aggregates ---- */
+
+/* Check an expression, and copy it with its columns as indexes in x->col. */
+static int add_expression(x_query *x, const brw_agg *a, x_input *in)
+{
+    int depth = 0;
+    in->expr = brw_alloc_raw(&x->arena, (size_t)a->nexpr * sizeof *in->expr);
+    if (!in->expr) return -1;
+    in->nexpr = a->nexpr;
+    in->form = X_F64;
+    for (int i = 0; i < a->nexpr; i++) {
+        brw_expr *e = &in->expr[i];
+        *e = a->expr[i];
+        if (e->op < BRW_X_COL || e->op > BRW_X_DIV) return brw_fail("an expression with the unknown operation %d", e->op);
+        if (e->op >= BRW_X_ADD && depth < 2) return brw_fail("an expression with too few operands at step %d", i);
+        depth += e->op >= BRW_X_ADD ? -1 : 1;
+        if (depth > BRW_X_MAX_DEPTH) return brw_fail("an expression that keeps more than %d values at once", BRW_X_MAX_DEPTH);
+        x->depth = (int)brw_max((size_t)x->depth, (size_t)depth);
+        if (e->op != BRW_X_COL) { e->col = 0; continue; }
+        if ((e->col = use_column(x, e->col, "an expression on")) < 0) return -1;
+        const x_col *c = &x->col[e->col];
+        e->value = 0;
+        in->nullable |= c->nullable;
+        if (!is_number(c->type)) return brw_fail("column '%s' of type '%s' is not a number, as an expression needs", c->type->name, c->type->format);
+    }
+    return depth == 1 ? 0 : brw_fail("an expression that leaves %d values and not one", depth);
+}
+
+static bool same_input(const x_input *a, const x_input *b)
+{
+    if (a->col != b->col || a->nexpr != b->nexpr) return false;
+    for (int i = 0; i < a->nexpr; i++) {
+        const brw_expr *p = &a->expr[i], *q = &b->expr[i];
+        if (p->op != q->op || p->col != q->col || brw_f64_bits(p->value) != brw_f64_bits(q->value)) return false;
+    }
+    return true;
+}
+
+/* The index of what the aggregate reads in x->input, or -1. */
+static int add_input(x_query *x, int i)
+{
+    static const char *const NAME[] = { "COUNT(*)", "COUNT", "SUM", "MIN", "MAX", "AVG" };
+    const brw_agg *a = &x->q->aggs[i];
+    x_input in = { .col = -1 };
+    if (a->expr) {
+        if (a->nexpr <= 0) return brw_fail("aggregate %d: an expression without steps", i);
+        if (add_expression(x, a, &in)) return -1;
+    } else {
+        if ((in.col = use_column(x, a->col, "an aggregate on")) < 0) return -1;
+        const x_col *c = &x->col[in.col];
+        in.nullable = c->nullable;
+        in.form = c->type->cls == BRW_CLS_STR ? X_STR : is_float(c->type) ? X_F64 : X_I64;
+        if ((a->kind == BRW_AGG_SUM || a->kind == BRW_AGG_AVG) && !is_number(c->type))
+            return brw_fail("%s of column '%s' of type '%s', which is not a number", NAME[a->kind], c->type->name, c->type->format);
+    }
+    for (int k = 0; k < x->ninputs; k++) if (same_input(&x->input[k], &in)) return k;
+    x->input[x->ninputs] = in;
+    return x->ninputs++;
+}
+
+/* Whether no sum of the column's values can leave int64, however the rows are divided. */
+static bool sum_fits(const x_query *x, const x_col *c)
+{
+    int64_t mn, mx;
+    if (!int_range(x, c, &mn, &mx)) return true;
+    unsigned __int128 most = mn < 0 ? -(unsigned __int128)mn : 0;
+    if (mx > 0 && (unsigned __int128)mx > most) most = (unsigned __int128)mx;
+    unsigned __int128 rows = (unsigned __int128)x->rows * (x->join_col >= 0 ? brw_max(x->dim.most, 1) : 1);
+    return most == 0 || rows <= INT64_MAX / most;
+}
+
+/* The slot of input `in` that the operation needs; the slots of an input follow one another. */
+static int add_slot(x_query *x, int input, int op)
+{
+    static const uint8_t SIZE[] = { [S_SUM128] = 16, [S_MINS] = 16, [S_MAXS] = 16 };
+    x_input *in = &x->input[input];
+    for (int s = in->slot; s < in->slot + in->slots; s++) if (x->slot[s].op == op) return s;
+    x->slot[x->nslots] = (x_slot){ (uint8_t)op, (size_t)op < sizeof SIZE && SIZE[op] ? 16 : 8, input };
+    in->slots++;
+    x->ordered |= op == S_SUMF;
+    return x->nslots++;
+}
+
+static int value_op(const x_query *x, const x_input *in, int kind)
+{
+    if (kind == BRW_AGG_MIN) return in->form == X_STR ? S_MINS : S_MIN;
+    if (kind == BRW_AGG_MAX) return in->form == X_STR ? S_MAXS : S_MAX;
+    return in->form == X_F64 ? S_SUMF : sum_fits(x, &x->col[in->col]) && x->col[in->col].type->xform != BRW_XF_U64 ? S_SUM64 : S_SUM128;
+}
+
+/* The slots of one aggregate. An aggregate of a column without nulls needs no count of its own:
+ * a group has a row. Without keys there may be none. */
+static void add_slots(x_query *x, int i, int input)
+{
+    x_agg *a = &x->agg[i];
+    const x_input *in = &x->input[input];
+    int rows = in->nullable ? -2 : 0;               /* -2: a slot of its own */
+    if (a->kind == BRW_AGG_COUNT) { a->value = rows ? add_slot(x, input, S_COUNT) : 0; return; }
+    a->biased = in->col >= 0 && x->col[in->col].type->xform == BRW_XF_U64 && in->form == X_I64;
+    a->value = add_slot(x, input, value_op(x, in, a->kind));
+    a->count = rows ? add_slot(x, input, S_COUNT) : x->count_rows ? 0 : -1;
+}
+
+static bool needs_rows(const x_query *x, int i, const x_input *in)
+{
+    int kind = x->agg[i].kind;
+    if (x->nkeys == 0 || kind == BRW_AGG_COUNT_STAR) return true;
+    if (in->nullable) return false;
+    bool u64 = in->col >= 0 && x->col[in->col].type->xform == BRW_XF_U64;
+    return kind == BRW_AGG_COUNT || kind == BRW_AGG_AVG || (kind == BRW_AGG_SUM && u64);
+}
+
+static int add_aggs(x_query *x)
+{
+    static const char *const TYPE[] = { "l", "g" };
+    const brw_query *q = x->q;
+    size_t n = (size_t)q->naggs;
+    brw_col *own = brw_alloc(&x->arena, 2 * sizeof *own);
+    int *input = brw_alloc(&x->arena, n * sizeof *input);
+    x->input = brw_alloc(&x->arena, n * sizeof *x->input);
+    x->agg = brw_alloc(&x->arena, n * sizeof *x->agg);
+    x->slot = brw_alloc(&x->arena, (1 + 2 * n) * sizeof *x->slot);
+    if (!own || !input || !x->input || !x->agg || !x->slot || brw_col_parse(TYPE[0], &own[0]) || brw_col_parse(TYPE[1], &own[1])) return -1;
+    x->naggs = q->naggs;
+    x->count_rows = q->nkeys == 0;
+    for (int i = 0; i < q->naggs; i++) {
+        int kind = x->agg[i].kind = q->aggs[i].kind;
+        if (kind < BRW_AGG_COUNT_STAR || kind > BRW_AGG_AVG) return brw_fail("aggregate %d: unknown kind %d", i, kind);
+        if (kind != BRW_AGG_COUNT_STAR && (input[i] = add_input(x, i)) < 0) return -1;
+        x->count_rows |= needs_rows(x, i, &x->input[input[i]]);
+        const x_input *in = &x->input[input[i]];
+        x->agg[i].count = -1;
+        x->agg[i].type = kind == BRW_AGG_AVG ? &own[1] : kind == BRW_AGG_COUNT || kind == BRW_AGG_COUNT_STAR ? &own[0]
+                       : kind == BRW_AGG_SUM ? &own[in->form == X_F64] : in->col < 0 ? &own[1] : x->col[in->col].type;
+    }
+    if (x->count_rows) x->slot[x->nslots++] = (x_slot){ S_ROWS, 8, -1 };
+    for (int k = 0; k < x->ninputs; k++) {
+        x_input *in = &x->input[k];
+        in->slot = x->nslots;
+        for (int i = 0; i < q->naggs; i++) if (x->agg[i].kind != BRW_AGG_COUNT_STAR && input[i] == k) add_slots(x, i, k);
+        bool read = in->slots > 0;
+        if (in->col >= 0) x->col[in->col].values |= read;
+        for (int i = 0; i < in->nexpr; i++) if (in->expr[i].op == BRW_X_COL) x->col[in->expr[i].col].values |= read;
+    }
+    return 0;
+}
+
+/* ---- keys ---- */
+
+/* The smallest and the largest value of a key column of the dimension table. */
+static bool dim_range(const x_query *x, int k, int64_t *min, int64_t *max)
+{
+    bool any = false;
+    for (uint32_t i = 0; i < x->dim.n; i++) {
+        if (x->dim.null[k] && x->dim.null[k][i]) continue;
+        int64_t v = (int64_t)x->dim.num[k][i];
+        *min = any && *min < v ? *min : v;
+        *max = any && *max > v ? *max : v;
+        any = true;
+    }
+    return any;
+}
+
+/* Find room for a field of `bits` in the tokens, of which `used` tells how full they are. */
+static void place_field(x_query *x, uint8_t *used, unsigned bits, int *tok, uint8_t *shift)
+{
+    int t = 0;
+    while (t < x->ntok && used[t] + bits > 64) t++;
+    if (t == x->ntok) x->ntok++;
+    *tok = t;
+    *shift = bits ? used[t] : 0;
+    used[t] = (uint8_t)(used[t] + bits);
+}
+
+static int add_keys(x_query *x)
+{
+    const brw_query *q = x->q;
+    uint8_t *used = brw_alloc(&x->arena, 2 * (size_t)x->nkeys);
+    x->key = brw_alloc(&x->arena, (size_t)x->nkeys * sizeof *x->key);
+    if (!used || !x->key) return -1;
+    for (int k = 0; k < x->nkeys; k++) {
+        x_key *key = &x->key[k];
+        key->dim = q->keys[k].dim != 0;
+        key->str = -1;
+        key->col = key->dim ? -1 : use_column(x, q->keys[k].col, "a key on");
+        key->type = brw_file_col(key->dim ? q->dim : q->file, (uint32_t)q->keys[k].col);
+        key->nullable = key->dim ? x->dim.null[k] != NULL : x->col[key->col].nullable;
+        if (!key->dim && (q->flags & BRW_Q_NO_DICT_GROUP)) x->col[key->col].values = true;
+        else if (!key->dim) x->col[key->col].codes = true;
+        if (key->type->cls == BRW_CLS_STR) { key->str = x->nstr++; continue; }
+        int64_t mn = 0, mx = 0;
+        if (is_float(key->type)) key->bits = key->type->cls == BRW_CLS_F64 ? 64 : 32;
+        else if (key->dim ? dim_range(x, k, &mn, &mx) : int_range(x, &x->col[key->col], &mn, &mx)) {
+            uint64_t span = (uint64_t)mx - (uint64_t)mn;
+            key->base = mn;
+            key->bits = (uint8_t)(span ? 64 - __builtin_clzll(span) : 0);
+        }
+        place_field(x, used, key->bits, &key->tok, &key->shift);
+        if (key->nullable) place_field(x, used, 1, &key->null_tok, &key->null_shift);
+    }
+    x->tok_bits = used[0];
+    x->direct = x->ntok == 1 && x->nstr == 0 && x->tok_bits <= 16 && !(q->flags & BRW_Q_NO_DICT_GROUP);
+    return 0;
+}
+
+static int compile(x_query *x)
+{
+    const brw_query *q = x->q;
+    size_t most = (size_t)q->npreds + (size_t)q->nkeys + (size_t)q->naggs + 1;
+    x->nkeys = q->nkeys;
+    x->join_col = -1;
+    for (int i = 0; i < q->naggs; i++) if (q->aggs[i].expr && q->aggs[i].nexpr > 0) most += (size_t)q->aggs[i].nexpr;
+    x->col = brw_alloc(&x->arena, most * sizeof *x->col);
+    if (!x->col || add_preds(x)) return -1;
+    if (q->dim) {
+        if ((x->join_col = use_column(x, q->fact_col, "a join on")) < 0 || brw_x_dim_load(x)) return -1;
+        x->col[x->join_col].codes = true;
+    }
+    return add_aggs(x) || add_keys(x) ? -1 : 0;
+}
+
+/* ---- values of the result ---- */
+
+/* A sum of integers. False when it does not fit into int64. */
+static bool int_sum(const x_query *x, const x_agg *a, const x_part *p, size_t g, brw_i128 *sum)
+{
+    const void *state = p->state[a->value];
+    *sum = x->slot[a->value].op == S_SUM64 ? ((const int64_t *)state)[g] : ((const brw_i128 *)state)[g];
+    if (a->biased) *sum += (brw_i128)((const uint64_t *)p->state[a->count])[g] << 63;
+    return *sum >= INT64_MIN && *sum <= INT64_MAX;
+}
+
+static bool key_cell(const x_query *x, const x_key *k, const x_part *p, size_t g, uint64_t *v, brw_sv *s)
+{
+    if (k->str >= 0) {
+        *s = p->str[g * (size_t)x->nstr + (size_t)k->str];
+        return !brw_x_is_null(s);
+    }
+    const uint64_t *tok = p->tok + g * (size_t)x->ntok;
+    uint64_t field = tok[k->tok] >> k->shift;
+    *v = (k->bits < 64 ? field & ((UINT64_C(1) << k->bits) - 1) : field) + (uint64_t)k->base;
+    return !(k->nullable && (tok[k->null_tok] >> k->null_shift & 1));
+}
+
+static uint64_t float_to_node(const brw_col *type, double v)
+{
+    float f = (float)v;
+    uint32_t bits;
+    if (type->xform != BRW_XF_F32) return brw_f64_bits(v);
+    memcpy(&bits, &f, 4);
+    return bits;
+}
+
+static bool agg_cell(const x_query *x, const x_agg *a, const x_part *p, size_t g, uint64_t *v, brw_sv *s)
+{
+    const void *state = p->state[a->value];
+    int op = x->slot[a->value].op;
+    brw_i128 sum;
+    if (op == S_MINS || op == S_MAXS) { *s = ((const brw_sv *)state)[g]; return !brw_x_is_null(s); }
+    if (op == S_ROWS || op == S_COUNT) { *v = ((const uint64_t *)state)[g]; return true; }
+    uint64_t count = a->count >= 0 ? ((const uint64_t *)p->state[a->count])[g] : 1;
+    if (count == 0) return false;
+    if (op == S_SUMF) {
+        double d = ((const double *)state)[g];
+        *v = brw_f64_bits(a->kind == BRW_AGG_AVG ? d / (double)count : d);
+    } else if (op == S_SUM64 || op == S_SUM128) {
+        int_sum(x, a, p, g, &sum);
+        *v = a->kind == BRW_AGG_AVG ? brw_f64_bits((double)sum / (double)count) : (uint64_t)sum;
+    } else {
+        *v = ((const uint64_t *)state)[g];
+        if (is_float(a->type)) *v = float_to_node(a->type, brw_bits_f64(brw_x_unorder(*v)));
+    }
+    return true;
+}
+
+/* The value of output column `o` for group g: a number as nodes hold it, or a view. False: null. */
+static bool cell(const x_query *x, int o, const x_part *p, size_t g, uint64_t *v, brw_sv *s)
+{
+    return o < x->nkeys ? key_cell(x, &x->key[o], p, g, v, s) : agg_cell(x, &x->agg[o - x->nkeys], p, g, v, s);
+}
+
+static const brw_col *output_type(const x_query *x, int o) { return o < x->nkeys ? x->key[o].type : x->agg[o - x->nkeys].type; }
+
+static int check_sums(const x_query *x, const x_part *p)
+{
+    for (int i = 0; i < x->naggs; i++) {
+        const x_agg *a = &x->agg[i];
+        brw_i128 sum;
+        if (a->kind != BRW_AGG_SUM || x->slot[a->value].op != S_SUM128) continue;
+        for (size_t g = 0; g < p->n; g++)
+            if (!int_sum(x, a, p, g, &sum))
+                return brw_fail("the sum of column '%s' does not fit into int64", x->col[x->input[x->slot[a->value].input].col].type->name);
+    }
+    return 0;
+}
+
+/* ---- the order of the result ---- */
+
+/* A group, with what mostly decides its place: numbers that sort like `order_by` and like the
+ * first key, each with nulls last. */
+typedef struct {
+    uint64_t key[2];
+    uint32_t task, g;
+    uint8_t null[2];
+} ref;
+
+/* The groups that a task of the merge found worth keeping. */
+typedef struct {
+    x_part p;
+    ref *ref;
+    brw_arena arena;
+} found;
+
+typedef struct {
+    x_query *x;
+    bool sorted;
+    size_t ntasks, n;
+    found *task;
+    ref *order;                 /* the rows of the result */
+    uint64_t **num, **valid;    /* its columns; `valid` is NULL when there are no nulls */
+    brw_sv **str;
+} result;
+
+/* A number that sorts like the value. For strings, it is equal when their first 8 bytes are. */
+static uint64_t sort_key(const brw_col *type, uint64_t v, const brw_sv *s)
+{
+    if (type->cls == BRW_CLS_STR) {
+        uint64_t head = 0;
+        memcpy(&head, brw_sv_data(s), brw_min(s->len, 8));
+        return __builtin_bswap64(head);
+    }
+    if (type->xform == BRW_XF_F32) v = brw_f64_bits(brw_bits_f32(v));
+    if (is_float(type)) v = brw_x_order(v == UINT64_C(1) << 63 ? 0 : v);     /* -0 equals 0 */
+    return v ^ UINT64_C(1) << 63;
+}
+
+/* By output column o, with nulls last. */
+static int compare_cells(const result *r, int o, const ref *a, const ref *b)
+{
+    const x_query *x = r->x;
+    const brw_col *type = output_type(x, o);
+    uint64_t v = 0, u = 0;
+    brw_sv s, t;
+    bool has = cell(x, o, &r->task[a->task].p, a->g, &v, &s), had = cell(x, o, &r->task[b->task].p, b->g, &u, &t);
+    if (!has || !had) return had - has;
+    if (type->cls == BRW_CLS_STR) return brw_sv_cmp(&s, &t);
+    v = sort_key(type, v, NULL);
+    u = sort_key(type, u, NULL);
+    return (v > u) - (v < u);
+}
+
+/* Whether a comes before b. Groups that are equal in `order_by` go by their keys, so that the
+ * result does not depend on the threads. */
+static bool before(const result *r, const ref *a, const ref *b)
+{
+    const x_query *x = r->x;
+    int o = x->q->order_by, c;
+    if (a->null[0] != b->null[0]) return b->null[0];
+    if (a->key[0] != b->key[0]) return a->key[0] < b->key[0];
+    if (o >= 0 && !a->null[0] && output_type(x, o)->cls == BRW_CLS_STR && (c = compare_cells(r, o, a, b)) != 0)
+        return x->q->descending ? c > 0 : c < 0;
+    if (a->null[1] != b->null[1]) return b->null[1];
+    if (a->key[1] != b->key[1]) return a->key[1] < b->key[1];
+    for (int k = 0; k < x->nkeys; k++) if (k != o && (c = compare_cells(r, k, a, b)) != 0) return c < 0;
+    return false;
+}
+
+/* Set key[i] and null[i] of the groups from .. from + n by output column o. */
+static void set_order(const result *r, size_t task, int i, int o, size_t from, size_t n, uint64_t flip, ref *e)
+{
+    const x_query *x = r->x;
+    const x_part *p = &r->task[task].p;
+    const brw_col *type = output_type(x, o);
+    uint64_t v = 0;
+    brw_sv s;
+    int slot = o < x->nkeys ? -1 : x->agg[o - x->nkeys].value;
+    if (slot >= 0 && (x->slot[slot].op == S_ROWS || x->slot[slot].op == S_COUNT)) {
+        const uint64_t *count = (const uint64_t *)p->state[slot] + from;
+        for (size_t g = 0; g < n; g++) { e[g].key[i] = count[g] ^ flip; e[g].null[i] = 0; }
+        return;
+    }
+    for (size_t g = 0; g < n; g++) {
+        e[g].null[i] = !cell(x, o, p, from + g, &v, &s);
+        e[g].key[i] = e[g].null[i] ? 0 : sort_key(type, v, &s) ^ flip;
+    }
+}
+
+/* With only the first of the two numbers. */
+static void make_refs(const result *r, size_t task, size_t from, size_t n, ref *e)
+{
+    const brw_query *q = r->x->q;
+    for (size_t g = 0; g < n; g++) e[g] = (ref){ .task = (uint32_t)task, .g = (uint32_t)(from + g) };
+    if (q->order_by >= 0) set_order(r, task, 0, q->order_by, from, n, q->descending ? ~UINT64_C(0) : 0, e);
+}
+
+static void add_second(const result *r, size_t task, ref *e, size_t n)
+{
+    if (r->x->nkeys > 0 && r->x->q->order_by != 0) set_order(r, task, 1, 0, e->g, n, 0, e);
+}
+
+/* Move v[i] down to its place in a heap whose first element is the last in order, or the first. */
+static void sift(const result *r, ref *v, size_t n, size_t i, bool last_on_top)
+{
+#define ABOVE(a, b) (last_on_top ? before(r, &v[b], &v[a]) : before(r, &v[a], &v[b]))
+    for (size_t c; (c = 2 * i + 1) < n; i = c) {
+        if (c + 1 < n && ABOVE(c + 1, c)) c++;
+        if (!ABOVE(c, i)) return;
+        ref t = v[i];
+        v[i] = v[c];
+        v[c] = t;
+    }
+#undef ABOVE
+}
+
+/* The first `want` of the n groups of a task, in any order. */
+static void select_first(const result *r, size_t task, size_t n, size_t want, ref *out)
+{
+    ref some[256];
+    if (want == 0) return;
+    make_refs(r, task, 0, want, out);
+    if (r->sorted) add_second(r, task, out, want);
+    if (want == n) return;
+    for (size_t i = want / 2; i-- > 0;) sift(r, out, want, i, true);
+    for (size_t from = want, m; from < n; from += m) {
+        m = brw_min(256, n - from);
+        make_refs(r, task, from, m, some);
+        for (size_t g = 0; g < m; g++) {
+            ref *e = &some[g];
+            if (e->null[0] > out->null[0] || (e->null[0] == out->null[0] && e->key[0] > out->key[0])) continue;
+            add_second(r, task, e, 1);              /* of few, as it may read a string */
+            if (!before(r, e, out)) continue;
+            out[0] = *e;
+            sift(r, out, want, 0, true);
+        }
+    }
+}
+
+static void merge_sort(const result *r, ref *v, ref *tmp, size_t n)
+{
+    if (n < 2) return;
+    size_t h = n / 2, i = 0, j = h;
+    merge_sort(r, v, tmp, h);
+    merge_sort(r, v + h, tmp, n - h);
+    if (!before(r, &v[h], &v[h - 1])) return;
+    memcpy(tmp, v, h * sizeof *v);
+    for (size_t k = 0; i < h; k++) v[k] = j < n && before(r, &v[j], &tmp[i]) ? v[j++] : tmp[i++];
+}
+
+/* Copy the groups that f->ref lists out of p, whose memory is used again. */
+static int copy_groups(const x_query *x, const x_part *p, size_t n, found *f)
+{
+    size_t ntok = (size_t)x->ntok, nstr = (size_t)x->nstr;
+    x_part c = { .n = (uint32_t)n };
+    c.tok = brw_alloc_raw(&f->arena, n * ntok * 8);
+    c.str = brw_alloc_raw(&f->arena, n * nstr * sizeof *c.str);
+    c.state = brw_alloc_raw(&f->arena, (size_t)x->nslots * sizeof *c.state);
+    if (!c.tok || !c.str || !c.state) return -1;
+    for (size_t i = 0; i < n; i++) {
+        memcpy(c.tok + i * ntok, p->tok + f->ref[i].g * ntok, ntok * 8);
+        memcpy(c.str + i * nstr, p->str + f->ref[i].g * nstr, nstr * sizeof *c.str);
+    }
+    for (int s = 0; s < x->nslots; s++) {
+        size_t size = x->slot[s].size;
+        if (!(c.state[s] = brw_alloc_raw(&f->arena, n * size))) return -1;
+        for (size_t i = 0; i < n; i++) memcpy((uint8_t *)c.state[s] + i * size, (const uint8_t *)p->state[s] + f->ref[i].g * size, size);
+    }
+    for (size_t i = 0; i < n; i++) f->ref[i].g = (uint32_t)i;
+    f->p = c;
+    return 0;
+}
+
+/* Keep what may be in the result of the groups that a task merged. */
+static int keep_groups(x_query *x, size_t task, const x_part *p, void *ctx)
+{
+    result *r = ctx;
+    found *f = &r->task[task];
+    int64_t limit = x->q->limit;
+    size_t want = limit >= 0 && limit < p->n ? (size_t)limit : p->n;
+    if (check_sums(x, p)) return -1;
+    if (want == 0) return 0;
+    ref *tmp = NULL;
+    if (!(f->ref = brw_alloc_raw(&f->arena, want * sizeof *f->ref))) return -1;
+    if (r->sorted && !(tmp = brw_alloc_raw(&f->arena, want * sizeof *tmp))) return -1;
+    f->p = *p;
+    select_first(r, task, p->n, want, f->ref);
+    if (r->sorted) merge_sort(r, f->ref, tmp, want);
+    return copy_groups(x, p, want, f);
+}
+
+/* Without `order_by`, a result that is small or cut off goes by its keys. */
+static int begin_result(x_query *x, size_t ntasks, void *ctx)
+{
+    result *r = ctx;
+    r->ntasks = ntasks;
+    r->sorted = x->q->order_by >= 0 || x->q->limit >= 0 || ntasks == 1;
+    r->task = brw_alloc(&x->arena, ntasks * sizeof *r->task);
+    return r->task ? 0 : -1;
+}
+
+/* Put the groups of all tasks in order. */
+static int order_groups(result *r)
+{
+    x_query *x = r->x;
+    int64_t limit = x->q->limit;
+    size_t total = 0, m = 0, *at = brw_alloc(&x->arena, r->ntasks * sizeof *at);
+    ref *head = brw_alloc_raw(&x->arena, r->ntasks * sizeof *head);
+    for (size_t t = 0; t < r->ntasks; t++) total += r->task[t].p.n;
+    r->n = limit >= 0 && (size_t)limit < total ? (size_t)limit : total;
+    r->order = brw_alloc_raw(&x->arena, r->n * sizeof *r->order);
+    if (!at || !head || !r->order) return -1;
+    if (!r->sorted) {
+        for (size_t t = 0; t < r->ntasks; t++) {
+            if (r->task[t].p.n) memcpy(r->order + m, r->task[t].ref, r->task[t].p.n * sizeof *r->order);
+            m += r->task[t].p.n;
+        }
+        return 0;
+    }
+    for (size_t t = 0; t < r->ntasks; t++) if (r->task[t].p.n) head[m++] = r->task[t].ref[0];
+    for (size_t i = m / 2; i-- > 0;) sift(r, head, m, i, false);
+    for (size_t i = 0; i < r->n; i++) {
+        r->order[i] = head[0];
+        uint32_t t = head[0].task;
+        if (++at[t] < r->task[t].p.n) head[0] = r->task[t].ref[at[t]];
+        else head[0] = head[--m];
+        sift(r, head, m, 0, false);
+    }
+    return 0;
+}
+
+/* ---- writing the result ---- */
+
+static void fill_column(void *ctx, size_t o, int worker)
+{
+    result *r = ctx;
+    uint64_t *valid = r->valid[o], v = 0;
+    size_t nulls = 0;
+    brw_sv s;
+    for (size_t i = 0; i < r->n; i++) {
+        const ref *e = &r->order[i];
+        bool has = cell(r->x, (int)o, &r->task[e->task].p, e->g, &v, &s);
+        if (r->str[o]) r->str[o][i] = has ? s : (brw_sv){ 0 };
+        else r->num[o][i] = has ? v : 0;
+        valid[i / 64] |= (uint64_t)has << (i % 64);
+        nulls += !has;
+    }
+    if (nulls == 0) r->valid[o] = NULL;
+}
+
+static int fill_columns(result *r, size_t ncols)
+{
+    x_query *x = r->x;
+    r->num = brw_alloc(&x->arena, ncols * sizeof *r->num);
+    r->str = brw_alloc(&x->arena, ncols * sizeof *r->str);
+    r->valid = brw_alloc(&x->arena, ncols * sizeof *r->valid);
+    if (!r->num || !r->str || !r->valid) return -1;
+    for (size_t o = 0; o < ncols; o++) {
+        bool str = output_type(x, (int)o)->cls == BRW_CLS_STR;
+        void *room = brw_alloc_raw(&x->arena, brw_max(r->n, 1) * (str ? sizeof(brw_sv) : 8));
+        r->valid[o] = brw_alloc(&x->arena, (brw_words(r->n) + 1) * 8);
+        if (!room || !r->valid[o]) return -1;
+        if (str) r->str[o] = room; else r->num[o] = room;
+    }
+    brw_parallel(r->n > 4096 ? x->nthreads : 1, ncols, fill_column, r);
+    return 0;
+}
+
+static int write_schema(const x_query *x, struct ArrowSchema *out)
+{
+    size_t n = (size_t)(x->nkeys + x->naggs);
+    brw_arena a = { 0 };
+    const brw_col **type = brw_alloc(&a, n * sizeof *type);
+    char (*name)[16] = brw_alloc(&a, n * sizeof *name);
+    const char **names = brw_alloc(&a, n * sizeof *names);
+    int bad = -1;
+    if (type && name && names) {
+        for (int i = 0; i < (int)n; i++) {
+            type[i] = output_type(x, i);
+            snprintf(name[i], sizeof *name, "%c%d", i < x->nkeys ? 'k' : 'a', i < x->nkeys ? i : i - x->nkeys);
+            names[i] = name[i];
+        }
+        bad = brw_out_schema(type, names, (int)n, BRW_STR_UTF8, out);
+    }
+    brw_arena_free(&a);
+    return bad;
+}
+
+static int write_result(result *r, struct ArrowArray *out, struct ArrowSchema *schema)
+{
+    x_query *x = r->x;
+    size_t ncols = (size_t)(x->nkeys + x->naggs);
+    struct ArrowArray *kids = brw_alloc(&x->arena, ncols * sizeof *kids);
+    if (!kids || order_groups(r) || fill_columns(r, ncols)) return -1;
+    brw_own *own = brw_own_new();
+    if (!own) return -1;
+    int bad = 0;
+    for (size_t o = 0; !bad && o < ncols; o++) {
+        const brw_col *type = output_type(x, (int)o);
+        bad = r->str[o] ? brw_out_str(own, type, r->str[o], r->valid[o], r->n, BRW_STR_UTF8, &kids[o])
+                        : brw_out_num(own, type, r->num[o], r->valid[o], r->n, &kids[o]);
+    }
+    if (bad || brw_out_struct(own, kids, (int)ncols, r->n, out)) { brw_own_free(own); return -1; }
+    if (write_schema(x, schema) == 0) return 0;
+    out->release(out);
+    return -1;
+}
+
+/* Without keys: add up the row groups, one after the other. */
+static int merge_scalars(x_query *x, result *r)
+{
+    static const uint32_t FIRST[1];
+    x_part p = { .n = 1, .state = brw_alloc(&x->arena, (size_t)x->nslots * sizeof(void *)) };
+    void **src = brw_alloc(&x->arena, (size_t)x->nslots * sizeof *src);
+    uint8_t *mem = brw_alloc(&x->arena, (size_t)x->nslots * 16);
+    if (!p.state || !src || !mem || begin_result(x, 1, r)) return -1;
+    for (int s = 0; s < x->nslots; s++) p.state[s] = mem + (size_t)s * 16;
+    brw_x_state_init(x, p.state, 0, 1);
+    for (size_t t = 0; t < x->nrgs; t++) {
+        if (!x->rg_used[t]) continue;
+        for (int s = 0; s < x->nslots; s++) src[s] = x->rg_state + (t * (size_t)x->nslots + (size_t)s) * 16;
+        brw_x_state_merge(x, p.state, FIRST, src, 0, 1);
+    }
+    return keep_groups(x, 0, &p, r);
+}
+
+/* ---- running it ---- */
+
+static void free_worker(x_worker *w)
+{
+    brw_x_group_free(w);
+    brw_heap_free(&w->heap);
+    brw_heap_free(&w->keep);
+    brw_arena_free(&w->arena);
+    free(w);
+}
+
+static x_worker *new_worker(x_query *x)
+{
+    x_worker *w = calloc(1, sizeof *w);
+    if (!w) { brw_fail("out of memory"); return NULL; }
+    w->x = x;
+    if (brw_x_scan_init(w) == 0 && brw_x_agg_init(w) == 0 && brw_x_group_init(w) == 0) return w;
+    free_worker(w);
+    return NULL;
+}
+
+static int by_bytes(const void *a, const void *b)
+{
+    const x_turn *x = a, *y = b;
+    return x->bytes != y->bytes ? (x->bytes < y->bytes) - (x->bytes > y->bytes) : (x->task > y->task) - (x->task < y->task);
+}
+
+/* The largest row groups first: one that starts last would keep all other threads waiting. */
+static int order_tasks(x_query *x)
+{
+    if (x->nworkers == 1 || x->nrgs <= (uint32_t)x->nworkers) return 0;
+    x->turn = brw_alloc(&x->arena, x->nrgs * sizeof *x->turn);
+    if (!x->turn) return -1;
+    for (uint32_t t = 0; t < x->nrgs; t++) {
+        x->turn[t].task = t;
+        for (int c = 0; c < x->ncols; c++) x->turn[t].bytes += brw_chunk_bytes(x->f, x->rgs[t], x->col[c].col);
+    }
+    qsort(x->turn, x->nrgs, sizeof *x->turn, by_bytes);
+    return 0;
+}
+
+static void run_task(void *ctx, size_t task, int worker)
+{
+    x_query *x = ctx;
+    if (x->turn) task = x->turn[task].task;
+    if (atomic_load_explicit(&x->failed, memory_order_relaxed)) return;
+    x_worker *w = x->worker[worker];
+    if (!w && !(w = x->worker[worker] = new_worker(x))) { brw_x_fail(x); return; }
+    w->task = task;
+    w->rg = x->rgs[task];
+    if (brw_x_filter(w) || (w->left > 0 && (x->nkeys ? brw_x_group(w) : brw_x_scalar(w)))) brw_x_fail(x);
+}
+
+static int run(x_query *x, struct ArrowArray *out, struct ArrowSchema *schema)
+{
+    result r = { .x = x };
+    x->nthreads = x->q->nthreads;
+    x->nworkers = brw_workers(x->nthreads);
+    x->worker = brw_alloc(&x->arena, (size_t)x->nworkers * sizeof *x->worker);
+    x->rg_state = brw_alloc_raw(&x->arena, x->nkeys ? 0 : (size_t)x->nrgs * (size_t)x->nslots * 16);
+    x->rg_used = brw_alloc(&x->arena, x->nrgs);
+    if (!x->worker || !x->rg_state || !x->rg_used || order_tasks(x)) return -1;
+    brw_parallel(x->nthreads, x->nrgs, run_task, x);
+    int bad = atomic_load(&x->failed) ? -1 : 0;
+    if (!bad) bad = x->nkeys ? brw_x_merge(x, begin_result, keep_groups, &r) : merge_scalars(x, &r);
+    if (!bad) bad = write_result(&r, out, schema);
+    if (atomic_load(&x->failed)) brw_fail("%s", x->error);
+    for (size_t t = 0; r.task && t < r.ntasks; t++) brw_arena_free(&r.task[t].arena);
+    return bad;
+}
+
+static void fill_stats(const x_query *x, brw_query_stats *stats)
+{
+    *stats = (brw_query_stats){ .rows_scanned = x->rows, .rgs_total = brw_num_rgs(x->f), .bytes_touched = x->dim_bytes };
+    stats->rgs_pruned = stats->rgs_total - x->nrgs;
+    for (int i = 0; i < x->nworkers; i++) {
+        if (!x->worker[i]) continue;
+        stats->rows_passed += x->worker[i]->passed;
+        stats->bytes_touched += x->worker[i]->bytes;
+    }
+}
+
+int brw_query_run(const brw_query *q, struct ArrowArray *out, struct ArrowSchema *out_schema, brw_query_stats *stats)
+{
+    out->release = NULL;
+    out_schema->release = NULL;
+    if (check_shape(q)) return -1;
+    x_query *x = calloc(1, sizeof *x);
+    if (!x) return brw_fail("out of memory");
+    x->q = q;
+    x->f = q->file;
+    pthread_mutex_init(&x->lock, NULL);
+    int bad = compile(x) || run(x, out, out_schema) ? -1 : 0;
+    if (!bad && stats) fill_stats(x, stats);
+    for (int i = 0; x->worker && i < x->nworkers; i++) if (x->worker[i]) free_worker(x->worker[i]);
+    pthread_mutex_destroy(&x->lock);
+    brw_heap_free(&x->heap);
+    brw_arena_free(&x->arena);
+    free(x);
+    return bad;
+}

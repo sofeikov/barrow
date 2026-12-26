@@ -1,0 +1,333 @@
+/* What the files of the query engine share.
+ *
+ *   exec.c        checks a query, runs its row groups, sorts and writes the result
+ *   exec_scan.c   which rows of a row group pass, and the values of these rows
+ *   exec_join.c   the dimension table
+ *   exec_agg.c    aggregates
+ *   exec_group.c  group keys, groups, and the merge of what the workers found
+ *
+ * One worker takes one row group at a time. It finds the rows that satisfy the predicates and walks
+ * over them in vectors of up to 1,024. For each vector it finds the group of every row, a small
+ * number, and then updates one aggregate after the other. */
+#ifndef BRW_EXEC_H
+#define BRW_EXEC_H
+
+#include "arrow_out.h"
+
+#include <pthread.h>
+
+#define VEC BRW_BLOCK           /* rows handled at a time */
+#define NONE UINT32_MAX         /* no group, no row, or not looked up yet */
+#define BRW_X_MAX_DEPTH 64      /* values that an expression may keep at once */
+#define PARTS 256               /* groups are cut by their hash into so many parts */
+
+/* ---- a query, checked and made ready ---- */
+
+/* A column of the fact table. */
+typedef struct {
+    uint32_t col;
+    const brw_col *type;
+    bool nullable;              /* a row group that is read has nulls in it */
+    bool values;                /* read after the filter */
+    bool codes;                 /* read after the filter, as codes where a chunk has a dictionary */
+} x_col;
+
+/* What aggregates read: a column or an expression. Those that read the same share it. */
+enum { X_I64, X_F64, X_STR };
+typedef struct {
+    int col;                    /* index of an x_col, or -1 */
+    brw_expr *expr;             /* its `col` is the index of an x_col */
+    int nexpr;
+    uint8_t form;               /* X_I64: int64 as nodes hold them, X_F64: bits of doubles, X_STR: views */
+    bool nullable;
+    int slot, slots;            /* what is kept of it */
+} x_input;
+
+/* What is kept for each group. Several aggregates may use one slot. */
+enum { S_ROWS, S_COUNT, S_SUM64, S_SUM128, S_SUMF, S_MIN, S_MAX, S_MINS, S_MAXS };
+typedef struct {
+    uint8_t op;
+    uint8_t size;               /* 8 or 16 bytes */
+    int input;                  /* -1 for S_ROWS */
+} x_slot;
+
+typedef struct {
+    int kind;                   /* BRW_AGG_* */
+    int value, count;           /* slots; without a count (-1) there always is a value */
+    const brw_col *type;        /* of the output */
+    bool biased;                /* the values were uint64 ^ 2^63 */
+} x_agg;
+
+/* A group key. Numbers are packed into tokens of 64 bits as `value - base`, with one more bit for
+ * null. Every string key has a token of its own: a number that the worker gave to the string. */
+typedef struct {
+    bool dim;
+    int col;                    /* index of an x_col, or of a key column of the dimension table */
+    const brw_col *type;
+    bool nullable;
+    int str;                    /* which string key it is, or -1 */
+    int64_t base;
+    uint8_t bits, shift, null_shift;
+    int tok, null_tok;
+} x_key;
+
+/* The rows of the dimension table that satisfy its predicates and have a join key. */
+typedef struct {
+    uint32_t n;
+    uint64_t **num;             /* values of each group key, one of the two */
+    brw_sv **str;
+    uint8_t **null;             /* NULL when there are none */
+    int64_t min, max;           /* of the join key, when it is a number */
+    uint32_t *direct;           /* join key - min -> number of the key, or NONE */
+    struct { uint64_t *key; uint32_t *id; uint64_t mask; } ints;
+    struct { brw_sv *key; uint32_t *id; uint64_t mask; } strs;
+    bool unique;                /* then the number of a key is its row */
+    uint32_t most;              /* rows with the same key, at most */
+    uint32_t *start, *list;     /* rows of key k: list[start[k] .. start[k + 1]) */
+} x_dim;
+
+typedef struct { uint64_t bytes; uint32_t task; } x_turn;
+
+typedef struct x_worker x_worker;
+
+typedef struct {
+    const brw_query *q;
+    brw_file *f;
+    brw_arena arena;
+    brw_heap heap;              /* strings of the dimension table */
+    int nthreads;
+    uint32_t *rgs, nrgs;        /* row groups to read */
+    x_turn *turn;               /* the order in which threads take them; NULL: as in the file */
+    uint64_t rows;              /* in these */
+    uint8_t *dim_used;          /* columns of the dimension table that were read, all of their chunks */
+    uint64_t dim_bytes;
+
+    x_col *col;
+    int ncols;
+    brw_fpred *pred;
+    int *pred_col;              /* index of an x_col for each */
+    int npreds;
+    x_input *input;
+    int ninputs, depth;         /* most values an expression keeps at once */
+    x_slot *slot;
+    int nslots;
+    bool count_rows;            /* slot 0 is S_ROWS */
+    x_agg *agg;
+    x_key *key;
+    int nkeys, naggs;
+    int ntok, nstr;             /* tokens for numbers, and for strings */
+    uint8_t tok_bits;           /* bits in use, when there is one token */
+    bool direct;                /* the only token is small enough to index an array */
+    bool ordered;               /* there are float sums, which depend on the order of additions */
+    int join_col;               /* index of an x_col, or -1 without a join */
+    x_dim dim;
+
+    uint8_t *rg_state;          /* without keys: 16 bytes for each slot of each row group of `rgs` */
+    uint8_t *rg_used;           /* those of them that had rows */
+    x_worker **worker;
+    int nworkers;
+
+    atomic_int failed;
+    pthread_mutex_t lock;
+    char error[512];
+} x_query;
+
+/* ---- groups ---- */
+
+/* Groups by number. Tokens lie side by side for each group; each slot has an array of its own. */
+typedef struct {
+    uint32_t n, cap;
+    uint64_t *tok;              /* ntok + nstr for each */
+    void **state;
+    uint64_t *table, mask;      /* high half of the hash, and the group's number + 1; 0 is free */
+    uint32_t *direct;           /* token -> group */
+    uint64_t asked;             /* keys looked up since it was empty */
+    bool loose;                 /* several groups may have the same key, and `table` is empty */
+} x_groups;
+
+/* The strings that a worker has seen as keys. */
+typedef struct {
+    uint32_t n, cap;
+    brw_sv *sv;
+    uint64_t *hash;
+    uint64_t *table, mask;      /* as in x_groups */
+} x_strings;
+
+/* Groups with their keys as values, so that they mean the same to every worker. */
+typedef struct {
+    uint32_t n;
+    uint64_t *tok;              /* ntok for each */
+    brw_sv *str;                /* nstr for each */
+    void **state;
+} x_part;
+
+/* What a worker sets aside: groups in the order of their parts. */
+typedef struct x_run x_run;
+struct x_run {
+    x_part p;
+    uint64_t *hash;
+    uint64_t order;             /* row group, then its runs one after the other */
+    bool loose;                 /* as in x_groups */
+    x_run *next;
+    uint32_t at[PARTS + 1];
+};
+
+/* How a key is read in the current row group. */
+typedef struct {
+    const brw_node *codes;      /* NULL: one entry for all rows */
+    uint32_t size;              /* entries of the dictionary; 0: read values */
+    const uint64_t *val;
+    const brw_sv *sv;
+    const uint8_t *null;        /* entries that stand for null, or NULL */
+    uint32_t *map;              /* entry -> group, or string, or NONE; at `size`: of null */
+} x_reader;
+
+/* Entries to find groups for: rows, or runs of rows with the same keys. One of the first three. */
+typedef struct {
+    const uint32_t *code;
+    const uint64_t *val;
+    const brw_sv *sv;
+    const uint16_t *null;       /* those that are null. Codes for a map and views say so themselves. */
+    size_t nnull;
+} x_raw;
+
+/* ---- workers ---- */
+
+enum { NEED_NOTHING, NEED_COUNT, NEED_VALUES };
+
+/* Some of the rows that are left. */
+typedef struct {
+    uint32_t n;                 /* 1 to VEC */
+    uint32_t block;             /* the block they are in, unless `sparse` */
+    const uint32_t *idx;        /* rows of the row group, rising, with repeats after a join; NULL: the whole block */
+    bool sparse;                /* few rows of many blocks */
+} x_vec;
+
+typedef struct {
+    uint64_t *num;
+    uint32_t *code;
+    brw_sv *str;
+} x_full;
+
+struct x_worker {
+    x_query *x;
+    brw_arena arena;            /* lives until the query ends, as `keep` does */
+    brw_heap keep;
+    uint64_t bytes, passed;
+
+    uint32_t rg, rows, blocks;  /* the row group */
+    size_t task;
+    const brw_chunk **chunk;    /* of each x_col, once it is used */
+    bool all;                   /* every row passes, and `mask` is not set */
+    uint32_t left;              /* rows that pass */
+    uint64_t *mask, *mask2;
+    double *rank;               /* of the predicates that matter, and which they are */
+    int *order;
+
+    size_t at;                  /* where brw_x_next is */
+    bool sparse;
+    uint32_t *idx;
+    uint32_t now;               /* number of the vector */
+
+    uint64_t **num;             /* values of the vector for each x_col, valid when `seen` is `now` */
+    brw_sv **str;
+    uint32_t *seen;
+    x_full *full;               /* NO_LATE: whole columns, decoded before the filter */
+    bool is_full;
+    brw_heap heap;              /* strings of the vector */
+    uint8_t *heap_at;
+    size_t heap_cap;
+    uint64_t block_num[VEC];
+    uint32_t block_code[VEC];
+    brw_sv block_str[VEC];
+    double *stack;              /* for expressions */
+    bool *done;                 /* slots that are settled for this row group */
+    uint8_t *need;              /* NEED_* of each input */
+
+    uint32_t *join_map;         /* dictionary entry -> join key, or NONE */
+    uint32_t join_id[VEC], join_idx[VEC], join_row[VEC];
+    uint32_t join_at, join_k;   /* where the matches of a vector go on */
+
+    x_groups g;
+    x_strings s;
+    x_reader *reader;           /* this and the next three for each key */
+    x_raw *raw;
+    uint32_t **code;
+    uint16_t **null;
+    uint64_t **tok;
+    uint32_t gid[VEC];
+    x_run *runs;
+    uint32_t rg_runs;           /* of this row group */
+
+    void *runs_of;              /* runs of rows with the same keys (exec_group.c) */
+    uint32_t segs;
+    uint32_t *rank_at;          /* rows that pass before each word of the mask */
+    uint32_t *seg_rows, *seg_gid, **run_end;
+    uint64_t **seg_val, **run_val;
+    uint32_t seg_at, seg_left;
+};
+
+/* exec.c. Keep the error of this thread for the caller of the query, and stop the others. */
+void brw_x_fail(x_query *x);
+
+/* ---- exec_scan.c ---- */
+
+int brw_x_scan_init(x_worker *w);
+/* Begin a row group: find the rows that pass. 0 or -1. */
+int brw_x_filter(x_worker *w);
+const brw_chunk *brw_x_chunk(x_worker *w, int c);        /* NULL on error */
+/* Walk over the rows that are left. */
+void brw_x_start(x_worker *w);
+bool brw_x_next(x_worker *w, x_vec *v);
+/* Values of the rows of a vector. The chunk is open and has a root. */
+const uint64_t *brw_x_num(x_worker *w, int c, const x_vec *v);
+brw_sv *brw_x_str(x_worker *w, int c, const x_vec *v);
+void brw_x_codes(x_worker *w, int c, const x_vec *v, uint32_t *out);
+/* Which rows of the vector are null. */
+size_t brw_x_nulls(x_worker *w, int c, const x_vec *v, uint16_t *out);
+/* Whether views that brw_x_str returned lose their bytes at the next vector. */
+bool brw_x_str_fades(const x_worker *w, int c);
+
+/* ---- exec_join.c ---- */
+
+int brw_x_dim_load(x_query *x);
+int brw_x_join_begin(x_worker *w);                       /* a row group */
+void brw_x_join_start(x_worker *w, const x_vec *v);      /* a vector */
+/* The next pairs of a fact row and a row of the dimension table. False when there are no more. */
+bool brw_x_join_next(x_worker *w, const x_vec *v, x_vec *out, const uint32_t **dim_row);
+
+/* ---- exec_agg.c ---- */
+
+#define NULL_VIEW ((brw_sv){ .len = UINT32_MAX })        /* marks null, or that there was no value yet */
+static inline bool brw_x_is_null(const brw_sv *v) { return v->len == UINT32_MAX && !v->ptr; }
+/* Doubles as integers in the same order, with every NaN above all others; and back. */
+static inline uint64_t brw_x_order(uint64_t bits)
+{
+    if ((bits & INT64_MAX) > UINT64_C(0x7ff0000000000000)) return UINT64_C(0x7ff8000000000000);
+    return bits ^ (uint64_t)((int64_t)bits >> 63) >> 1;
+}
+static inline uint64_t brw_x_unorder(uint64_t key) { return key ^ (uint64_t)((int64_t)key >> 63) >> 1; }
+
+int brw_x_agg_init(x_worker *w);
+void brw_x_state_init(const x_query *x, void **state, size_t from, size_t to);
+/* Add the values of src[from .. from + n) to the groups gid[0 .. n) of dst. */
+void brw_x_state_merge(const x_query *x, void **dst, const uint32_t *gid, void *const *src, size_t from, size_t n);
+/* Open what the slots that are not `done` read, and say whether there is `any` such input. */
+int brw_x_agg_open(x_worker *w, bool *any);
+/* Update the slots that are not `done` with the rows of v. gid[i] is the group of row i; NULL
+ * without keys. */
+int brw_x_update(x_worker *w, const x_vec *v, const uint32_t *gid);
+/* A row group without keys. */
+int brw_x_scalar(x_worker *w);
+
+/* ---- exec_group.c ---- */
+
+int brw_x_group_init(x_worker *w);
+void brw_x_group_free(x_worker *w);
+int brw_x_group(x_worker *w);                            /* a row group */
+/* Merge what the workers found. `take` gets the groups of one task, which lie in memory that is
+ * used again. The number of tasks is known before the first call. */
+int brw_x_merge(x_query *x, int (*begin)(x_query *x, size_t ntasks, void *ctx),
+                int (*take)(x_query *x, size_t task, const x_part *p, void *ctx), void *ctx);
+
+#endif
