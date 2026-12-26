@@ -77,7 +77,7 @@
    "query": "cb21",
    "chunk_bytes": 50056616,
    "barrow_bytes": 247891968,
-   "duckdb_bytes": 70778880
+   "duckdb_bytes": 71041024
   },
   {
    "query": "cb30",
@@ -268,7 +268,7 @@
   {
    "query": "all",
    "chunk_bytes": null,
-   "barrow_bytes": 874817360,
+   "barrow_bytes": 883926864,
    "duckdb_bytes": 765984768
   }
  ]
