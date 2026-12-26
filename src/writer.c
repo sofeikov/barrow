@@ -17,6 +17,7 @@ typedef struct {
     brw_col col;               /* its name and format are owned */
     int src;
     brw_buf buf;               /* the chunk of the row group being written */
+    uint32_t version;          /* that it needs */
     rec_chunk rec;
     bool failed;
     char error[300];
@@ -34,6 +35,7 @@ struct brw_writer {
     uint64_t at;               /* bytes written */
     uint64_t rows;
     uint32_t rg_rows, ncols, nrgs;
+    uint32_t version;          /* that the chunks so far need */
     int nthreads;
     brw_enc_opts enc;
     wcol *cols;
@@ -131,6 +133,8 @@ static int writer_init(brw_writer *w, const char *path, const struct ArrowSchema
     w->enc.depth = !o || o->max_depth == -1 ? 2 : o->max_depth;
     if (w->enc.depth < 0 || w->enc.depth > MAX_DEPTH) return brw_fail("max_depth is %d; it must be 0 to %d, or -1", w->enc.depth, MAX_DEPTH);
     w->enc.disable = o ? o->disable & ((1u << BRW_ENC_COUNT) - 1) & ~(1u << BRW_ENC_RAW | 1u << BRW_ENC_STR_RAW) : 0;
+    w->enc.text = o ? o->text : BRW_TEXT_AUTO;
+    if (w->enc.text < BRW_TEXT_AUTO || w->enc.text > BRW_TEXT_SMALL) return brw_fail("unknown profile %d for text", w->enc.text);
     w->nthreads = o ? o->nthreads : 0;
     w->workers = brw_workers(w->nthreads);
 
@@ -142,7 +146,8 @@ static int writer_init(brw_writer *w, const char *path, const struct ArrowSchema
     for (uint32_t c = 0; c < w->ncols; c++) if (add_column(&w->cols[c], schema->children[c], c)) return -1;
 
     if (create_tmp(w)) return -1;
-    uint32_t head[FILE_HEAD / 4] = { MAGIC, VERSION };
+    w->version = 1;
+    uint32_t head[FILE_HEAD / 4] = { MAGIC, w->version };       /* `finish` corrects the version */
     return put(w, head, sizeof head);
 }
 
@@ -424,6 +429,8 @@ static int encode_chunk(const brw_writer *w, wcol *c, const struct ArrowArray *a
     h.validity = nulls == 0 ? VALIDITY_NONE : nulls == n ? VALIDITY_ALL_NULL : VALIDITY_MIXED;
     brw_buf_put(out, &h, sizeof h);
     if (h.validity == VALIDITY_MIXED) put_validity(out, valid, n);
+    size_t root = out->len;
+    c->version = 1;
 
     if (nulls < n) {
         if (!a->buffers[1]) return brw_fail("the buffer with the values is missing");
@@ -440,6 +447,7 @@ static int encode_chunk(const brw_writer *w, wcol *c, const struct ArrowArray *a
         }
     }
     if (out->oom) return brw_fail("out of memory");
+    if (nulls < n) c->version = brw_node_version(out->p + root);
     z->nulls = (uint32_t)nulls;
     if (nulls > 0) z->flags &= ~(uint32_t)BRW_ZONE_SORTED;
     c->rec.len = out->len;
@@ -499,6 +507,7 @@ static int write_batch(brw_writer *w, const struct ArrowArray *batch)
         c->rec.at = w->at;
         if (put(w, c->buf.p, c->buf.len)) return -1;
         brw_buf_put(&w->chunks, &c->rec, sizeof c->rec);
+        w->version = c->version > w->version ? c->version : w->version;
     }
     if (w->chunks.oom) return brw_fail("out of memory");
     w->rows += (uint64_t)batch->length;
@@ -552,8 +561,11 @@ static int finish(brw_writer *w)
     brw_buf footer = { 0 }, strings = { 0 };
     int bad = build_footer(w, &footer, &strings);
     if (!bad) {
-        rec_tail t = { w->at, footer.len, brw_xxh64(footer.p, footer.len, 0), VERSION, MAGIC };
+        rec_tail t = { w->at, footer.len, brw_xxh64(footer.p, footer.len, 0), w->version, MAGIC };
         bad = put(w, footer.p, footer.len) || put(w, &t, sizeof t) ? -1 : 0;
+        if (!bad && w->version != 1) {
+            bad = fseek(w->out, 4, SEEK_SET) ? brw_fail("%s: %s", w->tmp, strerror(errno)) : put(w, &w->version, 4);
+        }
     }
     brw_buf_free(&footer);
     brw_buf_free(&strings);

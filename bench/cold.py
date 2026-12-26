@@ -45,7 +45,9 @@ def evict(path) -> float:
 
 def main() -> None:
     names, rows = sys.argv[1:] or NAMES, []
-    dims = {"zones": bw.open(common.OUT / "zones.brw")}
+    dims = {"zones": bw.open(common.brw("zones"))}
+    for data in {q.data for q in QUERIES if q.name in names}:
+        common.brw(data)
     print(f"cold page cache, {THREADS} threads, ms\n{'query':<7}{'barrow':>9}{'parquet':>9}{'native':>9}{'native/barrow':>15}{'left':>6}")
     for query in (q for q in QUERIES if q.name in names):
         row, left = {"query": query.name, "threads": THREADS}, 0.0

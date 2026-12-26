@@ -1,5 +1,6 @@
 /* The reader: footer, column chunks and their validity; predicates, zone maps and masks. */
 #include "format.h"
+#include "frames.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -79,10 +80,22 @@ struct brw_file {
     _Atomic(opened *) *slots;  /* nrgs * ncols */
     _Atomic(opened *) list;    /* those that are not NULL */
     opened *dropped;           /* by brw_drop_cache, while results may still point into them */
+    _Atomic(uint64_t) text;    /* bytes of text in the frames of kept chunks, and of those in `dropped` */
+    uint64_t most_text;        /* see brw_file_keep_text */
     _Atomic(parsed_col *) *parsed;
-    pthread_mutex_t lock;      /* for `arena`, which holds what `parsed` points to */
-    brw_arena arena;
+    brw_arena arena;           /* what `parsed` points to, under parse_lock */
 };
+
+/* One lock for all files, so that a forked child can get it back: it waits for fork, and fork for it. */
+static pthread_mutex_t parse_lock = PTHREAD_MUTEX_INITIALIZER;
+static void before_fork(void) { pthread_mutex_lock(&parse_lock); }
+static void after_fork(void) { pthread_mutex_unlock(&parse_lock); }
+__attribute__((constructor)) static void at_load(void) { pthread_atfork(before_fork, after_fork, after_fork); }
+
+/* A chunk with text in frames keeps all that it decompressed, and rows can have any amount of text. So
+ * a file keeps such chunks up to this much text. Dictionaries have no limit: they have at most 65,536
+ * entries in a chunk. */
+#define KEEP_TEXT ((uint64_t)256 << 20)
 
 static int check_file(brw_file *f, const char *path)
 {
@@ -93,8 +106,9 @@ static int check_file(brw_file *f, const char *path)
     memcpy(&t, f->map + f->size - sizeof t, sizeof t);
     if (start[0] != MAGIC) return brw_fail("%s: not a barrow file", path);
     if (t.magic != MAGIC) return brw_fail("%s: the end is missing, the file was cut or not finished", path);
-    if (start[1] != VERSION || t.version != VERSION)
-        return brw_fail("%s: format version %u, this library reads version %d", path, t.version, VERSION);
+    if (t.version < 1 || t.version > VERSION)
+        return brw_fail("%s: format version %u, this library reads versions 1 to %d", path, t.version, VERSION);
+    if (start[1] != t.version) return brw_fail("%s: corrupt, the format version is %u in front and %u at the end", path, start[1], t.version);
     size_t end = f->size - sizeof t;
     if (t.footer_at < FILE_HEAD || t.footer_at % 8 || t.footer_at > end || t.footer_len != end - t.footer_at
         || t.footer_len < sizeof(rec_head))
@@ -150,7 +164,6 @@ static void file_free(brw_file *f)
     free(f->slots);
     free(f->parsed);
     brw_arena_free(&f->arena);
-    pthread_mutex_destroy(&f->lock);
     free(f);
 }
 
@@ -179,7 +192,7 @@ brw_file *brw_open(const char *path, int flags)
     if (!f) { brw_fail("out of memory"); return NULL; }
     atomic_init(&f->refs, 1);
     f->flags = flags;
-    pthread_mutex_init(&f->lock, NULL);
+    f->most_text = KEEP_TEXT;
     if (map_file(f, path) || check_file(f, path)) { file_free(f); return NULL; }
     /* calloc takes large arrays as fresh pages, which cost nothing until they are used. */
     f->slots = calloc(brw_max((size_t)f->nrgs * f->ncols, 1), sizeof *f->slots);
@@ -209,7 +222,7 @@ static const parsed_col *column(const brw_file *cf, uint32_t col)
     brw_file *f = (brw_file *)cf;     /* only what it caches changes */
     parsed_col *c = atomic_load_explicit(&f->parsed[col], memory_order_acquire);
     if (c) return c;
-    pthread_mutex_lock(&f->lock);
+    pthread_mutex_lock(&parse_lock);
     c = atomic_load_explicit(&f->parsed[col], memory_order_relaxed);
     if (!c && (c = brw_alloc(&f->arena, sizeof *c))) {
         const char *name = text_at(f, f->cols[col].name, f->cols[col].name_len);
@@ -218,7 +231,7 @@ static const parsed_col *column(const brw_file *cf, uint32_t col)
         if (name) c->col.name = name;
         atomic_store_explicit(&f->parsed[col], c, memory_order_release);
     }
-    pthread_mutex_unlock(&f->lock);
+    pthread_mutex_unlock(&parse_lock);
     return c ? c : &BROKEN;
 }
 
@@ -404,8 +417,16 @@ const brw_chunk *brw_file_chunk(brw_file *f, uint32_t rg, uint32_t col)
     opened *o = atomic_load_explicit(slot, memory_order_acquire), *first = NULL;
     if (o) return &o->c;
     if (!(o = open_new(f, rg, col))) return NULL;
+    const brw_node *root = o->c.root;
+    uint64_t text = root && root->enc == BRW_ENC_ZSTD ? root->u.str.len : 0;
+    if (text && atomic_fetch_add_explicit(&f->text, text, memory_order_relaxed) + text > f->most_text) {
+        atomic_fetch_sub_explicit(&f->text, text, memory_order_relaxed);
+        return &o->c;
+    }
+    o->c.kept = true;
     if (!atomic_compare_exchange_strong_explicit(slot, &first, o, memory_order_acq_rel, memory_order_acquire)) {
         brw_chunk_release(&o->c);       /* another thread was faster */
+        atomic_fetch_sub_explicit(&f->text, text, memory_order_relaxed);
         return &first->c;
     }
     o->slot = slot;
@@ -413,6 +434,8 @@ const brw_chunk *brw_file_chunk(brw_file *f, uint32_t rg, uint32_t col)
     while (!atomic_compare_exchange_weak_explicit(&f->list, &o->next, o, memory_order_release, memory_order_relaxed)) {}
     return &o->c;
 }
+
+void brw_file_keep_text(brw_file *f, uint64_t most) { f->most_text = most; }
 
 void brw_drop_cache(brw_file *f)
 {
@@ -428,13 +451,16 @@ void brw_drop_cache(brw_file *f)
     if (atomic_load_explicit(&f->refs, memory_order_acquire) > 1) return;
     free_list(f->dropped);
     f->dropped = NULL;
+    atomic_store_explicit(&f->text, 0, memory_order_relaxed);
 }
 
 int brw_describe(brw_file *f, uint32_t rg, uint32_t col, char *out, size_t cap)
 {
     const brw_chunk *c = brw_file_chunk(f, rg, col);
     if (!c) return -1;
-    return c->root ? brw_node_describe(c->root, out, cap) : snprintf(out, cap, "null");
+    int len = c->root ? brw_node_describe(c->root, out, cap) : snprintf(out, cap, "null");
+    brw_chunk_done(c);
+    return len;
 }
 
 typedef struct {
@@ -742,6 +768,13 @@ int brw_zone_test(const brw_file *f, uint32_t rg, const brw_fpred *fp)
 }
 
 /* ---- masks ---- */
+
+int brw_chunk_check(const brw_file *f, uint32_t rg, uint32_t col, const brw_chunk *c)
+{
+    if (!c->root || c->root->enc != BRW_ENC_ZSTD || brw_frames_check(c->root->u.str.frames) == 0) return 0;
+    locate_error(f, rg, col);
+    return -1;
+}
 
 void brw_chunk_mask(const brw_chunk *c, const brw_fpred *fp, size_t b0, size_t nb, const uint64_t *sel, uint64_t *words)
 {

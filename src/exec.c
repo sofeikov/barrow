@@ -732,6 +732,7 @@ static void free_worker(x_worker *w)
     brw_x_group_free(w);
     brw_heap_free(&w->heap);
     brw_heap_free(&w->keep);
+    brw_heap_free(&w->best);
     brw_arena_free(&w->arena);
     free(w);
 }
@@ -775,7 +776,8 @@ static void run_task(void *ctx, size_t task, int worker)
     if (!w && !(w = x->worker[worker] = new_worker(x))) { brw_x_fail(x); return; }
     w->task = task;
     w->rg = x->rgs[task];
-    if (brw_x_filter(w) || (w->left > 0 && (x->nkeys ? brw_x_group(w) : brw_x_scalar(w)))) brw_x_fail(x);
+    if (brw_x_filter(w) || (w->left > 0 && (x->nkeys ? brw_x_group(w) : brw_x_scalar(w))) || brw_x_check(w)) brw_x_fail(x);
+    brw_x_done(w);
 }
 
 static int run(x_query *x, struct ArrowArray *out, struct ArrowSchema *schema)

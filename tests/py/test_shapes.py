@@ -21,7 +21,7 @@ import barrow as bw
 from barrow import col
 
 DIR = tempfile.TemporaryDirectory(prefix="barrow-")
-ENCODINGS = ["const", "bitpack", "decimal", "dict", "rle", "sparse", "fsst", "scale", "front"]
+ENCODINGS = ["const", "bitpack", "decimal", "dict", "rle", "sparse", "fsst", "scale", "front", "zstd"]
 TYPES = [*INTS, *FLOATS, *FLOATS, *TEXTS, pa.string(), pa.string(), pa.bool_(), *TIMES]
 LARGE_TYPES = [pa.int32(), pa.int64(), pa.uint64(), pa.string(), pa.float64(), pa.date32()]
 
@@ -310,7 +310,10 @@ def check(seed: int, large: bool) -> None:
     dim, on = second_table(rng, fact, large)
     path, table = Path(DIR.name), table_of(fact, "c")
     without = [e for e in ENCODINGS if rng.random() < pick(rng, [0, 0, 0.25])]
-    bw.write_table(table, path / "fact.brw", rg_rows=rg_rows, disable=without, max_depth=pick(rng, [0, 1, 2, 2, 2, 3]))
+    text = pick(rng, ["auto", "auto", "fast", "small", "small"])
+    if text == "small" and rng.random() < 0.5:
+        without = [e for e in without if e != "zstd"] + ["dict", "fsst"]      # most text is zstd then
+    bw.write_table(table, path / "fact.brw", rg_rows=rg_rows, disable=without, max_depth=pick(rng, [0, 1, 2, 2, 2, 3]), text=text)
     bw.write_table(table_of(dim, "d"), path / "dim.brw", rg_rows=pick(rng, [1024, 131072]))
     with duckdb.connect() as con, bw.open(path / "fact.brw") as f, bw.open(path / "dim.brw") as d:
         con.execute("SET threads = 2")

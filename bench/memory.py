@@ -16,7 +16,7 @@ import barrow as bw
 
 
 def main() -> None:
-    handles, rows = {name: bw.open(common.OUT / f"{name}.brw") for name in common.DATASETS}, []
+    handles, rows = {name: bw.open(common.brw(name)) for name in common.DATASETS}, []
     print(f"MB kept after a query\n{'query':<7}{'chunks':>8}{'barrow':>8}{'DuckDB':>8}")
     for query in QUERIES + LARGE:
         f = handles[query.data]

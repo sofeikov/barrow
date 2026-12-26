@@ -131,18 +131,47 @@ static void add_to_groups(int op, void *state, const uint32_t *gid, const uint64
     }
 }
 
+static inline bool is_long(const brw_sv *v) { return v->len > 12 && !brw_x_is_null(v); }
+
+/* Copy the strings of all states to `to`, and free all copies made before. */
+static int move_best(x_worker *w, brw_heap *to)
+{
+    const x_query *x = w->x;
+    brw_heap old = w->best;
+    size_t groups = x->nkeys ? w->g.n : 1;
+    int bad = 0;
+    w->best = (brw_heap){ 0 };
+    w->best_bytes = w->best_stale = 0;
+    for (int s = 0; s < x->nslots; s++) {
+        if (x->slot[s].op != S_MINS && x->slot[s].op != S_MAXS) continue;
+        brw_sv *v = w->g.state[s];
+        for (size_t g = 0; !bad && g < groups; g++) {
+            if (!is_long(&v[g])) continue;
+            w->best_bytes += v[g].len;
+            bad = brw_views_keep(&v[g], 1, to);
+        }
+    }
+    brw_heap_free(&old);
+    return bad;
+}
+
+int brw_x_tidy(x_worker *w, uint64_t least)
+{
+    return w->best_stale > least && w->best_stale > w->best_bytes / 2 ? move_best(w, &w->best) : 0;
+}
+
 /* Views whose bytes go away with the vector are copied when they are kept. */
 static int add_strings(x_worker *w, int op, brw_sv *state, const uint32_t *gid, const brw_sv *v, size_t n, bool fades)
 {
     for (size_t i = 0; i < n; i++) {
         brw_sv *t = &state[gid ? gid[i] : 0];
         if (!better(op, &v[i], t)) continue;
+        if (fades && is_long(t)) w->best_stale += t->len;
         *t = v[i];
         if (!fades || v[i].len <= 12) continue;
-        uint8_t *copy = brw_heap_get(&w->keep, v[i].len);
-        if (!copy) return -1;
-        memcpy(copy, v[i].ptr, v[i].len);
-        t->ptr = copy;
+        if (brw_views_keep(t, 1, &w->best)) return -1;
+        w->best_bytes += v[i].len;
+        if (brw_x_tidy(w, (uint64_t)4 << 20)) return -1;
     }
     return 0;
 }
@@ -439,6 +468,10 @@ int brw_x_scalar(x_worker *w)
             brw_x_join_start(w, &v);
             while (brw_x_join_next(w, &v, &part, &dim_row)) if (brw_x_update(w, &part, NULL)) return -1;
         }
+    }
+    if (w->best_bytes) {        /* the state of the next row group starts anew */
+        if (move_best(w, &w->keep)) return -1;
+        w->best_bytes = 0;
     }
     for (int s = 0; s < x->nslots; s++)
         memcpy(x->rg_state + (w->task * (size_t)x->nslots + (size_t)s) * 16, w->g.state[s], x->slot[s].size);

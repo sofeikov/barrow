@@ -23,13 +23,13 @@ SWITCHES = ["zonemap", "pushdown", "late", "dict_group"]
 VARIANTS = {
     "default": {},
     **{f"max_depth {d}": {"max_depth": d} for d in (0, 1, 3)},          # 2 is the default
-    **{f"no {e}": {"disable": [e]} for e in ("const", "bitpack", "decimal", "dict", "rle", "sparse", "fsst", "scale", "front")},
+    **{f"no {e}": {"disable": [e]} for e in ("const", "bitpack", "decimal", "dict", "rle", "sparse", "fsst", "zstd", "scale", "front")},
     **{f"rows {n:,}": {"rg_rows": n} for n in (65_536, 262_144, 1_048_576)},      # 131,072 is the default
 }
 
 
 def switches() -> list[dict]:
-    handles = {name: bw.open(common.OUT / f"{name}.brw") for name in common.DATASETS}
+    handles = {name: bw.open(common.brw(name)) for name in common.DATASETS}
     rows = []
     print("one thread, ms with everything on, and how many times longer without each idea (1.0 is left out)\n"
           f"{'query':<8}{'all on':>9}" + "".join(f"{s:>12}" for s in SWITCHES))
@@ -65,7 +65,7 @@ def variants(name: str) -> list[dict]:
     count = 1_000_000 if name == "hits_0" else pq.read_metadata(common.DATA / "taxi_2019_01.parquet").num_rows
     table = common.dataset(data).slice(0, count)
     queries = [q for q in QUERIES if q.data == data]
-    rows, expected, dims = [], {}, {"zones": bw.open(common.OUT / "zones.brw")}
+    rows, expected, dims = [], {}, {"zones": bw.open(common.brw("zones"))}
     print(f"\n{name}: {count:,} rows, {len(queries)} queries on one thread\n{'variant':<20}{'MB':>8}{'write s':>9}{'warm ms':>10}{'fresh ms':>10}")
     for variant, options in VARIANTS.items():
         path = common.OUT / f"{name}.ablation.brw"

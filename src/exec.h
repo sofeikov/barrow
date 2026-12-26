@@ -92,7 +92,8 @@ typedef struct { uint64_t bytes; uint32_t task; } x_turn;
 /* Which rows of a row group of facts satisfy the predicates, when the join had to know it first. */
 typedef struct {
     uint64_t *mask;             /* whole blocks; not set when `all` pass */
-    const brw_chunk **chunk;    /* of the first x->npre x_cols, those that were opened */
+    bool *used;                 /* which of the first x->npre x_cols were opened for it */
+    const brw_chunk **chunk;    /* those of them that the file keeps */
     uint32_t left;
     bool all;
 } x_pre;
@@ -131,7 +132,7 @@ typedef struct {
     bool ordered;               /* there are float sums, which depend on the order of additions */
     int join_col;               /* index of an x_col, or -1 without a join */
     x_pre *pre;                 /* for each of `rgs`, or NULL */
-    int npre;
+    int npre;                   /* columns that were known then */
     x_dim dim;
 
     uint8_t *rg_state;          /* without keys: 16 bytes for each slot of each row group of `rgs` */
@@ -180,6 +181,7 @@ struct x_run {
     uint64_t *hash;
     uint64_t order;             /* row group, then its runs one after the other */
     bool loose;                 /* as in x_groups */
+    brw_heap best;              /* as in x_worker */
     x_run *next;
     uint32_t at[PARTS + 1];
 };
@@ -240,6 +242,8 @@ struct x_worker {
     x_query *x;
     brw_arena arena;            /* lives until the query ends, as `keep` does */
     brw_heap keep;
+    brw_heap best;              /* the smallest and largest strings of the groups, where they had to be copied */
+    uint64_t best_bytes, best_stale;    /* in it, and those of them that a better one replaced */
     uint64_t bytes, passed;
 
     uint32_t rg, rows, blocks;  /* the row group */
@@ -308,6 +312,10 @@ int brw_x_scan_init(x_worker *w);
 /* Begin a row group: find the rows that pass. 0 or -1. */
 int brw_x_filter(x_worker *w);
 const brw_chunk *brw_x_chunk(x_worker *w, int c);        /* NULL on error */
+/* End a row group, whether it worked or not: give its chunks back. */
+void brw_x_done(x_worker *w);
+/* 0, or an error when a chunk that was read is damaged. */
+int brw_x_check(const x_worker *w);
 /* Walk over the rows that are left. */
 void brw_x_start(x_worker *w);
 bool brw_x_next(x_worker *w, x_vec *v);
@@ -317,7 +325,7 @@ brw_sv *brw_x_str(x_worker *w, int c, const x_vec *v);
 void brw_x_codes(x_worker *w, int c, const x_vec *v, uint32_t *out);
 /* Which rows of the vector are null. */
 size_t brw_x_nulls(x_worker *w, int c, const x_vec *v, uint16_t *out);
-/* Whether views that brw_x_str returned lose their bytes at the next vector. */
+/* Whether views that brw_x_str returned may lose their bytes before the query ends. */
 bool brw_x_str_fades(const x_worker *w, int c);
 
 /* ---- exec_join.c ---- */
@@ -348,6 +356,9 @@ int brw_x_agg_open(x_worker *w, bool *any);
 /* Update the slots that are not `done` with the rows of v. gid[i] is the group of row i; NULL
  * without keys. */
 int brw_x_update(x_worker *w, const x_vec *v, const uint32_t *gid);
+/* Free the copies in `best` that a better string replaced, once they are most of all and more than
+ * `least` bytes. In a column that rises, each row is a new maximum. */
+int brw_x_tidy(x_worker *w, uint64_t least);
 /* A row group without keys. */
 int brw_x_scalar(x_worker *w);
 

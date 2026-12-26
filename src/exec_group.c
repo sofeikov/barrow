@@ -318,6 +318,7 @@ static int set_aside(x_worker *w)
     const x_query *x = w->x;
     x_groups *g = &w->g;
     if (g->n == 0) return 0;
+    if (brw_x_tidy(w, 0)) return -1;
     x_run *r = new_run(w, g->n);
     uint64_t *hash = malloc((size_t)g->n * 8);
     uint32_t *order = malloc((size_t)g->n * sizeof *order), next[PARTS];
@@ -337,6 +338,9 @@ static int set_aside(x_worker *w)
     free(order);
     r->loose = g->loose;
     r->order = (uint64_t)w->rg << 32 | w->rg_runs++;
+    r->best = w->best;
+    w->best = (brw_heap){ 0 };
+    w->best_bytes = w->best_stale = 0;
     r->next = w->runs;
     w->runs = r;
     groups_clear(w);
@@ -704,13 +708,13 @@ int brw_x_group_init(x_worker *w)
     for (int k = 0; k < x->nkeys; k++) {
         const x_key *key = &x->key[k];
         x_reader *r = &w->reader[k];
-        size_t entries = key->dim ? x->dim.n : BRW_MAX_DICT;
+        size_t entries = key->dim ? brw_max(x->dim.n, 1) : BRW_MAX_DICT;
         w->code[k] = brw_alloc_raw(&w->arena, VEC * sizeof **w->code);
         w->null[k] = brw_alloc_raw(&w->arena, VEC * sizeof **w->null);
         if (!w->code[k] || !w->null[k]) return -1;
         if (has_map(x, key) && !(r->map = brw_alloc_raw(&w->arena, (entries + 1) * sizeof *r->map))) return -1;
         if (!key->dim) continue;
-        r->size = (uint32_t)brw_max(entries, 1);
+        r->size = (uint32_t)entries;
         r->val = x->dim.num[k];
         r->sv = x->dim.str[k];
         r->null = x->dim.null[k];
@@ -726,6 +730,7 @@ int brw_x_group_init(x_worker *w)
 void brw_x_group_free(x_worker *w)
 {
     for (int s = 0; w->g.state && s < w->x->nslots; s++) free(w->g.state[s]);
+    for (x_run *r = w->runs; r; r = r->next) brw_heap_free(&r->best);
     free(w->g.tok);
     free(w->g.table);
     free(w->s.sv);

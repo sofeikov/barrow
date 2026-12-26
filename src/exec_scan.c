@@ -49,9 +49,25 @@ const brw_chunk *brw_x_chunk(x_worker *w, int c)
     if (!w->chunk[c]) {
         uint32_t col = w->x->col[c].col;
         w->chunk[c] = brw_file_chunk(w->x->f, w->rg, col);
-        if (w->chunk[c]) w->bytes += brw_chunk_bytes(w->x->f, w->rg, col);
+        bool counted = w->x->pre && c < w->x->npre && w->x->pre[w->task].used[c];
+        if (w->chunk[c] && !counted) w->bytes += brw_chunk_bytes(w->x->f, w->rg, col);
     }
     return w->chunk[c];
+}
+
+void brw_x_done(x_worker *w)
+{
+    for (int c = 0; c < w->x->ncols; c++) {
+        brw_chunk_done(w->chunk[c]);
+        w->chunk[c] = NULL;
+    }
+}
+
+int brw_x_check(const x_worker *w)
+{
+    for (int c = 0; c < w->x->ncols; c++)
+        if (w->chunk[c] && brw_chunk_check(w->x->f, w->rg, w->x->col[c].col, w->chunk[c])) return -1;
+    return 0;
 }
 
 /* ---- memory for the strings of a vector ----
@@ -77,7 +93,8 @@ static int heap_reset(x_worker *w)
     return 0;
 }
 
-bool brw_x_str_fades(const x_worker *w, int c) { return w->chunk[c]->root->enc == BRW_ENC_FSST; }
+/* The heap is used again for the next vector, and a chunk that is not kept goes with its row group. */
+bool brw_x_str_fades(const x_worker *w, int c) { return w->chunk[c]->root->enc == BRW_ENC_FSST || !w->chunk[c]->kept; }
 
 /* ---- filter ---- */
 
@@ -174,7 +191,7 @@ static int known_rows(x_worker *w)
     const x_pre *p = &x->pre[w->task];
     for (int c = 0; c < x->npre; c++) {
         w->chunk[c] = p->chunk[c];
-        if (p->chunk[c]) w->bytes += brw_chunk_bytes(x->f, w->rg, x->col[c].col);
+        if (p->used[c]) w->bytes += brw_chunk_bytes(x->f, w->rg, x->col[c].col);
     }
     w->left = p->left;
     w->all = p->all;
@@ -190,7 +207,6 @@ int brw_x_filter(x_worker *w)
     w->blocks = (uint32_t)brw_blocks(w->rows);
     w->left = w->rows;
     w->all = true;
-    memset(w->chunk, 0, (size_t)x->ncols * sizeof *w->chunk);
     if (x->pre) return known_rows(w);
     int n = order_preds(w);
     w->is_full = w->full != NULL;
@@ -230,6 +246,11 @@ static size_t rows_in_block(const x_worker *w, size_t b, uint32_t *out)
 
 void brw_x_start(x_worker *w)
 {
+    for (int c = 0; c < w->x->ncols && !w->is_full; c++) {
+        const x_col *col = &w->x->col[c];
+        const brw_node *nd = w->chunk[c] ? w->chunk[c]->root : NULL;
+        if ((col->values || col->codes) && nd && nd->cls == BRW_CLS_STR) brw_str_ahead(nd, 0, w->blocks, w->all ? NULL : w->mask);
+    }
     w->at = 0;
     w->sparse = !w->all && !w->is_full && w->left < w->rows / SPARSE_SHARE;
     if (!w->sparse) return;

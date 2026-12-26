@@ -44,9 +44,8 @@ def prepare(shuffled: bool = False) -> tuple[duckdb.DuckDBPyConnection, dict[str
     there = {name for name, in con.execute("SELECT table_name FROM duckdb_tables() WHERE database_name = 'native'").fetchall()}
     paths = {}
     for name in common.DATASETS:
-        brw, parquet = common.OUT / f"{name}{end}.brw", common.OUT / f"{name}{end}.zstd.parquet"
-        if not brw.exists():
-            bw.write_table(table(name, shuffled), brw)
+        brw = common.written(common.OUT / f"{name}{end}.brw", lambda: table(name, shuffled))
+        parquet = common.OUT / f"{name}{end}.zstd.parquet"
         if not parquet.exists():
             con.register("source", table(name, shuffled))
             con.execute(f"COPY source TO '{parquet}' (FORMAT parquet, COMPRESSION zstd)")

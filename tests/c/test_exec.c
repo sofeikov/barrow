@@ -2,11 +2,13 @@
  *
  * Random tables are written to files. Each random query runs with 1 and with 8 threads and with
  * its ideas switched off in several ways, and must give what the evaluator gives. */
-#include "internal.h"
+#include "frames.h"
 
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int failures;
@@ -181,6 +183,7 @@ static void fill_array(const column *c, size_t from, size_t n, struct ArrowArray
 }
 
 static uint32_t disable;       /* encodings that the writer may not use */
+static int32_t text;           /* and its profile for text */
 
 static void write_table(const table *t, const char *path, uint32_t rg_rows)
 {
@@ -193,7 +196,7 @@ static void write_table(const table *t, const char *path, uint32_t rg_rows)
         ap[c] = &arrays[c];
     }
     struct ArrowSchema schema = { .format = "+s", .n_children = (int64_t)nc, .children = fp };
-    brw_writer *w = brw_writer_open(path, &schema, &(brw_write_opts){ .rg_rows = rg_rows, .max_depth = -1, .disable = disable });
+    brw_writer *w = brw_writer_open(path, &schema, &(brw_write_opts){ .rg_rows = rg_rows, .max_depth = -1, .disable = disable, .text = text });
     NEED(w, "%s", brw_last_error());
     size_t step = rg_rows ? rg_rows : BRW_DEFAULT_RG;
     for (size_t at = 0; at < t->n; at += step) {
@@ -689,6 +692,7 @@ static void random_query(const table *facts, const table *dim, brw_file *f, brw_
 }
 
 static int rounds = 60;
+static size_t zstd_chunks;     /* in the files of test_random */
 
 static void test_random(void)
 {
@@ -697,11 +701,23 @@ static void test_random(void)
         table facts = random_table(NFORMATS, SIZES[round % 7]), dim = random_table(5, below(40));
         disable = below(2) ? 0 : (uint32_t)rnd() | 1u << BRW_ENC_DICT;       /* a dictionary mostly wins */
         disable &= (1u << BRW_ENC_COUNT) - 1;
+        text = (int32_t)below(3);
+        if (disable && text == BRW_TEXT_SMALL) disable = (disable | 1u << BRW_ENC_FSST) & ~(1u << BRW_ENC_ZSTD);
         write_table(&facts, FACTS, (uint32_t)(1 + below(4)) * 1024);
-        disable = 0;
+        disable = below(2) ? 0 : 1u << BRW_ENC_DICT | 1u << BRW_ENC_FSST;
+        text = disable ? BRW_TEXT_SMALL : BRW_TEXT_AUTO;
         write_table(&dim, DIM, 1024);
+        disable = 0;
+        text = BRW_TEXT_AUTO;
         brw_file *f = brw_open(FACTS, 0), *d = brw_open(DIM, 0);
         NEED(f && d, "%s", brw_last_error());
+        for (uint32_t c = 0; c < facts.ncols && brw_num_rgs(f); c++) {
+            const brw_chunk *ch = brw_file_chunk(f, 0, c);
+            zstd_chunks += ch && ch->root && ch->root->enc == BRW_ENC_ZSTD;
+        }
+        /* Without room for text, a chunk with frames is for a single use. */
+        brw_drop_cache(f);
+        if (below(2)) { brw_file_keep_text(f, 0); brw_file_keep_text(d, 0); }
         for (int i = 0; i < 25; i++) random_query(&facts, &dim, f, d);
         brw_close(f);
         brw_close(d);
@@ -888,6 +904,92 @@ static void test_corrupt(void)
     table_free(&t);
 }
 
+/* The memory that a query takes at its peak, in MB, in a process of its own. -1 where the sanitizers use
+ * memory for themselves. */
+static int peak_memory(brw_query q)
+{
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    return -1;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    return -1;
+#endif
+#endif
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        struct rusage before, after;
+        struct ArrowArray a;
+        struct ArrowSchema s;
+        q.file = brw_open(FACTS, 0);
+        q.nthreads = 1;
+        if (!q.file) _exit(255);
+        brw_file_keep_text(q.file, 0);
+        getrusage(RUSAGE_SELF, &before);
+        if (brw_query_run(&q, &a, &s, NULL)) _exit(255);
+        getrusage(RUSAGE_SELF, &after);
+#if defined(__APPLE__)
+        const long MB = 1 << 20;
+#else
+        const long MB = 1 << 10;
+#endif
+        _exit((int)brw_min((size_t)((after.ru_maxrss - before.ru_maxrss) / MB), 254));
+    }
+    int st;
+    waitpid(child, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) != 255, "the child ended with %d", st);
+    return WEXITSTATUS(st);
+}
+
+/* Text that rises from row to row: each string is a new maximum, of all rows and of its group. The
+ * strings that were the best before must not stay in memory. */
+static void test_rising_text(void)
+{
+    enum { N = 400000, LONGEST = 500 };
+    table t = { mem(3 * sizeof(column)), 3, N };
+    size_t bytes = 0;
+    for (int c = 0; c < 3; c++) {
+        snprintf(t.col[c].name, sizeof t.col[c].name, "c%d", c);
+        random_column(&t.col[c], c == 0 ? "l" : c == 1 ? "u" : "g", N, KIND_SMALL, 0);
+    }
+    free(t.col[1].bytes);
+    t.col[1].bytes = mem((size_t)N * LONGEST);
+    for (size_t i = 0; i < N; i++) {
+        uint8_t *to = t.col[1].bytes + i * LONGEST;
+        size_t len = i % 17 ? 300 + i * 7919 % 200 : 8;
+        char number[20];
+        snprintf(number, sizeof number, "%08zu", i);
+        memset(to, 'x', len);
+        memcpy(to, number, 8);
+        t.col[1].str[i] = brw_sv_make(to, len);
+        t.col[0].num[i] = i % 1000;
+        bytes += len;
+    }
+    const brw_agg aggs[] = { { .kind = BRW_AGG_MAX, .col = 1 }, { .kind = BRW_AGG_MIN, .col = 1 }, { .kind = BRW_AGG_SUM, .col = 2 } };
+    const brw_key key = { 0, 0 };
+    for (int round = 0; round < 4; round++) {        /* memory first: a child uses what its parent has freed */
+        text = round % 2 ? BRW_TEXT_SMALL : BRW_TEXT_FAST;
+        disable = 1u << BRW_ENC_DICT | 1u << (round % 2 ? BRW_ENC_FSST : BRW_ENC_ZSTD);
+        write_table(&t, FACTS, 32768);
+        for (int i = 0; i < 4; i++) {        /* with a sum of floats, the groups are set aside after each row group */
+            brw_query q = { .keys = &key, .nkeys = i % 2, .aggs = aggs, .naggs = 2 + i / 2, .order_by = -1, .limit = -1 };
+            if (round < 2) {
+                int most = peak_memory(q);
+                CHECK(most < (int)(bytes >> 21), "%d MB for %zu MB of text, %d keys", most, bytes >> 20, q.nkeys);
+                continue;
+            }
+            q.file = brw_open(FACTS, 0);
+            NEED(q.file, "%s", brw_last_error());
+            if (i / 2) brw_file_keep_text(q.file, 0);
+            check_query(&q, &t, NULL, 1000);
+            brw_close(q.file);
+        }
+    }
+    text = BRW_TEXT_AUTO;
+    disable = 0;
+    table_free(&t);
+}
+
 /* Several threads ask at the same time, each for eight workers. */
 static const brw_query *shared_query;
 static void *ask(void *ctx)
@@ -904,12 +1006,12 @@ static void *ask(void *ctx)
     return NULL;
 }
 
-static void test_callers(void)
+static void callers(uint32_t rg_rows)
 {
     table t = { mem(sizeof(column)), 1, 50000 };
     snprintf(t.col[0].name, sizeof t.col[0].name, "c");
     random_column(&t.col[0], "u", t.n, KIND_SORTED, 0);
-    write_table(&t, FACTS, 4096);
+    write_table(&t, FACTS, rg_rows);
     brw_file *f = brw_open(FACTS, 0);
     NEED(f, "%s", brw_last_error());
     const brw_agg agg = { .kind = BRW_AGG_COUNT_STAR, .col = -1 };
@@ -927,6 +1029,145 @@ static void test_callers(void)
     table_free(&t);
 }
 
+static void test_callers(void)
+{
+    callers(4096);
+    /* The same with text whose frames are decompressed by whoever comes first. */
+    text = BRW_TEXT_SMALL;
+    disable = 1u << BRW_ENC_DICT | 1u << BRW_ENC_FSST;
+    callers(48 * 1024);
+    brw_file *f = brw_open(FACTS, 0);
+    const brw_chunk *ch = f ? brw_file_chunk(f, 0, 0) : NULL;
+    CHECK(ch && ch->root->enc == BRW_ENC_ZSTD && ch->root->u.str.frames->n > 1, "not several frames");
+    brw_close(f);
+    text = BRW_TEXT_AUTO;
+    disable = 0;
+}
+
+/* A dimension table that is so large that the facts are looked at first, and text whose chunks are for
+ * a single use: the join keys and the group keys must outlive them. */
+static void test_large_dim(void)
+{
+    enum { N = 20000 };
+    table t = { mem(3 * sizeof(column)), 3, N };
+    for (int c = 0; c < 3; c++) {
+        snprintf(t.col[c].name, sizeof t.col[c].name, "c%d", c);
+        random_column(&t.col[c], c ? "u" : "l", N, KIND_SORTED, c == 2 ? 1 : 0);
+    }
+    for (size_t i = 0; i < N; i++) {
+        t.col[0].num[i] = i;
+        for (int c = 1; c < 3; c++) {
+            uint8_t *to = t.col[c].bytes + i * 48;
+            t.col[c].str[i] = brw_sv_make(to, (size_t)snprintf((char *)to, 48, "%s %06zu", c == 1 ? "the key of row" : "a text with the number", c == 1 ? i : i / 3));
+        }
+    }
+    text = BRW_TEXT_SMALL;
+    disable = 1u << BRW_ENC_DICT | 1u << BRW_ENC_FSST;
+    write_table(&t, FACTS, 4096);
+    write_table(&t, DIM, 8192);
+    text = BRW_TEXT_AUTO;
+    disable = 0;
+    const int64_t some[2] = { 4000, 4300 };
+    const brw_bytes seven = { (const uint8_t *)"7", 1 };
+    const brw_pred few = { .col = 0, .op = BRW_OP_BETWEEN, .nvals = 2, .i64 = some }, has = { .col = 2, .op = BRW_OP_CONTAINS, .nvals = 1, .str = &seven };
+    const brw_agg aggs[] = { { .kind = BRW_AGG_COUNT_STAR, .col = -1 }, { .kind = BRW_AGG_MAX, .col = 2 }, { .kind = BRW_AGG_SUM, .col = 0 } };
+    const brw_key keys[] = { { 1, 2 }, { 0, 1 } };
+    brw_query_stats stats[2][2];
+    for (int kept = 0; kept < 2; kept++) {
+        brw_file *f = brw_open(FACTS, 0), *d = brw_open(DIM, 0);
+        NEED(f && d, "%s", brw_last_error());
+        if (!kept) { brw_file_keep_text(f, 0); brw_file_keep_text(d, 0); }
+        for (int by = 0; by < 2; by++) {             /* join on a number, and on the text itself */
+            for (int more = 0; more < 2; more++) {
+                brw_query q = { .file = f, .preds = &few, .npreds = 1, .dim = d, .fact_col = by, .dim_col = by, .dim_preds = &has, .ndim_preds = more,
+                                .keys = keys, .nkeys = 2, .aggs = aggs, .naggs = 3, .order_by = -1, .limit = -1 };
+                check_query(&q, &t, &t, 1000);
+            }
+            brw_query q = { .file = f, .preds = &few, .npreds = 1, .dim = d, .fact_col = by, .dim_col = by, .aggs = aggs, .naggs = 3, .order_by = -1, .limit = -1, .nthreads = 8 };
+            struct ArrowArray a;
+            struct ArrowSchema s;
+            NEED(brw_query_run(&q, &a, &s, &stats[kept][by]) == 0, "%s", brw_last_error());
+            a.release(&a);
+            s.release(&s);
+        }
+        brw_close(f);
+        brw_close(d);
+    }
+    for (int by = 0; by < 2; by++)
+        CHECK(stats[0][by].bytes_touched == stats[1][by].bytes_touched && stats[0][by].rows_passed == 301, "%llu and %llu bytes",
+              (unsigned long long)stats[0][by].bytes_touched, (unsigned long long)stats[1][by].bytes_touched);
+    table_free(&t);
+}
+
+/* Frames that do not decompress, in the facts and in the dimension table: every way to read them
+ * gives an error. */
+static void test_damaged_frames(void)
+{
+    table t = { mem(2 * sizeof(column)), 2, 20000 };
+    for (int c = 0; c < 2; c++) {
+        snprintf(t.col[c].name, sizeof t.col[c].name, "c%d", c);
+        random_column(&t.col[c], c ? "u" : "l", t.n, KIND_SORTED, 0);
+    }
+    text = BRW_TEXT_SMALL;
+    disable = 1u << BRW_ENC_DICT | 1u << BRW_ENC_FSST;
+    write_table(&t, FACTS, 4096);
+    write_table(&t, DIM, 4096);
+    text = BRW_TEXT_AUTO;
+    disable = 0;
+    /* All frames of the file: each starts with the magic number of zstd, and its first block follows 9
+     * bytes later. */
+    FILE *file = fopen(FACTS, "r+b");
+    NEED(file, "open");
+    static uint8_t bytes[1 << 20];
+    size_t size = fread(bytes, 1, sizeof bytes, file), found = 0;
+    for (size_t at = 0; at + 12 <= size; at++) {
+        if (memcmp(bytes + at, "\x28\xb5\x2f\xfd", 4)) continue;
+        memset(bytes + at + 9, 0xff, 3);
+        found++;
+    }
+    CHECK(found == 5 && size < sizeof bytes, "%zu frames in %zu bytes", found, size);
+    rewind(file);
+    fwrite(bytes, 1, size, file);
+    fclose(file);
+    brw_file *bad = brw_open(FACTS, 0), *good = brw_open(DIM, 0);
+    NEED(bad && good, "%s", brw_last_error());
+    const brw_agg count = { .kind = BRW_AGG_COUNT_STAR, .col = -1 }, least = { .kind = BRW_AGG_MIN, .col = 1 };
+    const brw_key key = { 0, 1 }, dim_key = { 1, 1 };
+    const brw_bytes seven = { (const uint8_t *)"7", 1 };
+    const brw_pred has = { .col = 1, .op = BRW_OP_CONTAINS, .nvals = 1, .str = &seven };
+    const int64_t some = 100;
+    const brw_pred few = { .col = 0, .op = BRW_OP_LT, .nvals = 1, .i64 = &some };
+    const brw_query TRY[] = {
+        { .file = bad, .aggs = &count, .preds = &has, .npreds = 1 },
+        { .file = bad, .aggs = &count, .preds = &has, .npreds = 1, .flags = BRW_Q_NO_PUSHDOWN },
+        { .file = bad, .aggs = &least },
+        { .file = bad, .aggs = &least, .preds = &few, .npreds = 1 },
+        { .file = bad, .aggs = &least, .flags = BRW_Q_NO_LATE },
+        { .file = bad, .aggs = &count, .keys = &key, .nkeys = 1 },
+        { .file = bad, .aggs = &count, .dim = good, .fact_col = 1, .dim_col = 1 },
+        { .file = bad, .aggs = &count, .dim = good, .fact_col = 1, .dim_col = 1, .preds = &few, .npreds = 1 },
+        { .file = good, .aggs = &count, .dim = bad, .fact_col = 1, .dim_col = 1 },
+        { .file = good, .aggs = &count, .dim = bad, .fact_col = 0, .dim_col = 0, .dim_preds = &has, .ndim_preds = 1 },
+        { .file = good, .aggs = &count, .dim = bad, .fact_col = 0, .dim_col = 0, .keys = &dim_key, .nkeys = 1 },
+    };
+    for (size_t i = 0; i < 2 * (sizeof TRY / sizeof *TRY); i++) {
+        brw_query q = TRY[i / 2];
+        q.naggs = 1;
+        q.order_by = q.limit = -1;
+        q.nthreads = i % 2 ? 8 : 1;
+        CHECK(fails(&q, "column 'c1', row group ") && strstr(brw_last_error(), "does not decompress"), "query %zu: %s", i / 2, brw_last_error());
+    }
+    brw_query q = { .file = bad, .aggs = &count, .naggs = 1, .order_by = -1, .limit = -1, .preds = &few, .npreds = 1 };
+    struct ArrowArray a;
+    struct ArrowSchema s;
+    CHECK(brw_query_run(&q, &a, &s, NULL) == 0, "a query that reads no text: %s", brw_last_error());
+    a.release(&a);
+    s.release(&s);
+    brw_close(bad);
+    brw_close(good);
+    table_free(&t);
+}
+
 int main(int argc, char **argv)
 {
     snprintf(FACTS, sizeof FACTS, "%s.%d.brw", argv[0], (int)getpid());
@@ -934,7 +1175,8 @@ int main(int argc, char **argv)
     if (argc > 2) rounds = atoi(argv[2]);
     if (argc > 3) rng_state = strtoull(argv[3], NULL, 10) * 0x9E3779B97F4A7C15u + 1;
     static const struct { const char *name; void (*run)(void); } TESTS[] = {
-        { "errors", test_errors }, { "memory", test_memory }, { "corrupt", test_corrupt }, { "random", test_random }, { "callers", test_callers }, { "groups", test_many_groups },
+        { "errors", test_errors }, { "memory", test_memory }, { "corrupt", test_corrupt }, { "random", test_random }, { "callers", test_callers }, { "large_dim", test_large_dim }, { "frames", test_damaged_frames }, { "groups", test_many_groups },
+        { "rising", test_rising_text },
     };
     for (size_t i = 0; i < sizeof TESTS / sizeof *TESTS; i++) {
         if (argc > 1 && strcmp(argv[1], TESTS[i].name) != 0 && strcmp(argv[1], "all") != 0) continue;     /* the first argument: one test */
@@ -945,6 +1187,7 @@ int main(int argc, char **argv)
     }
     unlink(FACTS);
     unlink(DIM);
+    if (argc == 1) CHECK(zstd_chunks > 10, "only %zu ZSTD chunks in the random tables", zstd_chunks);
     printf("%d failures\n", failures);
     return failures != 0;
 }
