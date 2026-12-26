@@ -1,0 +1,326 @@
+{
+ "machine": {
+  "cpu": "",
+  "cores": 20,
+  "versions": {
+   "python": "3.13.15",
+   "numpy": "2.5.5",
+   "pyarrow": "27.0.0",
+   "duckdb": "2.0.1",
+   "polars": "2.2.0",
+   "vortex": "0.99.0",
+   "lance": "15.0.0"
+  }
+ },
+ "rows": [
+  {
+   "data": "hits",
+   "format": "barrow",
+   "threads": 1,
+   "bytes": 202731288,
+   "arrow_bytes": 1457236732,
+   "seconds": 2.3639055939856917,
+   "same": true
+  },
+  {
+   "data": "hits",
+   "format": "parquet snappy",
+   "threads": 1,
+   "bytes": 294021347,
+   "arrow_bytes": 1457236732,
+   "seconds": 2.03363552398514,
+   "same": true
+  },
+  {
+   "data": "hits",
+   "format": "parquet zstd",
+   "threads": 1,
+   "bytes": 190135539,
+   "arrow_bytes": 1457236732,
+   "seconds": 2.5321481130085886,
+   "same": true
+  },
+  {
+   "data": "hits",
+   "format": "parquet zstd duckdb",
+   "threads": 1,
+   "bytes": 170493222,
+   "arrow_bytes": 1457236732,
+   "seconds": 3.4050721140229143,
+   "same": true
+  },
+  {
+   "data": "hits",
+   "format": "duckdb",
+   "threads": 1,
+   "bytes": 347090944,
+   "arrow_bytes": 1457236732,
+   "seconds": 5.808693516999483,
+   "same": true
+  },
+  {
+   "data": "hits",
+   "format": "vortex",
+   "threads": 1,
+   "bytes": 233329520,
+   "arrow_bytes": 1457236732,
+   "seconds": 5.133090539951809,
+   "same": true
+  },
+  {
+   "data": "hits",
+   "format": "lance",
+   "threads": 1,
+   "bytes": 690861671,
+   "arrow_bytes": 1457236732,
+   "seconds": 2.266558980976697,
+   "same": true
+  },
+  {
+   "data": "hits",
+   "format": "barrow",
+   "threads": 8,
+   "bytes": 202731288,
+   "arrow_bytes": 1457236732,
+   "seconds": 1.145551041001454
+  },
+  {
+   "data": "hits",
+   "format": "parquet zstd duckdb",
+   "threads": 8,
+   "bytes": 170493222,
+   "arrow_bytes": 1457236732,
+   "seconds": 0.8596463730209507
+  },
+  {
+   "data": "hits",
+   "format": "duckdb",
+   "threads": 8,
+   "bytes": 347877376,
+   "arrow_bytes": 1457236732,
+   "seconds": 1.1755675399908796
+  },
+  {
+   "data": "hits",
+   "format": "vortex",
+   "threads": 8,
+   "bytes": 233329520,
+   "arrow_bytes": 1457236732,
+   "seconds": 1.7213078759959899
+  },
+  {
+   "data": "hits",
+   "format": "lance",
+   "threads": 8,
+   "bytes": 690861671,
+   "arrow_bytes": 1457236732,
+   "seconds": 0.857668783981353
+  },
+  {
+   "data": "taxi",
+   "format": "barrow",
+   "threads": 1,
+   "bytes": 179425992,
+   "arrow_bytes": 2279552527,
+   "seconds": 1.8721867620479316,
+   "same": true
+  },
+  {
+   "data": "taxi",
+   "format": "parquet snappy",
+   "threads": 1,
+   "bytes": 257082603,
+   "arrow_bytes": 2279552527,
+   "seconds": 2.5066757450113073,
+   "same": true
+  },
+  {
+   "data": "taxi",
+   "format": "parquet zstd",
+   "threads": 1,
+   "bytes": 193999751,
+   "arrow_bytes": 2279552527,
+   "seconds": 2.9594669730286114,
+   "same": true
+  },
+  {
+   "data": "taxi",
+   "format": "parquet zstd duckdb",
+   "threads": 1,
+   "bytes": 187851874,
+   "arrow_bytes": 2279552527,
+   "seconds": 4.6557332079974,
+   "same": true
+  },
+  {
+   "data": "taxi",
+   "format": "duckdb",
+   "threads": 1,
+   "bytes": 304623616,
+   "arrow_bytes": 2279552527,
+   "seconds": 5.694418401049916,
+   "same": true
+  },
+  {
+   "data": "taxi",
+   "format": "vortex",
+   "threads": 1,
+   "bytes": 191042760,
+   "arrow_bytes": 2279552527,
+   "seconds": 5.754377684032079,
+   "same": true
+  },
+  {
+   "data": "taxi",
+   "format": "lance",
+   "threads": 1,
+   "bytes": 560063640,
+   "arrow_bytes": 2279552527,
+   "seconds": 1.0940365259884857,
+   "same": true
+  },
+  {
+   "data": "taxi",
+   "format": "barrow",
+   "threads": 8,
+   "bytes": 179425992,
+   "arrow_bytes": 2279552527,
+   "seconds": 0.6544352479977533
+  },
+  {
+   "data": "taxi",
+   "format": "parquet zstd duckdb",
+   "threads": 8,
+   "bytes": 187851874,
+   "arrow_bytes": 2279552527,
+   "seconds": 2.023267314012628
+  },
+  {
+   "data": "taxi",
+   "format": "duckdb",
+   "threads": 8,
+   "bytes": 306196480,
+   "arrow_bytes": 2279552527,
+   "seconds": 1.0483360689831898
+  },
+  {
+   "data": "taxi",
+   "format": "vortex",
+   "threads": 8,
+   "bytes": 191042760,
+   "arrow_bytes": 2279552527,
+   "seconds": 2.461907226999756
+  },
+  {
+   "data": "taxi",
+   "format": "lance",
+   "threads": 8,
+   "bytes": 560063640,
+   "arrow_bytes": 2279552527,
+   "seconds": 0.5568598109530285
+  },
+  {
+   "data": "sensors",
+   "format": "barrow",
+   "threads": 1,
+   "bytes": 92941816,
+   "arrow_bytes": 368000000,
+   "seconds": 0.25581618800060824,
+   "same": true
+  },
+  {
+   "data": "sensors",
+   "format": "parquet snappy",
+   "threads": 1,
+   "bytes": 163126853,
+   "arrow_bytes": 368000000,
+   "seconds": 0.4933424949995242,
+   "same": true
+  },
+  {
+   "data": "sensors",
+   "format": "parquet zstd",
+   "threads": 1,
+   "bytes": 111124558,
+   "arrow_bytes": 368000000,
+   "seconds": 0.6945848339819349,
+   "same": true
+  },
+  {
+   "data": "sensors",
+   "format": "parquet zstd duckdb",
+   "threads": 1,
+   "bytes": 105124521,
+   "arrow_bytes": 368000000,
+   "seconds": 0.5502861230052076,
+   "same": true
+  },
+  {
+   "data": "sensors",
+   "format": "duckdb",
+   "threads": 1,
+   "bytes": 89141248,
+   "arrow_bytes": 368000000,
+   "seconds": 0.8588854540139437,
+   "same": true
+  },
+  {
+   "data": "sensors",
+   "format": "vortex",
+   "threads": 1,
+   "bytes": 95886952,
+   "arrow_bytes": 368000000,
+   "seconds": 0.5939347650273703,
+   "same": true
+  },
+  {
+   "data": "sensors",
+   "format": "lance",
+   "threads": 1,
+   "bytes": 208098759,
+   "arrow_bytes": 368000000,
+   "seconds": 0.09777418803423643,
+   "same": true
+  },
+  {
+   "data": "sensors",
+   "format": "barrow",
+   "threads": 8,
+   "bytes": 92941816,
+   "arrow_bytes": 368000000,
+   "seconds": 0.13859509205212817
+  },
+  {
+   "data": "sensors",
+   "format": "parquet zstd duckdb",
+   "threads": 8,
+   "bytes": 105124521,
+   "arrow_bytes": 368000000,
+   "seconds": 0.176089261949528
+  },
+  {
+   "data": "sensors",
+   "format": "duckdb",
+   "threads": 8,
+   "bytes": 90189824,
+   "arrow_bytes": 368000000,
+   "seconds": 0.182535151951015
+  },
+  {
+   "data": "sensors",
+   "format": "vortex",
+   "threads": 8,
+   "bytes": 95886952,
+   "arrow_bytes": 368000000,
+   "seconds": 0.1994323440012522
+  },
+  {
+   "data": "sensors",
+   "format": "lance",
+   "threads": 8,
+   "bytes": 208098760,
+   "arrow_bytes": 368000000,
+   "seconds": 0.08033199200872332
+  }
+ ]
+}

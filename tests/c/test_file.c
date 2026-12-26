@@ -368,7 +368,7 @@ static void check_chunk(brw_file *f, uint32_t rg, uint32_t col, const column *c,
         brw_sv *out = mem(n * sizeof *out);
         brw_heap heap = { 0 };
         brw_str_decode(ch->root, 0, brw_blocks(n), out, &heap);
-        bool text = ch->root->enc == BRW_ENC_STR_RAW || ch->root->enc == BRW_ENC_FSST;
+        bool text = ch->root->enc == BRW_ENC_STR_RAW || ch->root->enc == BRW_ENC_FSST || ch->root->enc == BRW_ENC_ZSTD;
         for (size_t i = 0; i < n; i++) {
             if (is_valid(c, from + i)) CHECK(brw_sv_eq(&out[i], &c->str[from + i]), "%s: row %zu", c->name, i);
             else if (text) CHECK(out[i].len == 0, "%s: null slot %zu", c->name, i);
@@ -412,6 +412,9 @@ static const char *const FORMATS[] = {
 };
 #define NFORMATS (sizeof FORMATS / sizeof *FORMATS)
 
+/* What makes ZSTD nodes of most text, with the profile SMALL. */
+#define NO_DICT_OR_FSST (1u << BRW_ENC_DICT | 1u << BRW_ENC_FSST)
+
 static void test_types(void)
 {
     static const size_t SIZES[] = { 1, 5, 64, 65, 1023, 1024, 1025, 5000, 7168 };
@@ -423,7 +426,8 @@ static void test_types(void)
             snprintf(names[c], sizeof names[c], "col %zu", c);
             cols[c] = random_column(FORMATS[c], names[c], n, (int)((round + c) % KIND_COUNT), (int)((round / 6 + c * 5) % 6));
         }
-        brw_write_opts o = { .rg_rows = round % 2 ? 1024 : 4096, .max_depth = (int32_t)(round % 4) - 1, .nthreads = (int32_t)(round % 3) };
+        brw_write_opts o = { .rg_rows = round % 2 ? 1024 : 4096, .max_depth = (int32_t)(round % 4) - 1, .nthreads = (int32_t)(round % 3),
+                             .text = (int32_t)(round / 2 % 3), .disable = round / 6 % 2 ? NO_DICT_OR_FSST : 0 };
         write_file(cols, NFORMATS, n, &o, round % 4 != 0);
         check_file(cols, NFORMATS, n, o.rg_rows, round % 2 ? BRW_OPEN_VERIFY : 0);
         for (size_t c = 0; c < NFORMATS; c++) column_free(&cols[c]);
@@ -467,6 +471,25 @@ static void test_shapes(void)
 }
 
 /* ---- refusals ---- */
+
+static uint8_t *load(size_t *size)
+{
+    FILE *in = fopen(PATH, "rb");
+    NEED(in, "%s", PATH);
+    fseek(in, 0, SEEK_END);
+    *size = (size_t)ftell(in);
+    rewind(in);
+    uint8_t *p = mem(*size);
+    NEED(fread(p, 1, *size, in) == *size, "%s", PATH);
+    fclose(in);
+    return p;
+}
+
+static void store(const uint8_t *p, size_t size)
+{
+    FILE *out = fopen(PATH, "wb");
+    NEED(out && fwrite(p, 1, size, out) == size && fclose(out) == 0, "%s", PATH);
+}
 
 static bool error_has(const char *part) { return strstr(brw_last_error(), part) != NULL; }
 static bool exists(const char *path) { struct stat st; return stat(path, &st) == 0; }
@@ -515,6 +538,60 @@ static void test_two_writers(void)
     column_free(&b);
 }
 
+/* A file has the lowest version that can read it, at both ends. */
+static void test_versions(void)
+{
+    enum { N = 3000 };
+    column c[2] = { random_column("l", "n", N, KIND_WIDE, 0), random_column("u", "s", N, KIND_CONST, 0) };
+    for (size_t i = 0; i < N; i++) c[1].str[i] = brw_sv_make(c[1].bytes + i * 48, (size_t)snprintf((char *)c[1].bytes + i * 48, 48, "text %03zu with the same long end for each row", below(300)));
+    /* Alone, and as the entries of a dictionary, where they are in another node. */
+    static const uint32_t DISABLE[] = { NO_DICT_OR_FSST, 1u << BRW_ENC_FSST | 1u << BRW_ENC_FRONT, 1u << BRW_ENC_FSST, 1u << BRW_ENC_ZSTD };
+    static const char *const IS[] = { "zstd(", "dict[", "dict[", "dict[" };
+    for (int i = 0; i < 4; i++) {
+        for (int text = BRW_TEXT_AUTO; text <= BRW_TEXT_SMALL; text++) {
+            write_file(c, 2, N, &(brw_write_opts){ .rg_rows = 1024, .max_depth = -1, .disable = DISABLE[i], .text = text }, false);
+            check_file(c, 2, N, 1024, BRW_OPEN_VERIFY);
+            brw_file *f = brw_open(PATH, 0);
+            bool zstd = false;
+            char is[300];
+            for (uint32_t rg = 0; rg < 3; rg++) {
+                brw_describe(f, rg, 1, is, sizeof is);
+                zstd |= strstr(is, "zstd") != NULL;
+            }
+            brw_close(f);
+            size_t size;
+            uint8_t *p = load(&size);
+            uint32_t front, back, want = zstd ? 2 : 1;
+            memcpy(&front, p + 4, 4);
+            memcpy(&back, p + size - 8, 4);
+            CHECK(front == want && back == want, "versions %u and %u for %s", front, back, is);
+            if (text == BRW_TEXT_SMALL) CHECK(strncmp(is, IS[i], strlen(IS[i])) == 0 && zstd == (i < 3) && !strstr(is, "front") == (i != 2 && i != 3), "%s", is);
+            if (text == BRW_TEXT_FAST) CHECK(!zstd, "%s", is);
+            /* Neither a version of the future nor two different ones. */
+            for (uint32_t k = 0; k < 3; k++) {
+                uint32_t v[2] = { k == 0 ? 3 : k == 1 ? 3 - want : want, k == 0 ? 3 : k == 1 ? want : 0 };
+                memcpy(p + 4, &v[0], 4);
+                memcpy(p + size - 8, &v[1], 4);
+                store(p, size);
+                CHECK(!brw_open(PATH, 0) && error_has("version"), "versions %u and %u: %s", v[0], v[1], brw_last_error());
+            }
+            free(p);
+        }
+    }
+    /* A node of a newer version in a file that does not say so. */
+    write_file(&c[0], 1, 100, &(brw_write_opts){ .rg_rows = 1024, .max_depth = -1 }, false);
+    size_t size;
+    uint8_t *p = load(&size);
+    p[64 + 16] = 77;           /* behind the head of the file and that of the chunk */
+    store(p, size);
+    brw_file *f = brw_open(PATH, 0);
+    CHECK(f && !brw_file_chunk(f, 0, 0) && error_has("column 'n', row group 0") && error_has("unknown encoding 77") && error_has("newer"), "%s", brw_last_error());
+    brw_close(f);
+    free(p);
+    column_free(&c[0]);
+    column_free(&c[1]);
+}
+
 static void test_refusals(void)
 {
     unlink(PATH);
@@ -530,6 +607,8 @@ static void test_refusals(void)
     CHECK(!brw_writer_open(PATH, &s.kids[0], NULL), "not a struct");
     CHECK(!brw_writer_open(PATH, &s.root, &(brw_write_opts){ .rg_rows = 1000 }), "group size");
     CHECK(!brw_writer_open(PATH, &s.root, &(brw_write_opts){ .max_depth = 99 }), "depth");
+    for (int32_t text = -1; text <= 3; text += 4)
+        CHECK(!brw_writer_open(PATH, &s.root, &(brw_write_opts){ .text = text }) && error_has("profile"), "profile %d", text);
     CHECK(!brw_writer_open("/nonexistent directory/x", &s.root, NULL) && error_has("nonexistent"), "%s", brw_last_error());
     struct ArrowSchema dict = { .format = "u" };
     s.kids[0].dictionary = &dict;
@@ -808,25 +887,6 @@ static void test_compile(void)
 
 /* ---- corrupt files ---- */
 
-static uint8_t *load(size_t *size)
-{
-    FILE *in = fopen(PATH, "rb");
-    NEED(in, "%s", PATH);
-    fseek(in, 0, SEEK_END);
-    *size = (size_t)ftell(in);
-    rewind(in);
-    uint8_t *p = mem(*size);
-    NEED(fread(p, 1, *size, in) == *size, "%s", PATH);
-    fclose(in);
-    return p;
-}
-
-static void store(const uint8_t *p, size_t size)
-{
-    FILE *out = fopen(PATH, "wb");
-    NEED(out && fwrite(p, 1, size, out) == size && fclose(out) == 0, "%s", PATH);
-}
-
 /* Use everything in a file that may be corrupt. Returns 0 when nothing reported an error. */
 static int use_everything(int flags)
 {
@@ -873,6 +933,7 @@ static int use_everything(int flags)
                 brw_num_gather(ch->root, idx, 3, few);
                 free(out);
             }
+            if (brw_chunk_check(f, rg, c, ch)) bad = -1;
         }
     }
     brw_arena_free(&a);
@@ -889,7 +950,8 @@ static uint8_t *sample_file(size_t *size, size_t n)
     static const char *const N[CORRUPT_COLS] = { "a", "bb", "ccc", "d", "e", "f", "g", "h", "i", "j" };
     column cols[CORRUPT_COLS];
     for (int c = 0; c < CORRUPT_COLS; c++) cols[c] = random_column(F[c], N[c], n, (int)below(KIND_COUNT), (int)below(6));
-    write_file(cols, CORRUPT_COLS, n, &(brw_write_opts){ .rg_rows = 2048, .max_depth = -1, .nthreads = 1 }, false);
+    uint32_t disable = below(2) ? NO_DICT_OR_FSST : 0;
+    write_file(cols, CORRUPT_COLS, n, &(brw_write_opts){ .rg_rows = 2048, .max_depth = -1, .nthreads = 1, .disable = disable, .text = BRW_TEXT_SMALL }, false);
     for (int c = 0; c < CORRUPT_COLS; c++) column_free(&cols[c]);
     return load(size);
 }
@@ -1038,7 +1100,7 @@ int main(int argc, char **argv)
     if (argc > 2) rounds = atoi(argv[2]);
     static const struct { const char *name; void (*run)(void); } TESTS[] = {
         { "checksum", test_checksum }, { "types", test_types },           { "shapes", test_shapes },   { "refusals", test_refusals },
-        { "two writers", test_two_writers },
+        { "two writers", test_two_writers }, { "versions", test_versions },
         { "compile", test_compile },   { "predicates", test_predicates }, { "threads", test_threads }, { "corrupt", test_corrupt },
     };
     for (size_t i = 0; i < sizeof TESTS / sizeof *TESTS; i++) {

@@ -7,7 +7,7 @@ All numbers are little-endian. "Padded" means zero bytes up to the next multiple
 ## File
 
 ```
-magic "BRW1", uint32 version = 1, zeros up to byte 64
+magic "BRW1", uint32 version, zeros up to byte 64
 row group 0:  column chunk 0, column chunk 1, ...
 row group 1:  ...
 footer
@@ -27,6 +27,8 @@ The tail is the last 32 bytes of the file:
 | 28 to 31 | magic `BRW1` |
 
 A reader maps the file, reads the tail, checks the footer, and then touches only the chunks it needs.
+
+The version is 2 when any node of the file is a ZSTD node, and 1 otherwise. It is the same in the head and in the tail. Everything else is equal in both versions. So a reader that knows only version 1 says that the file is too new for it, instead of that it is damaged. And files without ZSTD nodes stay readable for it.
 
 ## Footer
 
@@ -87,7 +89,7 @@ Validity kinds:
 
 A tag is 0 for a block without nulls, 1 for a block of nulls only, and 2 for a block with its own 1,024 bits. A set bit means "not null", as in Arrow. Bits above the last row are zero.
 
-A row that is null still has a slot in the root node. The writer puts the previous value there, so a null does not widen a block or end a run. The text nodes STR_RAW and FSST are the exception: a null is an empty string in them, because a copy of the previous string would take its full length again. Readers must not use the slot of a null for anything. Zone bounds and block bounds stay those of real values.
+A row that is null still has a slot in the root node. The writer puts the previous value there, so a null does not widen a block or end a run. The text nodes STR_RAW, FSST and ZSTD are the exception: a null is an empty string in them, because a copy of the previous string would take its full length again. Readers must not use the slot of a null for anything. Zone bounds and block bounds stay those of real values.
 
 ## Narrow array
 
@@ -155,7 +157,7 @@ Scaled integers with exceptions as `src/kernels/_decimal.h` defines them.
 
 Body: uint64 number of distinct values, 1 to 65,536. Kid 0 holds the codes, kid 1 the distinct values in rising order (integers as int64, floats by their bits as uint64, strings by bytes). A comparison on sorted values is a range of codes, so it runs on the packed codes and uses their block bounds as zone maps. The codes may not be a SCALE node.
 
-**Shared prefixes.** Sorted strings often start as the one before does. With flag 1, which only a dictionary of strings may have, each entry leaves out these bytes. Kid 1 then holds what is left of each string, as STR_RAW or FSST, and one uint8 for each entry follows it, padded: how many bytes the entry shares with the one before, 0 for the first. Example: `["http://a.com", "http://a.com/x", "http://b.com"]` is stored as the strings `"http://a.com", "/x", "b.com"` and the bytes `0, 12, 7`. A reader puts the entries together once, when it opens the chunk. So this costs nothing later. Opening takes about as long as without it, because there is less to decompress.
+**Shared prefixes.** Sorted strings often start as the one before does. With flag 1, which only a dictionary of strings may have, each entry leaves out these bytes. Kid 1 then holds what is left of each string, as STR_RAW, FSST or ZSTD, and one uint8 for each entry follows it, padded: how many bytes the entry shares with the one before, 0 for the first. Example: `["http://a.com", "http://a.com/x", "http://b.com"]` is stored as the strings `"http://a.com", "/x", "b.com"` and the bytes `0, 12, 7`. A reader puts the entries together once, when it opens the chunk. So this costs nothing later. Opening takes about as long as without it, because there is less to decompress.
 
 ### RLE (5), classes I64 and F64
 
@@ -182,3 +184,27 @@ Symbols are distinct. At each position the encoder must take the longest symbol 
 ### SCALE (9), class I64
 
 Integers with a common divisor. Body: int64 base, uint64 factor, at least 2. Kid 0 holds the quotients and is a RAW or BITPACK node. A value is `base + factor * quotient`. No quotient is negative, and no value wraps around. Example: timestamps in milliseconds that all fall on full seconds have the factor 1,000 and take 10 bits less each. A comparison divides its constants once, and then runs on the packed quotients.
+
+### ZSTD (11), class STR
+
+The text of all strings, one after another, cut into frames of [zstd](https://github.com/facebook/zstd). Each frame can be decompressed alone. Body:
+
+| Part | Content |
+|---|---|
+| frames | uint64 `F`, 1 to `n` |
+| rows | narrow array of `F`: for each frame, the number of the string after its last one |
+| ends | narrow array of `F`: for each frame, where it ends in the compressed bytes |
+| compressed bytes | the frames one after another, padded |
+| kid 0 | `n + 1` rising offsets into the text before compression, the first 0 |
+
+A frame holds one string or more, and a string never lies in two frames. The first frame starts at string 0. Both arrays rise strictly, and the last of the "rows" is `n`. The text of a frame goes from the offset of its first string to the offset after its last one. The length of the whole text is the last offset.
+
+Example: 5,000 strings of 100 bytes are 500,000 bytes of text. Two frames with the rows `[3072, 5000]` hold the strings 0 to 3,071 and 3,072 to 4,999. To read string 4,000, a reader decompresses the second frame only.
+
+Each frame is one zstd frame without a dictionary, and its header states the size of its content. A reader refuses the node when that size is not the length of the text that the offsets give. It also refuses a node whose text is longer than 256 times the compressed bytes plus 1 MB. So a small file cannot make it take much memory. A writer must keep to this limit, and use another text node where it cannot.
+
+The writer ends a frame with the first block of 1,024 strings that brings it above 256 KB. If the frame would then have more than 512 KB, it ends with the first string that brings it above 256 KB instead. A rest below 128 KB joins the frame before. Example: a block of web pages with 5 KB each is cut into about 20 frames. As kid 1 of a DICT, the node has frames of twice this size, or a single one with `text="small"`: a reader needs all entries when it opens the chunk. Readers do not rely on any of this.
+
+Equal strings do not have equal compressed bytes here. For `=` and `IN`, a reader first compares the lengths, which the offsets give, and decompresses a frame only when a length in it matches.
+
+The encoding number 10 is not a node. It names the shared prefixes in the option that forbids encodings.

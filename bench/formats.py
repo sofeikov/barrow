@@ -123,6 +123,8 @@ def store(table: pa.Table, name: str, fmt: str, threads: int = 8) -> Path:
 def file(name: str, fmt: str) -> Path:
     """The file of a dataset in a format, written if it is missing."""
     path = common.OUT / f"{name}.{FORMATS[fmt].suffix}"
+    if fmt == "barrow":
+        return common.brw(name)
     return path if path.exists() else store(common.dataset(name), name, fmt)
 
 

@@ -1,6 +1,7 @@
 /* brw_scan, brw_take and the Arrow arrays they make, against plain loops over the data that was
  * written. Every array is read as a consumer would read it, with all bounds checked. */
 #include "arrow_parts.h"
+#include "frames.h"
 
 #include <errno.h>
 #include <math.h>
@@ -338,6 +339,22 @@ typedef struct {
     uint32_t rg_rows;
 } table;
 
+static size_t zstd_chunks;      /* in the files of random_table */
+
+static void count_zstd(size_t ncols)
+{
+    brw_file *f = brw_open(PATH, 0);
+    NEED(f, "%s", brw_last_error());
+    for (uint32_t rg = 0; rg < brw_num_rgs(f); rg++) {
+        for (uint32_t c = 0; c < ncols; c++) {
+            const brw_chunk *ch = brw_file_chunk(f, rg, c);
+            NEED(ch, "%s", brw_last_error());
+            zstd_chunks += ch->root && ch->root->enc == BRW_ENC_ZSTD;
+        }
+    }
+    brw_close(f);
+}
+
 static table random_table(size_t ncols, size_t n, uint32_t rg_rows)
 {
     table t = { mem(ncols * sizeof *t.cols), ncols, n, rg_rows };
@@ -347,7 +364,10 @@ static table random_table(size_t ncols, size_t n, uint32_t rg_rows)
     }
     /* Dictionaries fit most of these strings, so forbid them now and then. */
     uint32_t disable = below(2) ? 0 : 1u << BRW_ENC_DICT | (below(2) ? 1u << BRW_ENC_FSST : 0) | (below(2) ? 1u << BRW_ENC_BITPACK : 0);
-    write_file(t.cols, ncols, n, &(brw_write_opts){ .rg_rows = rg_rows, .max_depth = -1, .disable = disable, .nthreads = 1 });
+    /* Without FSST as well, SMALL makes ZSTD nodes of most text. The other two make none of rows. */
+    int32_t text = below(2) ? BRW_TEXT_SMALL : (int32_t)below(3);
+    write_file(t.cols, ncols, n, &(brw_write_opts){ .rg_rows = rg_rows, .max_depth = -1, .disable = disable, .nthreads = 1, .text = text });
+    count_zstd(ncols);
     return t;
 }
 
@@ -415,14 +435,22 @@ static void check_batch(const table *t, const request *q, const struct ArrowArra
 #define MAX_BATCHES 64
 
 /* One stream from start to end. The file is closed and the stream is released at some point. */
+static brw_file *open_file(void)
+{
+    brw_file *f = brw_open(PATH, 0);
+    NEED(f, "%s", brw_last_error());
+    /* Without room for text, a chunk with frames is for a single use. */
+    if (below(2)) brw_file_keep_text(f, below(2) ? 0 : 200000);
+    return f;
+}
+
 static void check_scan(const table *t, const request *q, const pred *p, size_t np, size_t *rows)
 {
     struct ArrowArrayStream st;
     struct ArrowSchema schema, again;
     struct ArrowArray batch[MAX_BATCHES];
     size_t want = expected_rows(t, p, np, rows), nb = 0, at = 0;
-    brw_file *f = brw_open(PATH, 0);
-    NEED(f, "%s", brw_last_error());
+    brw_file *f = open_file();
     open_scan(f, q, p, np, &st);
     bool early = below(2);
     if (early) brw_close(f);
@@ -488,7 +516,7 @@ static void test_density(void)
             column_free(c);
             *c = random_column("s", NFORMATS, n, KIND_CONST, 0);
             for (size_t i = 0; i < n; i++) c->num[i] = shape ? i % 1024 : below(1024);
-            write_file(t.cols, t.ncols, n, &(brw_write_opts){ .rg_rows = t.rg_rows, .max_depth = -1, .disable = d % 2 ? 0 : 1u << BRW_ENC_DICT });
+            write_file(t.cols, t.ncols, n, &(brw_write_opts){ .rg_rows = t.rg_rows, .max_depth = -1, .disable = d % 2 ? 0 : 1u << BRW_ENC_DICT | (d % 4 ? 1u << BRW_ENC_FSST : 0), .text = shape ? BRW_TEXT_SMALL : BRW_TEXT_AUTO });
             pred p = { .p = { .col = NFORMATS, .op = BRW_OP_LT, .nvals = 1 }, .i64 = { (int64_t)PASS[d] } };
             for (int strings = 0; strings < 3; strings++) {
                 request q = { .ncols = -1, .nout = t.ncols, .strings = strings, .nthreads = 1 };
@@ -608,7 +636,7 @@ static void check_take(brw_file **f, const table *t, const request *q, const int
     NEED(brw_take(*f, q->cols, q->ncols, rows, m, q->strings, q->nthreads, &a, &s) == 0, "%s", brw_last_error());
     if (below(4) == 0) {                   /* the arrays outlive the file */
         brw_close(*f);
-        *f = brw_open(PATH, 0);
+        *f = open_file();
     }
     check_schema(&s, t->cols, q->cols, q->nout, q->strings);
     check_batch(t, q, &a, &s, want, m);
@@ -622,8 +650,7 @@ static void test_takes(void)
     static const size_t COUNTS[] = { 0, 1, 2, 30, 48, 49, 300, 4096, 4097, 20000 };
     for (int round = 0; round < 12; round++) {
         table t = random_table(round % 3 ? 1 + below(8) : NFORMATS, 1 + below(20000), 1024 * (1 + (uint32_t)below(6)));
-        brw_file *f = brw_open(PATH, 0);
-        NEED(f, "%s", brw_last_error());
+        brw_file *f = open_file();
         for (int i = 0; i < 40; i++) {
             size_t m = COUNTS[i % 10];
             int64_t *rows = mem(m * sizeof *rows);
@@ -819,6 +846,219 @@ static void test_garbage(void)
     if (sum == 1) puts("");        /* so that the reads are not optimized away */
 }
 
+/* ---- zstd frames ---- */
+
+/* Text that zstd makes much smaller than FSST does: parts that come back far apart. */
+static column phrase_column(const char *format, size_t number, size_t n, int nulls)
+{
+    column c = random_column(format, number, n, KIND_CONST, nulls);
+    for (size_t i = 0; i < n; i++) {
+        char *to = (char *)c.bytes + i * LONGEST;
+        size_t len = (size_t)snprintf(to, LONGEST, "%05zu ", i * 7919 % 100003), phrase = below(500);
+        for (size_t k = 0; k < 4; k++) len += (size_t)snprintf(to + len, LONGEST - len, "%016llx", (unsigned long long)brw_mix(phrase * 4 + k));
+        c.str[i] = brw_sv_make((uint8_t *)to, len);
+    }
+    return c;
+}
+
+/* Column 0 has the number of the row; 1 and 2 have several frames in each of three row groups. */
+static table phrase_table(void)
+{
+    enum { N = 80 * 1024 + 1, RG = 32 * 1024 };
+    table t = { mem(3 * sizeof(column)), 3, N, RG };
+    t.cols[0] = random_column("l", 0, N, KIND_CONST, 0);
+    for (size_t i = 0; i < N; i++) t.cols[0].num[i] = i;
+    t.cols[1] = phrase_column("u", 1, N, 0);
+    t.cols[2] = phrase_column("z", 2, N, 1);
+    write_file(t.cols, 3, N, &(brw_write_opts){ .rg_rows = RG, .max_depth = -1, .text = BRW_TEXT_SMALL });
+    return t;
+}
+
+static brw_frames *frames_of(brw_file *f, uint32_t rg, uint32_t col)
+{
+    const brw_chunk *ch = brw_file_chunk(f, rg, col);
+    NEED(ch && ch->root && ch->root->enc == BRW_ENC_ZSTD, "a chunk that is not ZSTD");
+    return ch->root->u.str.frames;
+}
+
+static size_t frames_done(const brw_frames *fr)
+{
+    size_t k = 0;
+    for (uint32_t i = 0; i < fr->n; i++) k += atomic_load(&fr->f[i].done);
+    return k;
+}
+
+/* Bytes in the buffers that the views of a column point into. */
+static int64_t view_bytes(const struct ArrowArray *a)
+{
+    const int64_t *sizes = a->buffers[a->n_buffers - 1];
+    int64_t sum = 0;
+    for (int64_t i = 0; i < a->n_buffers - 3; i++) sum += sizes[i];
+    return sum;
+}
+
+static void test_frames(void)
+{
+    table t = phrase_table();
+    size_t *rows = mem(t.n * sizeof *rows);
+    brw_file *f = brw_open(PATH, 0);
+    NEED(f, "%s", brw_last_error());
+    brw_frames *fr = frames_of(f, 0, 1);
+    CHECK(fr->n >= 7 && frames_of(f, 1, 2)->n >= 7 && frames_of(f, 2, 1)->n >= 3 && frames_done(fr) == 0, "%u frames", fr->n);
+
+    /* All rows; a few frames, all of their rows and some; rows here and there; rows of a filter on the
+     * text itself, whose chunk all threads share. */
+    pred p[7] = { { .p = { .col = 0, .op = BRW_OP_BETWEEN, .nvals = 2 }, .i64 = { 5000, 14000 } },
+                  { .p = { .col = 0, .op = BRW_OP_BETWEEN, .nvals = 2 }, .i64 = { 40000, 72345 } },
+                  { .p = { .col = 0, .op = BRW_OP_IN, .nvals = 4 }, .i64 = { 3, 20000, 32768, 81920 } },
+                  { .p = { .col = 1, .op = BRW_OP_LT, .nvals = 1 } }, { .p = { .col = 1, .op = BRW_OP_PREFIX, .nvals = 1 } },
+                  { .p = { .col = 2, .op = BRW_OP_NOT_CONTAINS, .nvals = 1 } }, { .p = { .col = 1, .op = BRW_OP_EQ, .nvals = 1 } } };
+    static const char *const TEXT[] = { "60000", "00", "7" };
+    for (int i = 0; i < 4; i++) {
+        size_t len = i < 3 ? strlen(TEXT[i]) : t.cols[1].str[50000].len;
+        memcpy(p[3 + i].bytes[0], i < 3 ? (const uint8_t *)TEXT[i] : brw_sv_data(&t.cols[1].str[50000]), len);
+        p[3 + i].str[0] = (brw_bytes){ p[3 + i].bytes[0], len };
+    }
+    for (int i = -1; i < 7; i++) {
+        for (int strings = 0; strings < 3; strings++) {
+            for (int threads = 1; threads <= 8; threads += 7) {
+                request q = { .ncols = -1, .nout = 3, .cols = { 0, 1, 2 }, .strings = strings, .nthreads = threads };
+                check_scan(&t, &q, i < 0 ? NULL : &p[i], i >= 0, rows);
+            }
+        }
+    }
+
+    /* Views do not keep more text than the frames that were read, and a few strings are copied. */
+    size_t text = fr->f[fr->n - 1].to, frame = fr->f[0].to;
+    static const struct { int pred; int64_t rows; } TRY[] = { { -1, 32768 }, { 0, 9001 }, { 2, 2 } };
+    for (size_t i = 0; i < 3; i++) {
+        struct ArrowArrayStream st;
+        struct ArrowArray a;
+        request q = { .ncols = 1, .nout = 1, .cols = { 1 }, .nthreads = 1 };
+        open_scan(f, &q, TRY[i].pred < 0 ? NULL : &p[TRY[i].pred], TRY[i].pred >= 0, &st);
+        NEED(st.get_next(&st, &a) == 0 && a.release && a.length == TRY[i].rows, "%s", brw_last_error());
+        size_t has = (size_t)view_bytes(a.children[0]);
+        CHECK(i == 0 ? has >= text && has < text + fr->n * 64 && a.children[0]->n_buffers == 4 : i == 1 ? has < 4 * frame + 200 : has == t.cols[1].str[3].len + t.cols[1].str[20000].len,
+              "scan %zu keeps %zu bytes of %zu", i, has, text);
+        a.release(&a);
+        st.release(&st);
+    }
+    /* `take` reads one frame for a row, and the lengths of a wrong string none. */
+    brw_drop_cache(f);
+    struct ArrowArray a;
+    struct ArrowSchema s;
+    int64_t row = 20000;
+    NEED(brw_take(f, (int32_t[]){ 1 }, 1, &row, 1, 0, 1, &a, &s) == 0, "%s", brw_last_error());
+    a.release(&a);
+    s.release(&s);
+    CHECK(frames_done(frames_of(f, 0, 1)) == 1, "%zu frames for one row", frames_done(frames_of(f, 0, 1)));
+    brw_close(f);
+    free(rows);
+    table_free(&t);
+}
+
+/* A file keeps the text of its frames up to a limit. */
+static void test_text_limit(void)
+{
+    table t = phrase_table();
+    brw_file *f = brw_open(PATH, 0);
+    NEED(f, "%s", brw_last_error());
+    uint64_t one = frames_of(f, 0, 1)->f[frames_of(f, 0, 1)->n - 1].to;
+    brw_drop_cache(f);
+    brw_bytes seven = { (const uint8_t *)"7", 1 };
+    const brw_pred p[2] = { { .col = 1, .op = BRW_OP_CONTAINS, .nvals = 1, .str = &seven }, { .col = 2, .op = BRW_OP_CONTAINS, .nvals = 1, .str = &seven } };
+    static const int LEAST[] = { 0, 1, 4 }, MOST[] = { 0, 3, 6 };      /* the two of the last row group are half as large */
+    for (int i = 0; i < 3; i++) {
+        brw_file_keep_text(f, i == 0 ? 0 : i == 1 ? one + one / 2 : UINT64_MAX);
+        for (int again = 0; again < 3; again++) {
+            struct ArrowArrayStream st;
+            struct ArrowArray a;
+            struct ArrowSchema s;
+            NEED(brw_scan(f, (int32_t[]){ 0 }, 1, p, 2, 0, again ? 8 : 1, &st) == 0, "%s", brw_last_error());
+            while (st.get_next(&st, &a) == 0 && a.release) a.release(&a);
+            st.release(&st);
+            NEED(brw_take(f, NULL, -1, (int64_t[]){ 70000, 5, 40000 }, 3, 0, 1, &a, &s) == 0, "%s", brw_last_error());
+            a.release(&a);
+            s.release(&s);
+        }
+        int kept = 0;
+        for (uint32_t rg = 0; rg < 3; rg++) {
+            CHECK(is_kept(f, rg, 0), "numbers are kept in any case");
+            for (uint32_t c = 1; c < 3; c++) kept += is_kept(f, rg, c);
+        }
+        CHECK(kept >= LEAST[i] && kept <= MOST[i], "%d chunks of text are kept with limit %d", kept, i);
+        brw_drop_cache(f);              /* and the count starts again */
+    }
+
+    /* While a stream lives, dropped chunks stay in memory, and so they count. */
+    const uint64_t limit = one + one / 2;
+    struct ArrowArrayStream live;
+    NEED(brw_scan(f, (int32_t[]){ 0 }, 1, NULL, 0, 0, 1, &live) == 0, "%s", brw_last_error());
+    brw_file_keep_text(f, limit);
+    uint64_t in_memory = 0;
+    for (int round = 0; round < 4; round++) {
+        if (round == 3) { live.release(&live); brw_drop_cache(f); in_memory = 0; }
+        struct ArrowArrayStream st;
+        struct ArrowArray a;
+        NEED(brw_scan(f, (int32_t[]){ 0 }, 1, p, 2, 0, 1, &st) == 0, "%s", brw_last_error());
+        while (st.get_next(&st, &a) == 0 && a.release) a.release(&a);
+        st.release(&st);
+        for (uint32_t rg = 0; rg < 3; rg++) {
+            for (uint32_t c = 1; c < 3; c++) {
+                const brw_chunk *ch = brw_file_chunk_once(f, rg, c);
+                if (ch->kept) in_memory += ch->root->u.str.len;
+                brw_chunk_release(ch);
+            }
+        }
+        CHECK(in_memory > 0 && in_memory <= limit, "%llu bytes of text after round %d, and the limit is %llu", (unsigned long long)in_memory, round, (unsigned long long)limit);
+        brw_drop_cache(f);
+    }
+    brw_close(f);
+    table_free(&t);
+}
+
+/* A frame that does not decompress. The file still opens, and whoever reads the frame gets an error
+ * that says where it is. */
+static void test_damaged_frame(void)
+{
+    table t = phrase_table();
+    brw_file *f = brw_open(PATH, 0);
+    NEED(f, "%s", brw_last_error());
+    const brw_frames *fr = frames_of(f, 1, 1);
+    size_t size, at = 0, k = fr->n - 1, len = fr->f[k].size;
+    int64_t first = t.rg_rows + (int64_t)fr->f[k].row;
+    uint8_t *bytes = read_all(&size);
+    while (at + len < size && memcmp(bytes + at, fr->f[k].packed, len)) at++;
+    NEED(at + len < size, "the frame was not found");
+    brw_close(f);
+    memset(bytes + at + 9, 0xff, 3);       /* the header of the first block, which now has a type that does not exist */
+    write_all(bytes, size);
+    const char *WHY = "column 'col 1', row group 1: corrupt node: a frame of text that does not decompress";
+    for (int round = 0; round < 12; round++) {
+        struct ArrowArrayStream st;
+        struct ArrowArray a;
+        struct ArrowSchema s;
+        int threads = round % 2 ? 8 : 1;
+        f = open_file();
+        brw_bytes seven = { (const uint8_t *)"7", 1 };
+        brw_pred p = { .col = 1, .op = BRW_OP_CONTAINS, .nvals = 1, .str = &seven };
+        NEED(brw_scan(f, (int32_t[]){ 0, 1 }, round < 6 ? 2 : 1, &p, round >= 6, round / 2 % 3, threads, &st) == 0, "%s", brw_last_error());
+        CHECK(st.get_next(&st, &a) == 0 && a.release, "the first batch");
+        if (a.release) a.release(&a);
+        CHECK(st.get_next(&st, &a) == EIO && !a.release && strstr(st.get_last_error(&st), WHY), "the damaged one");
+        st.release(&st);
+        int64_t good[] = { first - 1, 3, t.rg_rows, 70000 }, bad[] = { 3, first, 70000 };
+        brw_drop_cache(f);
+        CHECK(brw_take(f, NULL, -1, good, 4, round % 3, threads, &a, &s) == 0, "%s", brw_last_error());
+        a.release(&a);
+        s.release(&s);
+        expect_error(brw_take(f, NULL, -1, bad, 3, round % 3, threads, &a, &s), WHY);
+        brw_close(f);
+    }
+    free(bytes);
+    table_free(&t);
+}
+
 /* ---- the functions of arrow_out.h ---- */
 
 static void test_arrow_out(void)
@@ -901,7 +1141,7 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*run)(void); } TESTS[] = {
         { "arrow_out", test_arrow_out }, { "huge", test_huge_strings }, { "scans", test_scans }, { "density", test_density },
         { "lifetimes", test_lifetimes }, { "kept", test_kept }, { "takes", test_takes }, { "large_take", test_large_take }, { "requests", test_bad_requests },
-        { "damage", test_damage }, { "garbage", test_garbage },
+        { "damage", test_damage }, { "garbage", test_garbage }, { "frames", test_frames }, { "text_limit", test_text_limit }, { "damaged_frame", test_damaged_frame },
     };
     /* test_scan [name | all] [seed] */
     if (argc > 2) rng_state ^= strtoull(argv[2], NULL, 10) * UINT64_C(0x9E3779B97F4A7C15);
@@ -913,5 +1153,6 @@ int main(int argc, char **argv)
         fflush(stdout);
     }
     unlink(PATH);
+    if (argc == 1) CHECK(zstd_chunks > 50, "only %zu ZSTD chunks in the random tables", zstd_chunks);
     return failures != 0;
 }

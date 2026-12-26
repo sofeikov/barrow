@@ -17,9 +17,9 @@
    "data": "hits",
    "format": "barrow",
    "threads": 1,
-   "bytes": 231360856,
+   "bytes": 202731288,
    "arrow_bytes": 1457236732,
-   "seconds": 2.600991957820952,
+   "seconds": 2.8255762080661952,
    "same": true
   },
   {
@@ -28,7 +28,7 @@
    "threads": 1,
    "bytes": 294021347,
    "arrow_bytes": 1457236732,
-   "seconds": 3.5242378753609955,
+   "seconds": 3.665994375012815,
    "same": true
   },
   {
@@ -37,7 +37,7 @@
    "threads": 1,
    "bytes": 190135539,
    "arrow_bytes": 1457236732,
-   "seconds": 4.246683625038713,
+   "seconds": 4.329742124769837,
    "same": true
   },
   {
@@ -46,7 +46,7 @@
    "threads": 1,
    "bytes": 170493222,
    "arrow_bytes": 1457236732,
-   "seconds": 3.595667750108987,
+   "seconds": 3.558647375088185,
    "same": true
   },
   {
@@ -55,7 +55,7 @@
    "threads": 1,
    "bytes": 347090944,
    "arrow_bytes": 1457236732,
-   "seconds": 5.829341874923557,
+   "seconds": 5.921701250132173,
    "same": true
   },
   {
@@ -64,7 +64,7 @@
    "threads": 1,
    "bytes": 233329520,
    "arrow_bytes": 1457236732,
-   "seconds": 5.285778084304184,
+   "seconds": 5.237940332852304,
    "same": true
   },
   {
@@ -73,16 +73,16 @@
    "threads": 1,
    "bytes": 690861672,
    "arrow_bytes": 1457236732,
-   "seconds": 2.649979167152196,
+   "seconds": 2.6774503751657903,
    "same": true
   },
   {
    "data": "hits",
    "format": "barrow",
    "threads": 8,
-   "bytes": 231360856,
+   "bytes": 202731288,
    "arrow_bytes": 1457236732,
-   "seconds": 0.7166198338381946
+   "seconds": 0.7419290826655924
   },
   {
    "data": "hits",
@@ -90,7 +90,7 @@
    "threads": 8,
    "bytes": 170493222,
    "arrow_bytes": 1457236732,
-   "seconds": 0.6693549589253962
+   "seconds": 1.0199566250666976
   },
   {
    "data": "hits",
@@ -98,7 +98,7 @@
    "threads": 8,
    "bytes": 347615232,
    "arrow_bytes": 1457236732,
-   "seconds": 1.0499100000597537
+   "seconds": 1.0843933327123523
   },
   {
    "data": "hits",
@@ -106,15 +106,15 @@
    "threads": 8,
    "bytes": 233329520,
    "arrow_bytes": 1457236732,
-   "seconds": 1.3245098749175668
+   "seconds": 1.307747459039092
   },
   {
    "data": "hits",
    "format": "lance",
    "threads": 8,
-   "bytes": 690861672,
+   "bytes": 690861671,
    "arrow_bytes": 1457236732,
-   "seconds": 0.9252399578690529
+   "seconds": 1.0663513750769198
   },
   {
    "data": "taxi",
@@ -122,7 +122,7 @@
    "threads": 1,
    "bytes": 179425992,
    "arrow_bytes": 2279552527,
-   "seconds": 1.9440354998223484,
+   "seconds": 1.9503538748249412,
    "same": true
   },
   {
@@ -131,7 +131,7 @@
    "threads": 1,
    "bytes": 257082603,
    "arrow_bytes": 2279552527,
-   "seconds": 4.550333249848336,
+   "seconds": 4.636200500186533,
    "same": true
   },
   {
@@ -140,7 +140,7 @@
    "threads": 1,
    "bytes": 193999751,
    "arrow_bytes": 2279552527,
-   "seconds": 5.170998792164028,
+   "seconds": 5.178697957657278,
    "same": true
   },
   {
@@ -149,7 +149,7 @@
    "threads": 1,
    "bytes": 187851874,
    "arrow_bytes": 2279552527,
-   "seconds": 4.728857208043337,
+   "seconds": 4.727408790960908,
    "same": true
   },
   {
@@ -158,7 +158,7 @@
    "threads": 1,
    "bytes": 304623616,
    "arrow_bytes": 2279552527,
-   "seconds": 7.363235459197313,
+   "seconds": 7.3822282501496375,
    "same": true
   },
   {
@@ -167,7 +167,7 @@
    "threads": 1,
    "bytes": 191042760,
    "arrow_bytes": 2279552527,
-   "seconds": 4.974383540917188,
+   "seconds": 4.947490292135626,
    "same": true
   },
   {
@@ -176,7 +176,7 @@
    "threads": 1,
    "bytes": 560063640,
    "arrow_bytes": 2279552527,
-   "seconds": 1.143023333977908,
+   "seconds": 1.1355412076227367,
    "same": true
   },
   {
@@ -185,7 +185,7 @@
    "threads": 8,
    "bytes": 179425992,
    "arrow_bytes": 2279552527,
-   "seconds": 0.4187317918986082
+   "seconds": 0.411315459292382
   },
   {
    "data": "taxi",
@@ -193,15 +193,15 @@
    "threads": 8,
    "bytes": 187851874,
    "arrow_bytes": 2279552527,
-   "seconds": 0.759007915854454
+   "seconds": 0.7350524580106139
   },
   {
    "data": "taxi",
    "format": "duckdb",
    "threads": 8,
-   "bytes": 306720768,
+   "bytes": 306458624,
    "arrow_bytes": 2279552527,
-   "seconds": 1.0711759170517325
+   "seconds": 1.0927297077141702
   },
   {
    "data": "taxi",
@@ -209,7 +209,7 @@
    "threads": 8,
    "bytes": 191042760,
    "arrow_bytes": 2279552527,
-   "seconds": 1.7012057499960065
+   "seconds": 1.7094575837254524
   },
   {
    "data": "taxi",
@@ -217,7 +217,7 @@
    "threads": 8,
    "bytes": 560063639,
    "arrow_bytes": 2279552527,
-   "seconds": 0.5004909173585474
+   "seconds": 0.48401262471452355
   },
   {
    "data": "sensors",
@@ -225,7 +225,7 @@
    "threads": 1,
    "bytes": 92941816,
    "arrow_bytes": 368000000,
-   "seconds": 0.24189441604539752,
+   "seconds": 0.2403581659309566,
    "same": true
   },
   {
@@ -234,7 +234,7 @@
    "threads": 1,
    "bytes": 163126853,
    "arrow_bytes": 368000000,
-   "seconds": 0.7949492922052741,
+   "seconds": 0.8014227501116693,
    "same": true
   },
   {
@@ -243,7 +243,7 @@
    "threads": 1,
    "bytes": 111124556,
    "arrow_bytes": 368000000,
-   "seconds": 0.9919709172099829,
+   "seconds": 1.0065385405905545,
    "same": true
   },
   {
@@ -252,7 +252,7 @@
    "threads": 1,
    "bytes": 105124521,
    "arrow_bytes": 368000000,
-   "seconds": 0.6926451656036079,
+   "seconds": 0.6926229586824775,
    "same": true
   },
   {
@@ -261,7 +261,7 @@
    "threads": 1,
    "bytes": 89141248,
    "arrow_bytes": 368000000,
-   "seconds": 1.3007355001755059,
+   "seconds": 1.298090749885887,
    "same": true
   },
   {
@@ -270,7 +270,7 @@
    "threads": 1,
    "bytes": 95886952,
    "arrow_bytes": 368000000,
-   "seconds": 0.5813197079114616,
+   "seconds": 0.5642107496969402,
    "same": true
   },
   {
@@ -279,7 +279,7 @@
    "threads": 1,
    "bytes": 208098760,
    "arrow_bytes": 368000000,
-   "seconds": 0.07799133285880089,
+   "seconds": 0.0982984583824873,
    "same": true
   },
   {
@@ -288,7 +288,7 @@
    "threads": 8,
    "bytes": 92941816,
    "arrow_bytes": 368000000,
-   "seconds": 0.09072000021114945
+   "seconds": 0.09227424999698997
   },
   {
    "data": "sensors",
@@ -296,7 +296,7 @@
    "threads": 8,
    "bytes": 105124521,
    "arrow_bytes": 368000000,
-   "seconds": 0.1494289580732584
+   "seconds": 0.1387194157578051
   },
   {
    "data": "sensors",
@@ -304,7 +304,7 @@
    "threads": 8,
    "bytes": 90189824,
    "arrow_bytes": 368000000,
-   "seconds": 0.2071790830232203
+   "seconds": 0.20416566589847207
   },
   {
    "data": "sensors",
@@ -312,7 +312,7 @@
    "threads": 8,
    "bytes": 95886952,
    "arrow_bytes": 368000000,
-   "seconds": 0.15273308288305998
+   "seconds": 0.14836512506008148
   },
   {
    "data": "sensors",
@@ -320,7 +320,7 @@
    "threads": 8,
    "bytes": 208098759,
    "arrow_bytes": 368000000,
-   "seconds": 0.07110770791769028
+   "seconds": 0.06921037472784519
   }
  ]
 }

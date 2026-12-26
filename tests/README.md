@@ -1,6 +1,7 @@
 # Tests
 
 - `make test-c` builds and runs the C tests in `tests/c/test_*.c`. Each compares the library with plain loops on random data, and then reads damaged bytes.
+- For the thread pool, and code that threads share, run them under ThreadSanitizer, too: `make CFLAGS="-O1 -g -fsanitize=thread" test-c` in a copy of the sources, with `TSAN_OPTIONS=die_after_fork=0`.
 - `make asan` runs the same tests under AddressSanitizer and UndefinedBehaviorSanitizer. Damaged bytes mostly show there only, so run this after every change to a node.
 - `make test-py` runs the Python tests in `tests/py`. `tests/c/helper.c` gives them what the public interface does not have, such as a comparison of every value with the Arrow data it came from.
 

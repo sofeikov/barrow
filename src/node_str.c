@@ -1,9 +1,10 @@
 /* String nodes: opening, reading, predicates, and the choice between encodings.
  *
- * STR_RAW and FSST are called text nodes here: offsets in kid 0 cut a run of bytes into strings.
+ * STR_RAW, FSST and ZSTD are called text nodes here: offsets in kid 0 cut a run of bytes into strings.
  * Offsets are not checked when a node is opened, because that would mean unpacking all of them.
  * Every read brings the ones it uses into range instead, which costs next to nothing.
  */
+#include "frames.h"
 #include "fsst.h"
 
 #include <stdio.h>
@@ -14,7 +15,7 @@
 /* Bytes that may be read after any string of a text node: at least the header of the offsets kid
  * follows them in the file, and buffers of this file have as many to spare. */
 #define STR_SLACK 16
-_Static_assert(FSST_SLACK >= STR_SLACK, "decompressed strings need it too");
+_Static_assert(FSST_SLACK >= STR_SLACK && FRAME_GAP >= STR_SLACK, "decompressed strings need it too");
 
 /* ---- memory ---- */
 
@@ -41,6 +42,22 @@ uint8_t *brw_heap_get(brw_heap *h, size_t n)
     h->cur += n;
     h->left -= n;
     return p;
+}
+
+int brw_views_keep(brw_sv *v, size_t n, brw_heap *h)
+{
+    brw_sv last = { 0 };                 /* the one before, where it was. A row that repeats shares its copy */
+    uint8_t *copy = NULL;
+    for (size_t i = 0; i < n; i++) {
+        if (v[i].len <= 12) continue;
+        if (v[i].ptr != last.ptr || v[i].len != last.len) {
+            last = v[i];
+            if (!(copy = brw_heap_get(h, last.len))) return -1;
+            memcpy(copy, last.ptr, last.len);
+        }
+        v[i].ptr = copy;
+    }
+    return 0;
 }
 
 /* Give back the last n bytes of what brw_heap_get returned last. */
@@ -107,7 +124,7 @@ static int open_const(brw_node *nd, brw_in *in)
 
 static int open_text(brw_node *nd, brw_in *in, brw_arena *a)
 {
-    uint64_t len;
+    uint64_t len = 0;
     if (nd->enc == BRW_ENC_FSST) {
         const uint8_t *p;
         if (open_u64(in, &len) || !(p = brw_take_bytes(in, len))) return -1;
@@ -115,11 +132,21 @@ static int open_text(brw_node *nd, brw_in *in, brw_arena *a)
         if (!t || brw_fsst_open(p, len, t)) return -1;
         nd->u.str.table = t;
     }
-    if (open_u64(in, &len) || !(nd->u.str.data = brw_take_bytes(in, len))) return -1;
-    nd->u.str.len = len;
+    if (nd->enc == BRW_ENC_ZSTD) {
+        if (brw_frames_open(in, nd->n, a, &nd->u.str.frames)) return -1;
+    } else if (open_u64(in, &len) || !(nd->u.str.data = brw_take_bytes(in, len))) {
+        return -1;
+    }
     brw_node *off = nd->kid[0] = brw_kid_open(in, a);
     if (!off) return -1;
     if (off->cls != BRW_CLS_I64 || off->n != (uint64_t)nd->n + 1) return brw_fail("corrupt node: offsets that do not fit %u strings", nd->n);
+    if (nd->enc == BRW_ENC_ZSTD) {
+        brw_frames *fr = nd->u.str.frames;
+        if (brw_frames_place(fr, off, a)) return -1;
+        nd->u.str.len = fr->f[fr->n - 1].to;
+        return 0;
+    }
+    nd->u.str.len = len;
     uint32_t at[2] = { 0, nd->n };
     uint64_t ends[2];
     brw_num_gather(off, at, 2, ends);
@@ -127,7 +154,21 @@ static int open_text(brw_node *nd, brw_in *in, brw_arena *a)
     return 0;
 }
 
-/* The strings of block b lie between off[0] and off[rows], which are in range and never fall. */
+/* Bring the offsets of block b, which never fall, into the frames that hold its strings. */
+static void keep_in_frames(const brw_node *nd, size_t b, size_t rows, uint64_t *off)
+{
+    const brw_frames *fr = nd->u.str.frames;
+    for (const brw_frame *f = &fr->f[fr->of[b]]; f->end < b * BRW_BLOCK + rows; f++) {
+        size_t k = f->end - b * BRW_BLOCK;
+        if (off[k] == f->to) continue;
+        for (size_t i = 0; i < k; i++) off[i] = brw_min(off[i], f->to);
+        for (size_t i = k; i <= rows; i++) off[i] = brw_max(off[i], f->to);
+        off[k] = f->to;
+    }
+}
+
+/* The strings of block b lie between off[0] and off[rows], which are in range and never fall. For a
+ * ZSTD node, each string lies in its frame. */
 static size_t block_offsets(const brw_node *nd, size_t b, uint64_t off[BRW_BLOCK + 1])
 {
     size_t rows = brw_block_len(nd->n, b);
@@ -136,13 +177,37 @@ static size_t block_offsets(const brw_node *nd, size_t b, uint64_t off[BRW_BLOCK
         uint32_t next = (uint32_t)((b + 1) * BRW_BLOCK);
         brw_num_gather(nd->kid[0], &next, 1, off + BRW_BLOCK);
     }
-    /* A sign bit shows an offset beyond 2^63 or a step down. */
-    uint64_t len = nd->u.str.len, bad = 0;
-    for (size_t i = 0; i < rows; i++) bad |= off[i] | (off[i + 1] - off[i]);
-    if (bad >> 63 || off[rows] > len) {
-        for (size_t i = 0, last = 0; i <= rows; i++) last = off[i] = brw_max(last, brw_min(off[i], len));
+    uint64_t from = 0, to = nd->u.str.len;
+    if (nd->enc == BRW_ENC_ZSTD) {
+        const brw_frames *fr = nd->u.str.frames;
+        from = fr->f[fr->of[b]].from;
+        to = fr->f[brw_frame_of(fr, b * BRW_BLOCK + rows - 1)].to;
     }
+    /* A sign bit shows an offset beyond 2^63 or a step down. */
+    uint64_t bad = 0;
+    for (size_t i = 0; i < rows; i++) bad |= off[i] | (off[i + 1] - off[i]);
+    if (bad >> 63 || off[0] < from || off[rows] > to) {
+        for (size_t i = 0, last = from; i <= rows; i++) last = off[i] = brw_max(last, brw_min(off[i], to));
+    }
+    if (nd->enc == BRW_ENC_ZSTD) keep_in_frames(nd, b, rows, off);
     return rows;
+}
+
+/* Where the strings of a block are in memory: byte x of the node, or of the text of a ZSTD node, is
+ * at bytes[x]. That holds for the strings before `to`. Only a ZSTD node has more than one such
+ * piece in a block, and only where strings are long. */
+typedef struct {
+    const uint8_t *bytes;
+    size_t to;
+} piece;
+
+/* The piece with string i of block b. This decompresses a frame at its first use. */
+static piece piece_at(const brw_node *nd, size_t b, size_t rows, size_t i)
+{
+    if (nd->enc != BRW_ENC_ZSTD) return (piece){ nd->u.str.data, rows };
+    brw_frames *fr = nd->u.str.frames;
+    uint32_t f = brw_frame_of(fr, b * BRW_BLOCK + i);
+    return (piece){ need((void *)(uintptr_t)brw_frames_text(fr, f)), brw_min(fr->f[f].end - b * BRW_BLOCK, rows) };
 }
 
 /* A dictionary of n strings with room for `room` bytes and FSST_SLACK after them. The caller fills
@@ -161,36 +226,51 @@ static dictionary *new_dictionary(size_t n, size_t room, brw_arena *a, uint8_t *
     return d;
 }
 
+/* `nd` as a STR_RAW node: the text of a ZSTD node, decompressed at once into `a`. */
+static int unpack_text(brw_node *nd, brw_arena *a)
+{
+    uint8_t *text = brw_alloc_raw(a, nd->u.str.len + FSST_SLACK);
+    if (!text || brw_frames_unpack(nd->u.str.frames, text)) return -1;
+    memset(text + nd->u.str.len, 0, FSST_SLACK);
+    nd->enc = BRW_ENC_STR_RAW;
+    nd->u.str.data = text;
+    return 0;
+}
+
 static dictionary *open_dictionary(const brw_node *kid, brw_arena *a)
 {
     size_t n = kid->n, len = 0;
-    uint8_t *bytes;
-    uint64_t *end;
-    if (kid->enc != BRW_ENC_FSST) {
-        dictionary *d = brw_alloc_raw(a, sizeof *d + n * sizeof *d->sv);
-        if (!d) return NULL;
-        d->text = *kid;
-        brw_str_decode(kid, 0, brw_blocks(n), d->sv, NULL);     /* views into the file */
+    bool fsst = kid->enc == BRW_ENC_FSST;
+    uint8_t *bytes = NULL;
+    uint64_t *end = NULL, next = 0;
+    dictionary *d = fsst ? new_dictionary(n, 8 * kid->u.str.len, a, &bytes, &end) : brw_alloc_raw(a, sizeof *d + n * sizeof *d->sv);
+    if (!d) return NULL;
+    if (!fsst) d->text = *kid;            /* views into the file, or the unpacked text */
+    if (kid->enc == BRW_ENC_CONST) {
+        for (size_t i = 0; i < n; i++) d->sv[i] = kid->u.cst.sv;
         return d;
     }
-    dictionary *d = new_dictionary(n, 8 * kid->u.str.len, a, &bytes, &end);
-    if (!d) return NULL;
-    uint64_t next = 0;
     for (size_t b = 0; b < brw_blocks(n); b++) {
-        uint64_t in[BRW_BLOCK + 1], out[BRW_BLOCK + 1], *e = end + b * BRW_BLOCK;
+        uint64_t in[BRW_BLOCK + 1], out[BRW_BLOCK + 1];
+        brw_sv *sv = d->sv + b * BRW_BLOCK;
         size_t rows = block_offsets(kid, b, in);
-        /* Blocks that overlap could decompress to more than `bytes` holds. */
+        /* Blocks that overlap could decompress to more than `bytes` holds. And whoever hands out the
+         * views relies on it that the entries lie one after another: region_of in scan.c. */
         if (in[0] != next) {
             brw_fail("corrupt node: offsets that fall");
             return NULL;
         }
         next = in[rows];
+        if (!fsst) {
+            for (size_t i = 0; i < rows; i++) sv[i] = view_of(kid->u.str.data + in[i], in[i + 1] - in[i]);
+            continue;
+        }
         size_t more = brw_fsst_decode(kid->u.str.table, kid->u.str.data, in, rows, SIZE_MAX, bytes + len, out);
-        for (size_t i = 0; i < rows; i++) d->sv[b * BRW_BLOCK + i] = view_of(bytes + len + out[i], out[i + 1] - out[i]);
-        for (size_t i = 0; i <= rows; i++) e[i] = len + out[i];
+        for (size_t i = 0; i < rows; i++) sv[i] = view_of(bytes + len + out[i], out[i + 1] - out[i]);
+        for (size_t i = 0; i <= rows; i++) end[b * BRW_BLOCK + i] = len + out[i];
         len += more;
     }
-    d->text.u.str.len = len;
+    if (fsst) d->text.u.str.len = len;
     return d;
 }
 
@@ -206,8 +286,9 @@ static inline void copy32(uint8_t *to, const uint8_t *from, size_t n)
 }
 _Static_assert(FSST_SLACK >= 32, "there is room for it");
 
-/* Entries that leave out the first shared[i] bytes, because the one before starts with them too. */
-static dictionary *open_front(const brw_node *kid, const uint8_t *shared, brw_arena *tmp, brw_arena *a)
+/* Entries that leave out the first shared[i] bytes, because the one before starts with them too.
+ * `slack`: there are FSST_SLACK bytes behind the text of a STR_RAW node. */
+static dictionary *open_front(const brw_node *kid, bool slack, const uint8_t *shared, brw_arena *tmp, brw_arena *a)
 {
     bool fsst = kid->enc == BRW_ENC_FSST;
     if (!fsst && kid->enc != BRW_ENC_STR_RAW) {
@@ -246,7 +327,7 @@ static dictionary *open_front(const brw_node *kid, const uint8_t *shared, brw_ar
                 return NULL;
             }
             copy32(to, to - before, k);
-            if (fsst) copy32(to + k, rest + at[i], m);
+            if (slack || fsst) copy32(to + k, rest + at[i], m);
             else memcpy(to + k, rest + at[i], m);
             before = k + m;
             end[i + 1] = len += before;
@@ -271,15 +352,14 @@ static int open_dict(brw_node *nd, brw_in *in, brw_arena *a)
     brw_node *kid = nd->kid[1] = brw_kid_open(in, a);
     if (!kid) return -1;
     if (kid->cls != BRW_CLS_STR || kid->enc == BRW_ENC_DICT || kid->n != size) return brw_fail("corrupt node: a dictionary that is not one");
-    dictionary *d;
-    if (nd->flags & BRW_DICT_FRONT) {
-        brw_arena tmp = { NULL };
-        const uint8_t *shared = brw_take_bytes(in, size);
-        d = shared ? open_front(kid, shared, &tmp, a) : NULL;
-        brw_arena_free(&tmp);
-    } else {
-        d = open_dictionary(kid, a);
-    }
+    dictionary *d = NULL;
+    brw_node text = *kid;
+    bool front = nd->flags & BRW_DICT_FRONT, zstd = kid->enc == BRW_ENC_ZSTD;
+    brw_arena tmp = { NULL };           /* what is of no use once the entries are put together */
+    const uint8_t *shared = front ? brw_take_bytes(in, size) : NULL;
+    if ((!front || shared) && !(zstd && unpack_text(&text, front ? &tmp : a)))
+        d = front ? open_front(&text, zstd, shared, &tmp, a) : open_dictionary(&text, a);
+    brw_arena_free(&tmp);
     if (!d) return -1;
     nd->u.dict.size = (uint32_t)size;
     nd->u.dict.sv = d->sv;
@@ -292,7 +372,8 @@ int brw_str_open(brw_node *nd, brw_in *in, brw_arena *a)
     switch (nd->enc) {
     case BRW_ENC_CONST: return open_const(nd, in);
     case BRW_ENC_STR_RAW:
-    case BRW_ENC_FSST: return open_text(nd, in, a);
+    case BRW_ENC_FSST:
+    case BRW_ENC_ZSTD: return open_text(nd, in, a);
     case BRW_ENC_DICT: return open_dict(nd, in, a);
     default: return brw_fail("corrupt node: encoding %u does not hold strings", nd->enc);
     }
@@ -321,14 +402,16 @@ void brw_str_decode(const brw_node *nd, size_t b0, size_t nb, brw_sv *out, brw_h
             brw_codes_decode(nd->kid[0], b, 1, code);
             for (size_t i = 0; i < rows; i++) out[i] = nd->u.dict.sv[code[i]];
         } else {
-            uint64_t off[BRW_BLOCK + 1], end[BRW_BLOCK + 1], *at = off;
-            const uint8_t *bytes = nd->u.str.data;
+            uint64_t off[BRW_BLOCK + 1], end[BRW_BLOCK + 1];
             block_offsets(nd, b, off);
             if (nd->enc == BRW_ENC_FSST) {
-                bytes = decompress(nd, off, rows, end, heap);
-                at = end;
+                const uint8_t *bytes = decompress(nd, off, rows, end, heap);
+                for (size_t i = 0; i < rows; i++) out[i] = view_of(bytes + end[i], end[i + 1] - end[i]);
+                continue;
             }
-            for (size_t i = 0; i < rows; i++) out[i] = view_of(bytes + at[i], at[i + 1] - at[i]);
+            for (size_t i = 0; i < rows;) {
+                for (piece p = piece_at(nd, b, rows, i); i < p.to; i++) out[i] = view_of(p.bytes + off[i], off[i + 1] - off[i]);
+            }
         }
     }
 }
@@ -353,9 +436,18 @@ static void gather_text(const brw_node *nd, const uint32_t *idx, size_t m, brw_s
         if (i > 0 && idx[i] == idx[i - 1]) { out[i] = out[i - 1]; continue; }
         uint64_t *o = off + k;
         k += 2;
-        o[1] = brw_min(o[1], nd->u.str.len);
-        o[0] = brw_min(o[0], o[1]);
-        const uint8_t *p = nd->u.str.data + o[0];
+        uint64_t from = 0, to = nd->u.str.len;
+        const uint8_t *p = nd->u.str.data;
+        if (nd->enc == BRW_ENC_ZSTD) {
+            brw_frames *fr = nd->u.str.frames;
+            uint32_t f = brw_frame_of(fr, idx[i]);
+            from = fr->f[f].from;
+            to = fr->f[f].to;
+            p = need((void *)(uintptr_t)brw_frames_text(fr, f));
+        }
+        o[1] = brw_max(from, brw_min(o[1], to));
+        o[0] = brw_max(from, brw_min(o[0], o[1]));
+        p += o[0];
         size_t len = o[1] - o[0];
         if (nd->enc == BRW_ENC_FSST) {
             p = decompress(nd, o, 1, end, heap);
@@ -381,6 +473,58 @@ void brw_str_gather(const brw_node *nd, const uint32_t *idx, size_t m, brw_sv *o
             gather_text(nd, idx, k, out, heap);
         }
     }
+}
+
+/* ---- frames before they are needed ---- */
+
+/* Whether any of the rows [from, to) is selected. */
+static bool any_row(const uint64_t *sel, size_t from, size_t to)
+{
+    for (size_t at = from, next; at < to; at = next) {
+        next = brw_min((at / 64 + 1) * 64, to);
+        if (sel[at / 64] >> (at % 64) & ~UINT64_C(0) >> (64 - (next - at))) return true;
+    }
+    return false;
+}
+
+typedef struct {
+    brw_frames *fr;
+    size_t n;
+    uint32_t which[256];
+} frame_list;
+
+static void add_frame(frame_list *l, uint32_t i)
+{
+    if (atomic_load_explicit(&l->fr->f[i].done, memory_order_relaxed)) return;
+    if (l->n == sizeof l->which / sizeof *l->which) {
+        brw_frames_ahead(l->fr, l->which, l->n);
+        l->n = 0;
+    }
+    l->which[l->n++] = i;
+}
+
+void brw_str_ahead(const brw_node *nd, size_t b0, size_t nb, const uint64_t *sel)
+{
+    if (nd->enc != BRW_ENC_ZSTD) return;
+    frame_list l = { .fr = nd->u.str.frames };
+    size_t first = b0 * BRW_BLOCK, stop = brw_min(first + nb * BRW_BLOCK, nd->n);
+    for (uint32_t i = l.fr->of[b0]; i < l.fr->n && l.fr->f[i].row < stop; i++) {
+        const brw_frame *f = &l.fr->f[i];
+        if (!sel || any_row(sel, brw_max(f->row, first) - first, brw_min(f->end, stop) - first)) add_frame(&l, i);
+    }
+    brw_frames_ahead(l.fr, l.which, l.n);
+}
+
+void brw_str_ahead_of(const brw_node *nd, const uint32_t *idx, size_t m)
+{
+    if (nd->enc != BRW_ENC_ZSTD) return;
+    frame_list l = { .fr = nd->u.str.frames };
+    for (size_t i = 0; i < m;) {
+        uint32_t f = brw_frame_of(l.fr, idx[i]);
+        add_frame(&l, f);
+        while (i < m && idx[i] < l.fr->f[f].end) i++;
+    }
+    brw_frames_ahead(l.fr, l.which, l.n);
 }
 
 /* ---- tests ---- */
@@ -641,11 +785,13 @@ static void equal_rows(const brw_node *nd, const key *keys, size_t nkeys, size_t
     if (nkeys > 1 || keys[0].len > 0 || !packed) block_offsets(nd, b, off);
     if (!packed) rows_of_lengths(keys, nkeys, off, rows, words);
     if (nkeys == 1 && keys[0].len == 0) return;
+    piece at = { NULL, 0 };              /* a frame is not decompressed for lengths alone */
     for (size_t w = 0; w < nw; w++) {
         if (sel) words[w] &= sel[w];
         for (uint64_t left = words[w]; left; left &= left - 1) {
             size_t i = 64 * w + (size_t)__builtin_ctzll(left);
-            const uint8_t *p = nd->u.str.data + off[i];
+            if (i >= at.to) at = piece_at(nd, b, rows, i);
+            const uint8_t *p = at.bytes + off[i];
             size_t len = off[i + 1] - off[i];
             bool same = nkeys > 1 ? key_in(keys, nkeys, p, len) : len == keys[0].len && same_bytes(p, keys[0].p, len);
             if (!same) words[w] &= ~(left & -left);
@@ -653,12 +799,10 @@ static void equal_rows(const brw_node *nd, const key *keys, size_t nkeys, size_t
     }
 }
 
-/* Rows that contain the needle, from one search over the bytes of all of them. */
-static void rows_with(const needle *x, const uint8_t *bytes, const uint64_t *off, size_t n, uint64_t *words)
+/* Mark the rows from `i` to `to` that contain the needle, with one search over the bytes of all of them. */
+static void rows_with(const needle *x, const uint8_t *bytes, const uint64_t *off, size_t i, size_t to, uint64_t *words)
 {
-    memset(words, 0, brw_words(n) * 8);
-    const uint8_t *h = bytes + off[0], *end = bytes + off[n];
-    size_t i = 0;
+    const uint8_t *h = bytes + off[i], *end = bytes + off[to];
     while ((h = find(x, h, end))) {
         uint64_t at = (uint64_t)(h - bytes);
         while (off[i + 1] <= at) i++;
@@ -671,22 +815,14 @@ static void rows_with(const needle *x, const uint8_t *bytes, const uint64_t *off
     }
 }
 
-/* Rows that start with x, which is not empty. */
-static void rows_starting(const brw_sv *x, const uint8_t *bytes, const uint64_t *off, size_t n, uint64_t *words)
+/* Which of the rows from `i` to `to` start with x, which is not empty: a byte in `hit` for each. */
+static void rows_starting(const brw_sv *x, const uint8_t *bytes, const uint64_t *off, size_t i, size_t to, uint8_t *restrict hit)
 {
     const uint8_t *p = brw_sv_data(x);
     size_t len = x->len;
     uint64_t head = load_upto8(p, len), mask = ~UINT64_C(0) >> (64 - 8 * brw_min(len, 8));
-    uint8_t hit[BRW_BLOCK];
-    for (size_t i = 0; i < n; i++) hit[i] = (off[i + 1] - off[i] >= len) & (((load64(bytes + off[i]) ^ head) & mask) == 0);
-    bm_pack(hit, words, n);
-    if (len <= 8) return;
-    for (size_t w = 0; w < brw_words(n); w++) {
-        for (uint64_t left = words[w]; left; left &= left - 1) {
-            const uint8_t *q = bytes + off[64 * w + (size_t)__builtin_ctzll(left)];
-            if (memcmp(q + 8, p + 8, len - 8) != 0) words[w] &= ~(left & -left);
-        }
-    }
+    for (size_t k = i; k < to; k++) hit[k] = (off[k + 1] - off[k] >= len) & (((load64(bytes + off[k]) ^ head) & mask) == 0);
+    for (; len > 8 && i < to; i++) if (hit[i]) hit[i] = memcmp(bytes + off[i] + 8, p + 8, len - 8) == 0;
 }
 
 /* So many selected rows of a block, or fewer, are fetched one by one instead. */
@@ -734,6 +870,7 @@ static void mask_text(const brw_node *nd, const test *t, size_t b0, size_t nb, c
     else if (t->op == BRW_OP_CONTAINS) x = (needle){ brw_sv_data(t->str), t->str[0].len };
     else limit = (size_t)brw_max(t->str[0].len, t->str[t->nstr - 1].len) + 1;
 
+    if (!equal) brw_str_ahead(nd, b0, nb, sel);
     uint8_t *text = NULL;            /* a decompressed block; reused, and grown when needed */
     size_t cap = 0;
     for (size_t b = b0; b < b0 + nb; b++, words += BRW_BLOCK_WORDS, sel = sel ? sel + BRW_BLOCK_WORDS : NULL) {
@@ -752,24 +889,26 @@ static void mask_text(const brw_node *nd, const test *t, size_t b0, size_t nb, c
             continue;
         }
         uint64_t off[BRW_BLOCK + 1], end[BRW_BLOCK + 1], *at = off;
-        const uint8_t *bytes = nd->u.str.data;
         block_offsets(nd, b, off);
         if (nd->enc == BRW_ENC_FSST) {
             size_t room = 8 * (off[rows] - off[0]) + FSST_SLACK;
             if (room > cap) text = need(brw_heap_get(&heap, cap = room + room / 2));
-            brw_fsst_decode(nd->u.str.table, bytes, off, rows, limit, text, end);
-            bytes = text;
+            brw_fsst_decode(nd->u.str.table, nd->u.str.data, off, rows, limit, text, end);
             at = end;
         }
-        if (t->op == BRW_OP_CONTAINS || t->op == BRW_OP_PREFIX) {
-            if (t->op == BRW_OP_CONTAINS) rows_with(&x, bytes, at, rows, words);
-            else rows_starting(t->str, bytes, at, rows, words);
-            if (t->neg) flip(words, rows);
-        } else {
-            brw_sv v[BRW_BLOCK];
-            for (size_t i = 0; i < rows; i++) v[i] = view_of(bytes + at[i], at[i + 1] - at[i]);
-            test_views(t, v, rows, words);
+        brw_sv v[BRW_BLOCK];
+        uint8_t hit[BRW_BLOCK];
+        memset(words, 0, brw_words(rows) * 8);
+        for (size_t i = 0; i < rows;) {
+            piece p = text ? (piece){ text, rows } : piece_at(nd, b, rows, i);
+            if (t->op == BRW_OP_CONTAINS) rows_with(&x, p.bytes, at, i, p.to, words);
+            else if (t->op == BRW_OP_PREFIX) rows_starting(t->str, p.bytes, at, i, p.to, hit);
+            else for (size_t k = i; k < p.to; k++) v[k] = view_of(p.bytes + at[k], at[k + 1] - at[k]);
+            i = p.to;
         }
+        if (t->op == BRW_OP_PREFIX) bm_pack(hit, words, rows);
+        if (t->op != BRW_OP_PREFIX && t->op != BRW_OP_CONTAINS) test_views(t, v, rows, words);
+        else if (t->neg) flip(words, rows);
     }
     brw_heap_free(&heap);
 }
@@ -1059,7 +1198,7 @@ static int put_const(brw_strs s, brw_buf *out)
 /* The offsets kid. It may not have kids itself: every read of the strings goes through it. */
 static int put_offsets(const uint64_t *off, size_t n, const brw_enc_opts *o, brw_buf *out)
 {
-    brw_enc_opts leaf = { 0, (o->disable & ~BRW_FORCE) | 1u << BRW_ENC_SCALE };
+    brw_enc_opts leaf = { .disable = (o->disable & ~BRW_FORCE) | 1u << BRW_ENC_SCALE };
     return brw_enc_num(BRW_CLS_I64, off, n + 1, &leaf, out);
 }
 
@@ -1109,6 +1248,41 @@ static int put_fsst(brw_strs s, const brw_fsst_enc *e, const brw_enc_opts *o, br
     if (put_offsets(off, s.n, o, out)) return -1;
     brw_node_end(out, at);
     return out->oom ? -1 : 0;
+}
+
+/* Levels of zstd. With the one for BRW_TEXT_SMALL, a file with much text takes 1.7 times as long to
+ * write. It is read a little faster, because there is less to read. */
+#define ZSTD_LEVEL 3
+#define ZSTD_LEVEL_SMALL 9
+/* Bytes of text in a frame. The more, the better it compresses, and the longer one string takes to
+ * read: about 0.2 ms at this size. Above 256 KB, zstd also has better settings for its level than
+ * below. All entries of a dictionary are needed at once. So a larger frame costs time only where
+ * several threads could share the work, and SMALL has a single one. */
+#define FRAME_ROWS ((size_t)256 << 10)
+#define FRAME_ENTRIES ((size_t)512 << 10)
+#define FRAME_ENTRIES_SMALL ((size_t)1 << 40)
+
+/* 1, or 0 with nothing written when a reader would refuse text that is so much larger, or -1. */
+static int put_zstd(brw_strs s, const brw_enc_opts *o, brw_buf *out, brw_arena *a)
+{
+    uint64_t *off = brw_alloc_raw(a, (s.n + 1) * 8);
+    if (!off) return -1;
+    off[0] = 0;
+    for (size_t i = 0; i < s.n; i++) off[i + 1] = off[i] + s.v[i].len;
+    uint8_t *text = brw_alloc_raw(a, off[s.n]);
+    if (!text) return -1;
+    for (size_t i = 0; i < s.n; i++) memcpy(text + off[i], brw_sv_data(&s.v[i]), s.v[i].len);
+    size_t at = brw_node_begin(out, BRW_ENC_ZSTD, BRW_CLS_STR, 0, s.n);
+    bool small = o->text == BRW_TEXT_SMALL;
+    size_t least = !o->entries ? FRAME_ROWS : small ? FRAME_ENTRIES_SMALL : FRAME_ENTRIES;
+    int done = brw_frames_put(text, off, s.n, least, small ? ZSTD_LEVEL_SMALL : ZSTD_LEVEL, out, a);
+    if (done <= 0) {
+        out->len = at;
+        return done;
+    }
+    if (put_offsets(off, s.n, o, out)) return -1;
+    brw_node_end(out, at);
+    return out->oom ? -1 : 1;
 }
 
 /* How many of the first bytes of a and b are the same, up to 255. */
@@ -1167,7 +1341,10 @@ static int put_dict(brw_strs s, const distinct *d, const brw_enc_opts *o, brw_bu
     uint64_t size = d->size;
     brw_buf_put(out, &size, 8);
     uint32_t disable = o->disable & ~BRW_FORCE;
-    brw_enc_opts ko = { o->depth - 1, disable }, vo = { o->depth - 1, disable | 1u << BRW_ENC_DICT };
+    brw_enc_opts ko = { .depth = o->depth - 1, .disable = disable }, vo = ko;
+    vo.text = o->text;
+    vo.entries = true;
+    vo.disable |= 1u << BRW_ENC_DICT;
     if (front) vo.disable |= 1u << BRW_ENC_CONST;       /* `open_front` knows text nodes only */
     if (brw_enc_num(BRW_CLS_I64, code, s.n, &ko, out)) return -1;
     if (brw_enc_str((brw_strs){ .v = sorted, .n = d->size }, &vo, out)) return -1;
@@ -1197,8 +1374,22 @@ static double codes_cost(const distinct *d, size_t n)
 #define FSST_GAIN 0.85
 /* Text rarely shrinks more than this, so a dictionary that beats it is taken without training. */
 #define FSST_BEST 0.2
-/* Fewer bytes than this do not pay for a symbol table. */
-#define FSST_LEAST 512
+/* Fewer bytes than this do not pay for a symbol table, or for a table of frames. */
+#define PACK_LEAST 512
+/* ZSTD in the profile SMALL must be this much smaller than the best of the others. */
+#define ZSTD_GAIN 0.9
+/* In AUTO it must save this share of the text against FSST, or against plain bytes, which need no time
+ * at all to decompress. zstd takes up to 0.6 ms longer than FSST for 1 MB of text. At 0.45 ms, the
+ * first share saves time as well where a thread gets less than about 330 MB/s from the disk. */
+#define ZSTD_SAVES 0.15
+#define ZSTD_SAVES_RAW 0.33
+
+/* Whether to use ZSTD where it takes `zstd` bytes and the best other text node takes `other`. */
+static bool take_zstd(const brw_enc_opts *o, double zstd, double other, bool fsst, double bytes)
+{
+    if (o->text == BRW_TEXT_SMALL || o->disable & BRW_FORCE) return zstd <= ZSTD_GAIN * other;
+    return other - zstd >= (fsst ? ZSTD_SAVES : ZSTD_SAVES_RAW) * bytes;
+}
 
 /* The strings as a text node stores them, with nothing in the slots of nulls: a copy of the string before
  * would take its full length again. Codes and constants are small, and they repeat it. */
@@ -1235,6 +1426,9 @@ static int try_dict(brw_strs s, const distinct *d, const brw_enc_opts *o, double
 static int encode(brw_strs s, const brw_enc_opts *o, brw_buf *out, brw_arena *a, brw_fsst_enc **table)
 {
     bool force = o->disable & BRW_FORCE, dict = allowed(o, BRW_ENC_DICT) && o->depth > 0, fsst = allowed(o, BRW_ENC_FSST);
+    /* A query that needs few rows would decompress whole frames for them, and FSST opens single rows.
+     * The entries of a dictionary are needed together anyway. So AUTO uses ZSTD only there. */
+    bool zstd = allowed(o, BRW_ENC_ZSTD) && o->text != BRW_TEXT_FAST && (o->text == BRW_TEXT_SMALL || o->entries || force);
     size_t same = 1;
     for (; same < s.n && brw_sv_eq(&s.v[same], &s.v[0]); same++) {}
     if (same == s.n && allowed(o, BRW_ENC_CONST)) return put_const(s, out);
@@ -1248,17 +1442,18 @@ static int encode(brw_strs s, const brw_enc_opts *o, brw_buf *out, brw_arena *a,
     }
     if (dict && force) return put_dict(s, &d, o, out, a);
 
-    fsst = fsst && (force || bytes >= FSST_LEAST);
+    fsst = fsst && (force || bytes >= PACK_LEAST);
+    zstd = zstd && (force ? bytes > 0 : bytes >= PACK_LEAST);
     double raw = (double)bytes + offsets_cost(s.n, (double)bytes), ratio = 1;
     double dict_rest = dict ? codes_cost(&d, s.n) + offsets_cost(d.size, (double)d.bytes) : 0, dict_size = dict_rest + (dict ? (double)d.bytes : 0);
     bool written = false;           /* then dict_size is no estimate */
     if (dict) {
-        double best = FSST_BEST * (double)bytes + offsets_cost(s.n, FSST_BEST * (double)bytes), most = DICT_MARGIN * (fsst ? best : raw);
+        double best = FSST_BEST * (double)bytes + offsets_cost(s.n, FSST_BEST * (double)bytes), most = DICT_MARGIN * (fsst || zstd ? best : raw);
         written = dict_size <= most;
         int kept = written ? try_dict(s, &d, o, most, &dict_size, out, a) : 0;
         if (kept) return kept < 0 ? -1 : 0;
     }
-    double text = raw;              /* the better of STR_RAW and FSST */
+    double text = raw;              /* the best text node */
     size_t table_len = 0;
     brw_strs t = s;
     if (blank_nulls(&t, a)) return -1;
@@ -1270,21 +1465,39 @@ static int encode(brw_strs s, const brw_enc_opts *o, brw_buf *out, brw_arena *a,
         fsst = force || small <= FSST_GAIN * raw;
         if (fsst) text = small;
     }
+    double other = text;            /* the best one but ZSTD */
+    if (zstd) {
+        double r = brw_frames_ratio(t.v, t.n, bytes, a), small = r * (double)bytes + offsets_cost(s.n, (double)bytes);
+        if (r < 0) return -1;
+        zstd = (force && !fsst) || take_zstd(o, small, other, fsst, (double)bytes);
+        if (zstd) {
+            text = small;
+            ratio = r;
+            table_len = 0;
+        }
+    }
     if (dict) {
         double small = dict_rest + ratio * (double)d.bytes + (double)table_len;
-        if (!written && fsst && small < dict_size) dict_size = small;
-        int kept = dict_size <= DICT_MARGIN * text ? try_dict(s, &d, o, DICT_MARGIN * text, &dict_size, out, a) : 0;
+        if (!written && (fsst || zstd) && small < dict_size) dict_size = small;
+        double most = DICT_MARGIN * text;
+        int kept = dict_size <= most ? try_dict(s, &d, o, most, &dict_size, out, a) : 0;
         if (kept) return kept < 0 ? -1 : 0;
     }
     size_t start = out->len;
-    if (fsst) {
+    if (zstd) {
+        int done = put_zstd(t, o, out, a);
+        if (done < 0) return -1;
+        zstd = done && (force || (double)(out->len - start) <= other);
+        if (!zstd) out->len = start;        /* the sample promised too much */
+    }
+    if (!zstd && fsst) {
         if (put_fsst(t, *table, o, out, a)) return -1;
         if (!force && (double)(out->len - start) > FSST_GAIN * raw) {
             out->len = start;               /* the sample promised too much */
             fsst = false;
         }
     }
-    if (!fsst && put_raw(t, o, out, a)) return -1;
+    if (!zstd && !fsst && put_raw(t, o, out, a)) return -1;
     /* Where most strings are empty, the offsets take far more than their estimate says. So compare
      * the dictionary once more with what was written. */
     size_t end = out->len;

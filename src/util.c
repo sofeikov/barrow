@@ -309,31 +309,79 @@ int brw_workers(int nthreads)
     return nthreads <= 0 ? brw_cores() : nthreads > MAX_THREADS ? MAX_THREADS : nthreads;
 }
 
-typedef struct job {
+/* A call of brw_parallel, or of brw_share in one of its tasks. */
+typedef struct job job;
+struct job {
     void (*fn)(void *, size_t, int);
     void *ctx;
     size_t ntasks;
     atomic_size_t next;
     int workers;            /* most threads that may join, the caller included */
-    int joined, running;    /* under the pool's lock */
-    struct job *link;
-} job;
+    int joined, running;    /* under the pool's lock, as `active` */
+    job *root;              /* the call of brw_parallel that this belongs to: itself, or the one it was made in */
+    int most, active;       /* of a root: threads that it and the jobs in it may use, and do use */
+    job *link;
+};
 
 static struct {
     pthread_mutex_t lock;
     pthread_cond_t work, done;
     job *jobs;              /* those that threads may still join */
     int threads;
-    pid_t owner;            /* a forked child has none of the threads */
-} pool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, 0, 0 };
+} pool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, 0 };
 
-static _Thread_local int inside;   /* this thread runs a task */
+static _Thread_local job *inside;      /* the root of the task that this thread runs */
+static _Thread_local int allowed = 1;  /* threads for brw_share in a task that runs without a job */
+
+/* A forked child has none of the threads, and the lock may belong to one of them. The library asks for
+ * this when it is loaded, here and in other files: a fork does not see handlers that come while it runs. */
+static void after_fork(void)
+{
+    pool.lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    pool.work = pool.done = (pthread_cond_t)PTHREAD_COND_INITIALIZER;
+    pool.jobs = NULL;
+    pool.threads = 0;
+}
+__attribute__((constructor)) static void at_load(void)
+{
+    pthread_atfork(NULL, NULL, after_fork);
+    /* On x86, the kernels find out at their first call what the CPU has, and note it without a lock. Threads
+     * would note the same, but it is a race. So each file of them has a first call here. */
+    const uint8_t zero = 0;
+    uint64_t word;
+    bm_pack(&zero, &word, 1);
+    dict_cmp_bitmask_u8(&zero, &zero, 1, &word, 1);
+    bp256_have_simd();
+}
 
 static void work_on(job *j, int worker)
 {
-    inside = 1;
+    job *was = inside;
+    inside = j->root;
     for (size_t t; (t = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed)) < j->ntasks;) j->fn(j->ctx, t, worker);
-    inside = 0;
+    inside = was;
+}
+
+/* The rest is called with the lock. */
+
+/* A job that one more thread may join: any, or only those made in `root`. */
+static job *open_job(const job *root)
+{
+    job *j = pool.jobs;
+    while (j && ((root && j->root != root) || j->joined >= j->workers || j->root->active >= j->root->most || atomic_load(&j->next) >= j->ntasks)) j = j->link;
+    return j;
+}
+
+static void join(job *j)
+{
+    int worker = j->joined++;
+    j->running++;
+    j->root->active++;
+    pthread_mutex_unlock(&pool.lock);
+    work_on(j, worker);
+    pthread_mutex_lock(&pool.lock);
+    j->root->active--;
+    if (--j->running == 0) pthread_cond_broadcast(&pool.done);
 }
 
 static void *pool_main(void *unused)
@@ -344,46 +392,69 @@ static void *pool_main(void *unused)
 #endif
     pthread_mutex_lock(&pool.lock);
     for (;;) {
-        job *j = pool.jobs;
-        while (j && (j->joined >= j->workers || atomic_load(&j->next) >= j->ntasks)) j = j->link;
-        if (!j) { pthread_cond_wait(&pool.work, &pool.lock); continue; }
-        int worker = j->joined++;
-        j->running++;
-        pthread_mutex_unlock(&pool.lock);
-        work_on(j, worker);
-        pthread_mutex_lock(&pool.lock);
-        if (--j->running == 0) pthread_cond_broadcast(&pool.done);
+        job *j = open_job(NULL);
+        if (j) join(j);
+        else pthread_cond_wait(&pool.work, &pool.lock);
     }
     return NULL;
 }
 
-void brw_parallel(int nthreads, size_t ntasks, void (*fn)(void *, size_t, int), void *ctx)
+/* Let others join, work, and wait until all tasks are done. */
+static void run_job(job *j)
 {
-    size_t want = brw_min((size_t)brw_workers(nthreads), ntasks);
-    if (want <= 1 || inside) {
-        for (size_t t = 0; t < ntasks; t++) fn(ctx, t, 0);
-        return;
-    }
-    job j = { .fn = fn, .ctx = ctx, .ntasks = ntasks, .workers = (int)want, .joined = 1 };
+    const job *root = j->root;
     pthread_mutex_lock(&pool.lock);
-    if (pool.owner != getpid()) { pool.owner = getpid(); pool.threads = 0; pool.jobs = NULL; }
-    while (pool.threads < (int)want - 1) {
+    /* A thread that wakes up and finds nothing costs about as much as a small task. So there are no more
+     * than can join, and no more are woken. */
+    while (pool.threads < (j == root ? j->workers : root->most) - 1) {
         pthread_t t;
         if (pthread_create(&t, NULL, pool_main, NULL) != 0) break;
         pthread_detach(t);
         pool.threads++;
     }
-    j.link = pool.jobs;
-    pool.jobs = &j;
-    pthread_cond_broadcast(&pool.work);
+    j->link = pool.jobs;
+    pool.jobs = j;
+    int help = root->most - root->active;
+    if (help > j->workers - 1) help = j->workers - 1;
+    if (help >= pool.threads) pthread_cond_broadcast(&pool.work);
+    else for (int i = 0; i < help; i++) pthread_cond_signal(&pool.work);
+    if (help > 0 && j != root) pthread_cond_broadcast(&pool.done);      /* the caller of the root may wait there */
     pthread_mutex_unlock(&pool.lock);
 
-    work_on(&j, 0);
+    work_on(j, 0);
 
     pthread_mutex_lock(&pool.lock);
     for (job **at = &pool.jobs; *at; at = &(*at)->link) {
-        if (*at == &j) { *at = j.link; break; }
+        if (*at == j) { *at = j->link; break; }
     }
-    while (j.running > 0) pthread_cond_wait(&pool.done, &pool.lock);
+    if (j->root == j) j->active--;
+    while (j->running > 0) {
+        job *in = j->root == j ? open_job(j) : NULL;
+        if (in) join(in);
+        else pthread_cond_wait(&pool.done, &pool.lock);
+    }
     pthread_mutex_unlock(&pool.lock);
+}
+
+void brw_parallel(int nthreads, size_t ntasks, void (*fn)(void *, size_t, int), void *ctx)
+{
+    int most = brw_workers(nthreads);
+    size_t want = brw_min((size_t)most, ntasks);
+    if (want <= 1 || inside) {
+        int was = allowed;
+        allowed = most;
+        for (size_t t = 0; t < ntasks; t++) fn(ctx, t, 0);
+        allowed = was;
+        return;
+    }
+    job j = { .fn = fn, .ctx = ctx, .ntasks = ntasks, .workers = (int)want, .joined = 1, .root = &j, .most = most, .active = 1 };
+    run_job(&j);
+}
+
+void brw_share(size_t ntasks, void (*fn)(void *, size_t, int), void *ctx)
+{
+    if (!inside) { brw_parallel(allowed, ntasks, fn, ctx); return; }
+    if (ntasks <= 1 || inside->most <= 1) { for (size_t t = 0; t < ntasks; t++) fn(ctx, t, 0); return; }
+    job j = { .fn = fn, .ctx = ctx, .ntasks = ntasks, .workers = (int)brw_min((size_t)inside->most, ntasks), .joined = 1, .root = inside };
+    run_job(&j);
 }

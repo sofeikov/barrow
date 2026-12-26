@@ -80,6 +80,21 @@ DATASETS = {"hits": load_hits, "taxi": load_taxi, "sensors": load_sensors, "zone
 _loaded: dict[str, pa.Table] = {}
 
 
+def written(path: Path, table, **options) -> Path:
+    """The barrow file at `path`, with what `table()` gives. It is written when it is missing or older than the
+    library, so that no benchmark reads what another version wrote."""
+    import barrow as bw
+    from barrow import _lib
+    if not path.exists() or path.stat().st_mtime < Path(_lib._path()).stat().st_mtime:
+        bw.write_table(table(), path, **options)
+    return path
+
+
+def brw(name: str) -> Path:
+    """The barrow file of a dataset, written with the default options."""
+    return written(OUT / f"{name}.brw", lambda: dataset(name))
+
+
 def dataset(name: str) -> pa.Table:
     if name not in _loaded:
         _loaded[name] = DATASETS[name]()

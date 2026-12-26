@@ -70,6 +70,9 @@ static int passing(const loader *l, uint32_t rg, uint64_t *mask, uint64_t *more)
         const brw_chunk *c = dim_chunk(x, rg, i);
         if (!c) return -1;
         brw_chunk_mask(c, &l->pred[i], 0, nb, mask, more);
+        int bad = brw_chunk_check(f, rg, x->dim_use[i], c);
+        brw_chunk_done(c);
+        if (bad) return -1;
         bm_binop(mask, more, mask, count, BM_OP_AND);
     }
     return 0;
@@ -86,9 +89,11 @@ static uint32_t list_bits(const uint64_t *mask, size_t words, uint32_t *out)
 static void read_rows(const brw_node *nd, const uint32_t *row, uint32_t n, uint32_t count, uint64_t *num, brw_sv *str, brw_heap *heap)
 {
     bool few = n < count / FEW_ROWS;
+    if (few && str) brw_str_ahead_of(nd, row, n);
     if (few && str) brw_str_gather(nd, row, n, str, heap);
     if (few && num) brw_num_gather(nd, row, n, num);
     if (few) return;
+    if (str) brw_str_ahead(nd, 0, brw_blocks(count), NULL);
     if (str) brw_str_decode(nd, 0, brw_blocks(count), str, heap);
     if (num) brw_num_decode(nd, 0, brw_blocks(count), num);
     if (n == count) return;
@@ -138,6 +143,15 @@ static uint32_t useful_keys(const loader *l, uint64_t *key, uint32_t *row, uint3
     return m;
 }
 
+/* The last use of a chunk of the dimension table: check it, and copy strings that would go with it. */
+static int dim_done(x_query *x, uint32_t rg, int use, const brw_chunk *c, brw_sv *str, uint32_t n)
+{
+    int bad = brw_chunk_check(x->q->dim, rg, x->dim_use[use], c);
+    if (!bad && !c->kept && str) bad = brw_views_keep(str, n, &x->dim.heap[rg]);
+    brw_chunk_done(c);
+    return bad;
+}
+
 static int find_rows(const loader *l, uint32_t rg)
 {
     x_query *x = l->x;
@@ -147,9 +161,10 @@ static int find_rows(const loader *l, uint32_t rg)
     if (!mask || !more || passing(l, rg, mask, more)) return -1;
     size_t n = bm_count(mask, count);
     if (n == 0) return 0;
-    const brw_chunk *c = dim_chunk(x, rg, x->q->ndim_preds);
+    int use = x->q->ndim_preds;
+    const brw_chunk *c = dim_chunk(x, rg, use);
     if (!c) return -1;
-    if (!c->root) return 0;
+    if (!c->root) return dim_done(x, rg, use, c, NULL, 0);
     if (c->valid) {
         bm_binop(mask, c->valid, mask, count, BM_OP_AND);
         n = bm_count(mask, count);
@@ -158,11 +173,11 @@ static int find_rows(const loader *l, uint32_t rg)
     p->row = brw_alloc_raw(&p->arena, brw_max(n, 1) * sizeof *p->row);
     if (str) p->str = brw_alloc_raw(&p->arena, full * sizeof *p->str);
     else p->num = brw_alloc_raw(&p->arena, full * 8);
-    if (!p->row || (!p->str && !p->num)) return -1;
+    if (!p->row || (!p->str && !p->num)) { brw_chunk_done(c); return -1; }
     list_bits(mask, full / 64, p->row);
     read_rows(c->root, p->row, (uint32_t)n, (uint32_t)count, p->num, p->str, &x->dim.heap[rg]);
     p->n = str ? useful_strs(l, p->str, p->row, (uint32_t)n) : useful_keys(l, p->num, p->row, (uint32_t)n);
-    return 0;
+    return dim_done(x, rg, use, c, p->str, p->n);
 }
 
 static void find_task(void *ctx, size_t rg, int worker)
@@ -184,16 +199,18 @@ static int read_keys(const loader *l, uint32_t rg)
     brw_sv *str = NULL;
     for (int k = 0; k < x->nkeys && p->n > 0; k++) {
         if (!x->q->keys[k].dim) continue;
-        const brw_chunk *c = dim_chunk(x, rg, x->q->ndim_preds + 1 + k);
+        int use = x->q->ndim_preds + 1 + k;
+        const brw_chunk *c = dim_chunk(x, rg, use);
         if (!c) return -1;
         if (d->null[k]) for (uint32_t i = 0; i < p->n; i++) d->null[k][p->at + i] = !c->root || (c->valid && !(c->valid[p->row[i] / 64] >> (p->row[i] % 64) & 1));
-        if (!c->root) continue;
-        bool text = d->str[k] != NULL;
-        if (text && !str && !(str = brw_alloc_raw(&p->arena, full * sizeof *str))) return -1;
-        if (!text && !num && !(num = brw_alloc_raw(&p->arena, full * 8))) return -1;
-        read_rows(c->root, p->row, p->n, count, text ? NULL : num, text ? str : NULL, &d->heap[rg]);
-        if (text) memcpy(d->str[k] + p->at, str, p->n * sizeof *str);
-        else memcpy(d->num[k] + p->at, num, p->n * 8);
+        bool text = d->str[k] != NULL, any = c->root != NULL;
+        if (any && text && !str) str = brw_alloc_raw(&p->arena, full * sizeof *str);
+        if (any && !text && !num) num = brw_alloc_raw(&p->arena, full * 8);
+        bool ready = any && (text ? str != NULL : num != NULL);
+        if (ready) read_rows(c->root, p->row, p->n, count, text ? NULL : num, text ? str : NULL, &d->heap[rg]);
+        if (dim_done(x, rg, use, c, ready && text ? str : NULL, p->n) || ready != any) return -1;
+        if (ready && text) memcpy(d->str[k] + p->at, str, p->n * sizeof *str);
+        if (ready && !text) memcpy(d->num[k] + p->at, num, p->n * 8);
     }
     return 0;
 }
@@ -375,13 +392,17 @@ static int scout(scouts *s, size_t task, int worker)
         if (brw_x_scan_init(w)) return -1;
     }
     w->rg = x->rgs[task];
-    if (brw_x_filter(w)) return -1;
+    int bad = brw_x_filter(w) || brw_x_check(w) ? -1 : 0;
     x_pre *p = &s->pre[task];       /* x->pre is set when all are known: brw_x_filter looks at it */
     p->left = w->left;
     p->all = w->all;
-    memcpy(p->chunk, w->chunk, (size_t)x->npre * sizeof *p->chunk);
-    if (!w->all) memcpy(p->mask, w->mask, (size_t)w->blocks * BRW_BLOCK / 8);
-    return 0;
+    for (int c = 0; c < x->ncols; c++) {
+        p->used[c] = w->chunk[c] != NULL;
+        p->chunk[c] = w->chunk[c] && w->chunk[c]->kept ? w->chunk[c] : NULL;
+    }
+    brw_x_done(w);
+    if (!bad && !w->all) memcpy(p->mask, w->mask, (size_t)w->blocks * BRW_BLOCK / 8);
+    return bad;
 }
 
 static void free_scout(x_worker *w)
@@ -408,16 +429,17 @@ static int mark(scouts *s, size_t task, int worker)
     s->min[task] = INT64_MAX;
     s->max[task] = INT64_MIN;
     if (p->left == 0) return 0;
-    uint32_t rg = x->rgs[task], count = brw_rg_rows(x->f, rg), n = p->left;
-    const brw_chunk *c = brw_file_chunk(x->f, rg, x->col[x->join_col].col);
+    uint32_t rg = x->rgs[task], count = brw_rg_rows(x->f, rg), n = p->left, col = x->col[x->join_col].col;
+    const brw_chunk *c = brw_file_chunk(x->f, rg, col);
     if (!c) return -1;
-    p->chunk[x->join_col] = c;
-    if (!c->root) return 0;
+    p->used[x->join_col] = true;
+    if (c->kept) p->chunk[x->join_col] = c;
+    if (!c->root) { brw_chunk_done(c); return 0; }
     size_t full = brw_blocks(count) * BRW_BLOCK;
     brw_arena a = { 0 };
     brw_heap heap = { .cur = NULL };
     bool text = c->root->cls == BRW_CLS_STR;
-    if (!s->seen[worker] && !(s->seen[worker] = calloc(l->mask / 64 + 1, 8))) return brw_fail("out of memory");
+    if (!s->seen[worker] && !(s->seen[worker] = calloc(l->mask / 64 + 1, 8))) { brw_chunk_done(c); return brw_fail("out of memory"); }
     uint64_t *seen = s->seen[worker];
     uint32_t *row = brw_alloc_raw(&a, n * sizeof *row);
     void *key = brw_alloc_raw(&a, full * (text ? sizeof(brw_sv) : 8));
@@ -434,9 +456,11 @@ static int mark(scouts *s, size_t task, int worker)
             seen[(h & l->mask) / 64] |= UINT64_C(1) << (h % 64);
         }
     }
+    int bad = row && key ? brw_chunk_check(x->f, rg, col, c) : -1;
+    brw_chunk_done(c);
     brw_heap_free(&heap);
     brw_arena_free(&a);
-    return row && key ? 0 : -1;
+    return bad;
 }
 
 static void mark_task(void *ctx, size_t task, int worker)
@@ -460,9 +484,13 @@ static int look_at_facts(loader *l)
     s.max = brw_alloc(&x->arena, x->nrgs * sizeof *s.max);
     s.pre = brw_alloc(&x->arena, x->nrgs * sizeof *s.pre);
     const brw_chunk **chunk = brw_alloc(&x->arena, (size_t)x->nrgs * (size_t)x->ncols * sizeof *chunk);
+    bool *used = brw_alloc(&x->arena, (size_t)x->nrgs * (size_t)x->ncols * sizeof *used);
     uint64_t *mask = brw_alloc_raw(&x->arena, x->nrgs * words * 8);
-    if (!s.worker || !s.seen || !s.min || !s.max || !s.pre || !chunk || !mask) return -1;
-    for (uint32_t t = 0; t < x->nrgs; t++) s.pre[t] = (x_pre){ .mask = mask + t * words, .chunk = chunk + (size_t)t * (size_t)x->ncols };
+    if (!s.worker || !s.seen || !s.min || !s.max || !s.pre || !chunk || !used || !mask) return -1;
+    for (uint32_t t = 0; t < x->nrgs; t++) {
+        size_t at = (size_t)t * (size_t)x->ncols;
+        s.pre[t] = (x_pre){ .mask = mask + t * words, .used = used + at, .chunk = chunk + at };
+    }
     x->npre = x->ncols;
     brw_parallel(x->q->nthreads, x->nrgs, scout_task, &s);
     for (int i = 0; i < nw; i++) if (s.worker[i]) free_scout(s.worker[i]);

@@ -3,7 +3,8 @@
  *   util.c      errors, buffers, arenas, narrow arrays, checksum, thread pool
  *   node.c      opening and dispatch of encoding nodes
  *   node_num.c  integer and float nodes, and the choice between them
- *   node_str.c  string nodes, and the choice between them;  fsst.c  the FSST codec
+ *   node_str.c  string nodes, and the choice between them;  fsst.c  the FSST codec;
+ *               frames.c  text in zstd frames
  *   file.c      footer, column chunks, validity, reader;  writer.c  Arrow input, writer
  *   format.h    the fixed records that both use
  *   scan.c      Arrow output, take, streams
@@ -138,10 +139,14 @@ int brw_cores(void);                /* performance cores where the system tells 
 /* Run fn(ctx, task, worker) for every task in [0, ntasks) on up to `nthreads` threads (0 = all
  * cores), the caller included. Threads take the next task from a shared counter, so slow tasks do
  * not hold up the others. `worker` is in [0, nthreads). Calls from several threads at once are
- * allowed, and so is a nested call, which runs on its caller alone. */
+ * allowed, and so is a nested call, which runs on its caller alone. A forked child may call it too. */
 void brw_parallel(int nthreads, size_t ntasks, void (*fn)(void *ctx, size_t task, int worker), void *ctx);
 /* The number of workers brw_parallel uses for `nthreads`: the length of per-worker arrays. */
 int brw_workers(int nthreads);
+/* For a task of brw_parallel that has parts of its own: run fn(ctx, part, worker) for each of them,
+ * with the help of threads that ran out of tasks. All together are never more than the `nthreads`
+ * of the outer call. Outside of any call, the caller runs them alone. */
+void brw_share(size_t ntasks, void (*fn)(void *ctx, size_t task, int worker), void *ctx);
 
 /* ---- strings ---- */
 
@@ -232,12 +237,14 @@ typedef struct {
 _Static_assert(sizeof(brw_node_hdr) == 16, "the header takes 16 bytes");
 
 typedef struct brw_fsst brw_fsst;       /* a symbol table, fsst.c */
+typedef struct brw_frames brw_frames;   /* compressed text, frames.c */
 
 /* Flag of a DICT node of strings: its entries leave out what they share with the one before. */
 #define BRW_DICT_FRONT 1
 
 /* An opened node: pointers into the file where its bytes can be used as they are, arena memory
- * where they had to be expanded. Read-only once opened, so any number of threads may use it. */
+ * where they had to be expanded. Any number of threads may use it: it is read-only once opened,
+ * but for the frames of a ZSTD node, which are decompressed when they are needed, under a lock. */
 typedef struct brw_node brw_node;
 struct brw_node {
     uint8_t enc, cls;
@@ -268,7 +275,12 @@ struct brw_node {
             const uint64_t *val;
             const uint32_t *first;                        /* entries before each block, and the total at the end */
         } sparse;
-        struct { const uint8_t *data; uint64_t len; const brw_fsst *table; } str;   /* STR_RAW, FSST */
+        struct {
+            const uint8_t *data;                          /* STR_RAW, FSST */
+            uint64_t len;
+            const brw_fsst *table;                        /* FSST */
+            brw_frames *frames;                           /* ZSTD */
+        } str;
         struct {
             uint64_t base, factor;                        /* value = base + factor * the kid's */
             bool small;                                   /* the factor and the kid's values fit uint32 */
@@ -277,12 +289,15 @@ struct brw_node {
 };
 
 /* node.c. Parse the node at p, of at most `avail` bytes, and check it so far that no function
- * below reads outside it, whatever the bytes are. NULL on error. */
+ * below reads outside it, whatever the bytes are. NULL on error. The frames of a ZSTD node are
+ * only known to be good once they are decompressed: brw_chunk_check. */
 brw_node *brw_node_open(const uint8_t *p, size_t avail, brw_arena *a);
 int brw_node_describe(const brw_node *nd, char *out, size_t cap);     /* length, as snprintf */
 /* Append a header with bytes = 0 and return its position; `brw_node_end` pads and fills it in. */
 size_t brw_node_begin(brw_buf *out, int enc, int cls, unsigned flags, size_t n);
 void brw_node_end(brw_buf *out, size_t at);
+/* The version of the file format (format.h) that a reader of this serialized node must know. */
+uint32_t brw_node_version(const uint8_t *node);
 /* Parse the body of a node whose header is in *nd; `in` spans the body. */
 int brw_num_open(brw_node *nd, brw_in *in, brw_arena *a);             /* node_num.c */
 int brw_str_open(brw_node *nd, brw_in *in, brw_arena *a);             /* node_str.c */
@@ -293,6 +308,8 @@ brw_node *brw_kid_open(brw_in *in, brw_arena *a);
 typedef struct {
     int depth;            /* levels of kids still allowed below this node */
     uint32_t disable;     /* bit (1 << BRW_ENC_x) forbids an encoding */
+    int text;             /* BRW_TEXT_*: where ZSTD is used */
+    bool entries;         /* these strings are a dictionary, which is always read as a whole */
 } brw_enc_opts;
 /* Bit of `disable` for tests: take what is left even where RAW or STR_RAW would be smaller. It
  * holds for the node itself, not for its kids. */
@@ -345,6 +362,8 @@ typedef struct {
     size_t left;
 } brw_heap;
 uint8_t *brw_heap_get(brw_heap *h, size_t n);    /* n bytes, not aligned; NULL when out of memory */
+/* Copy the bytes that these views point to into the heap: once where neighbours point to the same. */
+int brw_views_keep(brw_sv *v, size_t n, brw_heap *h);
 void brw_heap_free(brw_heap *h);
 
 /* As for numbers. Views point into the file, the chunk's arena or `heap`. These functions cannot
@@ -354,6 +373,11 @@ void brw_heap_free(brw_heap *h);
  * whole row group at once, with `sel`, not block by block. It takes about 110 KB of stack. */
 void brw_str_decode(const brw_node *nd, size_t b0, size_t nb, brw_sv *out, brw_heap *heap);
 void brw_str_gather(const brw_node *nd, const uint32_t *idx, size_t m, brw_sv *out, brw_heap *heap);
+/* Decompress what a read of these blocks, or of these rising rows, will need, with the help of idle
+ * threads. `sel` as in brw_num_mask. Only ZSTD nodes have something to do. brw_str_mask does this
+ * itself. */
+void brw_str_ahead(const brw_node *nd, size_t b0, size_t nb, const uint64_t *sel);
+void brw_str_ahead_of(const brw_node *nd, const uint32_t *idx, size_t m);
 void brw_str_mask(const brw_node *nd, const brw_cpred *p, size_t b0, size_t nb, const uint64_t *sel, uint64_t *words);
 void brw_str_test(const brw_cpred *p, const brw_sv *v, size_t n, uint64_t *words);
 
@@ -387,6 +411,7 @@ typedef struct {
 
 /* An opened column chunk. */
 typedef struct {
+    bool kept;                   /* it belongs to the file, not to who opened it */
     brw_arena arena;
     const brw_node *root;        /* NULL when every value is null */
     uint32_t n;
@@ -400,13 +425,24 @@ uint32_t brw_rg_rows(const brw_file *f, uint32_t rg);
  * brw_file_chunk and brw_pred_compile report the error. */
 const brw_col *brw_file_col(const brw_file *f, uint32_t col);
 const brw_zone *brw_file_zone(const brw_file *f, uint32_t rg, uint32_t col);
-/* Open a chunk, or return the opened one. Any thread may call this. NULL on error. */
+void brw_chunk_retain(const brw_chunk *c);
+void brw_chunk_release(const brw_chunk *c);
+/* Open a chunk, or return the opened one. Any thread may call this. NULL on error. The file keeps
+ * the chunk for the next caller until it is closed. The exception are chunks with text in zstd
+ * frames, once the file has much of it: see brw_file_keep_text. So every caller calls
+ * brw_chunk_done, and then uses nothing that points into a chunk that is not `kept`. */
 const brw_chunk *brw_file_chunk(brw_file *f, uint32_t rg, uint32_t col);
+static inline void brw_chunk_done(const brw_chunk *c) { if (c && !c->kept) brw_chunk_release(c); }
 /* The same for a single use: a chunk that was not open is not kept for others. The caller has a
  * reference to the chunk and gives it back with brw_chunk_release. */
 const brw_chunk *brw_file_chunk_once(brw_file *f, uint32_t rg, uint32_t col);
-void brw_chunk_retain(const brw_chunk *c);
-void brw_chunk_release(const brw_chunk *c);
+/* The file keeps chunks with frames as long as their text has at most so many bytes in all. For
+ * tests. */
+void brw_file_keep_text(brw_file *f, uint64_t most);
+/* 0, or an error when a part of this chunk that was read turned out to be damaged. The functions that
+ * read a node cannot report it, and give empty bytes instead. So who can report an error calls this
+ * after reading. Only ZSTD nodes have such parts. */
+int brw_chunk_check(const brw_file *f, uint32_t rg, uint32_t col, const brw_chunk *c);
 void brw_file_retain(brw_file *f);     /* brw_close drops one reference */
 
 /* A brw_pred made ready for a file: validated, with its constants copied into `a`, and in the

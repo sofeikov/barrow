@@ -1,5 +1,6 @@
 /* Arrow output: streams of row groups (brw_scan), and rows by number (brw_take). */
 #include "arrow_parts.h"
+#include "frames.h"
 #include "fsst.h"
 
 #include <errno.h>
@@ -43,7 +44,8 @@ typedef struct {
  * takes about as long alone as among others, and then the memory for the others is saved too. */
 static size_t few_in_block(int enc)
 {
-    return enc == BRW_ENC_FSST ? BRW_BLOCK * 5 / 8 : enc == BRW_ENC_STR_RAW ? BRW_BLOCK * 3 / 8 : BRW_BLOCK / 8;
+    bool plain = enc == BRW_ENC_STR_RAW || enc == BRW_ENC_ZSTD;
+    return enc == BRW_ENC_FSST ? BRW_BLOCK * 5 / 8 : plain ? BRW_BLOCK * 3 / 8 : BRW_BLOCK / 8;
 }
 
 static size_t list_rows(const uint64_t *mask, size_t n, uint32_t *idx)
@@ -206,12 +208,13 @@ static void compress_views(const brw_node *nd, const picked *p, brw_sv *out, brw
 
 static void read_views(const brw_node *nd, const picked *p, brw_sv *out, brw_heap *heap)
 {
+    brw_str_ahead(nd, 0, brw_blocks(p->n), p->mask);
     if (!p->mask) brw_str_decode(nd, 0, brw_blocks(p->n), out, heap);
     else if (p->idx) brw_str_gather(nd, p->idx, p->m, out, heap);
     else compress_views(nd, p, out, heap);
 }
 
-/* Where the long strings of a node lie that is not FSST: in one place of the file or the chunk. */
+/* Where the long strings of a node lie that is not FSST or ZSTD: in one place of the file or the chunk. */
 static brw_region region_of(const brw_node *nd)
 {
     const brw_node *kid = nd->kid[1];
@@ -260,6 +263,62 @@ static int dict_views(const brw_node *nd, const picked *p, const uint8_t *base, 
     return 0;
 }
 
+/* The rows [from, to) of a block that go out. They are in one frame. */
+static size_t frame_views(const brw_node *nd, const picked *p, size_t from, size_t to, brw_sv *out)
+{
+    size_t b = from / BRW_BLOCK, rows = brw_block_len(p->n, b), n = 0;
+    const uint64_t *mask = p->mask ? p->mask + b * BRW_BLOCK_WORDS : NULL;
+    if (to - from == rows) {
+        brw_sv v[BRW_BLOCK];
+        if (mask && brw_block_empty(mask)) return 0;
+        brw_str_decode(nd, b, 1, mask ? v : out, NULL);
+        return mask ? bm_compress(v, mask, out, rows, sizeof *v) : rows;
+    }
+    /* Not all of the block, because the rest may be in frames that nobody needs. */
+    uint32_t idx[BRW_BLOCK];
+    for (size_t i = from; i < to; i++) {
+        idx[n] = (uint32_t)i;
+        n += !mask || (p->mask[i / 64] >> (i % 64) & 1);
+    }
+    brw_str_gather(nd, idx, n, out, NULL);
+    return n;
+}
+
+/* A ZSTD node: views into the text that the chunk keeps. It has a region for each run of frames with
+ * rows that go out, because the text of others may not be there. */
+static int out_frames(brw_own *o, const brw_chunk *ch, const brw_node *nd, const picked *p,
+                      const uint64_t *valid, size_t nulls, struct ArrowArray *out)
+{
+    brw_frames *fr = nd->u.str.frames;
+    brw_sv *v = brw_alloc_raw(&o->arena, p->m * sizeof *v), *to = v;
+    brw_region *r = brw_alloc_raw(&o->arena, fr->n * sizeof *r);
+    size_t nr = 0, first = 0;              /* regions, and the number of the first buffer of the last one */
+    if (!v || !r || brw_own_keep(o, ch)) return -1;
+    brw_str_ahead(nd, 0, brw_blocks(p->n), p->mask);
+    for (uint32_t i = 0; i < fr->n; i++) {
+        const brw_frame *f = &fr->f[i];
+        const uint8_t *text = NULL;
+        for (size_t at = f->row, next; at < f->end; at = next) {
+            next = brw_min((at / BRW_BLOCK + 1) * BRW_BLOCK, f->end);
+            size_t k = frame_views(nd, p, at, next, to);
+            if (k == 0) continue;
+            if (!text) {
+                if (!(text = brw_frames_text(fr, i))) return -1;
+                text += f->from;
+                if (nr && r[nr - 1].p + r[nr - 1].len + FRAME_GAP == text) {
+                    r[nr - 1].len += FRAME_GAP + (f->to - f->from);
+                } else {
+                    if (nr) first += brw_region_buffers(r[nr - 1].len);
+                    r[nr++] = (brw_region){ text, f->to - f->from };
+                }
+            }
+            brw_views_translate(to, k, r[nr - 1].p, first, to);
+            to += k;
+        }
+    }
+    return brw_arr_views(o, v, valid, nulls, p->m, r, nr, out);
+}
+
 static int out_views(brw_own *o, brw_file *f, const brw_chunk *ch, const brw_node *nd, const picked *p, scratch *s,
                      const uint64_t *valid, size_t nulls, struct ArrowArray *out)
 {
@@ -290,7 +349,8 @@ static int out_views(brw_own *o, brw_file *f, const brw_chunk *ch, const brw_nod
     return brw_arr_views(o, v, valid, nulls, p->m, &r, r.len > 0, out);
 }
 
-/* All strings of a STR_RAW node: offsets, and the bytes in the file. 1 when the offsets are wrong. */
+/* All strings of a STR_RAW or ZSTD node: offsets, and the bytes in the file or a copy of the text.
+ * 1 when the offsets are wrong. */
 static int out_stored_text(brw_own *o, brw_file *f, const brw_node *nd, const uint64_t *valid, size_t nulls, struct ArrowArray *out)
 {
     size_t n = nd->n;
@@ -299,8 +359,15 @@ static int out_stored_text(brw_own *o, brw_file *f, const brw_node *nd, const ui
     brw_num_decode_narrow(nd->kid[0], 0, brw_blocks(n + 1), 4, off);
     for (size_t i = 0; i < n; i++) falls |= off[i + 1] < off[i];
     if (falls) return 1;       /* the first is 0 and the last the length, as node_str.c checks */
-    brw_own_pin(o, f);
-    return brw_arr(o, valid, nulls, n, (const void *const[]){ off, nd->u.str.data }, 2, out);
+    const uint8_t *text = nd->u.str.data;
+    if (nd->enc == BRW_ENC_ZSTD) {
+        uint8_t *to = brw_alloc_raw(&o->arena, brw_max(nd->u.str.len, 1));
+        if (!to || brw_frames_unpack(nd->u.str.frames, to)) return -1;
+        text = to;
+    } else {
+        brw_own_pin(o, f);
+    }
+    return brw_arr(o, valid, nulls, n, (const void *const[]){ off, text }, 2, out);
 }
 
 /* Strings of an FSST node, which come out one after another. 1 when these are not the rows asked
@@ -338,7 +405,8 @@ static int out_text(brw_own *o, brw_file *f, const brw_col *c, const brw_node *n
                     const uint64_t *valid, size_t nulls, struct ArrowArray *out)
 {
     int done = 1;
-    if (nd->enc == BRW_ENC_STR_RAW && !p->mask && nd->u.str.len <= INT32_MAX) done = out_stored_text(o, f, nd, valid, nulls, out);
+    bool plain = nd->enc == BRW_ENC_STR_RAW || nd->enc == BRW_ENC_ZSTD;
+    if (plain && !p->mask && nd->u.str.len <= INT32_MAX) done = out_stored_text(o, f, nd, valid, nulls, out);
     /* No symbol has more than 8 bytes. */
     if (nd->enc == BRW_ENC_FSST && (!p->mask || p->idx) && nd->u.str.len <= INT32_MAX / 8) done = out_decompressed(o, nd, p, s, valid, nulls, out);
     return done <= 0 ? done : out_copy(o, c, nd, p, s, BRW_STR_UTF8, valid, nulls, out);
@@ -374,6 +442,9 @@ static int out_strings(brw_own *o, brw_file *f, const brw_col *c, const brw_chun
         list_rows(p.mask, p.n, idx);
         p.idx = idx;
     }
+    /* A few strings are copied, so that they do not keep all the text of a chunk in memory. */
+    if (strings == BRW_STR_VIEW && nd->enc == BRW_ENC_ZSTD)
+        return p.idx ? out_copy(o, c, nd, &p, &w->values, strings, valid, nulls, out) : out_frames(o, ch, nd, &p, valid, nulls, out);
     if (strings == BRW_STR_VIEW) return out_views(o, f, ch, nd, &p, &w->values, valid, nulls, out);
     if (strings == BRW_STR_UTF8) return out_text(o, f, c, nd, &p, &w->values, valid, nulls, out);
     return out_dict(o, c, nd, &p, &w->values, valid, nulls, out);
@@ -391,6 +462,10 @@ static int out_chunk(brw_own *o, brw_file *f, uint32_t rg, uint32_t col, const p
     int bad = out_valid(o, ch, p, &w->values, &valid, &nulls);
     if (!bad) bad = c->cls != BRW_CLS_STR ? out_numbers(o, f, c, ch->root, p, &w->values, valid, nulls, out)
                                           : out_strings(o, f, c, ch, *p, strings, w, valid, nulls, out);
+    if (brw_chunk_check(f, rg, col, ch)) {      /* also after an error, which this one says better */
+        if (!bad) out->release = NULL;
+        bad = -1;
+    }
     brw_chunk_release(ch);
     return bad;
 }
@@ -502,6 +577,9 @@ static int filter(const scan *s, slot *t)
         uint64_t *to = t->rows.mask ? t->more : t->mask;
         memset(to + brw_words(n), 0, (words - brw_words(n)) * 8);
         brw_chunk_mask(ch, p, 0, nb, t->rows.mask, to);
+        int bad = brw_chunk_check(s->f, t->rg, (uint32_t)p->col, ch);
+        brw_chunk_done(ch);
+        if (bad) return -1;
         if (t->rows.mask) for (size_t w = 0; w < words; w++) t->mask[w] &= t->more[w];
         t->rows.mask = t->mask;
         t->rows.m = bm_count(t->mask, n);
@@ -719,10 +797,12 @@ static uint64_t now_ns(void)
 /* As brw_parallel, but the caller begins alone, and calls for help when much is left to do. */
 static void share_work(int nthreads, size_t n, void (*fn)(void *, size_t, int), void *ctx)
 {
-    size_t done = 0;
-    for (uint64_t start = now_ns(), left = 0; done < n && left < HELP_NS; left = (now_ns() - start) * (n - done) / done) fn(ctx, done++, 0);
-    rest_job rest = { fn, ctx, done };
-    if (done < n) brw_parallel(nthreads, n - done, rest_task, &rest);
+    rest_job rest = { fn, ctx, 0 };
+    for (uint64_t start = now_ns(), left = 0; rest.skip < n && left < HELP_NS; left = (now_ns() - start) * (n - rest.skip) / rest.skip) {
+        brw_parallel(nthreads, 1, rest_task, &rest);
+        rest.skip++;
+    }
+    if (rest.skip < n) brw_parallel(nthreads, n - rest.skip, rest_task, &rest);
 }
 
 /* ---- take: the order of the rows ---- */
@@ -934,16 +1014,18 @@ static void take_numbers(const take_job *j, const brw_node *nd, const uint32_t *
     }
 }
 
-static void take_strings(const take_job *j, const brw_node *nd, const uint32_t *idx, size_t from, size_t n, brw_heap *heap)
+static int take_strings(const take_job *j, const brw_chunk *ch, const uint32_t *idx, size_t from, size_t n, brw_heap *heap)
 {
-    brw_sv *out = j->values, v[BRW_BLOCK];
-    if (!j->p->at) { brw_str_gather(nd, idx, n, out + from, heap); return; }
+    brw_str_ahead_of(ch->root, idx, n);
     for (size_t i = 0; i < n; i += BRW_BLOCK) {
         size_t k = brw_min(n - i, BRW_BLOCK);
-        const uint32_t *at = j->p->at + from + i;
-        brw_str_gather(nd, idx + i, k, v, heap);
-        for (size_t x = 0; x < k; x++) out[at[x]] = v[x];
+        const uint32_t *at = j->p->at ? j->p->at + from + i : NULL;
+        brw_sv *out = j->values, some[BRW_BLOCK], *v = at ? some : out + from + i;
+        brw_str_gather(ch->root, idx + i, k, v, heap);
+        if (!ch->kept && brw_views_keep(v, k, heap)) return -1;
+        for (size_t x = 0; at && x < k; x++) out[at[x]] = v[x];
     }
+    return 0;
 }
 
 static void take_valid(const take_job *j, const brw_chunk *ch, const uint32_t *idx, size_t from, size_t n)
@@ -959,10 +1041,13 @@ static void take_part(void *ctx, size_t task, int worker)
     const uint32_t *idx = j->p->idx + q->from;
     size_t n = q->to - q->from;
     const brw_chunk *ch = brw_file_chunk(j->f, q->rg, j->col);
-    if (!ch) { atomic_store_explicit(&j->bad, true, memory_order_relaxed); return; }
-    if (j->valid) take_valid(j, ch, idx, q->from, n);
-    if (j->c->cls != BRW_CLS_STR) take_numbers(j, ch->root, idx, q->from, n);
-    else if (ch->root) take_strings(j, ch->root, idx, q->from, n, &j->heaps[task]);
+    int bad = ch ? 0 : -1;
+    if (ch && j->valid) take_valid(j, ch, idx, q->from, n);
+    if (ch && j->c->cls != BRW_CLS_STR) take_numbers(j, ch->root, idx, q->from, n);
+    else if (ch && ch->root) bad = take_strings(j, ch, idx, q->from, n, &j->heaps[task]);
+    if (!bad) bad = brw_chunk_check(j->f, q->rg, j->col, ch);
+    brw_chunk_done(ch);
+    if (bad) atomic_store_explicit(&j->bad, true, memory_order_relaxed);
 }
 
 static bool any_nulls(const take_job *j)

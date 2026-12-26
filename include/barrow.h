@@ -75,7 +75,8 @@ enum {
     BRW_ENC_FSST = 8,     /* strings: symbol table, kid 0: n + 1 offsets into the compressed bytes */
     BRW_ENC_SCALE = 9,    /* i64: base + factor * the values of kid 0, which is RAW or BITPACK */
     BRW_ENC_FRONT = 10,   /* not a node: the shared prefixes in a DICT of strings, for `disable` */
-    BRW_ENC_COUNT = 11
+    BRW_ENC_ZSTD = 11,    /* strings: frames of zstd, kid 0: n + 1 offsets into the text */
+    BRW_ENC_COUNT = 12
 };
 
 /* ---- writing ---- */
@@ -87,7 +88,16 @@ typedef struct {
     int32_t max_depth;    /* levels below the root an encoding may cascade; -1 = 2 */
     uint32_t disable;     /* bit (1 << BRW_ENC_x) forbids an encoding; RAW and STR_RAW stay allowed */
     int32_t nthreads;     /* threads that encode the columns of a row group; 0 = all cores */
+    int32_t text;         /* BRW_TEXT_*: where text is compressed with zstd */
 } brw_write_opts;
+
+/* zstd makes text smaller than FSST does, and takes 2 to 4 times as long to decompress. A file with
+ * zstd needs a library that knows version 2 of the format. */
+enum {
+    BRW_TEXT_AUTO = 0,    /* in dictionaries, where it saves 15% of the text or more against FSST */
+    BRW_TEXT_FAST = 1,    /* nowhere */
+    BRW_TEXT_SMALL = 2    /* wherever the strings take 10% less than otherwise, at a higher level of zstd */
+};
 
 /* `schema` is a struct ("+s"). Column types: ints and uints of 8 to 64 bits, float, double, bool,
  * utf8, binary, date32, date64, time, timestamp and duration. Others are refused. `opts` may be
@@ -118,7 +128,8 @@ brw_file *brw_open(const char *path, int flags);
 void brw_close(brw_file *f);
 /* Drop every opened chunk, so that the next use parses it again. For benchmarks. No other call may
  * run on `f` meanwhile. Arrays and streams made from `f` stay valid: while there are any, the memory
- * of the chunks is kept, until a later call or until the file is closed. */
+ * of the chunks is kept, until a later call or until the file is closed. It also counts for the limit
+ * of text that a file keeps. */
 void brw_drop_cache(brw_file *f);
 
 uint64_t brw_num_rows(const brw_file *f);

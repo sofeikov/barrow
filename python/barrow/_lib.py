@@ -70,7 +70,7 @@ def release(struct) -> None:
 # ---- structs of barrow.h ----
 
 class WriteOpts(C.Structure):       # brw_write_opts
-    _fields_ = [("rg_rows", C.c_uint32), ("max_depth", C.c_int32), ("disable", C.c_uint32), ("nthreads", C.c_int32)]
+    _fields_ = [("rg_rows", C.c_uint32), ("max_depth", C.c_int32), ("disable", C.c_uint32), ("nthreads", C.c_int32), ("text", C.c_int32)]
 
 
 class Bytes(C.Structure):           # brw_bytes
@@ -117,8 +117,9 @@ class QueryStats(C.Structure):      # brw_query_stats
 
 ENCODINGS = {
     "const": 0, "raw": 1, "bitpack": 2, "decimal": 3, "dict": 4, "rle": 5, "sparse": 6, "str_raw": 7, "fsst": 8,
-    "scale": 9, "front": 10,
+    "scale": 9, "front": 10, "zstd": 11,
 }
+TEXT_AUTO, TEXT_FAST, TEXT_SMALL = range(3)
 OPEN_VERIFY = 1
 OP_GT, OP_GE, OP_LT, OP_LE, OP_EQ, OP_NE, OP_BETWEEN, OP_IN, OP_PREFIX, OP_CONTAINS, OP_NOT_CONTAINS, OP_IS_NULL, OP_NOT_NULL = range(13)
 STR_VIEW, STR_UTF8, STR_DICT = range(3)

@@ -37,7 +37,7 @@ def test_constants():
     for name, value in _lib.ENCODINGS.items():
         assert f"BRW_ENC_{name.upper()} = {value}," in header
     for name in dir(_lib):
-        if name.startswith(("OP_", "STR_", "AGG_", "X_")):
+        if name.startswith(("OP_", "STR_", "AGG_", "X_", "TEXT_")):
             assert f"BRW_{name} = {getattr(_lib, name)}" in header, name
         if name.startswith("Q_"):
             assert f"#define BRW_{name} {getattr(_lib, name)} " in header, name
@@ -106,6 +106,7 @@ def every_encoding(n: int = 20000) -> pa.Table:
     rng = np.random.default_rng(3)
     rare = np.zeros(n, np.int64)
     rare[rng.integers(0, n, n // 200)] = rng.integers(1, 1 << 40, n // 200)
+    phrases = [rng.bytes(int(k)).hex() for k in rng.integers(10, 40, 400)]
     return pa.table({
         "const": np.full(n, 7), "raw": rng.integers(-1 << 62, 1 << 62, n), "bitpack": rng.integers(0, 1000, n),
         "decimal": np.round(rng.uniform(0, 1e6, n), 2), "dict": (rng.integers(0, 50, n) ** 9).astype(np.float64),
@@ -113,6 +114,8 @@ def every_encoding(n: int = 20000) -> pa.Table:
         "scale": 1_500_000_000_000 + 1000 * rng.integers(0, 1 << 20, n),
         "text": [f"https://example.com/{'shop' if k % 3 else 'news'}/item?id={k}" for k in rng.integers(0, n, n)],
         "paths": [f"/usr/share/documentation/section-{k % 40}/page-{k}.html" for k in rng.integers(0, 2000, n)],
+        "log": [f"{i}: {phrases[a]} {phrases[b]}" for i, (a, b) in enumerate(rng.integers(0, 400, (n, 2)))],
+        "pairs": [f"{phrases[k % 400]} {phrases[k * k % 397]}" for k in rng.integers(0, 2000, n)],
     })
 
 
@@ -135,6 +138,26 @@ def test_disable(tmp_path, name):
     assert_same(tmp_path / "t.brw", table)
     if name not in ("raw", "str_raw"):      # these two are always there as the last resort
         assert shown not in encodings(tmp_path / "t.brw")
+
+
+def test_text(tmp_path):
+    """The three profiles. zstd halves the lines of "log", which are all different, and the entries of
+    "pairs". "auto" uses it for the second only, because a query may need single rows of the first."""
+    table, size = every_encoding(), {}
+    for text in ("fast", "auto", "small"):
+        path = tmp_path / f"{text}.brw"
+        barrow.write_table(table, path, text=text)
+        assert_same(path, table)
+        size[text] = path.stat().st_size
+        with barrow.open(path) as f:
+            has = {c for c in table.column_names if any("zstd" in d for d in f.describe(c))}
+            assert has == {"fast": set(), "auto": {"pairs"}}.get(text, has | {"log", "pairs"})
+            assert text != "auto" or all(d.startswith("dict") for d in f.describe("pairs"))
+    assert size["small"] <= size["auto"] < size["fast"]
+    barrow.write_table(table, tmp_path / "t.brw")
+    assert (tmp_path / "t.brw").read_bytes() == (tmp_path / "auto.brw").read_bytes()
+    barrow.write_table(table, tmp_path / "t.brw", text="small", disable=["zstd"])
+    assert (tmp_path / "t.brw").read_bytes() == (tmp_path / "fast.brw").read_bytes()
 
 
 def test_chunks(tmp_path):
@@ -206,8 +229,10 @@ def test_errors(tmp_path):
         barrow.write_table(good, path, max_depth=7)
     with pytest.raises(barrow.BarrowError, match="1000 rows"):
         barrow.write_table(good, path, rg_rows=1000)
-    with pytest.raises(ValueError, match="zstd"):
-        barrow.write_table(good, path, disable=["zstd"])
+    with pytest.raises(ValueError, match="lz4"):
+        barrow.write_table(good, path, disable=["lz4"])
+    with pytest.raises(ValueError, match="'tiny'; it must be one of auto, fast, small"):
+        barrow.write_table(good, path, text="tiny")
     with pytest.raises(TypeError):
         barrow.write_table([1, 2], path)
 

@@ -12,7 +12,10 @@ WARN := -Wall -Wextra -Wno-unused-parameter
 CFLAGS ?= -O3 -g
 ASAN := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
 
-SRC := $(wildcard src/*.c) $(wildcard src/kernels/*.c)
+# Vendored zstd: plain C, and its functions stay inside the library.
+ZSTD := -w -fvisibility=hidden -DZSTD_DISABLE_ASM=1 -DZSTD_LEGACY_SUPPORT=0 -DZSTDLIB_VISIBLE= -DZSTDERRORLIB_VISIBLE=
+
+SRC := $(wildcard src/*.c) $(wildcard src/kernels/*.c) $(wildcard src/zstd/*/*.c)
 TESTS := $(wildcard tests/c/test_*.c)
 
 LIB := build/libbarrow.$(EXT)
@@ -30,12 +33,18 @@ asan-lib: build/asan/libbarrow.$(EXT) build/asan/tests/libhelper.$(EXT)
 build/o/src/kernels/%.o: src/kernels/%.c
 	@mkdir -p $(@D)
 	$(CC) $(BASE) $(CFLAGS) -w -c -o $@ $<
+build/o/src/zstd/%.o: src/zstd/%.c
+	@mkdir -p $(@D)
+	$(CC) $(BASE) $(CFLAGS) $(ZSTD) -c -o $@ $<
 build/o/%.o: %.c
 	@mkdir -p $(@D)
 	$(CC) $(BASE) $(WARN) $(CFLAGS) -c -o $@ $<
 build/asan/o/src/kernels/%.o: src/kernels/%.c
 	@mkdir -p $(@D)
 	$(CC) $(BASE) $(ASAN) -w -c -o $@ $<
+build/asan/o/src/zstd/%.o: src/zstd/%.c
+	@mkdir -p $(@D)
+	$(CC) $(BASE) $(ASAN) $(ZSTD) -c -o $@ $<
 build/asan/o/%.o: %.c
 	@mkdir -p $(@D)
 	$(CC) $(BASE) $(WARN) $(ASAN) -c -o $@ $<

@@ -1,5 +1,5 @@
 /* Serialized encoding nodes: their header, opening them, and describing them as text. */
-#include "internal.h"
+#include "frames.h"
 
 #include <stdio.h>
 
@@ -19,6 +19,17 @@ void brw_node_end(brw_buf *out, size_t at)
     memcpy(out->p + at + offsetof(brw_node_hdr, bytes), &bytes, 8);
 }
 
+uint32_t brw_node_version(const uint8_t *node)
+{
+    brw_node_hdr h;
+    memcpy(&h, node, sizeof h);
+    if (h.enc == BRW_ENC_ZSTD) return 2;
+    if (h.enc != BRW_ENC_DICT || h.cls != BRW_CLS_STR) return 1;
+    node += sizeof h + 8;                       /* over the number of entries */
+    memcpy(&h, node, sizeof h);
+    return brw_node_version(node + h.bytes);    /* and over the codes */
+}
+
 /* Kids nest at most this deep, so that corrupt bytes cannot exhaust the stack. */
 #define MAX_NESTING 8
 static _Thread_local int nesting;
@@ -28,8 +39,11 @@ brw_node *brw_node_open(const uint8_t *p, size_t avail, brw_arena *a)
     brw_node_hdr h;
     if (avail < sizeof h) { brw_fail("corrupt node: no header"); return NULL; }
     memcpy(&h, p, sizeof h);
-    if (h.bytes < sizeof h || h.bytes > avail || h.bytes % 8 || h.n == 0 || h.n > BRW_MAX_RG + 1 || h.cls > BRW_CLS_STR
-        || h.enc >= BRW_ENC_COUNT) {
+    if (h.enc >= BRW_ENC_COUNT) {
+        brw_fail("a node of the unknown encoding %u: the file is corrupt, or it needs a newer version of this library", h.enc);
+        return NULL;
+    }
+    if (h.bytes < sizeof h || h.bytes > avail || h.bytes % 8 || h.n == 0 || h.n > BRW_MAX_RG + 1 || h.cls > BRW_CLS_STR) {
         brw_fail("corrupt node: a header that is not possible");
         return NULL;
     }
@@ -45,6 +59,8 @@ brw_node *brw_node_open(const uint8_t *p, size_t avail, brw_arena *a)
     nesting++;
     int bad = h.cls == BRW_CLS_STR ? brw_str_open(nd, &in, a) : brw_num_open(nd, &in, a);
     nesting--;
+    /* The root of a chunk gets room for its text. A dictionary is unpacked when it is opened. */
+    if (!bad && nd->enc == BRW_ENC_ZSTD && nesting == 0) bad = brw_frames_reserve(nd->u.str.frames, a);
     return bad ? NULL : nd;
 }
 
@@ -58,7 +74,7 @@ brw_node *brw_kid_open(brw_in *in, brw_arena *a)
 int brw_node_describe(const brw_node *nd, char *out, size_t cap)
 {
     static const char *const NAME[BRW_ENC_COUNT] = {
-        "const", "raw", "bitpack", "decimal", "dict", "rle", "sparse", "str", "fsst", "scale", "front",
+        "const", "raw", "bitpack", "decimal", "dict", "rle", "sparse", "str", "fsst", "scale", "front", "zstd",
     };
     size_t len = 0;
 #define ADD(...) do { \

@@ -6,10 +6,13 @@ from collections.abc import Iterable, Iterator
 
 import pyarrow as pa
 
-from ._lib import ENCODINGS, ArrowArray, ArrowSchema, WriteOpts, c_text, lib, release
+from ._lib import ENCODINGS, TEXT_AUTO, TEXT_FAST, TEXT_SMALL, ArrowArray, ArrowSchema, WriteOpts, c_text, lib, release
+
+_TEXT = {"auto": TEXT_AUTO, "fast": TEXT_FAST, "small": TEXT_SMALL}
 
 
-def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disable: Iterable[str] = (), threads: int = 0) -> None:
+def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disable: Iterable[str] = (), threads: int = 0,
+                text: str = "auto") -> None:
     """Write `data` to `path`.
 
     `data` is a pyarrow Table, RecordBatch or RecordBatchReader, or any object with
@@ -20,13 +23,19 @@ def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disabl
     max_depth  how many levels of encodings may lie below the first one
     disable    encodings that the writer must not use, by name: see `barrow._lib.ENCODINGS`
     threads    threads that encode the columns of a row group; 0 takes all performance cores
+    text       where long strings are compressed with zstd, which makes them smaller than the usual
+               FSST and slower to read: "auto" in dictionaries where that saves much, "small"
+               wherever the column gets 10% smaller, and at a higher level that takes longer to
+               write, "fast" nowhere
 
     The file appears at `path` when all of it is written. After an error nothing is left of it, and
     a file that was there before stays.
     """
     if rg_rows <= 0:
         raise ValueError(f"rg_rows is {rg_rows}; it must be positive")
-    opts = WriteOpts(rg_rows, max_depth, _mask(disable), threads)
+    if text not in _TEXT:
+        raise ValueError(f"text is {text!r}; it must be one of {', '.join(_TEXT)}")
+    opts = WriteOpts(rg_rows, max_depth, _mask(disable), threads, _TEXT[text])
     schema, groups = _row_groups(data, rg_rows)
     for name in schema.names:
         c_text(name)

@@ -96,3 +96,28 @@ test_scan = scans(150)
 test_take = takes(100)
 test_scan_long = pytest.mark.long(scans(5000))
 test_take_long = pytest.mark.long(takes(3000))
+
+
+def test_frames():
+    """Text in zstd frames, of which a filter needs some: every reader gets the same strings, also
+    when the file is closed."""
+    rng, n = np.random.default_rng(5), 100_000
+    phrases = [rng.bytes(int(k)).hex() for k in rng.integers(5, 60, 500)]
+    lines = [None if i % 50 == 7 else f"{i} {phrases[a]} {phrases[b]}" for i, (a, b) in enumerate(rng.integers(0, 500, (n, 2)))]
+    table = pa.table({"i": np.arange(n), "line": lines})
+    path = Path(DIR.name) / "frames.brw"
+    bw.write_table(table, path, rg_rows=65536, text="small")
+    with bw.open(path) as f:
+        assert all("zstd" in d for d in f.describe("line"))
+    for low, high in ((0, n), (20_000, 45_000), (70_000, 70_040), (n, n)):
+        want = table.slice(low, high - low)
+        for strings in ("view", "utf8", "dict"):
+            for threads in (1, 8):
+                with bw.open(path) as f:
+                    got = f.scan(None, (bw.col("i") >= low) & (bw.col("i") < high), strings=strings, threads=threads).to_arrow()
+                got.validate(full=True)
+                same(got, want)
+                if strings != "dict":
+                    same(pl.from_arrow(got).to_arrow(), want)
+                    lengths = "SELECT count(line), sum(length(line)), max(line) FROM"
+                    assert duckdb.sql(f"{lengths} got").fetchall() == duckdb.sql(f"{lengths} want").fetchall()

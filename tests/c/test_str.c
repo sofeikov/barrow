@@ -1,9 +1,12 @@
-/* Tests of the string nodes and of FSST: every reading function against a loop over plain strings.
+/* Tests of the string nodes, of FSST and of zstd frames: every reading function against a loop over
+ * plain strings.
  *
  *   test_str [corrupt rounds] [seed]
  *   test_str bench [files]            speeds; a file has a uint64 count, the uint32 length of each
  *                                     string, then the bytes */
+#include "frames.h"
 #include "fsst.h"
+#include "zstd/zstd.h"
 
 #include <stdio.h>
 #include <time.h>
@@ -210,27 +213,43 @@ static const struct {
     uint32_t disable;
     int depth;
     int enc;              /* the encoding it must give, or -1 */
+    int text;             /* BRW_TEXT_* */
 } FORCED[] = {
-    { "free", 0, 2, -1 },
-    { "free, depth 0", 0, 0, -1 },
-    { "const", ONLY(BIT(CONST)), 2, -1 },
-    { "raw", ONLY(0), 2, BRW_ENC_STR_RAW },
-    { "raw, packed", ONLY(BIT(BITPACK)), 2, BRW_ENC_STR_RAW },
-    { "fsst", ONLY(BIT(FSST)), 2, BRW_ENC_FSST },
-    { "fsst, packed", ONLY(BIT(FSST) | BIT(BITPACK)), 2, BRW_ENC_FSST },
-    { "dict", ONLY(BIT(DICT)), 1, BRW_ENC_DICT },
-    { "dict, front", ONLY(BIT(DICT) | BIT(FRONT)), 1, BRW_ENC_DICT },
-    { "dict, front, packed fsst", ONLY(BIT(DICT) | BIT(FRONT) | BIT(FSST) | BIT(BITPACK)), 2, BRW_ENC_DICT },
-    { "dict, packed fsst", ONLY(BIT(DICT) | BIT(FSST) | BIT(BITPACK)), 2, BRW_ENC_DICT },
-    { "dict, runs", ONLY(BIT(DICT) | BIT(RLE)), 2, BRW_ENC_DICT },
+    { "free", 0, 2, -1, BRW_TEXT_AUTO },
+    { "free, depth 0", 0, 0, -1, BRW_TEXT_AUTO },
+    { "free, small", 0, 2, -1, BRW_TEXT_SMALL },
+    { "const", ONLY(BIT(CONST)), 2, -1, BRW_TEXT_AUTO },
+    { "raw", ONLY(0), 2, BRW_ENC_STR_RAW, BRW_TEXT_AUTO },
+    { "raw, packed", ONLY(BIT(BITPACK)), 2, BRW_ENC_STR_RAW, BRW_TEXT_AUTO },
+    { "fsst", ONLY(BIT(FSST)), 2, BRW_ENC_FSST, BRW_TEXT_AUTO },
+    { "fsst, packed", ONLY(BIT(FSST) | BIT(BITPACK)), 2, BRW_ENC_FSST, BRW_TEXT_AUTO },
+    { "zstd", ONLY(BIT(ZSTD)), 2, BRW_ENC_ZSTD, BRW_TEXT_AUTO },
+    { "zstd, packed", ONLY(BIT(ZSTD) | BIT(BITPACK)), 2, BRW_ENC_ZSTD, BRW_TEXT_AUTO },
+    { "dict", ONLY(BIT(DICT)), 1, BRW_ENC_DICT, BRW_TEXT_AUTO },
+    { "dict, front", ONLY(BIT(DICT) | BIT(FRONT)), 1, BRW_ENC_DICT, BRW_TEXT_AUTO },
+    { "dict, front, packed fsst", ONLY(BIT(DICT) | BIT(FRONT) | BIT(FSST) | BIT(BITPACK)), 2, BRW_ENC_DICT, BRW_TEXT_AUTO },
+    { "dict, packed fsst", ONLY(BIT(DICT) | BIT(FSST) | BIT(BITPACK)), 2, BRW_ENC_DICT, BRW_TEXT_AUTO },
+    { "dict, front, zstd", ONLY(BIT(DICT) | BIT(FRONT) | BIT(ZSTD) | BIT(BITPACK)), 2, BRW_ENC_DICT, BRW_TEXT_SMALL },
+    { "dict, zstd", ONLY(BIT(DICT) | BIT(ZSTD) | BIT(BITPACK)), 2, BRW_ENC_DICT, BRW_TEXT_SMALL },
+    { "dict, runs", ONLY(BIT(DICT) | BIT(RLE)), 2, BRW_ENC_DICT, BRW_TEXT_AUTO },
 };
 #define NFORCED (sizeof FORCED / sizeof FORCED[0])
+
+/* ZSTD refuses text without a byte, and text that shrinks so much that a reader would not trust it. */
+static bool may_refuse(size_t f, size_t bytes) { return FORCED[f].enc == BRW_ENC_ZSTD && (bytes == 0 || bytes > 1 << 20); }
+
+static size_t zstd_nodes, zstd_dicts;      /* that the tests have seen */
+static void count_node(const brw_node *nd)
+{
+    zstd_nodes += nd->enc == BRW_ENC_ZSTD;
+    zstd_dicts += nd->enc == BRW_ENC_DICT && nd->kid[1]->enc == BRW_ENC_ZSTD;
+}
 
 /* An encoded column in memory of exactly its size. */
 static uint8_t *encode(const column *c, size_t f, size_t *len)
 {
     brw_buf out = { 0 };
-    brw_enc_opts o = { FORCED[f].depth, FORCED[f].disable };
+    brw_enc_opts o = { .depth = FORCED[f].depth, .disable = FORCED[f].disable, .text = FORCED[f].text };
     uint64_t before = 0x1122334455667788;       /* a node may start anywhere in the buffer */
     brw_buf_put(&out, &before, 8);
     CHECK(brw_enc_str((brw_strs){ .v = c->v, .n = c->n }, &o, &out) == 0, "%s as %s: %s", c->name, FORCED[f].name, brw_last_error());
@@ -335,6 +354,8 @@ static void test_column(const char *kind, size_t n)
 {
     column c = make_column(kind, n);
     bool few = count_distinct(&c) <= BRW_MAX_DICT;
+    size_t bytes = 0;
+    for (size_t i = 0; i < n; i++) bytes += c.v[i].len;
     uint8_t *file[NFORCED];
     brw_arena arena[NFORCED];
     const brw_node *nd[NFORCED];
@@ -346,7 +367,8 @@ static void test_column(const char *kind, size_t n)
         CHECK(nd[f], "%s, n = %zu, %s: %s", kind, n, FORCED[f].name, brw_last_error());
         if (!nd[f]) exit(1);
         CHECK(nd[f]->bytes == len && nd[f]->n == n, "%s: %zu bytes", FORCED[f].name, len);
-        if (FORCED[f].enc >= 0 && (few || FORCED[f].enc != BRW_ENC_DICT)) CHECK(nd[f]->enc == FORCED[f].enc, "%s, n = %zu, %s: got %d", kind, n, FORCED[f].name, nd[f]->enc);
+        count_node(nd[f]);
+        if (FORCED[f].enc >= 0 && (few || FORCED[f].enc != BRW_ENC_DICT) && !may_refuse(f, bytes)) CHECK(nd[f]->enc == FORCED[f].enc, "%s, n = %zu, %s: got %d", kind, n, FORCED[f].name, nd[f]->enc);
         check_reads(&c, nd[f], FORCED[f].name);
     }
     uint8_t *want = xmalloc(n);
@@ -429,9 +451,10 @@ static void damage(uint8_t *p, size_t len)
     }
 }
 
-/* A compressed dictionary whose offsets are in range and rise within each block, but where every
- * block claims all of the bytes. Together they decompress to more than the bytes could give. */
-static void test_overlap(uint32_t front)
+/* A dictionary whose offsets are in range and rise within each block, but where every block claims all
+ * of the bytes. With FSST, they decompress to more than the bytes could give. With the others, the
+ * entries do not lie one after another, and views of a scan would point in front of the buffer. */
+static void test_overlap(uint32_t text, uint32_t front)
 {
     enum { N = 5000 };
     column c = { "overlap", N, xmalloc(N * sizeof(brw_sv)), xmalloc(N * 100) };
@@ -441,7 +464,7 @@ static void test_overlap(uint32_t front)
         at += len;
     }
     brw_buf out = { 0 };
-    brw_enc_opts o = { 2, ONLY(BIT(DICT) | BIT(FSST) | front) };
+    brw_enc_opts o = { .depth = 2, .disable = ONLY(BIT(DICT) | text | front), .text = BRW_TEXT_SMALL };
     CHECK(brw_enc_str((brw_strs){ .v = c.v, .n = N }, &o, &out) == 0, "%s", brw_last_error());
     /* The offsets are the last node: 16 bytes of header, the base, the width, then plain numbers.
      * Only the shared bytes of each entry may follow. */
@@ -461,7 +484,7 @@ static void test_overlap(uint32_t front)
     }
     memset(out.p + (stop - out.p), 0, front ? N : 0);
     brw_arena arena = { NULL };
-    CHECK(!brw_node_open(out.p, out.len, &arena), "overlapping blocks were accepted");
+    CHECK(!brw_node_open(out.p, out.len, &arena) && strstr(brw_last_error(), "offsets"), "overlapping blocks: %s", brw_last_error());
     brw_arena_free(&arena);
     brw_buf_free(&out);
     column_free(&c);
@@ -482,7 +505,7 @@ static void test_front(void)
     brw_sv v[3];
     for (int i = 0; i < 3; i++) v[i] = brw_sv_make((const uint8_t *)TEXT[i], strlen(TEXT[i]));
     brw_buf out = { 0 };
-    brw_enc_opts o = { 1, ONLY(BIT(DICT) | BIT(FRONT)) };
+    brw_enc_opts o = { .depth = 1, .disable = ONLY(BIT(DICT) | BIT(FRONT)) };
     CHECK(brw_enc_str((brw_strs){ .v = v, .n = 3 }, &o, &out) == 0, "%s", brw_last_error());
     uint8_t *shared = out.p + out.len - 8;      /* the last thing in the node */
     CHECK(shared[0] == 0 && shared[1] == 3 && shared[2] == 2, "shared bytes %u %u %u", shared[0], shared[1], shared[2]);
@@ -500,7 +523,7 @@ static void test_front(void)
 
     column c = make_column("url", 3000);
     for (size_t f = 0; f < NFORCED; f++) {
-        brw_enc_opts fo = { FORCED[f].depth, FORCED[f].disable };
+        brw_enc_opts fo = { .depth = FORCED[f].depth, .disable = FORCED[f].disable, .text = FORCED[f].text };
         brw_buf b = { 0 };
         CHECK(brw_enc_str((brw_strs){ .v = c.v, .n = c.n }, &fo, &b) == 0 && opens(&b), "%s: %s", FORCED[f].name, brw_last_error());
         b.p[offsetof(brw_node_hdr, flags)] |= 2;
@@ -556,7 +579,7 @@ static void test_bad_pivots(void)
         c.v[i] = c.v[N + i] = brw_sv_make(c.bytes + 9 * i, 8);
     }
     brw_buf out = { 0 };
-    brw_enc_opts o = { 1, ONLY(BIT(DICT)) };
+    brw_enc_opts o = { .depth = 1, .disable = ONLY(BIT(DICT)) };
     double before = cpu();
     CHECK(brw_enc_str((brw_strs){ .v = c.v, .n = 2 * N }, &o, &out) == 0, "%s", brw_last_error());
     double took = cpu() - before;
@@ -590,7 +613,7 @@ static void test_margin(void)
         size_t bytes[2];
         for (int k = 0; k < 2; k++) {
             brw_buf out = { 0 };
-            brw_enc_opts o = { 2, k ? BIT(DICT) : 0 };
+            brw_enc_opts o = { .depth = 2, .disable = k ? BIT(DICT) : 0, .text = BRW_TEXT_FAST };
             CHECK(brw_enc_str((brw_strs){ .v = c.v, .n = N }, &o, &out) == 0, "%s", brw_last_error());
             bytes[k] = out.len;
             brw_node_hdr h;
@@ -622,14 +645,14 @@ static void test_nulls(const char *kind, size_t n)
     brw_sv *got = xmalloc(n * sizeof *got);
     for (size_t f = 0; f < NFORCED; f++) {
         brw_buf out = { 0 };
-        brw_enc_opts o = { FORCED[f].depth, FORCED[f].disable };
+        brw_enc_opts o = { .depth = FORCED[f].depth, .disable = FORCED[f].disable, .text = FORCED[f].text };
         CHECK(brw_enc_str((brw_strs){ c.v, n, valid }, &o, &out) == 0, "%s as %s: %s", kind, FORCED[f].name, brw_last_error());
         brw_arena arena = { NULL };
         brw_heap heap = { .cur = NULL };
         const brw_node *nd = brw_node_open(out.p, out.len, &arena);
         CHECK(nd, "%s as %s: %s", kind, FORCED[f].name, brw_last_error());
         if (!nd) exit(1);
-        bool text = nd->enc == BRW_ENC_STR_RAW || nd->enc == BRW_ENC_FSST;
+        bool text = nd->enc == BRW_ENC_STR_RAW || nd->enc == BRW_ENC_FSST || nd->enc == BRW_ENC_ZSTD;
         brw_str_decode(nd, 0, brw_blocks(n), got, &heap);
         for (size_t i = 0; i < n; i++) {
             bool null = !(valid[i / 64] >> (i % 64) & 1);
@@ -643,6 +666,396 @@ static void test_nulls(const char *kind, size_t n)
     free(got);
     free(valid);
     column_free(&c);
+}
+
+/* ---- zstd frames ---- */
+
+/* Text whose parts come back at distances and lengths that zstd sees and FSST does not. */
+static size_t put_phrases(uint8_t *to)
+{
+    size_t n = 0;
+    for (size_t k = 1 + below(4); k-- > 0;) {
+        uint64_t phrase = below(300);
+        for (int i = 0; i < 5; i++) n += (size_t)snprintf((char *)to + n, 20, "%011llx", (unsigned long long)(brw_mix(phrase * 5 + (uint64_t)i) >> 20));
+    }
+    return n + (size_t)snprintf((char *)to + n, 20, " %zu", below(1000));
+}
+
+static column make_phrases(size_t n)
+{
+    column c = { "phrases", n, xmalloc(n * sizeof(brw_sv)), xmalloc(n * 300) };
+    for (size_t i = 0, at = 0; i < n; i++) {
+        size_t len = put_phrases(c.bytes + at);
+        c.v[i] = brw_sv_make(c.bytes + at, len);
+        at += len;
+    }
+    return c;
+}
+
+static const brw_node *open_as(const column *c, const brw_enc_opts *o, brw_buf *out, brw_arena *a)
+{
+    *out = (brw_buf){ 0 };
+    CHECK(brw_enc_str((brw_strs){ .v = c->v, .n = c->n }, o, out) == 0, "%s", brw_last_error());
+    const brw_node *nd = brw_node_open(out->p, out->len, a);
+    CHECK(nd, "%s: %s", c->name, brw_last_error());
+    if (!nd) exit(1);
+    return nd;
+}
+
+static size_t frames_done(const brw_node *nd)
+{
+    size_t k = 0;
+    for (uint32_t i = 0; i < nd->u.str.frames->n; i++) k += atomic_load(&nd->u.str.frames->f[i].done);
+    return k;
+}
+
+static const brw_enc_opts AS_ZSTD = { .depth = 2, .disable = ONLY(BIT(ZSTD) | BIT(BITPACK)) };
+
+/* The bytes in the last block of a frame, or in its last string when it does not end with a block. */
+static size_t last_of(const column *c, const brw_frame *f)
+{
+    size_t from = f->end % BRW_BLOCK && f->end < c->n ? f->end - 1 : (f->end - 1) / BRW_BLOCK * BRW_BLOCK, len = 0;
+    for (size_t row = brw_max(from, f->row); row < f->end; row++) len += c->v[row].len;
+    return len;
+}
+
+/* Frames end with a block, or with any string when these are long. They are of a sensible size, and
+ * only those that a read needs are decompressed. */
+static void test_frames(void)
+{
+    enum { N = 40 * BRW_BLOCK + 1 };
+    column c = make_phrases(N);
+    /* One string of 3 MB, longer than ten frames, and blocks without a byte in the middle. */
+    size_t big = 3 << 20;
+    uint8_t *text = xmalloc(big);
+    for (size_t i = 0; i < big; i++) text[i] = (uint8_t)('a' + below(16));
+    c.v[9 * BRW_BLOCK + 77] = brw_sv_make(text, big);
+    for (size_t i = 20 * BRW_BLOCK - 1; i < 24 * BRW_BLOCK + 1; i++) c.v[i] = (brw_sv){ 0 };
+
+    brw_buf out;
+    brw_arena arena = { NULL };
+    const brw_node *nd = open_as(&c, &AS_ZSTD, &out, &arena);
+    CHECK(nd->enc == BRW_ENC_ZSTD, "encoding %d", nd->enc);
+    const brw_frames *fr = nd->u.str.frames;
+    CHECK(fr->n > 8 && frames_done(nd) == 0, "%u frames, %zu done", fr->n, frames_done(nd));
+    for (uint32_t i = 0; i < fr->n; i++) {
+        size_t len = fr->f[i].to - fr->f[i].from;
+        CHECK(len > 128 << 10 && (i + 1 == fr->n || len - last_of(&c, &fr->f[i]) <= 256 << 10), "frame %u of %zu bytes", i, len);
+        CHECK(len <= 640 << 10 || len > big, "frame %u of %zu bytes", i, len);
+    }
+    /* Rows at both ends of each frame, one frame after the other. */
+    brw_sv got[4];
+    for (uint32_t i = 0; i < fr->n; i++) {
+        uint32_t a = fr->f[i].row, z = fr->f[i].end - 1, idx[4] = { a, a, brw_min(a + 1, z), z };
+        brw_str_gather(nd, idx, 4, got, NULL);
+        check_views(&c, got, idx, 0, 4, "frame ends");
+        CHECK(frames_done(nd) == i + 1, "%zu frames done after %u", frames_done(nd), i + 1);
+    }
+    brw_arena_free(&arena);
+
+    /* A length that no row has decides an equality, and the selection leaves out the rest. */
+    nd = brw_node_open(out.p, out.len, &arena);
+    uint64_t words[41 * BRW_BLOCK_WORDS], sel[41 * BRW_BLOCK_WORDS] = { 0 };
+    brw_sv x = brw_sv_make(text, 5000);
+    brw_cpred p = { .dom = BRW_DOM_STR, .kind = BRW_P_STR, .op1 = BRW_OP_EQ, .str = &x };
+    brw_str_mask(nd, &p, 0, 41, NULL, words);
+    CHECK(!bm_any(words, N) && frames_done(nd) == 0, "%zu frames done", frames_done(nd));
+    for (int op = BRW_OP_GT; op <= BRW_OP_NOT_CONTAINS; op++) {
+        if (op == BRW_OP_BETWEEN || op == BRW_OP_IN) continue;
+        size_t row = 30 * BRW_BLOCK + 5;
+        sel[row / 64] = UINT64_C(1) << (row % 64);
+        x = c.v[row];
+        p.op1 = (uint8_t)op;
+        brw_str_mask(nd, &p, 0, 41, sel, words);
+        CHECK((words[row / 64] >> (row % 64) & 1) == plain_test(&p, &x) && frames_done(nd) == 1, "test %d: %zu frames done", op, frames_done(nd));
+    }
+    check_reads(&c, nd, "frames");
+    CHECK(brw_frames_check(nd->u.str.frames) == 0, "%s", brw_last_error());
+    brw_arena_free(&arena);
+    brw_buf_free(&out);
+
+    /* A dictionary gets larger frames. */
+    column u = make_phrases(12000);
+    size_t all = 0, most = 0;
+    for (size_t i = 0; i < u.n; i++) all += u.v[i].len;
+    nd = open_as(&u, &(brw_enc_opts){ .depth = 1, .disable = ONLY(BIT(DICT) | BIT(ZSTD)), .text = BRW_TEXT_SMALL }, &out, &arena);
+    CHECK(nd->enc == BRW_ENC_DICT && nd->kid[1]->enc == BRW_ENC_ZSTD && nd->kid[1]->u.str.frames->n == 1, "not a dictionary in one frame");
+    check_reads(&u, nd, "dictionary in one frame");
+    brw_arena_free(&arena);
+    brw_buf_free(&out);
+    nd = open_as(&u, &(brw_enc_opts){ .depth = 1, .disable = ONLY(BIT(DICT) | BIT(ZSTD)) }, &out, &arena);
+    CHECK(nd->enc == BRW_ENC_DICT && nd->kid[1]->enc == BRW_ENC_ZSTD, "not a dictionary in frames");
+    fr = nd->kid[1]->u.str.frames;
+    for (uint32_t i = 0; i < fr->n; i++) most = brw_max(most, fr->f[i].to - fr->f[i].from);
+    CHECK(fr->n > 1 && most > 512 << 10 && most < 800 << 10, "%u frames for %zu bytes, the largest has %zu", fr->n, all, most);
+    check_reads(&u, nd, "dictionary in frames");
+    brw_arena_free(&arena);
+    brw_buf_free(&out);
+    column_free(&u);
+    free(text);
+    column_free(&c);
+}
+
+/* Documents of some KB: a block of them would be a frame of several MB, so frames end inside of blocks. */
+static void test_long_strings(void)
+{
+    enum { N = 3 * BRW_BLOCK + 500 };
+    column c = make_phrases(N);
+    size_t *len = xmalloc(N * sizeof *len), all = 0;
+    for (size_t i = 0; i < N; i++) all += len[i] = i / BRW_BLOCK == 1 ? c.v[i].len : below(20) ? 2000 + below(6000) : below(3) * 300000;
+    uint8_t *text = xmalloc(all + 400), *to = text;
+    for (size_t at = 0; at < all;) at += put_phrases(text + at);
+    for (size_t i = 0; i < N; i++) { c.v[i] = brw_sv_make(to, len[i]); to += len[i]; }
+
+    brw_buf out;
+    brw_arena arena = { NULL };
+    const brw_node *nd = open_as(&c, &AS_ZSTD, &out, &arena);
+    CHECK(nd->enc == BRW_ENC_ZSTD, "encoding %d", nd->enc);
+    const brw_frames *fr = nd->u.str.frames;
+    size_t inside = 0;
+    for (uint32_t i = 0; i < fr->n; i++) {
+        size_t size = fr->f[i].to - fr->f[i].from, last = last_of(&c, &fr->f[i]);
+        CHECK(size <= 640 << 10 || size - last <= 256 << 10, "frame %u of %zu bytes", i, size);
+        inside += fr->f[i].end % BRW_BLOCK != 0;
+    }
+    CHECK(inside > 20, "%zu of %u frames end inside of a block", inside, fr->n);
+    /* A row needs one frame, however it is read. */
+    for (size_t k = 0; k < 40; k++) {
+        uint32_t row = (uint32_t)below(N);
+        size_t was = frames_done(nd);
+        const brw_frame *f = &fr->f[brw_frame_of(fr, row)];
+        bool had = atomic_load(&f->done);
+        brw_sv got;
+        CHECK(row >= f->row && row < f->end, "row %u is not in its frame", row);
+        brw_str_gather(nd, &row, 1, &got, NULL);
+        check_views(&c, &got, &row, 0, 1, "one long string");
+        CHECK(frames_done(nd) == was + !had, "%zu frames done for one row", frames_done(nd) - was);
+    }
+    check_reads(&c, nd, "long strings");
+    CHECK(brw_frames_check(fr) == 0, "%s", brw_last_error());
+    uint8_t *copy = xmalloc(all);
+    CHECK(brw_frames_unpack(nd->u.str.frames, copy) == 0 && memcmp(copy, text, all) == 0, "%s", brw_last_error());
+    brw_arena_free(&arena);
+    nd = brw_node_open(out.p, out.len, &arena);
+    CHECK(nd && brw_frames_unpack(nd->u.str.frames, copy) == 0 && memcmp(copy, text, all) == 0, "%s", brw_last_error());
+    /* Which frames a selection needs. */
+    uint64_t sel[4 * BRW_BLOCK_WORDS] = { 0 };
+    fr = nd->u.str.frames;
+    uint32_t idx[3] = { fr->f[2].end - 1, fr->f[2].end, fr->f[fr->n - 2].row };
+    for (int i = 0; i < 3; i++) sel[idx[i] / 64] |= UINT64_C(1) << (idx[i] % 64);
+    brw_str_ahead(nd, 0, 4, sel);
+    CHECK(frames_done(nd) == 3 && atomic_load(&fr->f[2].done) && atomic_load(&fr->f[3].done) && atomic_load(&fr->f[fr->n - 2].done), "%zu frames", frames_done(nd));
+    brw_str_ahead_of(nd, (uint32_t[]){ 0, idx[0], N - 1 }, 3);
+    CHECK(frames_done(nd) == 5 && atomic_load(&fr->f[0].done) && atomic_load(&fr->f[fr->n - 1].done), "%zu frames", frames_done(nd));
+    brw_arena_free(&arena);
+    brw_buf_free(&out);
+    free(copy);
+    free(text);
+    free(len);
+    column_free(&c);
+}
+
+/* Several threads that read the same frames for the first time. */
+typedef struct {
+    const column *c;
+    const brw_node *nd;
+    atomic_int wrong;
+} shared_read;
+
+static void read_some(void *ctx, size_t task, int worker)
+{
+    shared_read *s = ctx;
+    size_t b = brw_mix(task) % brw_blocks(s->c->n);
+    brw_sv got[BRW_BLOCK];
+    brw_str_decode(s->nd, b, 1, got, NULL);
+    for (size_t i = 0; i < brw_block_len(s->c->n, b); i++) atomic_fetch_add(&s->wrong, !brw_sv_eq(&got[i], &s->c->v[b * BRW_BLOCK + i]));
+}
+
+static void test_frame_threads(void)
+{
+    column c = make_phrases(30 * BRW_BLOCK);
+    for (int round = 0; round < 10; round++) {
+        brw_buf out;
+        brw_arena arena = { NULL };
+        shared_read s = { .c = &c, .nd = open_as(&c, &AS_ZSTD, &out, &arena) };
+        brw_parallel(8, 200, read_some, &s);
+        CHECK(atomic_load(&s.wrong) == 0, "%d wrong strings", atomic_load(&s.wrong));
+        brw_arena_free(&arena);
+        brw_buf_free(&out);
+    }
+    column_free(&c);
+}
+
+/* What the profiles choose. */
+static size_t encoded(const column *c, bool entries, uint32_t disable, int text, int *enc)
+{
+    brw_buf out;
+    brw_arena arena = { NULL };
+    const brw_node *nd = open_as(c, &(brw_enc_opts){ .depth = 2, .disable = disable, .text = text, .entries = entries }, &out, &arena);
+    char is[300];
+    brw_node_describe(nd, is, sizeof is);
+    CHECK(text != BRW_TEXT_FAST || !strstr(is, "zstd"), "%s: 'fast' gives %s", c->name, is);
+    *enc = nd->enc;
+    size_t len = out.len;
+    brw_arena_free(&arena);
+    brw_buf_free(&out);
+    return len;
+}
+
+static void test_profiles(void)
+{
+    int fast, best, small;
+    for (size_t k = 0; k < NKINDS; k++) {
+        column c = make_column(KINDS[k], 30000);
+        size_t a = encoded(&c, false, 0, BRW_TEXT_FAST, &fast), b = encoded(&c, false, 0, BRW_TEXT_AUTO, &best), s = encoded(&c, false, 0, BRW_TEXT_SMALL, &small);
+        CHECK((double)b <= 1.05 * (double)a && (double)s <= 1.05 * (double)b, "%s: %zu, %zu and %zu bytes", KINDS[k], a, b, s);
+        column_free(&c);
+    }
+    column c = make_phrases(30000);
+    size_t a = encoded(&c, false, 0, BRW_TEXT_FAST, &fast), b = encoded(&c, false, 0, BRW_TEXT_SMALL, &small);
+    CHECK(fast == BRW_ENC_FSST && small == BRW_ENC_ZSTD && 2 * b < a, "encodings %d and %d, %zu and %zu bytes", fast, small, a, b);
+    /* AUTO leaves rows to FSST, which opens single ones, and gives a dictionary to ZSTD. */
+    b = encoded(&c, false, 0, BRW_TEXT_AUTO, &best);
+    CHECK(best == BRW_ENC_FSST && a == b, "encoding %d for rows, %zu and %zu bytes", best, a, b);
+    encoded(&c, true, BIT(DICT), BRW_TEXT_AUTO, &best);
+    CHECK(best == BRW_ENC_ZSTD, "encoding %d for entries", best);
+    encoded(&c, false, BIT(ZSTD), BRW_TEXT_SMALL, &small);
+    CHECK(small == BRW_ENC_FSST, "encoding %d where zstd is not allowed", small);
+    for (size_t i = 5000; i < 30000; i++) c.v[i] = c.v[i % 5000];
+    a = encoded(&c, false, 0, BRW_TEXT_FAST, &fast), b = encoded(&c, false, 0, BRW_TEXT_AUTO, &best);
+    CHECK(fast == BRW_ENC_DICT && best == BRW_ENC_DICT && 3 * b < 2 * a, "encodings %d and %d, %zu and %zu bytes", fast, best, a, b);
+    column_free(&c);
+    /* zstd saves a little here: too little for AUTO. */
+    c = make_column("url", 30000);
+    encoded(&c, true, BIT(DICT), BRW_TEXT_AUTO, &best);
+    CHECK(best == BRW_ENC_FSST, "encoding %d for short addresses", best);
+    column_free(&c);
+    /* Rising times as text, each four times. zstd saves much against FSST, but little against a
+     * dictionary, on which predicates and groups are much faster. */
+    enum { TIMES = 65536 };
+    c = (column){ "times", TIMES, xmalloc(TIMES * sizeof(brw_sv)), xmalloc(TIMES * 32) };
+    for (size_t i = 0; i < TIMES; i++) {
+        size_t t = i / 4 * 5;
+        c.v[i] = brw_sv_make(c.bytes + i * 32, (size_t)snprintf((char *)c.bytes + i * 32, 32, "2013-07-14 %02zu:%02zu:%02zu", t / 3600, t / 60 % 60, t % 60));
+    }
+    encoded(&c, false, 0, BRW_TEXT_FAST, &fast);
+    encoded(&c, false, 0, BRW_TEXT_AUTO, &best);
+    encoded(&c, false, 0, BRW_TEXT_SMALL, &small);
+    CHECK(fast == BRW_ENC_DICT && best == BRW_ENC_DICT && small == BRW_ENC_ZSTD, "encodings %d, %d and %d", fast, best, small);
+    column_free(&c);
+}
+
+/* A ZSTD node made by hand, of n equal strings in one frame. */
+static brw_buf put_by_hand(size_t n, size_t len, const uint8_t *packed, size_t size)
+{
+    brw_buf out = { 0 };
+    uint64_t one = 1, *off = xmalloc((n + 1) * 8);
+    int64_t last = (int64_t)n, end = (int64_t)size;
+    size_t at = brw_node_begin(&out, BRW_ENC_ZSTD, BRW_CLS_STR, 0, n);
+    for (size_t i = 0; i <= n; i++) off[i] = i * len;
+    brw_buf_put(&out, &one, 8);
+    brw_put_narrow(&out, &last, 1);
+    brw_put_narrow(&out, &end, 1);
+    brw_buf_put(&out, packed, size);
+    brw_buf_pad8(&out);
+    CHECK(brw_enc_num(BRW_CLS_I64, off, n + 1, &(brw_enc_opts){ .depth = 0 }, &out) == 0, "%s", brw_last_error());
+    brw_node_end(&out, at);
+    free(off);
+    return out;
+}
+
+static void test_bad_frames(void)
+{
+    column c = make_phrases(8 * BRW_BLOCK);
+    brw_buf out;
+    brw_arena arena = { NULL };
+    const brw_node *nd = open_as(&c, &AS_ZSTD, &out, &arena);
+    const brw_frames *fr = nd->u.str.frames;
+    uint32_t n = fr->n;
+    CHECK(n >= 3, "%u frames", n);
+    size_t last = (size_t)(fr->f[n - 1].packed - out.p), size = fr->f[n - 1].size;
+    brw_arena_free(&arena);
+
+    /* Bytes that do not decompress: the other frames are good, and this one gives zeros, or whatever its
+     * strings are cut from, and an error to those who ask. */
+    size_t refused = 0;
+    brw_sv *got = xmalloc(c.n * sizeof *got);
+    for (int round = 0; round < 40; round++) {
+        size_t at = last + 12 + below(size - 12);
+        uint8_t was = out.p[at];
+        out.p[at] ^= (uint8_t)(1 + below(255));
+        nd = brw_node_open(out.p, out.len, &arena);
+        CHECK(nd, "%s", brw_last_error());
+        size_t before = nd->u.str.frames->f[n - 1].row, good = before / BRW_BLOCK;
+        CHECK(before % BRW_BLOCK == 0, "a frame of short strings ends inside of a block");
+        brw_str_decode(nd, 0, good, got, NULL);
+        check_views(&c, got, NULL, 0, before, "frames before a damaged one");
+        CHECK(brw_frames_check(nd->u.str.frames) == 0, "%s", brw_last_error());
+        brw_str_decode(nd, good, brw_blocks(c.n) - good, got, NULL);
+        for (size_t i = before; i < c.n; i++) CHECK(got[i - before].len == c.v[i].len, "row %zu has %u bytes", i, got[i - before].len);
+        if (brw_frames_check(nd->u.str.frames)) {
+            refused++;
+            for (size_t i = 0; i < c.n - before; i++)
+                for (size_t k = 0; k < got[i].len; k++) CHECK(brw_sv_data(&got[i])[k] == 0, "a damaged frame gives text");
+            uint8_t *all = xmalloc(nd->u.str.len);
+            CHECK(brw_frames_unpack(nd->u.str.frames, all) == -1, "a damaged frame was unpacked");
+            free(all);
+        }
+        brw_arena_free(&arena);
+        out.p[at] = was;
+    }
+    CHECK(refused > 3, "%zu of 40 damaged frames do not decompress", refused);
+
+    /* The table: the number of frames, then for each the string after its last one, and its end. */
+    uint64_t was;
+    memcpy(&was, out.p + 16, 8);
+    static const uint64_t COUNT[] = { 0, 1, 9, UINT64_C(1) << 61, UINT64_MAX };
+    for (size_t k = 0; k < sizeof COUNT / 8; k++) {
+        memcpy(out.p + 16, &COUNT[k], 8);
+        CHECK(!opens(&out), "%llu frames were accepted", (unsigned long long)COUNT[k]);
+    }
+    memcpy(out.p + 16, &was, 8);
+    CHECK(opens(&out), "%s", brw_last_error());
+    for (size_t at = 24; at < last / 8 * 8 && at < 24 + 2 * (16 + brw_align8(8 * n)) && at < (size_t)(out.len); at++) {
+        /* Any change in the table is either refused or harmless. */
+        out.p[at] ^= 0x15;
+        nd = brw_node_open(out.p, out.len, &arena);
+        if (nd) brw_str_decode(nd, 0, brw_blocks(nd->n), got, NULL);
+        brw_arena_free(&arena);
+        out.p[at] ^= 0x15;
+    }
+    brw_buf_free(&out);
+    free(got);
+    column_free(&c);
+
+    /* A small file must not ask for much memory: up to 1 MB more than 256 times the frames. */
+    enum { N = 5000 };
+    static const struct { size_t len; bool ok; } TRY[] = { { 100, true }, { 200, true }, { 260, false }, { 6000, false } };
+    for (size_t t = 0; t < sizeof TRY / sizeof TRY[0]; t++) {
+        size_t bytes = N * TRY[t].len, cap = ZSTD_compressBound(bytes);
+        uint8_t *text = xmalloc(bytes), *packed = xmalloc(cap);
+        memset(text, 'x', bytes);
+        size_t k = ZSTD_compress(packed, cap, text, bytes, 3);
+        brw_buf b = put_by_hand(N, TRY[t].len, packed, k);
+        CHECK(opens(&b) == TRY[t].ok, "%zu bytes of text in a node of %zu", bytes, b.len);
+        brw_buf_free(&b);
+        /* A frame that holds more or less than its strings have. */
+        b = put_by_hand(N, TRY[t].len + 1, packed, k);
+        CHECK(!opens(&b), "a frame that is too short was accepted");
+        brw_buf_free(&b);
+        b = put_by_hand(N, TRY[t].len - 1, packed, k);
+        CHECK(!opens(&b), "a frame that is too long was accepted");
+        brw_buf_free(&b);
+        /* The writer keeps to the limit too. */
+        column e = { "x", N, xmalloc(N * sizeof(brw_sv)), text };
+        for (size_t i = 0; i < N; i++) e.v[i] = brw_sv_make(text + i * TRY[t].len, TRY[t].len);
+        nd = open_as(&e, &AS_ZSTD, &b, &arena);
+        CHECK((nd->enc == BRW_ENC_ZSTD) == TRY[t].ok, "%zu bytes of text are written as %d", bytes, nd->enc);
+        brw_arena_free(&arena);
+        brw_buf_free(&b);
+        column_free(&e);
+        free(packed);
+    }
 }
 
 /* Use whatever opens. Only a sanitizer or a crash can tell that something is wrong. */
@@ -753,15 +1166,19 @@ static void bench(const column *c)
     uint64_t *words = xmalloc(brw_words(n) * 8);
     uint32_t idx[1000];
     for (size_t i = 0; i < 1000; i++) idx[i] = (uint32_t)(i * n / 1000);
-    static const struct { const char *name; uint32_t disable; int depth; } HOW[] = {
-        { "chosen", 0, 2 },
-        { "str", 1u << BRW_ENC_DICT | 1u << BRW_ENC_FSST, 2 },
-        { "fsst", 1u << 31 | 1u << BRW_ENC_DICT, 2 },
-        { "dict", 1u << 31, 2 },
+    static const struct { const char *name; uint32_t disable; int depth, text; } HOW[] = {
+        { "fast", 0, 2, BRW_TEXT_FAST },
+        { "auto", 0, 2, BRW_TEXT_AUTO },
+        { "small", 0, 2, BRW_TEXT_SMALL },
+        { "str", BIT(DICT) | BIT(FSST) | BIT(ZSTD), 2, BRW_TEXT_FAST },
+        { "fsst", BRW_FORCE | BIT(DICT), 2, BRW_TEXT_FAST },
+        { "zstd", BRW_FORCE | BIT(DICT) | BIT(FSST), 2, BRW_TEXT_SMALL },
+        { "dict", BRW_FORCE, 2, BRW_TEXT_FAST },
+        { "dictz", BRW_FORCE, 2, BRW_TEXT_SMALL },
     };
-    for (size_t h = 0; h < 4; h++) {
+    for (size_t h = 0; h < sizeof HOW / sizeof HOW[0]; h++) {
         brw_buf out = { 0 };
-        brw_enc_opts o = { HOW[h].depth, HOW[h].disable };
+        brw_enc_opts o = { .depth = HOW[h].depth, .disable = HOW[h].disable, .text = HOW[h].text };
         double enc = now();
         if (brw_enc_str((brw_strs){ .v = c->v, .n = n }, &o, &out)) exit(1);
         enc = now() - enc;
@@ -808,6 +1225,27 @@ static void bench(const column *c)
     free(words);
 }
 
+/* Views that move to a heap: neighbours that point to the same bytes share their copy. */
+static void test_keep(void)
+{
+    enum { N = 3000 };
+    uint8_t bytes[100];
+    brw_sv was[N], v[N];
+    brw_heap heap = { .cur = NULL };
+    put_random(bytes, sizeof bytes);
+    for (size_t i = 0; i < N; i++) {
+        was[i] = i % 3 ? was[i - 1] : brw_sv_make(bytes + below(50), below(50));
+        if (i % 9 == 1) was[i].len -= was[i].len > 13;       /* the same place, and shorter */
+    }
+    memcpy(v, was, sizeof v);
+    CHECK(brw_views_keep(v, N, &heap) == 0, "%s", brw_last_error());
+    for (size_t i = 0; i < N; i++) {
+        CHECK(brw_sv_eq(&v[i], &was[i]) && (v[i].len <= 12 || v[i].ptr != was[i].ptr), "view %zu", i);
+        if (i > 0 && v[i].len > 12 && was[i].ptr == was[i - 1].ptr && was[i].len == was[i - 1].len) CHECK(v[i].ptr == v[i - 1].ptr, "two copies for view %zu", i);
+    }
+    brw_heap_free(&heap);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "bench")) {
@@ -824,14 +1262,23 @@ int main(int argc, char **argv)
     static const size_t SIZES[] = { 1, 2, 1023, 1024, 1025, 5000, 131072 };
     test_fsst();
     test_front();
-    test_overlap(0);
-    test_overlap(BIT(FRONT));
+    test_overlap(BIT(FSST), 0);
+    test_overlap(BIT(FSST), BIT(FRONT));
+    test_overlap(BIT(ZSTD), 0);
+    test_overlap(BIT(STR_RAW), 0);
     test_bad_pivots();
+    test_keep();
     test_margin();
+    test_frames();
+    test_long_strings();
+    test_frame_threads();
+    test_profiles();
+    test_bad_frames();
     for (size_t k = 0; k < NKINDS; k++) { test_nulls(KINDS[k], 1); test_nulls(KINDS[k], 5000); }
     for (size_t s = 0; s < sizeof SIZES / sizeof SIZES[0]; s++) {
         for (size_t k = 0; k < NKINDS; k++) test_column(KINDS[k], SIZES[s]);
     }
+    CHECK(zstd_nodes > 100 && zstd_dicts > 50, "only %zu ZSTD nodes and %zu dictionaries of them", zstd_nodes, zstd_dicts);
     int rounds = argc > 1 ? atoi(argv[1]) : 60;
     if (argc > 2) rnd_state = strtoull(argv[2], NULL, 10);
     size_t opened = 0;
