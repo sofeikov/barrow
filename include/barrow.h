@@ -216,7 +216,7 @@ typedef struct {
 } brw_key;
 
 /* Switches that turn off one idea each, to measure what it is worth. */
-#define BRW_Q_NO_ZONEMAP 1    /* do not skip row groups or blocks by minimum and maximum */
+#define BRW_Q_NO_ZONEMAP 1    /* do not skip row groups by minimum and maximum; bounds of blocks stay in use */
 #define BRW_Q_NO_PUSHDOWN 2   /* decode a column before comparing it */
 #define BRW_Q_NO_LATE 4       /* decode every needed column for all rows before filtering */
 #define BRW_Q_NO_DICT_GROUP 8 /* hash decoded values instead of using dictionary codes as groups */

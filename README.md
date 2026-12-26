@@ -2,13 +2,13 @@
 
 A columnar file format and a small query engine, written to learn how such systems work. It is built on the SIMD kernels of [hotkernels](https://github.com/sofeikov/hotkernels).
 
-The main idea: do the work on the encoded data. Filters run on packed integers, group-bys run on dictionary codes, and only the rows that pass are decoded.
+The main idea: do the work on the encoded data. Filters run on packed integers, group-bys run on dictionary codes, and blocks where no row passes are never decoded.
 
-This is a proof of concept. Do not keep your only copy of any data in it.
+This is a proof of concept. Do not keep your only copy of any data in it. Damage to a file is noticed only with `bw.open(path, verify=True)` or `f.verify()`.
 
 ## Build
 
-You need a C11 compiler, `make`, and Python with `pyarrow` and `numpy`.
+You need GCC or Clang, `make`, and Python with `pyarrow` and `numpy`.
 
 ```bash
 make -j8
@@ -44,9 +44,10 @@ Run it with `PYTHONPATH=python`. The results are Arrow tables, and DuckDB and po
 
 Measured on an Apple M1 Pro with a new file handle for each query and files in memory.
 
-- Against DuckDB on its own file: faster in 30 of 32 queries, mean 2.3x on 1 thread and 1.8x on 8.
-- It loses some queries, mainly joins with large tables and sums that DuckDB rewrites. It cannot run 17 of the 43 ClickBench queries.
-- Files are 8% to 16% smaller than zstd Parquet for numbers, and 22% larger for ClickBench with its long URLs.
+- Against DuckDB on its own file: faster in 30 of 33 queries. The geometric mean is 2.1x on 1 thread and 1.8x on 8. DuckDB's times include SQL planning.
+- The 33 are 22 ClickBench, 7 taxi and 4 synthetic queries. barrow cannot run 17 of the 43 ClickBench queries, and it loses Q29 by 5x.
+- On 9 more queries written to hurt it, it loses 3 on 1 thread and 1 on 8.
+- Against zstd Parquet from pyarrow / DuckDB, taxi files are 8% / 5% smaller, and ClickBench files with long URLs are 22% / 36% larger.
 
 [docs/REPORT.md](docs/REPORT.md) has all numbers, the losses, and what is not tested.
 
@@ -60,7 +61,7 @@ make -j3 test-c
 make test-py
 ```
 
-`make -j3 asan` runs the C tests with address checking. `make test-long` runs many more random cases and takes several minutes.
+The Python tests need a `.venv` with `pytest`, `hypothesis`, `duckdb` and `polars` as well. `make -j3 asan` runs the C tests with address checking. `make test-long` runs many more random cases and takes several minutes.
 
 ## Documents
 
