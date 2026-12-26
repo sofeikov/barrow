@@ -64,7 +64,7 @@ def check_scan(case, strings, threads):
         scan = f.scan(picked, join(tests), strings=strings, threads=threads)
         same(scan.to_arrow(), want)
         same(pa.table(scan), want)
-        if strings != "dict":           # polars turns dictionaries into categories
+        if strings not in ("dict", "auto"):         # polars turns dictionaries into categories
             frame = pl.DataFrame(scan)
             assert frame.shape == (want.num_rows, want.num_columns)
             as_views = frame.to_arrow()
@@ -83,13 +83,13 @@ def check_take(cols, rg_rows, picks, threads, strings):
 
 def scans(examples):
     return settings(max_examples=examples, deadline=None)(
-        given(a_scan(), st.sampled_from([None, "view", "utf8", "dict"]), st.sampled_from([1, 4]))(check_scan))
+        given(a_scan(), st.sampled_from([None, "view", "utf8", "dict", "auto"]), st.sampled_from([1, 4]))(check_scan))
 
 
 def takes(examples):
     picks = st.lists(st.floats(0, 1, exclude_max=True), max_size=40) | st.integers(0, 99).map(lambda s: np.random.default_rng(s).random(3000).tolist())
     return settings(max_examples=examples, deadline=None)(
-        given(a_table(), RG_ROWS, picks, st.sampled_from([1, 4]), st.sampled_from(["view", "utf8", "dict"]))(check_take))
+        given(a_table(), RG_ROWS, picks, st.sampled_from([1, 4]), st.sampled_from(["view", "utf8", "dict", "auto"]))(check_take))
 
 
 test_scan = scans(150)

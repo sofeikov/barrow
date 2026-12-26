@@ -681,7 +681,7 @@ static int write_schema(const x_query *x, struct ArrowSchema *out)
             snprintf(name[i], sizeof *name, "%c%d", i < x->nkeys ? 'k' : 'a', i < x->nkeys ? i : i - x->nkeys);
             names[i] = name[i];
         }
-        bad = brw_out_schema(type, names, (int)n, BRW_STR_UTF8, out);
+        bad = brw_out_schema(type, names, (int)n, NULL, out);
     }
     brw_arena_free(&a);
     return bad;

@@ -226,12 +226,16 @@ static void check_array(const struct ArrowArray *a, const struct ArrowSchema *s,
     CHECK(a->null_count == (int64_t)nulls && (nulls == 0 || a->buffers[0]), "%s: %lld nulls, not %zu", c->name, (long long)a->null_count, nulls);
 }
 
-static void check_schema(const struct ArrowSchema *s, const column *cols, const int32_t *which, size_t ncols, int strings)
+static size_t auto_layouts[2];  /* columns that AUTO gave as views, and as dictionaries */
+
+static void check_schema(const struct ArrowSchema *s, const column *cols, const int32_t *which, size_t ncols, int layout)
 {
     CHECK(s->release && !strcmp(s->format, "+s") && s->n_children == (int64_t)ncols, "schema");
     for (size_t i = 0; i < ncols; i++) {
         const struct ArrowSchema *k = s->children[i];
         const column *c = &cols[which[i]];
+        int strings = layout != BRW_STR_AUTO ? layout : k->dictionary ? BRW_STR_DICT : BRW_STR_VIEW;
+        if (is_str(c) && layout == BRW_STR_AUTO) auto_layouts[strings == BRW_STR_DICT]++;
         const char *want = !is_str(c) || strings == BRW_STR_UTF8 ? c->format : strings == BRW_STR_DICT ? "I" : c->type.is_utf8 ? "vu" : "vz";
         CHECK(!strcmp(k->format, want) && !strcmp(k->name, c->name) && k->flags == ARROW_FLAG_NULLABLE, "%s: %s", c->name, k->format);
         CHECK((k->dictionary != NULL) == (is_str(c) && strings == BRW_STR_DICT), "%s", c->name);
@@ -387,7 +391,7 @@ typedef struct {
 static request random_request(const table *t)
 {
     static const int THREADS[] = { 1, 1, 3, 8 };
-    request q = { .strings = (int)below(3), .nthreads = THREADS[below(4)] };
+    request q = { .strings = (int)below(4), .nthreads = THREADS[below(4)] };
     q.ncols = below(4) == 0 ? -1 : (int32_t)below(8);
     q.nout = q.ncols < 0 ? t->ncols : (size_t)q.ncols;
     for (size_t i = 0; i < q.nout; i++) q.cols[i] = q.ncols < 0 ? (int32_t)i : (int32_t)below(t->ncols);
@@ -699,7 +703,7 @@ static void test_bad_requests(void)
     int64_t rows[] = { 1, 4999, 5000, -7 };
     expect_error(brw_scan(f, cols, 2, NULL, 0, 0, 1, &st), "column 3; the file has 3 columns");
     expect_error(brw_scan(f, cols + 2, 1, NULL, 0, 0, 1, &st), "column -1");
-    expect_error(brw_scan(f, cols, 1, NULL, 0, 3, 1, &st), "layout 3");
+    expect_error(brw_scan(f, cols, 1, NULL, 0, 4, 1, &st), "layout 4");
     expect_error(brw_scan(f, cols, 1, NULL, -1, 0, 1, &st), "-1 predicates");
     expect_error(brw_scan(f, cols, 1, &(brw_pred){ .col = 9, .op = BRW_OP_IS_NULL }, 1, 0, 1, &st), "column 9");
     expect_error(brw_take(f, cols, 2, rows, 1, 0, 1, &a, &s), "column 3");
@@ -1074,6 +1078,8 @@ static void test_arrow_out(void)
         const char *names[NFORMATS];
         int32_t which[NFORMATS];
         int strings = round % 2 ? BRW_STR_UTF8 : BRW_STR_VIEW;
+        uint8_t layouts[NFORMATS];
+        memset(layouts, strings, sizeof layouts);
         brw_own *o = brw_own_new();
         for (size_t i = 0; i < NFORMATS; i++) {
             column *c = &cols[i];
@@ -1089,7 +1095,7 @@ static void test_arrow_out(void)
             NEED(bad == 0, "%s", brw_last_error());
         }
         memset(v, 0xee, n * 8);
-        NEED(brw_out_struct(o, kids, NFORMATS, n, &a) == 0 && brw_out_schema(types, names, NFORMATS, strings, &s) == 0, "%s", brw_last_error());
+        NEED(brw_out_struct(o, kids, NFORMATS, n, &a) == 0 && brw_out_schema(types, names, NFORMATS, layouts, &s) == 0, "%s", brw_last_error());
         check_schema(&s, cols, which, NFORMATS, strings);
         for (size_t i = 0; i < NFORMATS; i++) {
             CHECK(!kids[i].release, "a kid that was moved");
@@ -1154,5 +1160,6 @@ int main(int argc, char **argv)
     }
     unlink(PATH);
     if (argc == 1) CHECK(zstd_chunks > 50, "only %zu ZSTD chunks in the random tables", zstd_chunks);
+    if (argc == 1) CHECK(auto_layouts[0] > 50 && auto_layouts[1] > 50, "AUTO gave %zu columns as views and %zu as dictionaries", auto_layouts[0], auto_layouts[1]);
     return failures != 0;
 }

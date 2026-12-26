@@ -15,7 +15,7 @@ from ._lib import ArrowArray, ArrowArrayStream, ArrowSchema, BarrowError, Pred, 
 from .convert import Type, make_pred, parse_type
 from .expr import Agg, Column, Condition, Dim, Join
 
-_STRINGS = {"view": _lib.STR_VIEW, "utf8": _lib.STR_UTF8, "dict": _lib.STR_DICT}
+_STRINGS = {"view": _lib.STR_VIEW, "utf8": _lib.STR_UTF8, "dict": _lib.STR_DICT, "auto": _lib.STR_AUTO}
 
 
 class Stats(NamedTuple):
@@ -96,9 +96,10 @@ class File:
         The result has `__arrow_c_stream__`, so polars, DuckDB and pyarrow read it. Each use reads
         the file again.
 
-        strings    how text columns are handed over: 'view' (utf8_view), 'utf8', or 'dict' (codes
-                   into a dictionary). By default other libraries get views, which are the fastest,
-                   and to_arrow() gives utf8, because pyarrow cannot sort or filter views.
+        strings    how text columns are handed over: 'view' (utf8_view), 'utf8', 'dict' (codes into a
+                   dictionary), or 'auto' ('dict' for columns with few different strings, 'view' for
+                   the others). By default other libraries get views, which are the fastest for most
+                   text, and to_arrow() gives utf8, because pyarrow cannot sort or filter views.
         threads    that decode; 0 takes all performance cores
         """
         self._handle()

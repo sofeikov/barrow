@@ -16,7 +16,21 @@ def scan_polars(source, *, threads: int = 0):
     return scan_polars(source, threads=threads)
 
 
+def dataset(source, where: Condition | None = None, *, threads: int = 0):
+    """A barrow file, given by its path or as an open File, as a table for DuckDB.
+
+    Put it into a variable and name that in FROM. DuckDB asks for the columns that a query needs, and hands over
+    those parts of its filters that compare a column with constants. barrow tests them on the encoded data.
+
+    where      the table has only the rows that satisfy this. barrow tests it, so it is the fast way for what
+               DuckDB does not hand over, such as LIKE: where=col("url").contains("google")
+    threads    that decode; 0 takes all performance cores
+    """
+    from .duckdb import dataset         # pyarrow.dataset is needed only here
+    return dataset(source, where, threads=threads)
+
+
 __all__ = [
-    "Agg", "BarrowError", "Column", "Condition", "Expr", "File", "Join", "Scan", "Stats", "avg", "col", "count", "dim",
+    "Agg", "BarrowError", "Column", "Condition", "Expr", "File", "Join", "Scan", "Stats", "avg", "col", "count", "dataset", "dim",
     "max", "min", "open", "scan_polars", "sum", "write_table",
 ]
