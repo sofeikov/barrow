@@ -7,6 +7,7 @@ import barrow as bw
 from barrow import col
 
 bw.write_table(table, "trips.brw")                   # pyarrow Table, RecordBatchReader, polars, duckdb: anything with __arrow_c_stream__
+bw.write_table(table, "trips.brw", text="small")      # "auto", "fast" or "small": see "Long text"
 
 f = bw.open("trips.brw")                             # verify=True checks each chunk's checksum
 f.num_rows, f.num_row_groups, f.schema               # schema is a pyarrow Schema
@@ -79,6 +80,32 @@ Results of `query` have `string` columns.
 
 A `string` column holds at most 2 GB in one batch. For a row group with more text, use `"view"`.
 
+## Long text
+
+`write_table(..., text=...)` chooses where long strings are compressed with zstd. This makes them smaller than the usual encoding, FSST, and takes 2 to 4 times as long to decompress. The writer decides for each column and row group.
+
+| `text` | zstd is used | ClickBench, 2 files |
+| --- | --- | --- |
+| `"auto"`, the default | for the entries of a dictionary, where it saves 15% or more of their text compared with FSST: addresses, page titles | 203 MB |
+| `"small"` | wherever the strings take 10% less, and at a higher level: also strings that do not repeat, such as sentences, log lines and JSON | 153 MB |
+| `"fast"` | never | 231 MB |
+
+A query needs the entries of a dictionary all together. It often needs only a few of the strings that are not in a dictionary. FSST opens single strings, and zstd opens 256 KB or more at once. So `"auto"` leaves such strings to FSST.
+
+Times in ms for the column `URL` of ClickBench, 1 thread / 8 threads, files in memory (M1 Pro):
+
+| | `"fast"` | `"auto"` | `"small"` |
+| --- | --- | --- | --- |
+| `count` with `contains`, new `File` | 37 / 9.6 | 49 / 9.4 | 53 / 9.2 |
+| the same again with this `File` | 16 / 8.0 | 16 / 8.1 | 5.1 / 1.4 |
+| scan | 56 / 13 | 68 / 14 | 71 / 14 |
+
+- With `"small"`, a `File` keeps the text that it decompressed, at most 256 MB of it. So later queries are faster.
+- With `"small"`, single rows of long text take longer. Example: 100 random documents of 6 KB take 23 ms on one thread, and 4 ms with `"auto"`.
+- `"small"` takes about 1.8 times as long to write as `"auto"`.
+- Columns without long text are the same in all three. `disable=["zstd"]` does the same as `"fast"`.
+- A file with zstd needs a version of barrow that knows it. An older one raises an error that names the version of the file. Files without zstd are the same as before.
+
 ## Files
 
 - A new file appears under its name only when it is complete. Until then it has another name that ends in `.tmp`. Two programs may write the same path at once; the last one to finish wins.
@@ -89,9 +116,10 @@ A `string` column holds at most 2 GB in one batch. For a row group with more tex
 
 - `threads=0`, the default, takes all performance cores.
 - A `File` may be used by several Python threads at once. `last_stats` then belongs to the query that ended last.
-- A `File` keeps the chunks that `query`, `take` and filters opened, with their dictionaries decompressed. So later queries on the same columns are faster. This memory has no limit, and may be several times the size of these chunks in the file. Example: the queries of `bench/queries.py` leave 0.9 GB for three files of 0.5 GB. `f.drop_cache()` or `f.close()` gives it back.
+- A `File` keeps the chunks that `query`, `take` and filters opened, with their dictionaries decompressed. So later queries on the same columns are faster. This memory may be several times the size of these chunks in the file. It has a limit only for rows of long text that are compressed with zstd: a `File` keeps 256 MB of their text, and decompresses the rest again for each query. Example: the queries of `bench/queries.py` leave 0.45 GB for three files of 0.48 GB. `f.drop_cache()` or `f.close()` gives it back. While a stream, or a result of `scan` or `take`, is alive, `f.drop_cache()` keeps the memory, and the next call after that frees it. Until then, dropped text counts for the 256 MB, so less of other text is kept.
 - A scan does not keep what it reads, except for the columns of its filter. So a loop over a large file needs little memory.
 - Results and streams stay valid after `f.drop_cache()` and `f.close()`.
+- After a `fork`, the child can use the same `File`, also when threads of the parent were reading.
 - When there is no memory left, most calls raise `BarrowError`. Reading compressed strings is the exception: it ends the process with a message.
 
 ## polars and DuckDB

@@ -1,6 +1,6 @@
 # barrow
 
-A columnar file format and a small query engine, written to learn how such systems work. It is built on the SIMD kernels of [hotkernels](https://github.com/sofeikov/hotkernels).
+A columnar file format and a small query engine, written to learn how such systems work. It is built on the SIMD kernels of [hotkernels](https://github.com/sofeikov/hotkernels). A copy of zstd 1.6.0 compresses dictionaries of long text.
 
 The main idea: do the work on the encoded data. Filters run on packed integers, group-bys run on dictionary codes, and blocks where no row passes are never decoded.
 
@@ -44,10 +44,12 @@ Run it with `PYTHONPATH=python`. The results are Arrow tables, and DuckDB and po
 
 Measured on an Apple M1 Pro with a new file handle for each query and files in memory.
 
-- Against DuckDB on its own file: faster in 30 of 33 queries. The geometric mean is 2.1x on 1 thread and 1.8x on 8. DuckDB's times include SQL planning.
+- Against DuckDB on its own file: faster in 29 of 33 queries on 1 thread and in 30 on 8. The geometric mean is 2.0x and 1.8x. DuckDB's times include SQL planning.
 - The 33 are 22 ClickBench, 7 taxi and 4 synthetic queries. barrow cannot run 17 of the 43 ClickBench queries, and it loses Q29 by 5x.
 - On 9 more queries written to hurt it, it loses 3 on 1 thread and 1 on 8.
-- Against zstd Parquet from pyarrow / DuckDB, taxi files are 8% / 5% smaller, and ClickBench files with long URLs are 22% / 36% larger.
+- Against zstd Parquet from pyarrow / DuckDB with their default settings, taxi files are 8% / 5% smaller. ClickBench files are 7% / 19% **larger**.
+- `write_table(..., text="small")` compresses all long text with zstd. Then ClickBench files are 20% / 10% smaller than Parquet, but the first query on such a column is slower.
+- On an x86-64 desktop the wins are smaller: the means are 1.9x and 1.5x.
 
 [docs/REPORT.md](docs/REPORT.md) has all numbers, the losses, and what is not tested.
 
