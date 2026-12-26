@@ -204,7 +204,9 @@ DuckDB's time on its own file divided by barrow's, new file handle, geometric me
 | M1 Pro, 1 thread | 2.0x, 29 won, 3 lost | 1.8x, 27 won, 3 lost | 5.5% longer |
 | M1 Pro, 8 threads | 1.8x, 30 won, 2 lost | 1.7x, 30 won, 3 lost | 2.6% longer |
 | x86-64, 1 thread | 1.9x, 27 won, 2 lost | 1.8x, 27 won, 5 lost | 9% longer |
-| x86-64, 8 threads | 1.5x, 26 won, 3 lost | 1.3x, 22 won, 6 lost | 9% longer |
+| x86-64, 8 threads | 1.6x, 28 won, 2 lost | 1.5x, 24 won, 4 lost | 10% longer |
+
+Single runs with 8 threads vary a lot on the x86-64 computer, because it has fast and slow cores. So that row has the medians of four runs each.
 
 - An open file checks each chunk once, so later queries cost the same as without the check.
 - Fast sums and filters over many bytes lose most: up to 1.9x as long on the M1 and 2.1x on the x86-64 computer.
