@@ -5,7 +5,6 @@
 
 #include <errno.h>
 #include <stdio.h>
-#include <time.h>
 
 /* Memory that is used again and again. */
 typedef struct {
@@ -771,40 +770,6 @@ int brw_scan(brw_file *f, const int32_t *cols, int32_t ncols, const brw_pred *pr
     return 0;
 }
 
-/* ---- take: threads ---- */
-
-typedef struct {
-    void (*fn)(void *, size_t, int);
-    void *ctx;
-    size_t skip;
-} rest_job;
-
-static void rest_task(void *ctx, size_t task, int worker)
-{
-    const rest_job *j = ctx;
-    j->fn(j->ctx, j->skip + task, worker);
-}
-
-static uint64_t now_ns(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec;
-}
-
-#define HELP_NS 150000         /* with less work than this left, waking the threads does not pay */
-
-/* As brw_parallel, but the caller begins alone, and calls for help when much is left to do. */
-static void share_work(int nthreads, size_t n, void (*fn)(void *, size_t, int), void *ctx)
-{
-    rest_job rest = { fn, ctx, 0 };
-    for (uint64_t start = now_ns(), left = 0; rest.skip < n && left < HELP_NS; left = (now_ns() - start) * (n - rest.skip) / rest.skip) {
-        brw_parallel(nthreads, 1, rest_task, &rest);
-        rest.skip++;
-    }
-    if (rest.skip < n) brw_parallel(nthreads, n - rest.skip, rest_task, &rest);
-}
-
 /* ---- take: the order of the rows ---- */
 
 /* Rows of one row group: idx[from .. to) of the plan. */
@@ -931,6 +896,8 @@ static void sort_task(void *ctx, size_t rg, int worker)
     free(tmp);
 }
 
+static void sort_all(void *ctx, size_t task, int worker) { brw_share_late(((sort_job *)ctx)->nrgs, false, sort_task, ctx); }
+
 static int plan_large(plan *p, const int64_t *rows, uint32_t rg_rows, uint32_t nrgs, int nthreads, brw_arena *a)
 {
     sort_job j = { .p = p, .rows = rows, .rg_rows = rg_rows, .nrgs = nrgs };
@@ -949,7 +916,7 @@ static int plan_large(plan *p, const int64_t *rows, uint32_t rg_rows, uint32_t n
         }
     }
     brw_parallel(nthreads, j.pieces, deal_task, &j);
-    share_work(nthreads, nrgs, sort_task, &j);
+    brw_parallel(nthreads, 1, sort_all, &j);
     if (atomic_load(&j.bad)) return brw_fail("out of memory");
     const size_t *end = j.at + (j.pieces - 1) * nrgs;
     for (uint32_t g = 0; g < nrgs; g++) add_parts(p, g, g ? end[g - 1] : 0, end[g]);
@@ -1073,7 +1040,7 @@ static int run_take(take_job *j, brw_own *o, brw_arena *tmp, int strings, int nt
     j->values = brw_alloc_raw(text || j->c->is_bool ? tmp : &o->arena, n * j->width);
     if (text) j->heaps = brw_alloc(tmp, j->p->nparts * sizeof *j->heaps);
     if (!j->values || (text && !j->heaps) || (any_nulls(j) && !(j->valid = brw_alloc_raw(tmp, n)))) return -1;
-    share_work(nthreads, j->p->nparts, take_part, j);
+    brw_share_late(j->p->nparts, false, take_part, j);
     bool again = atomic_exchange(&j->bad, false);      /* for the message in this thread */
     for (size_t i = 0; again && i < j->p->nparts; i++) {
         take_part(j, i, 0);
@@ -1115,15 +1082,21 @@ static int take_column(take *t, size_t i, int worker)
 
 static void take_task(void *ctx, size_t task, int worker) { take_column(ctx, task, worker); }
 
+/* The only task of a call. Threads share the columns or the rows, whichever has more parts. */
+static void take_columns(void *ctx, size_t task, int worker)
+{
+    take *t = ctx;
+    if (t->p.nparts < (size_t)t->ncols) brw_share_late((size_t)t->ncols, false, take_task, t);
+    else for (int32_t i = 0; i < t->ncols; i++) take_column(t, (size_t)i, worker);
+}
+
 static int take_all(take *t, brw_arena *a, struct ArrowArray *out)
 {
     t->workers = brw_workers(t->nthreads);
     t->owns = brw_alloc(a, (size_t)t->workers * sizeof *t->owns);
     t->kids = brw_alloc(a, (size_t)t->ncols * sizeof *t->kids);
     if (!t->owns || !t->kids) return -1;
-    /* Threads share the columns or the rows, whichever has more parts. */
-    int across = t->p.nparts < (size_t)t->ncols ? t->nthreads : 1;
-    share_work(across, (size_t)t->ncols, take_task, t);
+    brw_parallel(t->nthreads, 1, take_columns, t);
     int bad = 0;
     for (int32_t i = 0; !bad && i < t->ncols; i++) if (!t->kids[i].release) bad = take_column(t, (size_t)i, 0);
     if (!bad) bad = join_columns(t->owns, t->workers, t->kids, t->ncols, t->p.n, out);

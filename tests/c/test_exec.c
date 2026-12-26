@@ -1,6 +1,6 @@
 /* Queries against a naive evaluator that looks at one row after the other.
  *
- * Random tables are written to files. Each random query runs with 1 and with 8 threads and with
+ * Random tables are written to files. Each random query runs with 1 and with up to 16 threads and with
  * its ideas switched off in several ways, and must give what the evaluator gives. */
 #include "frames.h"
 
@@ -10,6 +10,13 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#define size_of_block malloc_size
+#else
+#include <malloc.h>
+#define size_of_block malloc_usable_size
+#endif
 
 static int failures;
 static char FACTS[600], DIM[600];       /* files next to this program */
@@ -507,11 +514,12 @@ static void describe(const brw_query *q)
     printf("\n");
 }
 
+static brw_query_stats st;          /* of the last query */
+
 /* Run q and compare. Returns the cells in order, for a comparison between runs. */
 static val *run_and_check(const brw_query *q, const answer *want, struct ArrowArray *out)
 {
     struct ArrowSchema schema;
-    brw_query_stats st;
     int before = failures, nc = want->ncols;
     int bad = brw_query_run(q, out, &schema, &st);
     CHECK((bad != 0) == want->overflow, "%s", bad ? brw_last_error() : "no error");
@@ -531,7 +539,7 @@ static val *run_and_check(const brw_query *q, const answer *want, struct ArrowAr
         for (size_t i = 0; i < n; i++) cell[i * (size_t)(nc + 1) + (size_t)c] = cell_of(out->children[c], schema.children[c]->format, i);
     }
     if (n == want->n) {
-        if (q->order_by < 0 && q->limit < 0) sort_rows(q, cell, n, -1);
+        if (q->order_by < 0 && q->limit < 0 && n > 16384) sort_rows(q, cell, n, -1);       /* fewer are in order */
         for (size_t i = 0; i < n && failures - before < 3; i++) {
             const val *a = cell + i * (size_t)(nc + 1), *b = want->cell + i * (size_t)(nc + 1);
             for (int c = 0; c < nc; c++) {
@@ -551,29 +559,50 @@ static val *run_and_check(const brw_query *q, const answer *want, struct ArrowAr
     return cell;
 }
 
-/* The same query with 1 and 8 threads, which must agree to the last bit, and with switches. */
+/* Let threads share everything that they can, block by block, or only what pays. */
+static void share_all(bool on)
+{
+    brw_help_ns = on ? 0 : 100000;
+    brw_piece = on ? 1 : 16;
+}
+
+/* Run q on more threads, and compare with the cells that it gave on one, to the last bit. */
+static void check_threads(brw_query *q, int threads, const answer *want, const val *one)
+{
+    struct ArrowArray out;
+    const brw_query_stats alone = st;
+    q->nthreads = threads;
+    val *many = run_and_check(q, want, &out);
+    CHECK(!many || memcmp(&st, &alone, sizeof st) == 0, "statistics on %d threads: %llu bytes, not %llu", threads, (unsigned long long)st.bytes_touched, (unsigned long long)alone.bytes_touched);
+    for (size_t k = 0; one && many && k < want->n * (size_t)(want->ncols + 1); k++) {
+        bool same = one[k].kind == many[k].kind && (one[k].kind != V_FLOAT || brw_f64_bits(one[k].f) == brw_f64_bits(many[k].f));
+        CHECK(same, "cell %zu depends on the threads: %.17g, %.17g", k, one[k].f, many[k].f);
+        if (!same) { describe(q); break; }
+    }
+    if (many) out.release(&out);
+    free(many);
+}
+
+/* The same query with one thread and with several, and with switches. */
 static void check_query(brw_query *q, const table *facts, const table *dim, size_t most)
 {
     answer want = solve(q, facts, dim, most);
     static const uint32_t FLAGS[] = { 0, 0, 1, 2, 4, 8, 3, 6, 12, 15 };
+    static const int THREADS[] = { 2, 3, 5, 8, 16 };
     uint32_t some = (uint32_t)below(16);
     for (size_t i = 0; i < sizeof FLAGS / sizeof *FLAGS + 1; i++) {
-        struct ArrowArray one, many;
+        struct ArrowArray out;
         q->flags = i < sizeof FLAGS / sizeof *FLAGS ? FLAGS[i] : some;
         if (i > 1 && i % 3 != rnd() % 3) continue;
         q->nthreads = 1;
-        val *a = run_and_check(q, &want, &one);
-        q->nthreads = 8;
-        val *b = run_and_check(q, &want, &many);
-        for (size_t k = 0; a && b && k < want.n * (size_t)(want.ncols + 1); k++) {
-            bool same = a[k].kind == b[k].kind && (a[k].kind != V_FLOAT || brw_f64_bits(a[k].f) == brw_f64_bits(b[k].f));
-            CHECK(same, "cell %zu depends on the threads: %.17g, %.17g", k, a[k].f, b[k].f);
-            if (!same) { describe(q); break; }
-        }
-        free(a);
-        free(b);
-        if (a) one.release(&one);
-        if (b) many.release(&many);
+        val *one = run_and_check(q, &want, &out);
+        if (i == 0) check_threads(q, 8, &want, one);
+        share_all(true);
+        for (int k = 0; i == 0 && k < 5; k++) check_threads(q, THREADS[k], &want, one);
+        if (i > 0) check_threads(q, THREADS[below(5)], &want, one);
+        share_all(false);
+        if (one) out.release(&out);
+        free(one);
     }
     free(want.cell);
 }
@@ -726,6 +755,68 @@ static void test_random(void)
     }
 }
 
+/* ---- errors in other threads ---- */
+
+static bool fails(const brw_query *q, const char *why)
+{
+    struct ArrowArray a;
+    struct ArrowSchema s;
+    if (brw_query_run(q, &a, &s, NULL) == 0) { a.release(&a); s.release(&s); return false; }
+    return strstr(brw_last_error(), why) && !a.release && !s.release;
+}
+
+static atomic_int until_none;       /* so many calls from now, there is no memory */
+static bool none_left(void) { return atomic_load(&until_none) > 0 && atomic_fetch_sub(&until_none, 1) == 1; }
+
+/* The library calls these, as it is linked into the test. */
+void *calloc(size_t n, size_t size)
+{
+    void *p = none_left() ? NULL : malloc(n * size);
+    return p ? memset(p, 0, n * size) : NULL;
+}
+void *realloc(void *p, size_t n)
+{
+    void *q = none_left() ? NULL : malloc(n);
+    if (q && p) memcpy(q, p, brw_min(n, size_of_block(p)));
+    if (q) free(p);
+    return q;
+}
+
+/* The caller gets the error of a thread of the pool, also when it had another one before. */
+static void test_failures(void)
+{
+    enum { N = 200000, GROUPS = 40000 };
+    table t = { mem(2 * sizeof(column)), 2, N };
+    for (int c = 0; c < 2; c++) {
+        snprintf(t.col[c].name, sizeof t.col[c].name, "c%d", c);
+        random_column(&t.col[c], "l", N, KIND_SMALL, 0);
+    }
+    for (size_t i = 0; i < N; i++) {
+        t.col[0].num[i] = i % GROUPS * UINT64_C(0x123456789abc);
+        t.col[1].num[i] = i % GROUPS == 7 ? INT64_MAX / 3 : 1;         /* five times: one group fails */
+    }
+    write_table(&t, FACTS, 65536);
+    brw_file *f = brw_open(FACTS, 0);
+    NEED(f, "%s", brw_last_error());
+    const brw_key key = { 0, 0 };
+    const brw_agg sum = { .kind = BRW_AGG_SUM, .col = 1 }, count = { .kind = BRW_AGG_COUNT_STAR, .col = -1 };
+    brw_query q = { .file = f, .keys = &key, .nkeys = 1, .aggs = &sum, .naggs = 1, .order_by = -1, .limit = -1, .nthreads = 8 };
+    for (int i = 0; i < 40; i++) {
+        brw_fail("an earlier error");
+        CHECK(fails(&q, "fit into int64"), "%s", brw_last_error());
+    }
+    q.aggs = &count;
+    share_all(true);
+    for (int k = 1; k <= 200; k++) {
+        atomic_store(&until_none, k);
+        bool failed = fails(&q, "out of memory"), none = atomic_exchange(&until_none, 0) <= 0;
+        CHECK(failed == none, "call %d without memory: %s", k, failed ? "an error without cause" : "no error, or another one");
+    }
+    share_all(false);
+    brw_close(f);
+    table_free(&t);
+}
+
 /* ---- many groups ---- */
 
 static void test_many_groups(void)
@@ -749,29 +840,25 @@ static void test_many_groups(void)
     write_table(&t, FACTS, 65536);
     brw_file *f = brw_open(FACTS, 0);
     NEED(f, "%s", brw_last_error());
-    const brw_agg aggs[] = { { .kind = BRW_AGG_COUNT_STAR, .col = -1 }, { .kind = BRW_AGG_SUM, .col = 2 }, { .kind = BRW_AGG_SUM, .col = 3 },
-                             { .kind = BRW_AGG_MIN, .col = 1 }, { .kind = BRW_AGG_AVG, .col = 3 } };
-    static const brw_key KEYS[][2] = { { { 0, 0 } }, { { 0, 1 } }, { { 0, 0 }, { 0, 1 } }, { { 0, 2 }, { 0, 4 } }, { { 0, 5 }, { 0, 2 } }, { { 0, 3 } }, { { 0, 4 }, { 0, 0 } } };
-    static const int NKEYS[] = { 1, 1, 2, 2, 2, 1, 2 };
-    for (int i = 0; i < 7; i++) {
-        for (int naggs = i % 3 ? 5 : 1; naggs <= 5; naggs += 4) {
-            brw_query q = { .file = f, .keys = KEYS[i], .nkeys = NKEYS[i], .aggs = aggs, .naggs = naggs, .order_by = -1, .limit = -1 };
+    const brw_agg aggs[] = { { .kind = BRW_AGG_COUNT_STAR, .col = -1 }, { .kind = BRW_AGG_SUM, .col = 2 }, { .kind = BRW_AGG_MIN, .col = 1 },
+                             { .kind = BRW_AGG_SUM, .col = 3 }, { .kind = BRW_AGG_AVG, .col = 3 } };        /* the last two add floats */
+    static const brw_key KEYS[][2] = { { { 0, 0 } }, { { 0, 1 } }, { { 0, 0 }, { 0, 1 } }, { { 0, 2 }, { 0, 4 } }, { { 0, 5 }, { 0, 2 } }, { { 0, 3 } }, { { 0, 4 }, { 0, 0 } }, { { 0, 2 } }, { { 0, 5 } } };
+    static const int NKEYS[] = { 1, 1, 2, 2, 2, 1, 2, 1, 1 };
+    const brw_pred few = { .col = 3, .op = BRW_OP_GT, .nvals = 1, .f64 = (double[]){ 8300 } };       /* about one row in 20 */
+    for (int i = 0; i < 9; i++) {
+        for (int naggs = i % 3 ? 3 : 1; naggs <= 5; naggs += i % 3 ? 2 : 4) {
+            brw_query q = { .file = f, .preds = &few, .npreds = naggs == 3, .keys = KEYS[i], .nkeys = NKEYS[i], .aggs = aggs, .naggs = naggs, .order_by = -1, .limit = -1 };
             if (i % 2) { q.order_by = NKEYS[i]; q.descending = 1; q.limit = 1000; }
             check_query(&q, &t, NULL, N);
         }
     }
+    for (int i = 0; i < 10; i++) {      /* one group: the sum of doubles goes row group by row group */
+        const brw_pred above = { .col = 3, .op = BRW_OP_GT, .nvals = 1, .f64 = (double[]){ 1000 * i - 9000 } };
+        brw_query q = { .file = f, .preds = &above, .npreds = 1, .aggs = &aggs[3], .naggs = 1, .order_by = -1, .limit = -1 };
+        check_query(&q, &t, NULL, 1);
+    }
     brw_close(f);
     table_free(&t);
-}
-
-/* ---- errors ---- */
-
-static bool fails(const brw_query *q, const char *why)
-{
-    struct ArrowArray a;
-    struct ArrowSchema s;
-    if (brw_query_run(q, &a, &s, NULL) == 0) { a.release(&a); s.release(&s); return false; }
-    return strstr(brw_last_error(), why) && !a.release && !s.release;
 }
 
 static void test_errors(void)
@@ -1176,7 +1263,7 @@ int main(int argc, char **argv)
     if (argc > 3) rng_state = strtoull(argv[3], NULL, 10) * 0x9E3779B97F4A7C15u + 1;
     static const struct { const char *name; void (*run)(void); } TESTS[] = {
         { "errors", test_errors }, { "memory", test_memory }, { "corrupt", test_corrupt }, { "random", test_random }, { "callers", test_callers }, { "large_dim", test_large_dim }, { "frames", test_damaged_frames }, { "groups", test_many_groups },
-        { "rising", test_rising_text },
+        { "failures", test_failures }, { "rising", test_rising_text },
     };
     for (size_t i = 0; i < sizeof TESTS / sizeof *TESTS; i++) {
         if (argc > 1 && strcmp(argv[1], TESTS[i].name) != 0 && strcmp(argv[1], "all") != 0) continue;     /* the first argument: one test */

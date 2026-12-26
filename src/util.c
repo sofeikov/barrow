@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
@@ -315,11 +316,13 @@ struct job {
     void (*fn)(void *, size_t, int);
     void *ctx;
     size_t ntasks;
+    size_t cost;            /* a thread may join while more than so many tasks are left for each that works already */
     atomic_size_t next;
     int workers;            /* most threads that may join, the caller included */
-    int joined, running;    /* under the pool's lock, as `active` */
+    int joined, running;    /* under the pool's lock, as `numbers` */
     job *root;              /* the call of brw_parallel that this belongs to: itself, or the one it was made in */
-    int most, active;       /* of a root: threads that it and the jobs in it may use, and do use */
+    int most;               /* of a root: threads that it and the jobs in it may use */
+    uint64_t numbers;       /* of a root: a bit for each number of a worker that no thread has now */
     job *link;
 };
 
@@ -330,8 +333,13 @@ static struct {
     int threads;
 } pool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, 0 };
 
-static _Thread_local job *inside;      /* the root of the task that this thread runs */
-static _Thread_local int allowed = 1;  /* threads for brw_share in a task that runs without a job */
+/* What this thread does. */
+typedef struct {
+    job *root;              /* of the task it runs, or NULL */
+    int worker;             /* its number there */
+    int allowed;            /* in a call of brw_parallel that needed no job: how many threads that call may use */
+} place;
+static _Thread_local place self;
 
 /* A forked child has none of the threads, and the lock may belong to one of them. The library asks for
  * this when it is loaded, here and in other files: a fork does not see handlers that come while it runs. */
@@ -354,33 +362,41 @@ __attribute__((constructor)) static void at_load(void)
     bp256_have_simd();
 }
 
-static void work_on(job *j, int worker)
+static void work_on(job *j)
 {
-    job *was = inside;
-    inside = j->root;
-    for (size_t t; (t = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed)) < j->ntasks;) j->fn(j->ctx, t, worker);
-    inside = was;
+    job *was = self.root;
+    self.root = j->root;
+    for (size_t t; (t = atomic_fetch_add_explicit(&j->next, 1, memory_order_relaxed)) < j->ntasks;) j->fn(j->ctx, t, self.worker);
+    self.root = was;
 }
 
 /* The rest is called with the lock. */
 
-/* A job that one more thread may join: any, or only those made in `root`. */
+/* A job that one more thread may join: any, or only those made in `root`. Whole tasks go first, because
+ * help with the parts of one costs extra work. */
 static job *open_job(const job *root)
 {
-    job *j = pool.jobs;
-    while (j && ((root && j->root != root) || j->joined >= j->workers || j->root->active >= j->root->most || atomic_load(&j->next) >= j->ntasks)) j = j->link;
-    return j;
+    job *part = NULL;
+    for (job *j = pool.jobs; j; j = j->link) {
+        size_t next = atomic_load_explicit(&j->next, memory_order_relaxed);
+        if ((root && j->root != root) || j->joined >= j->workers || !j->root->numbers || next + j->cost * (size_t)j->joined >= j->ntasks) continue;
+        if (j->root == j) return j;
+        if (!part) part = j;
+    }
+    return part;
 }
 
 static void join(job *j)
 {
-    int worker = j->joined++;
+    job *root = j->root;
+    self.worker = __builtin_ctzll(root->numbers);      /* the lowest: few workers are made */
+    root->numbers &= root->numbers - 1;
+    j->joined++;
     j->running++;
-    j->root->active++;
     pthread_mutex_unlock(&pool.lock);
-    work_on(j, worker);
+    work_on(j);
     pthread_mutex_lock(&pool.lock);
-    j->root->active--;
+    root->numbers |= UINT64_C(1) << self.worker;
     if (--j->running == 0) pthread_cond_broadcast(&pool.done);
 }
 
@@ -402,7 +418,7 @@ static void *pool_main(void *unused)
 /* Let others join, work, and wait until all tasks are done. */
 static void run_job(job *j)
 {
-    const job *root = j->root;
+    job *root = j->root;
     pthread_mutex_lock(&pool.lock);
     /* A thread that wakes up and finds nothing costs about as much as a small task. So there are no more
      * than can join, and no more are woken. */
@@ -414,47 +430,112 @@ static void run_job(job *j)
     }
     j->link = pool.jobs;
     pool.jobs = j;
-    int help = root->most - root->active;
+    int help = __builtin_popcountll(root->numbers);
     if (help > j->workers - 1) help = j->workers - 1;
     if (help >= pool.threads) pthread_cond_broadcast(&pool.work);
     else for (int i = 0; i < help; i++) pthread_cond_signal(&pool.work);
     if (help > 0 && j != root) pthread_cond_broadcast(&pool.done);      /* the caller of the root may wait there */
     pthread_mutex_unlock(&pool.lock);
 
-    work_on(j, 0);
+    work_on(j);
 
     pthread_mutex_lock(&pool.lock);
     for (job **at = &pool.jobs; *at; at = &(*at)->link) {
         if (*at == j) { *at = j->link; break; }
     }
-    if (j->root == j) j->active--;
+    /* To help with parts, join takes a number again. In a task of another call this thread still needs its own. */
+    if (root == j && !self.allowed) j->numbers |= 1;
     while (j->running > 0) {
-        job *in = j->root == j ? open_job(j) : NULL;
+        job *in = root == j ? open_job(j) : NULL;
         if (in) join(in);
         else pthread_cond_wait(&pool.done, &pool.lock);
     }
     pthread_mutex_unlock(&pool.lock);
 }
 
-void brw_parallel(int nthreads, size_t ntasks, void (*fn)(void *, size_t, int), void *ctx)
+/* How many threads can get to work on a job, the caller included. */
+static size_t can_join(int most, size_t ntasks, size_t cost)
 {
+    size_t n = brw_min((size_t)most, ntasks);
+    return cost ? brw_min(n, (ntasks - 1) / cost + 1) : n;
+}
+
+static void parallel(int nthreads, size_t ntasks, size_t cost, void (*fn)(void *, size_t, int), void *ctx)
+{
+    place was = self;
     int most = brw_workers(nthreads);
-    size_t want = brw_min((size_t)most, ntasks);
-    if (want <= 1 || inside) {
-        int was = allowed;
-        allowed = most;
+    if (was.root) most = 1;                 /* its numbers are its own, so no thread of the outer call may help */
+    else if (was.allowed && most > was.allowed) most = was.allowed;
+    size_t want = can_join(most, ntasks, cost);
+    self.worker = 0;
+    if (want <= 1) {
+        self.root = NULL;
+        self.allowed = most;
         for (size_t t = 0; t < ntasks; t++) fn(ctx, t, 0);
-        allowed = was;
-        return;
+    } else {
+        job j = { .fn = fn, .ctx = ctx, .ntasks = ntasks, .cost = cost, .workers = (int)want, .joined = 1, .root = &j, .most = most };
+        j.numbers = ~UINT64_C(0) >> (64 - most) & ~UINT64_C(1);
+        run_job(&j);
     }
-    job j = { .fn = fn, .ctx = ctx, .ntasks = ntasks, .workers = (int)want, .joined = 1, .root = &j, .most = most, .active = 1 };
+    self = was;
+}
+
+void brw_parallel(int nthreads, size_t ntasks, void (*fn)(void *, size_t, int), void *ctx) { parallel(nthreads, ntasks, 0, fn, ctx); }
+
+static void share(size_t ntasks, size_t cost, void (*fn)(void *, size_t, int), void *ctx)
+{
+    int most = self.root ? self.root->most : self.allowed ? self.allowed : 1;
+    size_t want = can_join(most, ntasks, cost);
+    if (want <= 1) { for (size_t t = 0; t < ntasks; t++) fn(ctx, t, self.worker); return; }
+    if (!self.root) { parallel(most, ntasks, cost, fn, ctx); return; }
+    job j = { .fn = fn, .ctx = ctx, .ntasks = ntasks, .cost = cost, .workers = (int)want, .joined = 1, .root = self.root };
     run_job(&j);
 }
 
-void brw_share(size_t ntasks, void (*fn)(void *, size_t, int), void *ctx)
+void brw_share(size_t ntasks, void (*fn)(void *, size_t, int), void *ctx) { share(ntasks, 0, fn, ctx); }
+
+typedef struct {
+    void (*fn)(void *, size_t, int);
+    void *ctx;
+    size_t skip;            /* tasks that are done */
+} rest_job;
+
+static void rest_task(void *ctx, size_t task, int worker)
 {
-    if (!inside) { brw_parallel(allowed, ntasks, fn, ctx); return; }
-    if (ntasks <= 1 || inside->most <= 1) { for (size_t t = 0; t < ntasks; t++) fn(ctx, t, 0); return; }
-    job j = { .fn = fn, .ctx = ctx, .ntasks = ntasks, .workers = (int)brw_min((size_t)inside->most, ntasks), .joined = 1, .root = inside };
-    run_job(&j);
+    const rest_job *j = ctx;
+    j->fn(j->ctx, j->skip + task, worker);
+}
+
+static uint64_t now_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec;
+}
+
+uint64_t brw_help_ns = 100000;
+size_t brw_piece = 16;
+
+/* What a thread finds to do must be so many times what it does again. The groups that it makes are also
+ * set aside and merged in the end, and its time is lost for other queries. */
+#define WORTH 4
+
+void brw_share_late(size_t ntasks, bool again, void (*fn)(void *, size_t, int), void *ctx)
+{
+    rest_job rest = { fn, ctx, 0 };
+    uint64_t start = now_ns(), first = 0;
+    size_t cost = 0;
+    while (rest.skip < ntasks) {
+        fn(ctx, rest.skip++, self.worker);
+        uint64_t took = now_ns() - start;
+        size_t n = rest.skip, left = ntasks - n;
+        if (again && brw_help_ns > 0) {         /* the others show what the first took longer for */
+            if (n == 1) { first = took; continue; }
+            took -= first;
+            uint64_t each = took / --n + 1;
+            cost = first > each ? WORTH * (first - each) / each : 0;
+        }
+        if (took * left / n >= brw_help_ns && left > cost) break;
+    }
+    share(ntasks - rest.skip, cost, rest_task, &rest);
 }

@@ -11,7 +11,7 @@ The Python tests check the engine against other programs:
 | --- | --- |
 | `test_queries.py` | each query of `bench/queries.py` on the real data with DuckDB, with 1 and 8 threads and with each switch off |
 | `test_random_queries.py` | random tables, filters, aggregates, keys and joins with DuckDB |
-| `test_shapes.py` | queries, scans and takes from seeds, on tables whose row groups differ in shape, nulls and encoding, with large joined tables, and the bits of the result for several numbers of threads |
+| `test_shapes.py` | queries, scans and takes from seeds, on tables whose row groups differ in shape, nulls and encoding, with large joined tables, and the bits and the order of the result for several numbers of threads, also when these share all they can |
 | `test_streams.py` | random scans with a loop in Python, and `take` with pyarrow |
 | `test_polars.py` | random polars filters on a file with the same on a DataFrame |
 | `test_constants.py` | constants of other types with Python's own comparison |

@@ -45,7 +45,7 @@ f.close()                                            # or `with bw.open(...) as 
 - `query(..., zonemap=False, pushdown=False, late=False, dict_group=False)` turns off one idea at a time, to measure what it is worth.
 - Aggregates: `count()` (rows), `count("x")` (not null), `sum`, `min`, `max`, `avg`, each of a column name or an expression of `col`, numbers and `+ - * /`. `.alias("name")` names the output; the default is like `sum_x`.
 - Names in a result are unique: a second `sum_x` is called `sum_x_2`.
-- Nulls come last in both directions, and ties go by the keys. Without `order_by` and `limit`, the order of many groups is not defined.
+- Nulls come last in both directions, and ties go by the keys. Without `order_by` and `limit`, up to 16,384 groups go by their keys, on any number of threads. The order of more groups is not defined.
 - `sum` of integers that does not fit into int64 raises `BarrowError`.
 - There is no `or`, no `not`, and no comparison between two columns. `a < x < b`, `and` and `or` raise `TypeError`, because Python would drop a part of them without a word.
 - An expression may keep at most 64 values at once. Only a chain nested to the right gets there: `a - (b - (c - ...))`. More raise `BarrowError`.
@@ -114,7 +114,8 @@ Times in ms for the column `URL` of ClickBench, 1 thread / 8 threads, files in m
 
 ## Threads and memory
 
-- `threads=0`, the default, takes all performance cores.
+- `threads=0`, the default, takes all performance cores on macOS, and elsewhere all processors that the system shows. A query never uses more threads than that.
+- Threads share row groups, and those without one help inside of others. So a file with a single row group gains, too. Only sums of floats are added by one thread for each row group, so that no result depends on `threads`.
 - A `File` may be used by several Python threads at once. `last_stats` then belongs to the query that ended last.
 - A `File` keeps the chunks that `query`, `take` and filters opened, with their dictionaries decompressed. So later queries on the same columns are faster. This memory may be several times the size of these chunks in the file. It has a limit only for rows of long text that are compressed with zstd: a `File` keeps 256 MB of their text, and decompresses the rest again for each query. Example: the queries of `bench/queries.py` leave 0.45 GB for three files of 0.48 GB. `f.drop_cache()` or `f.close()` gives it back. While a stream, or a result of `scan` or `take`, is alive, `f.drop_cache()` keeps the memory, and the next call after that frees it. Until then, dropped text counts for the 256 MB, so less of other text is kept.
 - A scan does not keep what it reads, except for the columns of its filter. So a loop over a large file needs little memory.

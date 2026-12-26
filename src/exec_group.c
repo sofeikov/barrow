@@ -13,7 +13,7 @@
 /* Prefetch from this many places in a hash table on: 2 MB. */
 #define LARGE_TABLE (1u << 18)
 /* Runs with so few groups in all are merged at once. */
-#define FEW_GROUPS 16384
+#define FEW_GROUPS 8192
 
 #define NULL_HASH UINT64_C(0x8f3a5d9c1b7e2461)
 
@@ -738,25 +738,33 @@ void brw_x_group_free(x_worker *w)
     free(w->s.table);
 }
 
-int brw_x_group(x_worker *w)
+static int begin_groups(x_worker *w)
 {
-    const x_query *x = w->x;
+    w->rg_runs = 0;
+    if (end_loose(w) || open_keys(w) || set_aside_if_large(w)) return -1;
+    return w->x->join_col >= 0 ? brw_x_join_begin(w) : 0;
+}
+
+static int group_rows(x_worker *w)
+{
     x_vec v, part;
     const uint32_t *dim_row;
-    bool any, join = x->join_col >= 0;
-    w->rg_runs = 0;
-    memset(w->done, 0, (size_t)x->nslots);
-    if (end_loose(w) || open_keys(w) || set_aside_if_large(w) || brw_x_agg_open(w, &any) || find_segments(w, w->runs_of)) return -1;
-    if (w->segs) {
-        if (group_segments(w, any)) return -1;
-        return x->ordered ? set_aside(w) : 0;
-    }
-    if (join && brw_x_join_begin(w)) return -1;
-    for (brw_x_start(w); brw_x_next(w, &v);) {
+    bool join = w->x->join_col >= 0;
+    while (brw_x_next(w, &v)) {
         if (!join) { if (group_vector(w, &v, NULL)) return -1; continue; }
         brw_x_join_start(w, &v);
         while (brw_x_join_next(w, &v, &part, &dim_row)) if (group_vector(w, &part, dim_row)) return -1;
     }
+    return 0;
+}
+
+int brw_x_group(x_worker *w)
+{
+    const x_query *x = w->x;
+    bool any;
+    memset(w->done, 0, (size_t)x->nslots);
+    if (begin_groups(w) || brw_x_agg_open(w, &any) || find_segments(w, w->runs_of)) return -1;
+    if (w->segs ? group_segments(w, any) : brw_x_walk(w, begin_groups, group_rows)) return -1;
     return x->ordered ? set_aside(w) : 0;
 }
 

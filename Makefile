@@ -8,6 +8,8 @@ UNAME := $(shell uname -s)
 EXT := $(if $(filter Darwin,$(UNAME)),dylib,so)
 # -ffp-contract=off: the decimal codec checks that a value survives the round trip bit for bit.
 BASE := -std=gnu11 -ffp-contract=off -fno-math-errno -fvisibility=default -fPIC -pthread -MMD -MP
+# On x86, a tight loop can take 20% longer when a change of the code before it moves it to a worse address.
+BASE += $(if $(filter x86_64,$(shell uname -m)),-falign-loops=32)
 WARN := -Wall -Wextra -Wno-unused-parameter
 CFLAGS ?= -O3 -g
 ASAN := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer

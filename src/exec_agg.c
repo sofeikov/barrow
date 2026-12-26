@@ -452,29 +452,45 @@ static int shortcuts(x_worker *w)
     return 0;
 }
 
-int brw_x_scalar(x_worker *w)
+/* Add the state of the worker to its total, and start anew. No other thread has this total now: sums of
+ * floats have one for each row group, but there only one thread adds. */
+static int give_state(x_worker *w)
 {
-    x_query *x = w->x;
-    bool any, join = x->join_col >= 0;
-    x_vec v, part;
-    const uint32_t *dim_row;
-    brw_x_state_init(x, w->g.state, 0, 1);
-    memset(w->done, 0, (size_t)x->nslots);
-    if ((!join && shortcuts(w)) || brw_x_agg_open(w, &any) || (join && brw_x_join_begin(w))) return -1;
-    if (any || join) {
-        brw_x_start(w);
-        while (brw_x_next(w, &v)) {
-            if (!join) { if (brw_x_update(w, &v, NULL)) return -1; continue; }
-            brw_x_join_start(w, &v);
-            while (brw_x_join_next(w, &v, &part, &dim_row)) if (brw_x_update(w, &part, NULL)) return -1;
-        }
-    }
-    if (w->best_bytes) {        /* the state of the next row group starts anew */
+    const x_query *x = w->x;
+    const uint32_t group = x->ordered ? (uint32_t)w->task : (uint32_t)w->number;
+    if (w->best_bytes) {
         if (move_best(w, &w->keep)) return -1;
         w->best_bytes = 0;
     }
-    for (int s = 0; s < x->nslots; s++)
-        memcpy(x->rg_state + (w->task * (size_t)x->nslots + (size_t)s) * 16, w->g.state[s], x->slot[s].size);
-    x->rg_used[w->task] = 1;
+    brw_x_state_merge(x, x->total, &group, w->g.state, 0, 1);
+    brw_x_state_init(x, w->g.state, 0, 1);
     return 0;
+}
+
+static int begin_scalar(x_worker *w)
+{
+    brw_x_state_init(w->x, w->g.state, 0, 1);
+    return w->x->join_col >= 0 ? brw_x_join_begin(w) : 0;
+}
+
+static int add_rows(x_worker *w)
+{
+    x_vec v, part;
+    const uint32_t *dim_row;
+    bool join = w->x->join_col >= 0;
+    while (brw_x_next(w, &v)) {
+        if (!join) { if (brw_x_update(w, &v, NULL)) return -1; continue; }
+        brw_x_join_start(w, &v);
+        while (brw_x_join_next(w, &v, &part, &dim_row)) if (brw_x_update(w, &part, NULL)) return -1;
+    }
+    return give_state(w);
+}
+
+int brw_x_scalar(x_worker *w)
+{
+    bool any, join = w->x->join_col >= 0;
+    memset(w->done, 0, (size_t)w->x->nslots);
+    if (begin_scalar(w) || (!join && shortcuts(w)) || brw_x_agg_open(w, &any)) return -1;
+    if (give_state(w)) return -1;       /* what is settled without a walk */
+    return any || join ? brw_x_walk(w, begin_scalar, add_rows) : 0;
 }

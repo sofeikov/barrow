@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
+#include <time.h>
 #include <unistd.h>
 
 static int failures;
@@ -656,7 +657,9 @@ static void test_takes(void)
             int64_t *rows = mem(m * sizeof *rows);
             random_rows(rows, m, t.n, (int)below(5));
             request q = random_request(&t);
+            brw_help_ns = i % 2 ? 0 : 100000;      /* for 0, threads share everything */
             check_take(&f, &t, &q, rows, m);
+            brw_help_ns = 100000;
             free(rows);
         }
         brw_close(f);
@@ -675,6 +678,41 @@ static void test_large_take(void)
         request q = { .ncols = -1, .nout = 6, .cols = { 0, 1, 2, 3, 4, 5 }, .strings = shape, .nthreads = 8 };
         random_rows(rows, m, t.n, shape);
         check_take(&f, &t, &q, rows, m);
+    }
+    free(rows);
+    brw_close(f);
+    table_free(&t);
+}
+
+static double cpu_time(clockid_t clock)
+{
+    struct timespec t;
+    clock_gettime(clock, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+/* Other threads take a part of the work, whether there are more columns or more parts of the rows. */
+static void test_take_help(void)
+{
+    table t = random_table(6, 5000, 4096);
+    brw_file *f = brw_open(PATH, 0);
+    size_t m = 200000;
+    int64_t *rows = mem(m * sizeof *rows);
+    random_rows(rows, m, t.n, 0);
+    for (int columns = 0; columns < 2; columns++) {
+        double most = 0;
+        for (int i = 0; i < 40 && most < 0.1; i++) {        /* a busy computer may give no thread for a while */
+            struct ArrowArray a;
+            struct ArrowSchema s;
+            double all = cpu_time(CLOCK_PROCESS_CPUTIME_ID), own = cpu_time(CLOCK_THREAD_CPUTIME_ID);
+            NEED(brw_take(f, (int32_t[]){ 0 }, columns ? -1 : 1, rows, columns ? m / 2 : m, 0, 8, &a, &s) == 0, "%s", brw_last_error());
+            all = cpu_time(CLOCK_PROCESS_CPUTIME_ID) - all;
+            own = cpu_time(CLOCK_THREAD_CPUTIME_ID) - own;
+            most = fmax(most, 1 - own / all);
+            a.release(&a);
+            s.release(&s);
+        }
+        CHECK(most >= 0.1, "%s: others did %.0f%% of the work", columns ? "columns" : "rows", most * 100);
     }
     free(rows);
     brw_close(f);
@@ -1140,8 +1178,8 @@ int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } TESTS[] = {
         { "arrow_out", test_arrow_out }, { "huge", test_huge_strings }, { "scans", test_scans }, { "density", test_density },
-        { "lifetimes", test_lifetimes }, { "kept", test_kept }, { "takes", test_takes }, { "large_take", test_large_take }, { "requests", test_bad_requests },
-        { "damage", test_damage }, { "garbage", test_garbage }, { "frames", test_frames }, { "text_limit", test_text_limit }, { "damaged_frame", test_damaged_frame },
+        { "lifetimes", test_lifetimes }, { "kept", test_kept }, { "takes", test_takes }, { "large_take", test_large_take }, { "take_help", test_take_help },
+        { "requests", test_bad_requests }, { "damage", test_damage }, { "garbage", test_garbage }, { "frames", test_frames }, { "text_limit", test_text_limit }, { "damaged_frame", test_damaged_frame },
     };
     /* test_scan [name | all] [seed] */
     if (argc > 2) rng_state ^= strtoull(argv[2], NULL, 10) * UINT64_C(0x9E3779B97F4A7C15);
