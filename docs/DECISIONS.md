@@ -8,7 +8,7 @@ Decisions made while building this proof of concept without supervision. Each en
 2. **Kernels are copied from hotkernels without changes** (`src/kernels/VENDORED.md` names the commit). A fix belongs in hotkernels first.
 3. **`_decimal` replaces `_alp_spike`.** Your note names the ALP spike. Since then hotkernels gained `_decimal`, which covers the same data and also compares without decoding. The spike decodes first, and its packing has no SIMD code.
 4. **`_bp256` replaces the FastLanes lane order in your note.** hotkernels moved to a layout that decodes in array order. This matters here: packed dictionary codes unpack straight into `uint8` or `uint16` rows that the dictionary kernels read.
-5. **The repository is local.** Nothing was pushed, and no GitHub repository was created. That is yours to decide.
+5. **The first version was built in a local repository.** It went to GitHub only after a check for private data. The log of the work sessions stayed out.
 6. **NYC taxi data comes from the Apache Arrow project's public bucket.** The official download host answers scripts with a bot challenge, which I did not try to get around. The ClickBench files come from the official ClickHouse host.
 
 ## Format

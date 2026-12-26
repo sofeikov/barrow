@@ -223,4 +223,4 @@ In order of value:
 - [reviews/](reviews): the full review reports and the list of fixes.
 - `bench/`: all scripts. `bench/results/`: the raw numbers. `bench/summary.py` computes the means.
 
-Code, documents and results are in a local git repository. Nothing was pushed. The test data (0.5 GB) and the generated files in `build/` (13 GB) are not in git. You can delete `build/bench`, and the scripts write it again.
+Code, documents and results are in this repository. The test data (0.5 GB) and the generated files in `build/` (13 GB) are not in git. You can delete `build/bench`, and the scripts write it again.
