@@ -1,8 +1,8 @@
 """The queries, each as SQL (for DuckDB and polars) and as a barrow call.
 
-`{t}` stands for the table. ClickBench queries keep their official numbers, counted from 0; Q6-like and
-the taxi and sensor queries are ours. A query that barrow cannot express is not in the list: see
-SKIPPED."""
+`{t}` stands for the table. ClickBench queries keep their official numbers, counted from 0. The taxi, sensor
+and "adv" queries are ours. The "adv" queries were chosen to be bad for barrow. A query that barrow cannot
+express is not in the list, and that is 17 of the 43 in ClickBench: see SKIPPED."""
 
 import datetime as dt
 from dataclasses import dataclass
@@ -26,9 +26,14 @@ def q(name, data, sql, what, *, select=(), dims=None, ordered=False, **kw):
     def run(f, dim_files, threads, **switches):
         args = dict(kw)
         if dims:
-            args["join"] = dims(dim_files)
+            args["join"] = dims({**dim_files, "self": f})
         return f.query(select=list(select), threads=threads, **args, **switches)
     return Query(name, data, sql, run, what, ordered)
+
+
+def rows(name, data, sql, what, *, columns=None, where=None):
+    """A query that gives rows and not aggregates."""
+    return Query(name, data, sql, lambda f, dim_files, threads, **switches: f.scan(columns, where=where, threads=threads).to_arrow(), what)
 
 
 D = dt.date
@@ -57,12 +62,25 @@ QUERIES = [
       select=[bw.min("URL"), bw.count()], where=col("URL").contains("google") & (col("SearchPhrase") != ""), group_by=["SearchPhrase"], order_by=1, descending=True, limit=10),
     q("cb30", "hits", "SELECT SearchEngineID, ClientIP, count(*) c, sum(IsRefresh), avg(ResolutionWidth) FROM {t} WHERE SearchPhrase <> '' GROUP BY SearchEngineID, ClientIP ORDER BY c DESC LIMIT 10", "filter, two keys, three aggregates",
       select=[bw.count(), bw.sum("IsRefresh"), bw.avg("ResolutionWidth")], where=col("SearchPhrase") != "", group_by=["SearchEngineID", "ClientIP"], order_by=0, descending=True, limit=10),
+    q("cb31", "hits", "SELECT WatchID, ClientIP, count(*) c, sum(IsRefresh), avg(ResolutionWidth) FROM {t} WHERE SearchPhrase <> '' GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10", "filter, nearly every row its own group",
+      select=[bw.count(), bw.sum("IsRefresh"), bw.avg("ResolutionWidth")], where=col("SearchPhrase") != "", group_by=["WatchID", "ClientIP"], order_by=0, descending=True, limit=10),
     q("cb32", "hits", "SELECT WatchID, ClientIP, count(*) c, sum(IsRefresh), avg(ResolutionWidth) FROM {t} GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10", "nearly every row its own group",
       select=[bw.count(), bw.sum("IsRefresh"), bw.avg("ResolutionWidth")], group_by=["WatchID", "ClientIP"], order_by=0, descending=True, limit=10),
     q("cb33", "hits", "SELECT URL, count(*) c FROM {t} GROUP BY URL ORDER BY c DESC LIMIT 10", "group by long string",
       select=[bw.count()], group_by=["URL"], order_by=0, descending=True, limit=10),
+    q("cb35", "hits", "SELECT ClientIP, count(*) c FROM {t} GROUP BY ClientIP ORDER BY c DESC LIMIT 10", "group by integer; without the keys ClientIP - 1, - 2 and - 3",
+      select=[bw.count()], group_by=["ClientIP"], order_by=0, descending=True, limit=10),
     q("cb36", "hits", "SELECT URL, count(*) c FROM {t} WHERE CounterID = 62 AND EventDate BETWEEN DATE '2013-07-01' AND DATE '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND URL <> '' GROUP BY URL ORDER BY c DESC LIMIT 10", "selective filter on a sorted column",
       select=[bw.count()], where=_counter & (col("DontCountHits") == 0) & (col("IsRefresh") == 0) & (col("URL") != ""), group_by=["URL"], order_by=0, descending=True, limit=10),
+    q("cb37", "hits", "SELECT Title, count(*) c FROM {t} WHERE CounterID = 62 AND EventDate BETWEEN DATE '2013-07-01' AND DATE '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND Title <> '' GROUP BY Title ORDER BY c DESC LIMIT 10", "as cb36, by title",
+      select=[bw.count()], where=_counter & (col("DontCountHits") == 0) & (col("IsRefresh") == 0) & (col("Title") != ""), group_by=["Title"], order_by=0, descending=True, limit=10),
+    # The next three have an OFFSET in ClickBench. Here they give all groups.
+    q("cb38", "hits", "SELECT URL, count(*) c FROM {t} WHERE CounterID = 62 AND EventDate BETWEEN DATE '2013-07-01' AND DATE '2013-07-31' AND IsRefresh = 0 AND IsLink <> 0 AND IsDownload = 0 GROUP BY URL ORDER BY c DESC", "as cb36, links, no offset",
+      select=[bw.count()], where=_counter & (col("IsRefresh") == 0) & (col("IsLink") != 0) & (col("IsDownload") == 0), group_by=["URL"], order_by=0, descending=True),
+    q("cb40", "hits", "SELECT URLHash, EventDate, count(*) c FROM {t} WHERE CounterID = 62 AND EventDate BETWEEN DATE '2013-07-01' AND DATE '2013-07-31' AND IsRefresh = 0 AND TraficSourceID IN (-1, 6) AND RefererHash = 3594120000172545465 GROUP BY URLHash, EventDate ORDER BY c DESC", "as cb36, one referer, no offset",
+      select=[bw.count()], where=_counter & (col("IsRefresh") == 0) & col("TraficSourceID").isin([-1, 6]) & (col("RefererHash") == 3594120000172545465), group_by=["URLHash", "EventDate"], order_by=0, descending=True),
+    q("cb41", "hits", "SELECT WindowClientWidth, WindowClientHeight, count(*) c FROM {t} WHERE CounterID = 62 AND EventDate BETWEEN DATE '2013-07-01' AND DATE '2013-07-31' AND IsRefresh = 0 AND DontCountHits = 0 AND URLHash = 2868770270353813622 GROUP BY WindowClientWidth, WindowClientHeight ORDER BY c DESC", "as cb36, one page, no offset",
+      select=[bw.count()], where=_counter & (col("IsRefresh") == 0) & (col("DontCountHits") == 0) & (col("URLHash") == 2868770270353813622), group_by=["WindowClientWidth", "WindowClientHeight"], order_by=0, descending=True),
 
     q("taxi1", "taxi", "SELECT count(*), sum(total_amount) FROM {t} WHERE trip_distance > 10 AND passenger_count BETWEEN 2 AND 4", "two filters, one sum",
       select=[bw.count(), bw.sum("total_amount")], where=(col("trip_distance") > 10) & col("passenger_count").between(2, 4)),
@@ -87,8 +105,35 @@ QUERIES = [
       select=[bw.avg("temperature"), bw.max("voltage")], where=col("status") != 0, group_by=["device"]),
     q("sens4", "sensors", "SELECT sum(noise), avg(noise) FROM {t}", "floats that do not compress",
       select=[bw.sum("noise"), bw.avg("noise")]),
+
+    # Chosen to be bad for barrow. When they were added, it lost adv1 to adv3 to DuckDB's own file, adv4 and adv5 on
+    # 8 threads, and adv6 on 1 thread. adv7 to adv10 were tried for the same reason, and it won them. Then joins,
+    # expressions and large results became faster. It still loses adv1 and adv2, and adv3 and adv6 on 1 thread.
+    q("adv1", "hits", "SELECT " + ", ".join(f"sum(ResolutionWidth + {k})" for k in range(90)) + " FROM {t}", "ClickBench Q29: DuckDB makes one sum of 90",
+      select=[bw.sum(col("ResolutionWidth") + k) for k in range(90)]),
+    q("adv2", "hits", "SELECT d.SearchEngineID, count(*) FROM {t} t JOIN {t} d ON t.WatchID = d.WatchID WHERE t.AdvEngineID <> 0 GROUP BY d.SearchEngineID", "few rows join a table of 2,000,000",
+      select=[bw.count()], where=col("AdvEngineID") != 0, group_by=[bw.dim("SearchEngineID")], dims=lambda d: bw.Join(d["self"], on="WatchID")),
+    q("adv3", "hits", "SELECT d.SearchEngineID, count(*) FROM {t} t JOIN {t} d ON t.WatchID = d.WatchID WHERE d.AdvEngineID <> 0 GROUP BY d.SearchEngineID", "join with few rows of a large table",
+      select=[bw.count()], group_by=[bw.dim("SearchEngineID")], dims=lambda d: bw.Join(d["self"], on="WatchID", where=col("AdvEngineID") != 0)),
+    q("adv4", "hits", "SELECT d.URL, count(*) c FROM {t} t JOIN {t} d ON t.WatchID = d.WatchID WHERE t.IsRefresh = 1 GROUP BY d.URL ORDER BY c DESC LIMIT 10", "group by a string of a large joined table",
+      select=[bw.count()], where=col("IsRefresh") == 1, group_by=[bw.dim("URL")], order_by=0, descending=True, limit=10, dims=lambda d: bw.Join(d["self"], on="WatchID")),
+    q("adv6", "hits", "SELECT EventTime, count(*) c FROM {t} GROUP BY EventTime ORDER BY c DESC LIMIT 10", "many groups that are not clustered",
+      select=[bw.count()], group_by=["EventTime"], order_by=0, descending=True, limit=10),
+    q("adv7", "hits", "SELECT count(*) FROM {t} WHERE OriginalURL LIKE '%metrika%'", "substring in long strings that zstd packs better",
+      select=[bw.count()], where=col("OriginalURL").contains("metrika")),
+    q("adv8", "hits", "SELECT min(URL), max(URL), min(Title), max(Referer) FROM {t}", "smallest and largest strings",
+      select=[bw.min("URL"), bw.max("URL"), bw.min("Title"), bw.max("Referer")]),
+    rows("adv9", "hits", "SELECT * FROM {t} WHERE URL LIKE '%google%'", "all 105 columns of 232 rows", where=col("URL").contains("google")),
+    rows("adv10", "taxi", "SELECT * FROM {t} WHERE total_amount > 100", "all columns of 22,204 rows", where=col("total_amount") > 100),
 ]
 
-SKIPPED = """ClickBench has 43 queries. Those left out need count(distinct), regexp_replace, date_trunc or extract,
-length(), CASE, HAVING, OFFSET, ORDER BY without GROUP BY, or SELECT *, which this engine does not have. Q0, Q13, Q17, Q29,
-Q31, Q34 to Q35 and Q37 to Q41 are close to one that is in the list, or trivial."""
+# For the timings only: the tests compare results in Python, which would take half a minute here.
+LARGE = [
+    q("adv5", "hits", "SELECT URL, count(*) FROM {t} GROUP BY URL", "a result of 693,261 long strings",
+      select=[bw.count()], group_by=["URL"]),
+]
+
+SKIPPED = """ClickBench has 43 queries, and 22 are in the list, Q29 as adv1. barrow cannot express 17:
+Q4, Q5, Q8 to Q11, Q13 and Q22 need count(distinct), Q18 and Q42 parts of a time, Q27 and Q28 length(), HAVING or
+regexp_replace, Q39 CASE, and Q23 to Q26 are ORDER BY without GROUP BY. The other 4: Q0 counts all rows, Q17 is Q16 with
+a LIMIT but no order, Q19 finds no rows in these 2 of 100 files, and Q34 is Q33 with a constant."""

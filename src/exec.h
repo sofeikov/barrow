@@ -73,14 +73,15 @@ typedef struct {
 
 /* The rows of the dimension table that satisfy its predicates and have a join key. */
 typedef struct {
-    uint32_t n;
+    uint32_t n, nheaps;
+    brw_heap *heap;             /* strings of each of its row groups */
     uint64_t **num;             /* values of each group key, one of the two */
     brw_sv **str;
     uint8_t **null;             /* NULL when there are none */
     int64_t min, max;           /* of the join key, when it is a number */
     uint32_t *direct;           /* join key - min -> number of the key, or NONE */
     struct { uint64_t *key; uint32_t *id; uint64_t mask; } ints;
-    struct { brw_sv *key; uint32_t *id; uint64_t mask; } strs;
+    struct { uint64_t *table, mask; brw_sv *key; } strs;     /* `table` as in x_groups, and the keys by number */
     bool unique;                /* then the number of a key is its row */
     uint32_t most;              /* rows with the same key, at most */
     uint32_t *start, *list;     /* rows of key k: list[start[k] .. start[k + 1]) */
@@ -88,18 +89,27 @@ typedef struct {
 
 typedef struct { uint64_t bytes; uint32_t task; } x_turn;
 
+/* Which rows of a row group of facts satisfy the predicates, when the join had to know it first. */
+typedef struct {
+    uint64_t *mask;             /* whole blocks; not set when `all` pass */
+    const brw_chunk **chunk;    /* of the first x->npre x_cols, those that were opened */
+    uint32_t left;
+    bool all;
+} x_pre;
+
 typedef struct x_worker x_worker;
 
 typedef struct {
     const brw_query *q;
     brw_file *f;
     brw_arena arena;
-    brw_heap heap;              /* strings of the dimension table */
     int nthreads;
     uint32_t *rgs, nrgs;        /* row groups to read */
     x_turn *turn;               /* the order in which threads take them; NULL: as in the file */
     uint64_t rows;              /* in these */
-    uint8_t *dim_used;          /* columns of the dimension table that were read, all of their chunks */
+    uint32_t *dim_use;          /* columns of the dimension table: of its predicates, the join, and the keys */
+    int ndim_uses;
+    uint8_t *dim_used;          /* those of them that were read, for each of its row groups */
     uint64_t dim_bytes;
 
     x_col *col;
@@ -120,6 +130,8 @@ typedef struct {
     bool direct;                /* the only token is small enough to index an array */
     bool ordered;               /* there are float sums, which depend on the order of additions */
     int join_col;               /* index of an x_col, or -1 without a join */
+    x_pre *pre;                 /* for each of `rgs`, or NULL */
+    int npre;
     x_dim dim;
 
     uint8_t *rg_state;          /* without keys: 16 bytes for each slot of each row group of `rgs` */
@@ -191,6 +203,21 @@ typedef struct {
     size_t nnull;
 } x_raw;
 
+#define NULL_VIEW ((brw_sv){ .len = UINT32_MAX })        /* marks null, or that there was no value yet */
+static inline bool brw_x_is_null(const brw_sv *v) { return v->len == UINT32_MAX && !v->ptr; }
+
+/* A hash of a string or a null, for tables that live no longer than a query. */
+uint64_t brw_x_hash(const brw_sv *v);
+/* An entry of a hash table: the high half of the hash, and a number + 1. */
+static inline uint64_t brw_x_entry(uint64_t h, uint32_t number) { return (h & ~(uint64_t)UINT32_MAX) | (number + 1); }
+/* The bytes of long strings are mostly not in the cache. */
+static inline void brw_x_prefetch(const brw_sv *v)
+{
+    if (v->len <= 12 || brw_x_is_null(v)) return;
+    __builtin_prefetch(v->ptr);
+    if (v->len > 64) __builtin_prefetch(v->ptr + 64);
+}
+
 /* ---- workers ---- */
 
 enum { NEED_NOTHING, NEED_COUNT, NEED_VALUES };
@@ -240,7 +267,9 @@ struct x_worker {
     uint64_t block_num[VEC];
     uint32_t block_code[VEC];
     brw_sv block_str[VEC];
-    double *stack;              /* for expressions */
+    double *stack;              /* for expressions: two vectors for each value kept */
+    double **as_double;         /* the same as `num` for expressions, and `as_double_seen` as `seen` */
+    uint32_t *as_double_seen;
     bool *done;                 /* slots that are settled for this row group */
     uint8_t *need;              /* NEED_* of each input */
 
@@ -269,6 +298,9 @@ struct x_worker {
 
 /* exec.c. Keep the error of this thread for the caller of the query, and stop the others. */
 void brw_x_fail(x_query *x);
+/* The smallest and the largest int64 of a fact column in the row groups that are read. False when
+ * there is none. */
+bool brw_x_int_range(const x_query *x, uint32_t col, int64_t *min, int64_t *max);
 
 /* ---- exec_scan.c ---- */
 
@@ -291,6 +323,7 @@ bool brw_x_str_fades(const x_worker *w, int c);
 /* ---- exec_join.c ---- */
 
 int brw_x_dim_load(x_query *x);
+void brw_x_dim_free(x_query *x);
 int brw_x_join_begin(x_worker *w);                       /* a row group */
 void brw_x_join_start(x_worker *w, const x_vec *v);      /* a vector */
 /* The next pairs of a fact row and a row of the dimension table. False when there are no more. */
@@ -298,8 +331,6 @@ bool brw_x_join_next(x_worker *w, const x_vec *v, x_vec *out, const uint32_t **d
 
 /* ---- exec_agg.c ---- */
 
-#define NULL_VIEW ((brw_sv){ .len = UINT32_MAX })        /* marks null, or that there was no value yet */
-static inline bool brw_x_is_null(const brw_sv *v) { return v->len == UINT32_MAX && !v->ptr; }
 /* Doubles as integers in the same order, with every NaN above all others; and back. */
 static inline uint64_t brw_x_order(uint64_t bits)
 {

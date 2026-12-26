@@ -156,7 +156,17 @@ def _pointer(result, func, args):
 
 
 def _text(result, func, args):
-    return _pointer(result, func, args).decode()
+    if result is None:              # b"" is an answer: a column may have the name ""
+        raise BarrowError(_last_error())
+    return result.decode()
+
+
+def c_text(text: str | bytes) -> bytes:
+    """`text` for a char * argument. C would drop what follows a zero byte without a word."""
+    text = text.encode() if isinstance(text, str) else text
+    if 0 in text:
+        raise ValueError(f"{text.decode(errors='replace')!r} has a zero byte in it")
+    return text
 
 
 _file, _writer = C.c_void_p, C.c_void_p

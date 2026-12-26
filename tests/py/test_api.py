@@ -69,6 +69,39 @@ def test_file(f, trips, path):
     assert "10,000 rows" in repr(f)
 
 
+def test_odd_names(tmp_path):
+    """The name "", a name that two columns have, and names that C would cut."""
+    path = tmp_path / "t.brw"
+    table = pa.Table.from_arrays([pa.array([1, 2]), pa.array([5, 1 << 40]), pa.array([0.5, 2.5])], names=["", "x", "x"])
+    bw.write_table(table, path)
+    f = bw.open(path)
+    assert f.column_names == ["", "x", "x"] and f.schema == table.schema and f.num_columns == 3
+    assert f.scan().to_arrow().equals(table)
+    assert f.scan([""]).to_arrow()[""].to_pylist() == f.query(bw.count(""), group_by=[""])[""].to_pylist() == [1, 2]
+    one = pa.table({"": table[0], "x": table[1], "y": table[2]})
+    bw.write_table(one, tmp_path / "one.brw")
+    sizes = bw.open(tmp_path / "one.brw").sizes()
+    assert f.sizes() == {"": sizes[""], "x": sizes["x"] + sizes["y"]}
+    with pytest.raises(ValueError, match="zero byte"):
+        f.scan(["x\0y"])
+    with pytest.raises(ValueError, match="zero byte"):
+        bw.write_table(pa.table({"x\0y": [1]}), tmp_path / "zero.brw")
+    with pytest.raises(ValueError, match="zero byte"):
+        bw.write_table(table, f"{path}\0rest")
+    with pytest.raises(ValueError, match="zero byte"):
+        bw.open(f"{path}\0rest")
+    assert not (tmp_path / "zero.brw").exists()
+
+
+def test_rows_without_columns(tmp_path):
+    batches = [pa.record_batch({"a": range(n)}).select([]) for n in (1500, 700, 800)]
+    for data in (pa.table({"a": range(3000)}).select([]), pa.RecordBatchReader.from_batches(pa.schema([]), batches)):
+        bw.write_table(data, tmp_path / "t.brw", rg_rows=1024)
+        f = bw.open(tmp_path / "t.brw")
+        assert (f.num_rows, f.num_row_groups, f.num_columns, f.schema) == (3000, 3, 0, pa.schema([]))
+        assert f.query(bw.count()).column(0).to_pylist() == [3000]
+
+
 def test_scan(f, trips):
     where = (col("fare") > 10) & col("kind").isin(["cash"])
     s = f.scan(["fare", "tip"], where)
@@ -261,6 +294,38 @@ def test_time_columns(f, trips):
     inside = [v for v in trips["at"].to_pylist() if day + dt.timedelta(hours=1) <= v < day + dt.timedelta(hours=2)]
     assert t.to_pylist() == [{"min_at": min(inside), "max_at": max(inside), "count": len(inside)}]
     assert f.last_stats.rgs_pruned >= 3
+
+
+def test_join_of_times(tmp_path):
+    """Times with a zone do not go together with times without one. Which zone it is does not matter."""
+    at = pa.array([1_600_000_000, 1_700_000_000], pa.timestamp("s"))
+    files = {}
+    for name, t in [("naive", at.type), ("utc", pa.timestamp("s", "UTC")), ("tokyo", pa.timestamp("s", "Asia/Tokyo"))]:
+        bw.write_table(pa.table({"at": at.cast(pa.int64()).cast(t)}), tmp_path / f"{name}.brw")
+        files[name] = bw.open(tmp_path / f"{name}.brw")
+    assert files["utc"].query(bw.count(), join=bw.Join(files["tokyo"], on="at")).column(0).to_pylist() == [2]
+    for a, b in [("naive", "utc"), ("tokyo", "naive")]:
+        with pytest.raises(bw.BarrowError, match="do not go together"):
+            files[a].query(bw.count(), join=bw.Join(files[b], on="at"))
+
+
+def test_join_reads_what_it_needs(tmp_path):
+    """Without a fact that could match, the joined table is not read. With few, nor are its other row groups."""
+    n = 100_000
+    facts = pa.table({"k": np.arange(n), "x": np.arange(n) % 1000, "s": [f"key {i}" for i in range(n)]})
+    dims = pa.table({"k": np.arange(n), "s": facts["s"], "v": np.arange(n) * 7, "text": [f"text {i * i}" for i in range(n)]})
+    bw.write_table(facts, tmp_path / "f.brw", rg_rows=8192)
+    bw.write_table(dims, tmp_path / "d.brw", rg_rows=8192)
+    f, d = bw.open(tmp_path / "f.brw"), bw.open(tmp_path / "d.brw")
+    for on in ("k", "s"):
+        for threads in (1, 4):
+            join = bw.Join(d, on=on)
+            none = f.query(bw.count(), col("k") > n, [bw.dim("text"), bw.dim("v")], join=join, threads=threads)
+            assert none.num_rows == 0 and none.schema.types == [pa.string(), pa.int64(), pa.int64()] and f.last_stats.bytes_touched == 0
+            few = f.query(bw.count(), (col("x") == 5) & (col("k") < 9000), [bw.dim("text"), bw.dim("v")], join=join, threads=threads, order_by="v")
+            assert few.to_pydict() == {"text": [f"text {i * i}" for i in range(5, 9000, 1000)], "v": [7 * i for i in range(5, 9000, 1000)], "count": [1] * 9}
+            if on == "k":
+                assert f.last_stats.bytes_touched < 0.3 * (sum(d.sizes().values()) + sum(f.sizes().values()))
 
 
 def test_join_key_types(tmp_path):

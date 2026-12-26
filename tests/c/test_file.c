@@ -3,6 +3,7 @@
  * Every Arrow buffer is allocated at its exact size, so AddressSanitizer sees any read past it. */
 #include "internal.h"
 
+#include <glob.h>
 #include <math.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -367,8 +368,10 @@ static void check_chunk(brw_file *f, uint32_t rg, uint32_t col, const column *c,
         brw_sv *out = mem(n * sizeof *out);
         brw_heap heap = { 0 };
         brw_str_decode(ch->root, 0, brw_blocks(n), out, &heap);
+        bool text = ch->root->enc == BRW_ENC_STR_RAW || ch->root->enc == BRW_ENC_FSST;
         for (size_t i = 0; i < n; i++) {
             if (is_valid(c, from + i)) CHECK(brw_sv_eq(&out[i], &c->str[from + i]), "%s: row %zu", c->name, i);
+            else if (text) CHECK(out[i].len == 0, "%s: null slot %zu", c->name, i);
             else if (i > 0) CHECK(brw_sv_eq(&out[i], &out[i - 1]), "%s: null slot %zu", c->name, i);
         }
         brw_heap_free(&heap);
@@ -468,10 +471,52 @@ static void test_shapes(void)
 static bool error_has(const char *part) { return strstr(brw_last_error(), part) != NULL; }
 static bool exists(const char *path) { struct stat st; return stat(path, &st) == 0; }
 
+/* The files that writers for PATH have open now, or left behind. */
+static size_t unfinished(void)
+{
+    char pattern[sizeof PATH + 8];
+    snprintf(pattern, sizeof pattern, "%s.*", PATH);
+    glob_t g;
+    size_t n = glob(pattern, 0, NULL, &g) ? 0 : g.gl_pathc;
+    globfree(&g);
+    return n;
+}
+
+/* Two writers for one path do not see each other, nor touch a file of a similar name. */
+static void test_two_writers(void)
+{
+    char mine[sizeof PATH + 8];
+    snprintf(mine, sizeof mine, "%s.tmp", PATH);
+    unlink(PATH);
+    FILE *f = fopen(mine, "wb");
+    NEED(f && fputs("mine", f) >= 0 && fclose(f) == 0, "cannot write %s", mine);
+    column a = random_column("l", "n", 5000, KIND_WIDE, 0), b = random_column("l", "n", 5000, KIND_WIDE, 0);
+    schema s = make_schema(&a, 1);
+    brw_write_opts o = { .rg_rows = 1024, .max_depth = -1 };
+    brw_writer *w[2] = { brw_writer_open(PATH, &s.root, &o), brw_writer_open(PATH, &s.root, &o) };
+    NEED(w[0] && w[1], "%s", brw_last_error());
+    CHECK(unfinished() == 3 && !exists(PATH), "%zu files", unfinished());
+    for (size_t at = 0; at < 5000; at += 1024) {
+        for (int i = 0; i < 2; i++) {
+            struct ArrowArray batch = make_batch(i ? &b : &a, 1, at, brw_min(5000 - at, 1024), 0);
+            NEED(brw_writer_write(w[i], &batch) == 0, "%s", brw_last_error());
+            array_free(&batch);
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        CHECK(brw_writer_close(w[i]) == 0, "%s", brw_last_error());
+        check_file(i ? &b : &a, 1, 5000, 1024, BRW_OPEN_VERIFY);
+    }
+    struct stat st;
+    CHECK(unfinished() == 1 && stat(mine, &st) == 0 && st.st_size == 4, "a file that belongs to somebody else changed");
+    unlink(mine);
+    schema_free(&s);
+    column_free(&a);
+    column_free(&b);
+}
+
 static void test_refusals(void)
 {
-    char tmp[sizeof PATH + 8];
-    snprintf(tmp, sizeof tmp, "%s.tmp", PATH);
     unlink(PATH);
     static const char *const BAD[] = { "n", "e", "w:16", "d:10,2", "+l", "+s", "tiM", "tsx:", "ts", "ts:", "tsu", "", "ll", "td", "v", "vx" };
     for (size_t i = 0; i < sizeof BAD / sizeof *BAD; i++) {
@@ -496,7 +541,7 @@ static void test_refusals(void)
     write_file(&keep, 1, 10, NULL, false);
     for (int i = 0; i < 8; i++) {
         brw_writer *w = brw_writer_open(PATH, &s.root, &(brw_write_opts){ .rg_rows = 1024, .max_depth = -1 });
-        NEED(w && exists(tmp), "%s", brw_last_error());
+        NEED(w && unfinished() == 1, "%s", brw_last_error());
         struct ArrowArray batch = make_batch(&c, 1, 0, i == 1 ? 1025 : 100, 0);
         const char *why = "";
         uint8_t hole[13];
@@ -516,7 +561,7 @@ static void test_refusals(void)
         CHECK(brw_writer_write(w, &batch) == -1 && error_has(why), "case %d: %s", i, brw_last_error());
         CHECK(brw_writer_write(w, &batch) == -1 && error_has("earlier"), "case %d: %s", i, brw_last_error());
         CHECK(brw_writer_close(w) == -1 && error_has(why), "case %d: %s", i, brw_last_error());
-        CHECK(!exists(tmp), "the temporary file stays");
+        CHECK(unfinished() == 0, "the temporary file stays");
         batch.n_children = 1;
         if (i == 3) batch.buffers[0] = NULL;
         if (i == 6) batch.children[0]->n_buffers = 5;
@@ -529,7 +574,7 @@ static void test_refusals(void)
     struct ArrowArray good = make_batch(&c, 1, 0, 100, 0);
     NEED(half && brw_writer_write(half, &good) == 0, "%s", brw_last_error());
     brw_writer_abort(half);
-    CHECK(!exists(tmp), "the temporary file stays");
+    CHECK(unfinished() == 0, "the temporary file stays");
     array_free(&good);
     check_file(&keep, 1, 10, BRW_DEFAULT_RG, BRW_OPEN_VERIFY);
     schema_free(&s);
@@ -993,6 +1038,7 @@ int main(int argc, char **argv)
     if (argc > 2) rounds = atoi(argv[2]);
     static const struct { const char *name; void (*run)(void); } TESTS[] = {
         { "checksum", test_checksum }, { "types", test_types },           { "shapes", test_shapes },   { "refusals", test_refusals },
+        { "two writers", test_two_writers },
         { "compile", test_compile },   { "predicates", test_predicates }, { "threads", test_threads }, { "corrupt", test_corrupt },
     };
     for (size_t i = 0; i < sizeof TESTS / sizeof *TESTS; i++) {

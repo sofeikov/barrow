@@ -264,6 +264,7 @@ typedef struct {
     uint8_t *bytes;                /* the pieces of the sample, one after another */
     uint32_t *end;                 /* where each ends */
     size_t npieces, len;
+    uint64_t scale;                /* the strings have so many times the bytes of the sample */
     uint32_t one[IDS];             /* how often a symbol was used */
     uint32_t *two;                 /* IDS * IDS: how often one followed another */
     uint32_t *seen;                /* the pairs that occurred */
@@ -364,27 +365,32 @@ static void sift(cand *h, size_t n, size_t i)
     h[i] = x;
 }
 
-/* Fill `e` with the symbols that would have saved most: those of the old table, single bytes, and
+/* Whether a symbol that is used `count` times in the sample saves the k + 1 bytes that it takes in
+ * the table. It saves at least one byte at each use. */
+static inline bool pays(const trainer *t, uint32_t count, unsigned k) { return count * t->scale > k + 1; }
+
+/* Fill `e` with the symbols that would have saved most: those of the `old` table, single bytes, and
  * concatenations of two that were seen side by side at least `least` times. */
-static void choose(trainer *t, brw_fsst_enc *e, unsigned least)
+static void choose(trainer *t, const brw_fsst_enc *old, brw_fsst_enc *e, unsigned least)
 {
     uint64_t sym[IDS];
     unsigned len[IDS];
     for (unsigned b = 0; b < 256; b++) { sym[b] = b; len[b] = 1; }
-    for (unsigned c = 0; c < e->n; c++) { sym[256 + c] = e->sym[c]; len[256 + c] = e->len[c]; }
+    for (unsigned c = 0; c < old->n; c++) { sym[256 + c] = old->sym[c]; len[256 + c] = old->len[c]; }
 
     memset(t->slots, 0, t->nslots * sizeof *t->slots);
     t->ncands = 0;
-    for (unsigned a = 0; a < 256 + e->n; a++) {
+    for (unsigned a = 0; a < 256 + old->n; a++) {
         /* A symbol of one byte saves an escape. As in the paper it gets a bonus on top, which
          * keeps escapes rare and so makes decompression fast. */
-        if (t->one[a] >= least) add_cand(t, sym[a], len[a], (uint64_t)t->one[a] * (len[a] == 1 ? 8 : len[a]));
+        if (t->one[a] >= least && pays(t, t->one[a], len[a])) add_cand(t, sym[a], len[a], (uint64_t)t->one[a] * (len[a] == 1 ? 8 : len[a]));
     }
     for (size_t i = 0; i < t->nseen; i++) {
         unsigned a = t->seen[i] / IDS, b = t->seen[i] % IDS;
         uint32_t count = t->two[t->seen[i]];
         if (count < least || len[a] == 8) continue;
         unsigned k = (unsigned)brw_min(len[a] + len[b], 8);
+        if (!pays(t, count, k)) continue;
         add_cand(t, (sym[a] | sym[b] << 8 * len[a]) & low_bytes(k), k, (uint64_t)count * k);
     }
 
@@ -403,22 +409,28 @@ brw_fsst_enc *brw_fsst_train(const brw_sv *v, size_t n, double *ratio)
 {
     brw_arena tmp = { NULL };
     trainer *t = brw_alloc(&tmp, sizeof *t);
-    brw_fsst_enc *e = brw_alloc_raw(&tmp, sizeof *e), *best = malloc(sizeof *best);
-    size_t most = 2 * SAMPLE_BYTES + IDS;      /* two pairs for each byte, and every id alone */
+    brw_fsst_enc *e = malloc(sizeof *e), *best = malloc(sizeof *best), *next = malloc(sizeof *next);
+    size_t total = 0;
+    for (size_t i = 0; i < n; i++) total += v[i].len;
+    size_t len = brw_min(total, SAMPLE_BYTES);
+    size_t most = 2 * len + IDS;               /* two pairs for each byte, and every id alone */
     if (t) {
+        t->scale = total / brw_max(len, 1);
         t->nslots = 1;
         while (t->nslots < 2 * most) t->nslots *= 2;
-        t->bytes = brw_alloc_raw(&tmp, SAMPLE_BYTES);
-        t->end = brw_alloc_raw(&tmp, SAMPLE_BYTES * sizeof *t->end);
+        t->bytes = brw_alloc_raw(&tmp, len);
+        t->end = brw_alloc_raw(&tmp, len * sizeof *t->end);
         t->two = brw_alloc(&tmp, IDS * IDS * sizeof *t->two);
-        t->seen = brw_alloc_raw(&tmp, 2 * SAMPLE_BYTES * sizeof *t->seen);
+        t->seen = brw_alloc_raw(&tmp, 2 * len * sizeof *t->seen);
         t->cands = brw_alloc_raw(&tmp, most * sizeof *t->cands);
         t->slots = brw_alloc_raw(&tmp, t->nslots * sizeof *t->slots);
     }
-    if (!best || !e || !t || !t->bytes || !t->end || !t->two || !t->seen || !t->cands || !t->slots) {
+    if (!best || !e || !next || !t || !t->bytes || !t->end || !t->two || !t->seen || !t->cands || !t->slots) {
         brw_fail("out of memory");
         brw_arena_free(&tmp);
         free(best);
+        free(e);
+        free(next);
         return NULL;
     }
     take_sample(t, v, n);
@@ -430,11 +442,23 @@ brw_fsst_enc *brw_fsst_train(const brw_sv *v, size_t n, double *ratio)
     for (int round = 0;; round++) {
         size_t some = round >= GROWING ? t->npieces : t->npieces * (size_t)(round + 1) / (GROWING + 1);
         size_t size = count_uses(t, e, some);
-        if (some == t->npieces && size < least_size) { least_size = size; *best = *e; }
-        if (round == ROUNDS) break;
-        choose(t, e, 2 + (unsigned)(3 * (some ? t->end[some - 1] : 0) / SAMPLE_BYTES));
+        const brw_fsst_enc *last = e;
+        /* A small chunk does not pay for rounds that change little. */
+        bool enough = some == t->npieces && total < SAMPLE_BYTES && size > least_size - least_size / 100;
+        if (some == t->npieces && size < least_size) {
+            least_size = size;
+            e = best;                          /* its place is free now */
+            best = (brw_fsst_enc *)last;
+        }
+        if (round == ROUNDS || enough) break;
+        choose(t, last, next, 2 + (unsigned)(3 * (some ? t->end[some - 1] : 0) / SAMPLE_BYTES));
+        brw_fsst_enc *swap = e;
+        e = next;
+        next = swap;
     }
     *ratio = t->len ? (double)least_size / (double)t->len : 1;
     brw_arena_free(&tmp);
+    free(e);
+    free(next);
     return best;
 }

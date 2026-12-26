@@ -831,6 +831,33 @@ static void test_errors(void)
     table_free(&t);
 }
 
+/* Constants of every size, so that whatever a query allocates next is once at the very end of a
+ * block of its memory. A read past it only shows with a sanitizer. */
+static void test_memory(void)
+{
+    enum { MOST = 8200 };
+    table t = { mem(sizeof(column)), 1, 3 };
+    snprintf(t.col[0].name, sizeof t.col[0].name, "c0");
+    random_column(&t.col[0], "l", 3, KIND_SMALL, 0);
+    for (size_t i = 0; i < 3; i++) t.col[0].num[i] = 10 * i;
+    write_table(&t, FACTS, 1024);
+    brw_file *f = brw_open(FACTS, 0);
+    NEED(f, "%s", brw_last_error());
+    static int64_t vals[MOST];
+    for (int i = 0; i < MOST; i++) vals[i] = 10 * i;
+    const brw_agg count = { .kind = BRW_AGG_COUNT_STAR, .col = -1 };
+    const brw_key key = { 0, 0 };
+    for (int n = MOST - 200; n < MOST; n++) {
+        const brw_pred in = { .col = 0, .op = BRW_OP_IN, .nvals = n, .i64 = vals };
+        for (int nkeys = 0; nkeys < 2; nkeys++) {
+            brw_query q = { .file = f, .preds = &in, .npreds = 1, .keys = &key, .nkeys = nkeys, .aggs = &count, .naggs = 1, .order_by = -1, .limit = -1 };
+            check_query(&q, &t, NULL, 3);
+        }
+    }
+    brw_close(f);
+    table_free(&t);
+}
+
 /* An error in a worker reaches the caller: a chunk whose bytes were overwritten. */
 static void test_corrupt(void)
 {
@@ -907,7 +934,7 @@ int main(int argc, char **argv)
     if (argc > 2) rounds = atoi(argv[2]);
     if (argc > 3) rng_state = strtoull(argv[3], NULL, 10) * 0x9E3779B97F4A7C15u + 1;
     static const struct { const char *name; void (*run)(void); } TESTS[] = {
-        { "errors", test_errors }, { "corrupt", test_corrupt }, { "random", test_random }, { "callers", test_callers }, { "groups", test_many_groups },
+        { "errors", test_errors }, { "memory", test_memory }, { "corrupt", test_corrupt }, { "random", test_random }, { "callers", test_callers }, { "groups", test_many_groups },
     };
     for (size_t i = 0; i < sizeof TESTS / sizeof *TESTS; i++) {
         if (argc > 1 && strcmp(argv[1], TESTS[i].name) != 0 && strcmp(argv[1], "all") != 0) continue;     /* the first argument: one test */

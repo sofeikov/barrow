@@ -6,7 +6,7 @@ from collections.abc import Iterable, Iterator
 
 import pyarrow as pa
 
-from ._lib import ENCODINGS, ArrowArray, ArrowSchema, WriteOpts, lib, release
+from ._lib import ENCODINGS, ArrowArray, ArrowSchema, WriteOpts, c_text, lib, release
 
 
 def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disable: Iterable[str] = (), threads: int = 0) -> None:
@@ -28,10 +28,12 @@ def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disabl
         raise ValueError(f"rg_rows is {rg_rows}; it must be positive")
     opts = WriteOpts(rg_rows, max_depth, _mask(disable), threads)
     schema, groups = _row_groups(data, rg_rows)
+    for name in schema.names:
+        c_text(name)
     exported = ArrowSchema()
     schema._export_to_c(C.addressof(exported))
     try:
-        writer = lib.brw_writer_open(os.fsencode(path), C.byref(exported), C.byref(opts))
+        writer = lib.brw_writer_open(c_text(os.fsencode(path)), C.byref(exported), C.byref(opts))
     finally:
         release(exported)
     try:
@@ -85,12 +87,17 @@ def _plain(schema: pa.Schema) -> pa.Schema:
     return pa.schema([pa.field(f.name, _decoded(f.type), f.nullable) for f in schema])
 
 
-# pyarrow cannot look up views in a dictionary. All forms of a string type are stored alike.
+# All forms of a string type are stored alike. The offsets of a plain string array end at 2 GB, and
+# the strings of a row group may take more. pyarrow cannot look up views in a dictionary.
+_WIDE = {pa.string(): pa.large_string(), pa.binary(): pa.large_binary()}
 _NOT_VIEWS = {pa.string_view(): pa.large_string(), pa.binary_view(): pa.large_binary()}
 
 
 def _decoded(t: pa.DataType) -> pa.DataType:
-    return _NOT_VIEWS.get(t.value_type, t.value_type) if pa.types.is_dictionary(t) else t
+    """The type in which a column of this type goes to the library."""
+    if pa.types.is_dictionary(t):
+        t = _NOT_VIEWS.get(t.value_type, t.value_type)
+    return _WIDE.get(t, t)
 
 
 def _of_table(table: pa.Table, schema: pa.Schema, rows: int) -> Iterator[pa.RecordBatch]:
@@ -98,7 +105,7 @@ def _of_table(table: pa.Table, schema: pa.Schema, rows: int) -> Iterator[pa.Reco
         part = table.slice(at, rows)
         # Column by column, because chunks may end at other rows in each: only those that are cut
         # inside this row group are copied.
-        yield pa.RecordBatch.from_arrays([_join(c.chunks) for c in part.columns], schema=schema)
+        yield _batch([c.chunks for c in part.columns], schema, min(rows, table.num_rows - at))
 
 
 def _of_stream(reader: pa.RecordBatchReader, schema: pa.Schema, rows: int) -> Iterator[pa.RecordBatch]:
@@ -117,14 +124,21 @@ def _of_stream(reader: pa.RecordBatchReader, schema: pa.Schema, rows: int) -> It
 
 
 def _stack(parts: list[pa.RecordBatch], schema: pa.Schema) -> pa.RecordBatch:
-    columns = [_join([p.column(i) for p in parts]) for i in range(len(schema))]
-    return pa.RecordBatch.from_arrays(columns, schema=schema)
+    return _batch([[p.column(i) for p in parts] for i in range(len(schema))], schema, sum(p.num_rows for p in parts))
 
 
-def _join(chunks: list[pa.Array]) -> pa.Array:
-    chunks = [_decode(c) if pa.types.is_dictionary(c.type) else c for c in chunks if len(c)]
+def _batch(columns: list[list[pa.Array]], schema: pa.Schema, rows: int) -> pa.RecordBatch:
+    if not columns:                       # from_arrays would take this for a batch without rows
+        return pa.record_batch({"none": pa.nulls(rows)}).select([])
+    return pa.RecordBatch.from_arrays([_join(chunks, t) for chunks, t in zip(columns, schema.types)], schema=schema)
+
+
+def _join(chunks: list[pa.Array], t: pa.DataType) -> pa.Array:
+    chunks = [_as(c, t) for c in chunks if len(c)]
     return chunks[0] if len(chunks) == 1 else pa.concat_arrays(chunks)
 
 
-def _decode(array: pa.DictionaryArray) -> pa.Array:
-    return array.dictionary.cast(_decoded(array.type)).take(array.indices)
+def _as(array: pa.Array, t: pa.DataType) -> pa.Array:
+    if pa.types.is_dictionary(array.type):
+        return array.dictionary.cast(t).take(array.indices)
+    return array if array.type == t else array.cast(t)

@@ -186,6 +186,7 @@ uint64_t brw_sv_hash(const brw_sv *v);
 typedef struct {
     const brw_sv *v;
     size_t n;
+    const uint64_t *valid;    /* a bit for each; NULL: none is null. The slot of a null holds the string before it */
 } brw_strs;
 
 /* ---- compiled predicates ---- */
@@ -401,6 +402,11 @@ const brw_col *brw_file_col(const brw_file *f, uint32_t col);
 const brw_zone *brw_file_zone(const brw_file *f, uint32_t rg, uint32_t col);
 /* Open a chunk, or return the opened one. Any thread may call this. NULL on error. */
 const brw_chunk *brw_file_chunk(brw_file *f, uint32_t rg, uint32_t col);
+/* The same for a single use: a chunk that was not open is not kept for others. The caller has a
+ * reference to the chunk and gives it back with brw_chunk_release. */
+const brw_chunk *brw_file_chunk_once(brw_file *f, uint32_t rg, uint32_t col);
+void brw_chunk_retain(const brw_chunk *c);
+void brw_chunk_release(const brw_chunk *c);
 void brw_file_retain(brw_file *f);     /* brw_close drops one reference */
 
 /* A brw_pred made ready for a file: validated, with its constants copied into `a`, and in the

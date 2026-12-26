@@ -37,7 +37,7 @@ class File:
         self._file = None
         self._columns: dict[str, tuple[int, Type]] = {}
         self._stats = None
-        self._file = lib.brw_open(os.fsencode(path), _lib.OPEN_VERIFY if verify else 0)
+        self._file = lib.brw_open(_lib.c_text(os.fsencode(path)), _lib.OPEN_VERIFY if verify else 0)
         self.path = os.fspath(path)
         self.num_rows: int = lib.brw_num_rows(self._file)
         self.num_columns: int = lib.brw_num_cols(self._file)
@@ -73,9 +73,11 @@ class File:
         return [_lib.describe(self._handle(), rg, index) for rg in range(self.num_row_groups)]
 
     def sizes(self) -> dict[str, int]:
-        """The bytes that each column takes in the file."""
-        file, rgs = self._handle(), range(self.num_row_groups)
-        return {name: sum(lib.brw_chunk_bytes(file, rg, i) for rg in rgs) for i, name in enumerate(self.column_names)}
+        """The bytes that each column takes in the file. Columns with the same name are added up."""
+        file, sizes = self._handle(), dict.fromkeys(self.column_names, 0)
+        for i, name in enumerate(self.column_names):
+            sizes[name] += sum(lib.brw_chunk_bytes(file, rg, i) for rg in range(self.num_row_groups))
+        return sizes
 
     def verify(self) -> None:
         """Compare all bytes with their checksums. Raises BarrowError when some differ."""
@@ -159,7 +161,7 @@ class File:
     def _column(self, name: str) -> tuple[int, Type]:
         found = self._columns.get(name)
         if found is None:
-            file, index = self._handle(), lib.brw_col_index(self._handle(), name.encode())
+            file, index = self._handle(), lib.brw_col_index(self._handle(), _lib.c_text(name))
             found = self._columns[name] = index, _type_at(file, index)
         return found
 
@@ -250,6 +252,8 @@ def _row_numbers(rows):
         rows = np.asarray(rows)
         if rows.dtype.kind not in "iu" or rows.ndim != 1:
             raise TypeError(f"rows are given by their numbers, not as {rows.ndim}-dimensional {rows.dtype}")
+        if rows.dtype == np.uint64 and rows.size and rows.max() >> 63:
+            raise BarrowError(f"row {rows.max()} is not in the file")
         rows = np.require(rows, np.int64, ["C", "W"])
     return (C.c_int64 * len(rows)).from_buffer(rows), len(rows)
 

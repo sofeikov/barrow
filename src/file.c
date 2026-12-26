@@ -54,7 +54,8 @@ int brw_col_parse(const char *format, brw_col *out)
 
 typedef struct opened opened;
 struct opened {
-    brw_chunk c;
+    brw_chunk c;               /* first, so that a pointer to it is one to this */
+    atomic_int refs;           /* the file has one to each chunk in its lists */
     _Atomic(opened *) *slot;
     opened *next;              /* in brw_file.list */
 };
@@ -122,8 +123,12 @@ static int check_file(brw_file *f, const char *path)
     return 0;
 }
 
-static void opened_free(opened *o)
+void brw_chunk_retain(const brw_chunk *c) { atomic_fetch_add_explicit(&((opened *)c)->refs, 1, memory_order_relaxed); }
+
+void brw_chunk_release(const brw_chunk *c)
 {
+    opened *o = (opened *)c;
+    if (atomic_fetch_sub_explicit(&o->refs, 1, memory_order_acq_rel) != 1) return;
     brw_arena_free(&o->c.arena);
     free(o);
 }
@@ -132,7 +137,7 @@ static void free_list(opened *o)
 {
     while (o) {
         opened *next = o->next;
-        opened_free(o);
+        brw_chunk_release(&o->c);
         o = next;
     }
 }
@@ -323,13 +328,25 @@ static int open_validity(brw_chunk *c, brw_in *in)
     return 0;
 }
 
+/* Tell the system that all of a chunk is about to be read. Without this, each page that is not in the
+ * page cache is a fault of its own, and the disk gets one small request after the other. */
+#define READ_AHEAD_LEAST 65536
+static void read_ahead(const brw_file *f, const uint8_t *p, size_t len)
+{
+    if (len < READ_AHEAD_LEAST) return;
+    size_t page = (size_t)sysconf(_SC_PAGESIZE), before = (size_t)(p - f->map) % page;
+    madvise((void *)(p - before), len + before, MADV_WILLNEED);         /* only a hint: errors do not matter */
+}
+
 static int open_chunk(const brw_file *f, uint32_t rg, uint32_t col, brw_chunk *c)
 {
     const rec_chunk *r = chunk_rec(f, rg, col);
     const parsed_col *pc = column(f, col);
     if (pc->bad) return brw_fail("the footer describes the column wrongly");
     const uint8_t *p = chunk_bytes(f, r);
-    if (!p || ((f->flags & BRW_OPEN_VERIFY) && check_sum(f, r))) return -1;
+    if (!p) return -1;
+    read_ahead(f, p, r->len);
+    if ((f->flags & BRW_OPEN_VERIFY) && check_sum(f, r)) return -1;
     rec_chunk_head h;
     brw_in in = { p, p + r->len };
     memcpy(&h, brw_take_bytes(&in, sizeof h), sizeof h);
@@ -357,22 +374,38 @@ static void locate_error(const brw_file *f, uint32_t rg, uint32_t col)
     brw_fail("column '%.80s', row group %u: %s", brw_file_col(f, col)->name, rg, why);
 }
 
+static _Atomic(opened *) *slot_of(brw_file *f, uint32_t rg, uint32_t col) { return &f->slots[(size_t)rg * f->ncols + col]; }
+
+/* A new one with one reference. */
+static opened *open_new(brw_file *f, uint32_t rg, uint32_t col)
+{
+    opened *o = calloc(1, sizeof *o);
+    if (!o) { brw_fail("out of memory"); return NULL; }
+    atomic_init(&o->refs, 1);
+    if (open_chunk(f, rg, col, &o->c) == 0) return o;
+    brw_chunk_release(&o->c);
+    locate_error(f, rg, col);
+    return NULL;
+}
+
+const brw_chunk *brw_file_chunk_once(brw_file *f, uint32_t rg, uint32_t col)
+{
+    if (check_position(f, rg, col)) return NULL;
+    opened *o = atomic_load_explicit(slot_of(f, rg, col), memory_order_acquire);
+    if (o) brw_chunk_retain(&o->c);
+    else o = open_new(f, rg, col);
+    return o ? &o->c : NULL;
+}
+
 const brw_chunk *brw_file_chunk(brw_file *f, uint32_t rg, uint32_t col)
 {
     if (check_position(f, rg, col)) return NULL;
-    _Atomic(opened *) *slot = &f->slots[(size_t)rg * f->ncols + col];
-    opened *o = atomic_load_explicit(slot, memory_order_acquire);
+    _Atomic(opened *) *slot = slot_of(f, rg, col);
+    opened *o = atomic_load_explicit(slot, memory_order_acquire), *first = NULL;
     if (o) return &o->c;
-    o = calloc(1, sizeof *o);
-    if (!o) { brw_fail("out of memory"); return NULL; }
-    if (open_chunk(f, rg, col, &o->c)) {
-        opened_free(o);
-        locate_error(f, rg, col);
-        return NULL;
-    }
-    opened *first = NULL;
+    if (!(o = open_new(f, rg, col))) return NULL;
     if (!atomic_compare_exchange_strong_explicit(slot, &first, o, memory_order_acq_rel, memory_order_acquire)) {
-        opened_free(o);       /* another thread was faster */
+        brw_chunk_release(&o->c);       /* another thread was faster */
         return &first->c;
     }
     o->slot = slot;

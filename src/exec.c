@@ -35,12 +35,11 @@ static int use_column(x_query *x, int32_t col, const char *what)
 static bool is_number(const brw_col *c) { return c->format[1] == 0 && strchr("cCsSiIlLfgb", c->format[0]); }
 static bool is_float(const brw_col *c) { return c->cls == BRW_CLS_F64 || c->xform == BRW_XF_F32; }
 
-/* The smallest and the largest int64 in the row groups that are read. False when there is none. */
-static bool int_range(const x_query *x, const x_col *c, int64_t *min, int64_t *max)
+bool brw_x_int_range(const x_query *x, uint32_t col, int64_t *min, int64_t *max)
 {
     bool any = false;
     for (uint32_t i = 0; i < x->nrgs; i++) {
-        const brw_zone *z = brw_file_zone(x->f, x->rgs[i], c->col);
+        const brw_zone *z = brw_file_zone(x->f, x->rgs[i], col);
         if (!(z->flags & BRW_ZONE_VALID)) continue;
         int64_t mn = (int64_t)z->min, mx = (int64_t)z->max;
         *min = any && *min < mn ? *min : mn;
@@ -166,7 +165,7 @@ static int add_input(x_query *x, int i)
 static bool sum_fits(const x_query *x, const x_col *c)
 {
     int64_t mn, mx;
-    if (!int_range(x, c, &mn, &mx)) return true;
+    if (!brw_x_int_range(x, c->col, &mn, &mx)) return true;
     unsigned __int128 most = mn < 0 ? -(unsigned __int128)mn : 0;
     if (mx > 0 && (unsigned __int128)mx > most) most = (unsigned __int128)mx;
     unsigned __int128 rows = (unsigned __int128)x->rows * (x->join_col >= 0 ? brw_max(x->dim.most, 1) : 1);
@@ -294,7 +293,7 @@ static int add_keys(x_query *x)
         if (key->type->cls == BRW_CLS_STR) { key->str = x->nstr++; continue; }
         int64_t mn = 0, mx = 0;
         if (is_float(key->type)) key->bits = key->type->cls == BRW_CLS_F64 ? 64 : 32;
-        else if (key->dim ? dim_range(x, k, &mn, &mx) : int_range(x, &x->col[key->col], &mn, &mx)) {
+        else if (key->dim ? dim_range(x, k, &mn, &mx) : brw_x_int_range(x, x->col[key->col].col, &mn, &mx)) {
             uint64_t span = (uint64_t)mx - (uint64_t)mn;
             key->base = mn;
             key->bits = (uint8_t)(span ? 64 - __builtin_clzll(span) : 0);
@@ -302,7 +301,7 @@ static int add_keys(x_query *x)
         place_field(x, used, key->bits, &key->tok, &key->shift);
         if (key->nullable) place_field(x, used, 1, &key->null_tok, &key->null_shift);
     }
-    x->tok_bits = used[0];
+    x->tok_bits = x->nkeys ? used[0] : 0;
     x->direct = x->ntok == 1 && x->nstr == 0 && x->tok_bits <= 16 && !(q->flags & BRW_Q_NO_DICT_GROUP);
     return 0;
 }
@@ -421,7 +420,7 @@ typedef struct {
     size_t ntasks, n;
     found *task;
     ref *order;                 /* the rows of the result */
-    uint64_t **num, **valid;    /* its columns; `valid` is NULL when there are no nulls */
+    uint64_t **num, **valid;    /* its columns */
     brw_sv **str;
 } result;
 
@@ -560,8 +559,8 @@ static int copy_groups(const x_query *x, const x_part *p, size_t n, found *f)
     c.state = brw_alloc_raw(&f->arena, (size_t)x->nslots * sizeof *c.state);
     if (!c.tok || !c.str || !c.state) return -1;
     for (size_t i = 0; i < n; i++) {
-        memcpy(c.tok + i * ntok, p->tok + f->ref[i].g * ntok, ntok * 8);
-        memcpy(c.str + i * nstr, p->str + f->ref[i].g * nstr, nstr * sizeof *c.str);
+        if (ntok) memcpy(c.tok + i * ntok, p->tok + f->ref[i].g * ntok, ntok * 8);
+        if (nstr) memcpy(c.str + i * nstr, p->str + f->ref[i].g * nstr, nstr * sizeof *c.str);
     }
     for (int s = 0; s < x->nslots; s++) {
         size_t size = x->slot[s].size;
@@ -633,21 +632,21 @@ static int order_groups(result *r)
 
 /* ---- writing the result ---- */
 
-static void fill_column(void *ctx, size_t o, int worker)
+#define PIECE 16384             /* rows of one column that a thread writes at a time; whole words of `valid` */
+
+static void fill_piece(void *ctx, size_t task, int worker)
 {
     result *r = ctx;
+    size_t pieces = r->n / PIECE + 1, o = task / pieces, from = task % pieces * PIECE;
     uint64_t *valid = r->valid[o], v = 0;
-    size_t nulls = 0;
     brw_sv s;
-    for (size_t i = 0; i < r->n; i++) {
+    for (size_t i = from; i < brw_min(r->n, from + PIECE); i++) {
         const ref *e = &r->order[i];
         bool has = cell(r->x, (int)o, &r->task[e->task].p, e->g, &v, &s);
         if (r->str[o]) r->str[o][i] = has ? s : (brw_sv){ 0 };
         else r->num[o][i] = has ? v : 0;
         valid[i / 64] |= (uint64_t)has << (i % 64);
-        nulls += !has;
     }
-    if (nulls == 0) r->valid[o] = NULL;
 }
 
 static int fill_columns(result *r, size_t ncols)
@@ -664,7 +663,7 @@ static int fill_columns(result *r, size_t ncols)
         if (!room || !r->valid[o]) return -1;
         if (str) r->str[o] = room; else r->num[o] = room;
     }
-    brw_parallel(r->n > 4096 ? x->nthreads : 1, ncols, fill_column, r);
+    brw_parallel(r->n > 4096 ? x->nthreads : 1, ncols * (r->n / PIECE + 1), fill_piece, r);
     return 0;
 }
 
@@ -699,7 +698,7 @@ static int write_result(result *r, struct ArrowArray *out, struct ArrowSchema *s
     int bad = 0;
     for (size_t o = 0; !bad && o < ncols; o++) {
         const brw_col *type = output_type(x, (int)o);
-        bad = r->str[o] ? brw_out_str(own, type, r->str[o], r->valid[o], r->n, BRW_STR_UTF8, &kids[o])
+        bad = r->str[o] ? brw_out_str(own, type, r->str[o], r->valid[o], r->n, BRW_STR_UTF8, x->nthreads, &kids[o])
                         : brw_out_num(own, type, r->num[o], r->valid[o], r->n, &kids[o]);
     }
     if (bad || brw_out_struct(own, kids, (int)ncols, r->n, out)) { brw_own_free(own); return -1; }
@@ -822,7 +821,7 @@ int brw_query_run(const brw_query *q, struct ArrowArray *out, struct ArrowSchema
     if (!bad && stats) fill_stats(x, stats);
     for (int i = 0; x->worker && i < x->nworkers; i++) if (x->worker[i]) free_worker(x->worker[i]);
     pthread_mutex_destroy(&x->lock);
-    brw_heap_free(&x->heap);
+    brw_x_dim_free(x);
     brw_arena_free(&x->arena);
     free(x);
     return bad;

@@ -87,7 +87,7 @@ Validity kinds:
 
 A tag is 0 for a block without nulls, 1 for a block of nulls only, and 2 for a block with its own 1,024 bits. A set bit means "not null", as in Arrow. Bits above the last row are zero.
 
-A row that is null still has a slot in the root node. The writer puts the previous value there, so a null does not widen a block or end a run. Zone bounds and block bounds stay those of real values.
+A row that is null still has a slot in the root node. The writer puts the previous value there, so a null does not widen a block or end a run. The text nodes STR_RAW and FSST are the exception: a null is an empty string in them, because a copy of the previous string would take its full length again. Readers must not use the slot of a null for anything. Zone bounds and block bounds stay those of real values.
 
 ## Narrow array
 

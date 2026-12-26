@@ -10,6 +10,8 @@
 
 /* Have `o` retain `f`. Once is enough. */
 void brw_own_pin(brw_own *o, brw_file *f);
+/* Have `o` retain a chunk, for arrays that point into its arena. */
+int brw_own_keep(brw_own *o, const brw_chunk *c);
 
 /* An array of the validity bitmap and `ndata` more buffers. */
 int brw_arr(brw_own *o, const uint64_t *valid, size_t nulls, size_t n, const void *const *data, size_t ndata, struct ArrowArray *out);
@@ -38,7 +40,7 @@ void brw_views_translate(const brw_sv *v, size_t n, const uint8_t *base, size_t 
 int brw_arr_views(brw_own *o, const brw_sv *views, const uint64_t *valid, size_t nulls, size_t n,
                   const brw_region *r, size_t nr, struct ArrowArray *out);
 
-/* As brw_out_str, for all of BRW_STR_* and with threads. DICT gets a dictionary of the distinct
+/* As brw_out_str, for all of BRW_STR_*. DICT gets a dictionary of the distinct
  * strings. */
 int brw_arr_strings(brw_own *o, const brw_col *c, const brw_sv *v, const uint64_t *valid, size_t nulls, size_t n, int strings,
                     int nthreads, struct ArrowArray *out);

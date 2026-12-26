@@ -1,0 +1,66 @@
+{
+ "machine": {
+  "cpu": "Apple M1 Pro",
+  "cores": 10,
+  "versions": {
+   "python": "3.13.12",
+   "numpy": "2.5.5",
+   "pyarrow": "27.0.0",
+   "duckdb": "2.0.1",
+   "polars": "2.2.0",
+   "vortex": "0.99.0",
+   "lance": "15.0.0"
+  }
+ },
+ "rows": [
+  {
+   "reader": "barrow",
+   "ms": 0.14300039038062096,
+   "ms_median": 0.21793763153254986,
+   "bytes": 738154272,
+   "write_seconds": 0.7085494589991868
+  },
+  {
+   "reader": "vortex",
+   "ms": 23.95595796406269,
+   "ms_median": 24.515041382983327,
+   "bytes": 741441336,
+   "write_seconds": 4.00947029190138
+  },
+  {
+   "reader": "vortex mmap",
+   "ms": 23.98520801216364,
+   "ms_median": 24.224979104474187,
+   "bytes": 741441336,
+   "write_seconds": 4.00947029190138
+  },
+  {
+   "reader": "lance",
+   "ms": 127.86283297464252,
+   "ms_median": 128.62427136860788,
+   "bytes": 1155278695,
+   "write_seconds": 1.17501650005579
+  },
+  {
+   "reader": "parquet polars",
+   "ms": 9.62525000795722,
+   "ms_median": 10.07437496446073,
+   "bytes": 937076010,
+   "write_seconds": 6.830180499702692
+  },
+  {
+   "reader": "parquet pyarrow",
+   "ms": 19.087125081568956,
+   "ms_median": 19.336478784680367,
+   "bytes": 937076010,
+   "write_seconds": 6.830180499702692
+  },
+  {
+   "reader": "parquet pyarrow, footer given",
+   "ms": 8.17987509071827,
+   "ms_median": 8.371124975383282,
+   "bytes": 937076010,
+   "write_seconds": 6.830180499702692
+  }
+ ]
+}

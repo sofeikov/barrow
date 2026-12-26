@@ -21,11 +21,27 @@ brw_own *brw_own_new(void)
     return &s->o;
 }
 
+struct brw_kept {              /* in the arena of the owner */
+    brw_kept *next;
+    const brw_chunk *c;
+};
+
+int brw_own_keep(brw_own *o, const brw_chunk *c)
+{
+    brw_kept *k = brw_alloc_raw(&o->arena, sizeof *k);
+    if (!k) return -1;
+    *k = (brw_kept){ o->kept, c };
+    o->kept = k;
+    brw_chunk_retain(c);
+    return 0;
+}
+
 static void own_ref(brw_own *o) { atomic_fetch_add_explicit(&((shared_own *)o)->refs, 1, memory_order_relaxed); }
 
 void brw_own_free(brw_own *o)
 {
     if (!o || atomic_fetch_sub_explicit(&((shared_own *)o)->refs, 1, memory_order_acq_rel) != 1) return;
+    for (const brw_kept *k = o->kept; k; k = k->next) brw_chunk_release(k->c);
     brw_arena_free(&o->arena);
     brw_heap_free(&o->heap);
     for (int i = 0; i < 2; i++) brw_close(o->file[i]);
@@ -329,12 +345,13 @@ int brw_arr_strings(brw_own *o, const brw_col *c, const brw_sv *v, const uint64_
 }
 
 /* The bytes are copied: they may lie in any number of places, and a result has few of them. */
-int brw_out_str(brw_own *o, const brw_col *c, const brw_sv *v, const uint64_t *valid, size_t n, int strings, struct ArrowArray *out)
+int brw_out_str(brw_own *o, const brw_col *c, const brw_sv *v, const uint64_t *valid, size_t n, int strings, int nthreads,
+                struct ArrowArray *out)
 {
     const uint64_t *bits;
     size_t nulls;
     if (brw_copy_valid(o, valid, n, &bits, &nulls)) return -1;
-    return brw_arr_strings(o, c, v, bits, nulls, n, strings, 1, out);
+    return brw_arr_strings(o, c, v, bits, nulls, n, strings, nthreads, out);
 }
 
 /* ---- schemas ---- */

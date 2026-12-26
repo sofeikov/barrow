@@ -2,6 +2,7 @@
 #include "format.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -103,6 +104,23 @@ static int put(brw_writer *w, const void *p, size_t n)
     return 0;
 }
 
+/* Create the file to write to, next to `path`. No other writer has it, and it was not there before. */
+static int create_tmp(brw_writer *w)
+{
+    size_t cap = strlen(w->path) + 40;
+    if (!(w->tmp = malloc(cap))) return brw_fail("out of memory");
+    int fd;
+    unsigned k = 0;
+    do snprintf(w->tmp, cap, "%s.%ld-%u.tmp", w->path, (long)getpid(), k++);
+    while ((fd = open(w->tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666)) < 0 && errno == EEXIST);
+    if (fd < 0) return brw_fail("%s: %s", w->tmp, strerror(errno));
+    if ((w->out = fdopen(fd, "wb"))) return 0;
+    brw_fail("%s: %s", w->tmp, strerror(errno));
+    close(fd);
+    unlink(w->tmp);
+    return -1;
+}
+
 static int writer_init(brw_writer *w, const char *path, const struct ArrowSchema *schema, const brw_write_opts *o)
 {
     if (!schema->format || strcmp(schema->format, "+s") != 0) return brw_fail("the schema of a table must be a struct");
@@ -116,19 +134,14 @@ static int writer_init(brw_writer *w, const char *path, const struct ArrowSchema
     w->nthreads = o ? o->nthreads : 0;
     w->workers = brw_workers(w->nthreads);
 
-    size_t len = strlen(path);
     w->path = strdup(path);
-    w->tmp = malloc(len + 5);
     w->cols = calloc(brw_max((size_t)schema->n_children, 1), sizeof *w->cols);
     w->scratch = calloc((size_t)w->workers, sizeof *w->scratch);
-    if (!w->path || !w->tmp || !w->cols || !w->scratch) return brw_fail("out of memory");
-    memcpy(w->tmp, path, len);
-    memcpy(w->tmp + len, ".tmp", 5);
+    if (!w->path || !w->cols || !w->scratch) return brw_fail("out of memory");
     w->ncols = (uint32_t)schema->n_children;
     for (uint32_t c = 0; c < w->ncols; c++) if (add_column(&w->cols[c], schema->children[c], c)) return -1;
 
-    w->out = fopen(w->tmp, "wb");
-    if (!w->out) return brw_fail("%s: %s", w->tmp, strerror(errno));
+    if (create_tmp(w)) return -1;
     uint32_t head[FILE_HEAD / 4] = { MAGIC, VERSION };
     return put(w, head, sizeof head);
 }
@@ -418,7 +431,7 @@ static int encode_chunk(const brw_writer *w, wcol *c, const struct ArrowArray *a
             brw_sv *v = s->values;
             if (gather_str(c, a, from, n, valid, v)) return -1;
             zone_str(v, n, z);
-            if (brw_enc_str((brw_strs){ v, n }, &w->enc, out)) return -1;
+            if (brw_enc_str((brw_strs){ v, n, valid }, &w->enc, out)) return -1;
         } else {
             const uint64_t *v = gather_num(c, a->buffers[1], from, n, valid, s->values);
             if (c->col.cls == BRW_CLS_F64 || c->col.xform == BRW_XF_F32) zone_float(v, n, c->col.xform == BRW_XF_F32, z);

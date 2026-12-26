@@ -47,9 +47,6 @@ static uint64_t table_size(size_t n)
     return size;
 }
 
-/* An entry of a hash table: the high half of the hash, and a number + 1. */
-static inline uint64_t entry(uint64_t h, uint32_t number) { return (h & ~(uint64_t)UINT32_MAX) | (number + 1); }
-
 /* ---- strings ---- */
 
 static inline uint64_t fold(uint64_t a, uint64_t b)
@@ -60,7 +57,7 @@ static inline uint64_t fold(uint64_t a, uint64_t b)
 static inline uint64_t load64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
 /* 16 bytes for each multiplication. Of dictionaries with long strings, most of the time goes here. */
-static uint64_t hash_string(const brw_sv *v)
+uint64_t brw_x_hash(const brw_sv *v)
 {
     const uint64_t A = UINT64_C(0xa0761d6478bd642f), B = UINT64_C(0xe7037ed1a0b428db);
     uint64_t h = v->len;
@@ -89,17 +86,9 @@ static int strings_grow(x_strings *s)
     for (uint32_t i = 0; i < s->n; i++) {
         uint64_t at = s->hash[i] & s->mask;
         while (table[at]) at = (at + 1) & s->mask;
-        table[at] = entry(s->hash[i], i);
+        table[at] = brw_x_entry(s->hash[i], i);
     }
     return 0;
-}
-
-/* The bytes of long strings are mostly not in the cache. */
-static inline void prefetch_string(const brw_sv *v)
-{
-    if (v->len <= 12 || brw_x_is_null(v)) return;
-    __builtin_prefetch(v->ptr);
-    if (v->len > 64) __builtin_prefetch(v->ptr + 64);
 }
 
 static int add_string(x_worker *w, const brw_sv *v, uint64_t h, bool fades)
@@ -124,18 +113,18 @@ static int find_strings(x_worker *w, const brw_sv *v, size_t n, bool fades, uint
     x_strings *s = &w->s;
     uint64_t h[VEC];
     while (s->n + n > s->cap) if (strings_grow(s)) return -1;
-    for (size_t i = 0; i < n; i++) prefetch_string(&v[i]);
-    for (size_t i = 0; i < n; i++) { h[i] = hash_string(&v[i]); __builtin_prefetch(&s->table[h[i] & s->mask]); }
+    for (size_t i = 0; i < n; i++) brw_x_prefetch(&v[i]);
+    for (size_t i = 0; i < n; i++) { h[i] = brw_x_hash(&v[i]); __builtin_prefetch(&s->table[h[i] & s->mask]); }
     for (size_t i = 0; i < n; i++) {
         uint64_t e = s->table[h[i] & s->mask];
-        if (e && e >> 32 == h[i] >> 32) prefetch_string(&s->sv[(uint32_t)e - 1]);
+        if (e && e >> 32 == h[i] >> 32) brw_x_prefetch(&s->sv[(uint32_t)e - 1]);
     }
     for (size_t i = 0; i < n; i++) {
         uint64_t at = h[i] & s->mask, e;
         while ((e = s->table[at]) && (e >> 32 != h[i] >> 32 || !brw_sv_eq(&s->sv[(uint32_t)e - 1], &v[i]))) at = (at + 1) & s->mask;
         number[i] = e ? (uint32_t)e - 1 : s->n;
         if (e) continue;
-        s->table[at] = entry(h[i], s->n);
+        s->table[at] = brw_x_entry(h[i], s->n);
         if (add_string(w, &v[i], h[i], fades)) return -1;
     }
     return 0;
@@ -179,7 +168,7 @@ static int table_reserve(x_worker *w, size_t want)
     for (uint32_t i = 0; i < g->n; i++) {
         uint64_t h = hash_tokens(g->tok + (size_t)i * (size_t)width, width), at = h & g->mask;
         while (table[at]) at = (at + 1) & g->mask;
-        table[at] = entry(h, i);
+        table[at] = brw_x_entry(h, i);
     }
     return 0;
 }
@@ -198,7 +187,7 @@ static inline __attribute__((always_inline)) void probe(x_groups *g, uint64_t *c
             uint32_t k = (uint32_t)e - 1;
             if (e == 0) {
                 k = g->n++;
-                table[at] = entry(h[i], k);
+                table[at] = brw_x_entry(h[i], k);
                 for (int t = 0; t < width; t++) g->tok[(size_t)k * (size_t)width + (size_t)t] = tok[t][i];
                 gid[i] = k;
                 break;
@@ -821,7 +810,7 @@ static void prefetch_strings(const x_query *x, const scratch *m, uint64_t mask, 
     for (size_t i = from; i < from + n; i++) {
         uint64_t e = m->table[r->hash[i] & mask];
         if (e == 0 || e >> 32 != r->hash[i] >> 32) continue;
-        for (size_t s = 0; s < nstr; s++) { prefetch_string(&r->p.str[i * nstr + s]); prefetch_string(&m->p.str[((uint32_t)e - 1) * nstr + s]); }
+        for (size_t s = 0; s < nstr; s++) { brw_x_prefetch(&r->p.str[i * nstr + s]); brw_x_prefetch(&m->p.str[((uint32_t)e - 1) * nstr + s]); }
     }
 }
 
@@ -838,7 +827,7 @@ static void place(const x_query *x, scratch *m, uint64_t mask, const x_run *r, s
             uint32_t k = (uint32_t)e - 1;
             if (e == 0) {
                 k = m->p.n++;
-                m->table[at] = entry(h, k);
+                m->table[at] = brw_x_entry(h, k);
                 m->hash[k] = h;
                 for (size_t t = 0; t < ntok; t++) m->p.tok[k * ntok + t] = r->p.tok[(from + i) * ntok + t];
                 for (size_t s = 0; s < nstr; s++) m->p.str[k * nstr + s] = r->p.str[(from + i) * nstr + s];

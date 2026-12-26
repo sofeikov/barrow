@@ -933,13 +933,23 @@ static int by_length(const void *a, const void *b)
     return (x->len > y->len) - (x->len < y->len);
 }
 
+static int by_text(const void *a, const void *b)
+{
+    const item *x = a, *y = b;
+    int c = memcmp(x->p, y->p, brw_min(x->len, y->len));
+    return c ? c : by_length(a, b);
+}
+
 static inline void swap_items(item *a, item *b) { item t = *a; *a = *b; *b = t; }
 
 /* Quicksort on 8 bytes at a time: strings that agree in them are sorted by the next 8. URLs share
- * long prefixes, which a sort that compares whole strings would read again and again. */
+ * long prefixes, which a sort that compares whole strings would read again and again. When the
+ * pivots are bad so often that somebody must have chosen the strings for it, qsort does the rest. */
+#define BAD_PIVOTS 16
 static void sort_items(item *v, size_t n, size_t depth)
 {
-    while (n > 16) {
+    for (int bad = 0; n > 16;) {
+        if (bad > BAD_PIVOTS) { qsort(v, n, sizeof *v, by_text); return; }
         uint64_t a = v[n / 4].key, b = v[n / 2].key, c = v[n - n / 4].key;
         uint64_t pivot = a < b ? (b < c ? b : a < c ? c : a) : (a < c ? a : b < c ? c : b);
         size_t lo = 0, hi = n;       /* below the pivot: [0, lo), above it: [hi, n) */
@@ -960,6 +970,7 @@ static void sort_items(item *v, size_t n, size_t depth)
         size_t size[3] = { lo, hi - ended, n - hi }, at[3] = { depth, depth + 8, depth };
         int big = size[0] >= size[1] ? (size[0] >= size[2] ? 0 : 2) : size[1] >= size[2] ? 1 : 2;
         for (int k = 0; k < 3; k++) if (k != big) sort_items(part[k], size[k], at[k]);
+        bad += big != 1 && size[big] > n - n / 8;
         v = part[big];
         n = size[big];
         depth = at[big];
@@ -1159,7 +1170,7 @@ static int put_dict(brw_strs s, const distinct *d, const brw_enc_opts *o, brw_bu
     brw_enc_opts ko = { o->depth - 1, disable }, vo = { o->depth - 1, disable | 1u << BRW_ENC_DICT };
     if (front) vo.disable |= 1u << BRW_ENC_CONST;       /* `open_front` knows text nodes only */
     if (brw_enc_num(BRW_CLS_I64, code, s.n, &ko, out)) return -1;
-    if (brw_enc_str((brw_strs){ sorted, d->size }, &vo, out)) return -1;
+    if (brw_enc_str((brw_strs){ .v = sorted, .n = d->size }, &vo, out)) return -1;
     if (front) brw_buf_put(out, shared, d->size);
     brw_node_end(out, at);
     return out->oom ? -1 : 0;
@@ -1189,13 +1200,45 @@ static double codes_cost(const distinct *d, size_t n)
 /* Fewer bytes than this do not pay for a symbol table. */
 #define FSST_LEAST 512
 
+/* The strings as a text node stores them, with nothing in the slots of nulls: a copy of the string before
+ * would take its full length again. Codes and constants are small, and they repeat it. */
+static int blank_nulls(brw_strs *s, brw_arena *a)
+{
+    if (!s->valid) return 0;
+    brw_sv *v = brw_alloc_raw(a, s->n * sizeof *v);
+    if (!v) return -1;
+    for (size_t i = 0; i < s->n; i++) v[i] = s->valid[i / 64] >> (i % 64) & 1 ? s->v[i] : (brw_sv){ 0 };
+    *s = (brw_strs){ .v = v, .n = s->n };
+    return 0;
+}
+
+static size_t text_bytes(brw_strs s)
+{
+    size_t bytes = 0;
+    if (!s.valid) for (size_t i = 0; i < s.n; i++) bytes += s.v[i].len;
+    else for (size_t i = 0; i < s.n; i++) bytes += s.valid[i / 64] >> (i % 64) & 1 ? s.v[i].len : 0;
+    return bytes;
+}
+
+/* Write the dictionary, and keep it when it takes at most `most` bytes. 1, 0 or -1. `size` gets what
+ * it takes, which mostly was an estimate before. */
+static int try_dict(brw_strs s, const distinct *d, const brw_enc_opts *o, double most, double *size, brw_buf *out, brw_arena *a)
+{
+    size_t start = out->len;
+    if (put_dict(s, d, o, out, a)) return -1;
+    *size = (double)(out->len - start);
+    if (*size <= most) return 1;
+    out->len = start;
+    return 0;
+}
+
 static int encode(brw_strs s, const brw_enc_opts *o, brw_buf *out, brw_arena *a, brw_fsst_enc **table)
 {
     bool force = o->disable & BRW_FORCE, dict = allowed(o, BRW_ENC_DICT) && o->depth > 0, fsst = allowed(o, BRW_ENC_FSST);
-    size_t same = 1, bytes = s.v[0].len;
+    size_t same = 1;
     for (; same < s.n && brw_sv_eq(&s.v[same], &s.v[0]); same++) {}
     if (same == s.n && allowed(o, BRW_ENC_CONST)) return put_const(s, out);
-    for (size_t i = 1; i < s.n; i++) bytes += s.v[i].len;
+    size_t bytes = text_bytes(s);
 
     distinct d;
     if (dict) {
@@ -1207,45 +1250,51 @@ static int encode(brw_strs s, const brw_enc_opts *o, brw_buf *out, brw_arena *a,
 
     fsst = fsst && (force || bytes >= FSST_LEAST);
     double raw = (double)bytes + offsets_cost(s.n, (double)bytes), ratio = 1;
-    double dict_rest = dict ? codes_cost(&d, s.n) + offsets_cost(d.size, (double)d.bytes) : 0;
+    double dict_rest = dict ? codes_cost(&d, s.n) + offsets_cost(d.size, (double)d.bytes) : 0, dict_size = dict_rest + (dict ? (double)d.bytes : 0);
+    bool written = false;           /* then dict_size is no estimate */
     if (dict) {
-        double best = FSST_BEST * (double)bytes + offsets_cost(s.n, FSST_BEST * (double)bytes);
-        if (dict_rest + (double)d.bytes <= DICT_MARGIN * (fsst ? best : raw)) return put_dict(s, &d, o, out, a);
+        double best = FSST_BEST * (double)bytes + offsets_cost(s.n, FSST_BEST * (double)bytes), most = DICT_MARGIN * (fsst ? best : raw);
+        written = dict_size <= most;
+        int kept = written ? try_dict(s, &d, o, most, &dict_size, out, a) : 0;
+        if (kept) return kept < 0 ? -1 : 0;
     }
-    double text = raw, values = dict ? (double)d.bytes : 0;     /* the better of STR_RAW and FSST */
+    double text = raw;              /* the better of STR_RAW and FSST */
     size_t table_len = 0;
+    brw_strs t = s;
+    if (blank_nulls(&t, a)) return -1;
     if (fsst) {
-        if (!(*table = brw_fsst_train(s.v, s.n, &ratio))) return -1;
-        uint8_t t[FSST_MAX_TABLE];
-        table_len = brw_fsst_table_put(*table, t);
+        if (!(*table = brw_fsst_train(t.v, t.n, &ratio))) return -1;
+        uint8_t symbols[FSST_MAX_TABLE];
+        table_len = brw_fsst_table_put(*table, symbols);
         double small = ratio * (double)bytes + (double)table_len + offsets_cost(s.n, ratio * (double)bytes);
         fsst = force || small <= FSST_GAIN * raw;
         if (fsst) text = small;
     }
     if (dict) {
-        double small = ratio * values + (double)table_len;
-        if (fsst && small < values) values = small;
-        if (dict_rest + values <= DICT_MARGIN * text) return put_dict(s, &d, o, out, a);
+        double small = dict_rest + ratio * (double)d.bytes + (double)table_len;
+        if (!written && fsst && small < dict_size) dict_size = small;
+        int kept = dict_size <= DICT_MARGIN * text ? try_dict(s, &d, o, DICT_MARGIN * text, &dict_size, out, a) : 0;
+        if (kept) return kept < 0 ? -1 : 0;
     }
     size_t start = out->len;
     if (fsst) {
-        if (put_fsst(s, *table, o, out, a)) return -1;
+        if (put_fsst(t, *table, o, out, a)) return -1;
         if (!force && (double)(out->len - start) > FSST_GAIN * raw) {
             out->len = start;               /* the sample promised too much */
             fsst = false;
         }
     }
-    if (!fsst && put_raw(s, o, out, a)) return -1;
+    if (!fsst && put_raw(t, o, out, a)) return -1;
     /* Where most strings are empty, the offsets take far more than their estimate says. So compare
      * the dictionary once more with what was written. */
     size_t end = out->len;
     double most = DICT_MARGIN * (double)(end - start);
-    if (!dict || dict_rest + values > most) return 0;
-    if (put_dict(s, &d, o, out, a)) return -1;
-    size_t len = out->len - end;
-    bool better = (double)len <= most;
-    if (better) memmove(out->p + start, out->p + end, len);
-    out->len = better ? start + len : end;
+    int kept = dict && dict_size <= most ? try_dict(s, &d, o, most, &dict_size, out, a) : 0;
+    if (kept < 0) return -1;
+    if (kept) {
+        memmove(out->p + start, out->p + end, out->len - end);
+        out->len -= end - start;
+    }
     return 0;
 }
 

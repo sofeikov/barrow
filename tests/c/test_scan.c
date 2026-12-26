@@ -549,6 +549,39 @@ static void test_lifetimes(void)
     table_free(&t);
 }
 
+static bool is_kept(brw_file *f, uint32_t rg, uint32_t col)
+{
+    const brw_chunk *a = brw_file_chunk_once(f, rg, col), *b = brw_file_chunk_once(f, rg, col);
+    NEED(a && b, "%s", brw_last_error());
+    brw_chunk_release(a);
+    brw_chunk_release(b);
+    return a == b;
+}
+
+/* A stream keeps the chunks of its filter in the file, and no others: the dictionaries of a whole
+ * file may take several times its size. */
+static void test_kept(void)
+{
+    table t = random_table(NFORMATS, 9000, 2048);
+    brw_file *f = brw_open(PATH, 0);
+    NEED(f, "%s", brw_last_error());
+    for (int round = 0; round < 6; round++) {
+        struct ArrowArrayStream st;
+        struct ArrowArray batch;
+        request q = { .ncols = -1, .nout = t.ncols, .strings = round % 3, .nthreads = round < 3 ? 8 : 1 };
+        brw_pred p = { .col = round, .op = BRW_OP_NOT_NULL };
+        for (size_t i = 0; i < t.ncols; i++) q.cols[i] = (int32_t)i;
+        NEED(brw_scan(f, q.cols, q.ncols, &p, 1, q.strings, q.nthreads, &st) == 0, "%s", brw_last_error());
+        while (st.get_next(&st, &batch) == 0 && batch.release) batch.release(&batch);
+        st.release(&st);
+        for (uint32_t rg = 0; rg < brw_num_rgs(f); rg++)
+            for (uint32_t c = 0; c < t.ncols; c++) CHECK((int)c == round || !is_kept(f, rg, c), "column %u of row group %u is kept", c, rg);
+        brw_drop_cache(f);
+    }
+    brw_close(f);
+    table_free(&t);
+}
+
 /* ---- take ---- */
 
 static int by_value(const void *a, const void *b)
@@ -811,7 +844,7 @@ static void test_arrow_out(void)
             memset(bits, 0, sizeof bits);
             for (size_t k = 0; k < n; k++) bits[k / 64] |= (uint64_t)is_valid(c, k) << (k % 64);
             for (size_t k = 0; c->num && k < n; k++) v[k] = c->type.xform == BRW_XF_U64 ? c->num[k] ^ UINT64_C(1) << 63 : (uint64_t)as_int(c, c->num[k]);
-            int bad = is_str(c) ? brw_out_str(o, &c->type, c->str, c->valid ? bits : NULL, n, strings, &kids[i])
+            int bad = is_str(c) ? brw_out_str(o, &c->type, c->str, c->valid ? bits : NULL, n, strings, below(2) ? 8 : 1, &kids[i])
                                 : brw_out_num(o, &c->type, v, c->valid ? bits : NULL, n, &kids[i]);
             NEED(bad == 0, "%s", brw_last_error());
         }
@@ -858,7 +891,7 @@ static void test_huge_strings(void)
     v[1].len = UINT32_C(3) << 30;
     expect_error(brw_arr_views(o, v, NULL, 0, n, &r, 1, &a), "at most 2 GB");
     for (size_t i = 0; i < n; i++) v[i] = (brw_sv){ .len = 1u << 29, .ptr = base };
-    expect_error(brw_out_str(o, &text, v, NULL, n, BRW_STR_UTF8, &a), "column 'huge': one batch has 2684354560 bytes");
+    expect_error(brw_out_str(o, &text, v, NULL, n, BRW_STR_UTF8, 1, &a), "column 'huge': one batch has 2684354560 bytes");
     brw_own_free(o);
     brw_own_free(NULL);
 }
@@ -867,7 +900,7 @@ int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } TESTS[] = {
         { "arrow_out", test_arrow_out }, { "huge", test_huge_strings }, { "scans", test_scans }, { "density", test_density },
-        { "lifetimes", test_lifetimes }, { "takes", test_takes }, { "large_take", test_large_take }, { "requests", test_bad_requests },
+        { "lifetimes", test_lifetimes }, { "kept", test_kept }, { "takes", test_takes }, { "large_take", test_large_take }, { "requests", test_bad_requests },
         { "damage", test_damage }, { "garbage", test_garbage },
     };
     /* test_scan [name | all] [seed] */

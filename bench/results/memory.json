@@ -1,0 +1,275 @@
+{
+ "machine": {
+  "cpu": "Apple M1 Pro",
+  "cores": 10,
+  "versions": {
+   "python": "3.13.12",
+   "numpy": "2.5.5",
+   "pyarrow": "27.0.0",
+   "duckdb": "2.0.1",
+   "polars": "2.2.0",
+   "vortex": "0.99.0",
+   "lance": "15.0.0"
+  }
+ },
+ "rows": [
+  {
+   "query": "cb01",
+   "chunk_bytes": 27184,
+   "barrow_bytes": 1065792,
+   "duckdb_bytes": 4456448
+  },
+  {
+   "query": "cb02",
+   "chunk_bytes": 403088,
+   "barrow_bytes": 4605952,
+   "duckdb_bytes": 8650752
+  },
+  {
+   "query": "cb03",
+   "chunk_bytes": 2181040,
+   "barrow_bytes": 3032064,
+   "duckdb_bytes": 6553600
+  },
+  {
+   "query": "cb06",
+   "chunk_bytes": 0,
+   "barrow_bytes": 0,
+   "duckdb_bytes": 1048576
+  },
+  {
+   "query": "cb07",
+   "chunk_bytes": 27184,
+   "barrow_bytes": 1065792,
+   "duckdb_bytes": 4456448
+  },
+  {
+   "query": "cb12",
+   "chunk_bytes": 2772344,
+   "barrow_bytes": 22807552,
+   "duckdb_bytes": 9437184
+  },
+  {
+   "query": "cb14",
+   "chunk_bytes": 3059696,
+   "barrow_bytes": 24913920,
+   "duckdb_bytes": 12320768
+  },
+  {
+   "query": "cb15",
+   "chunk_bytes": 2181040,
+   "barrow_bytes": 3032064,
+   "duckdb_bytes": 6553600
+  },
+  {
+   "query": "cb16",
+   "chunk_bytes": 4953384,
+   "barrow_bytes": 25839616,
+   "duckdb_bytes": 14942208
+  },
+  {
+   "query": "cb20",
+   "chunk_bytes": 47284272,
+   "barrow_bytes": 224658432,
+   "duckdb_bytes": 66060288
+  },
+  {
+   "query": "cb21",
+   "chunk_bytes": 50056616,
+   "barrow_bytes": 247891968,
+   "duckdb_bytes": 70778880
+  },
+  {
+   "query": "cb30",
+   "chunk_bytes": 4972864,
+   "barrow_bytes": 34042880,
+   "duckdb_bytes": 25165824
+  },
+  {
+   "query": "cb31",
+   "chunk_bytes": 20686280,
+   "barrow_bytes": 33248256,
+   "duckdb_bytes": 39059456
+  },
+  {
+   "query": "cb32",
+   "chunk_bytes": 17913936,
+   "barrow_bytes": 10440704,
+   "duckdb_bytes": 30932992
+  },
+  {
+   "query": "cb33",
+   "chunk_bytes": 47284272,
+   "barrow_bytes": 225084416,
+   "duckdb_bytes": 66060288
+  },
+  {
+   "query": "cb35",
+   "chunk_bytes": 1430296,
+   "barrow_bytes": 4473856,
+   "duckdb_bytes": 5767168
+  },
+  {
+   "query": "cb36",
+   "chunk_bytes": 24193256,
+   "barrow_bytes": 140936448,
+   "duckdb_bytes": 25427968
+  },
+  {
+   "query": "cb37",
+   "chunk_bytes": 2288032,
+   "barrow_bytes": 12928256,
+   "duckdb_bytes": 8126464
+  },
+  {
+   "query": "cb38",
+   "chunk_bytes": 24188144,
+   "barrow_bytes": 141493888,
+   "duckdb_bytes": 25427968
+  },
+  {
+   "query": "cb40",
+   "chunk_bytes": 8418440,
+   "barrow_bytes": 6555648,
+   "duckdb_bytes": 15728640
+  },
+  {
+   "query": "cb41",
+   "chunk_bytes": 4902976,
+   "barrow_bytes": 7686144,
+   "duckdb_bytes": 13369344
+  },
+  {
+   "query": "taxi1",
+   "chunk_bytes": 50346376,
+   "barrow_bytes": 30774464,
+   "duckdb_bytes": 85721088
+  },
+  {
+   "query": "taxi2",
+   "chunk_bytes": 44923352,
+   "barrow_bytes": 27792576,
+   "duckdb_bytes": 91750400
+  },
+  {
+   "query": "taxi3",
+   "chunk_bytes": 39896904,
+   "barrow_bytes": 27792576,
+   "duckdb_bytes": 90439680
+  },
+  {
+   "query": "taxi4",
+   "chunk_bytes": 21959160,
+   "barrow_bytes": 9510144,
+   "duckdb_bytes": 27525120
+  },
+  {
+   "query": "taxi5",
+   "chunk_bytes": 3128248,
+   "barrow_bytes": 1311744,
+   "duckdb_bytes": 9175040
+  },
+  {
+   "query": "taxi6",
+   "chunk_bytes": 44446800,
+   "barrow_bytes": 46952704,
+   "duckdb_bytes": 114294784
+  },
+  {
+   "query": "taxi7",
+   "chunk_bytes": 33034760,
+   "barrow_bytes": 18528384,
+   "duckdb_bytes": 63963136
+  },
+  {
+   "query": "sens1",
+   "chunk_bytes": 713312,
+   "barrow_bytes": 491904,
+   "duckdb_bytes": 3145728
+  },
+  {
+   "query": "sens2",
+   "chunk_bytes": 9031176,
+   "barrow_bytes": 5410944,
+   "duckdb_bytes": 18874368
+  },
+  {
+   "query": "sens3",
+   "chunk_bytes": 25786496,
+   "barrow_bytes": 20332032,
+   "duckdb_bytes": 38010880
+  },
+  {
+   "query": "sens4",
+   "chunk_bytes": 64001984,
+   "barrow_bytes": 5083008,
+   "duckdb_bytes": 69468160
+  },
+  {
+   "query": "adv1",
+   "chunk_bytes": 375784,
+   "barrow_bytes": 3294208,
+   "duckdb_bytes": 5242880
+  },
+  {
+   "query": "adv2",
+   "chunk_bytes": 29947416,
+   "barrow_bytes": 4483904,
+   "duckdb_bytes": 24903680
+  },
+  {
+   "query": "adv3",
+   "chunk_bytes": 29910472,
+   "barrow_bytes": 4057728,
+   "duckdb_bytes": 23855104
+  },
+  {
+   "query": "adv4",
+   "chunk_bytes": 79392896,
+   "barrow_bytes": 227789824,
+   "duckdb_bytes": 85983232
+  },
+  {
+   "query": "adv6",
+   "chunk_bytes": 4259960,
+   "barrow_bytes": 1311744,
+   "duckdb_bytes": 9699328
+  },
+  {
+   "query": "adv7",
+   "chunk_bytes": 41485504,
+   "barrow_bytes": 112743424,
+   "duckdb_bytes": 49545216
+  },
+  {
+   "query": "adv8",
+   "chunk_bytes": 106044464,
+   "barrow_bytes": 584186880,
+   "duckdb_bytes": 157548544
+  },
+  {
+   "query": "adv9",
+   "chunk_bytes": null,
+   "barrow_bytes": 224625664,
+   "duckdb_bytes": 261357568
+  },
+  {
+   "query": "adv10",
+   "chunk_bytes": null,
+   "barrow_bytes": 9264192,
+   "duckdb_bytes": 338690048
+  },
+  {
+   "query": "adv5",
+   "chunk_bytes": 47284272,
+   "barrow_bytes": 224625664,
+   "duckdb_bytes": 66060288
+  },
+  {
+   "query": "all",
+   "chunk_bytes": null,
+   "barrow_bytes": 874817360,
+   "duckdb_bytes": 765984768
+  }
+ ]
+}

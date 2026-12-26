@@ -167,6 +167,22 @@ static int decode_all(x_worker *w)
     return 0;
 }
 
+/* The join ran the filter before. */
+static int known_rows(x_worker *w)
+{
+    const x_query *x = w->x;
+    const x_pre *p = &x->pre[w->task];
+    for (int c = 0; c < x->npre; c++) {
+        w->chunk[c] = p->chunk[c];
+        if (p->chunk[c]) w->bytes += brw_chunk_bytes(x->f, w->rg, x->col[c].col);
+    }
+    w->left = p->left;
+    w->all = p->all;
+    w->passed += w->left;
+    if (!w->all) memcpy(w->mask, p->mask, (size_t)w->blocks * BRW_BLOCK / 8);
+    return heap_reset(w);
+}
+
 int brw_x_filter(x_worker *w)
 {
     const x_query *x = w->x;
@@ -175,6 +191,7 @@ int brw_x_filter(x_worker *w)
     w->left = w->rows;
     w->all = true;
     memset(w->chunk, 0, (size_t)x->ncols * sizeof *w->chunk);
+    if (x->pre) return known_rows(w);
     int n = order_preds(w);
     w->is_full = w->full != NULL;
     if (heap_reset(w) || (w->is_full && decode_all(w))) return -1;

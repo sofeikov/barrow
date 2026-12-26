@@ -152,15 +152,18 @@ static int sort_dict(values *s)
 }
 
 /* Distinct values in the order they first appear, by a hash table that starts small, so that a
- * few values stay in the first-level cache. */
+ * few values stay in the first-level cache. Values can be chosen to collide. Random ones need about
+ * half a step past the first slot for each row, so after many more there is no dictionary. */
+#define MOST_STEPS 32
 static int distinct_hashed(values *s, size_t limit)
 {
     unsigned shift = 64 - 9;
-    size_t d = 0;
+    size_t d = 0, steps = 0;
     uint32_t *slot = calloc((size_t)1 << (64 - shift), 4);      /* entry + 1, or 0 */
     for (size_t i = 0; slot && i < s->n; i++) {
         size_t mask = ((size_t)1 << (64 - shift)) - 1, h = brw_mix(s->v[i]) >> shift;
-        while (slot[h] && s->dict[slot[h] - 1] != s->v[i]) h = (h + 1) & mask;
+        for (; slot[h] && s->dict[slot[h] - 1] != s->v[i]; steps++) h = (h + 1) & mask;
+        if (steps > MOST_STEPS * s->n) { free(slot); return 0; }
         if (slot[h]) { s->codes[i] = (uint16_t)(slot[h] - 1); continue; }
         if (d == limit) { free(slot); return 0; }
         s->dict[d] = s->v[i];
@@ -172,7 +175,7 @@ static int distinct_hashed(values *s, size_t limit)
         mask = ((size_t)1 << (64 - shift)) - 1;
         if (!(slot = calloc(mask + 1, 4))) break;
         for (size_t k = 0; k < d; k++) {
-            for (h = brw_mix(s->dict[k]) >> shift; slot[h]; h = (h + 1) & mask) {}
+            for (h = brw_mix(s->dict[k]) >> shift; slot[h] && steps <= MOST_STEPS * s->n; steps++) h = (h + 1) & mask;
             slot[h] = (uint32_t)k + 1;
         }
     }

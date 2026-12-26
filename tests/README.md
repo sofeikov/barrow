@@ -10,12 +10,14 @@ The Python tests check the engine against other programs:
 | --- | --- |
 | `test_queries.py` | each query of `bench/queries.py` on the real data with DuckDB, with 1 and 8 threads and with each switch off |
 | `test_random_queries.py` | random tables, filters, aggregates, keys and joins with DuckDB |
+| `test_shapes.py` | queries, scans and takes from seeds, on tables whose row groups differ in shape, nulls and encoding, with large joined tables, and the bits of the result for several numbers of threads |
 | `test_streams.py` | random scans with a loop in Python, and `take` with pyarrow |
 | `test_polars.py` | random polars filters on a file with the same on a DataFrame |
 | `test_constants.py` | constants of other types with Python's own comparison |
 | `test_api.py` | what `docs/PYTHON_API.md` promises, errors, and how long results live |
+| `test_writer.py` | every Arrow type and layout that the writer takes, with what comes back |
 
-`make test-long` runs the random ones with many more examples. It takes several minutes. `test_queries.py` skips datasets that are not in `data/`.
+`make test-long` runs the random ones, C and Python, with many more examples. It takes several minutes. A failure of `test_shapes.py` names its seed, and `pytest -s "tests/py/test_shapes.py::test_small[7]"` prints the queries of seed 7. `test_queries.py` skips datasets that are not in `data/`.
 
 The Python tests also run on the sanitized library. On macOS:
 

@@ -4,7 +4,8 @@
  * plain C layout and every function takes plain arguments.
  *
  * Functions that return int return 0 on success and -1 on error; functions that return a pointer
- * return NULL on error. `brw_last_error()` then holds the message for the calling thread.
+ * return NULL on error. `brw_last_error()` then holds the message for the calling thread. There is one
+ * exception: when no memory is left to decompress strings, the process ends with a message.
  */
 #ifndef BARROW_H
 #define BARROW_H
@@ -99,7 +100,9 @@ brw_writer *brw_writer_open(const char *path, const struct ArrowSchema *schema, 
 int brw_writer_write(brw_writer *w, const struct ArrowArray *batch);
 
 /* Write the footer, close the file and free `w`, also after an error. The file appears at `path`
- * only now; until then it is at `path`.tmp, and what was at `path` stays as it was. */
+ * only now. Until then it is next to it, under a name of its own that ends in ".tmp", and what was
+ * at `path` stays as it was. With two writers for one path, the last to close wins. The data is
+ * not forced to the disk: after a loss of power the file may be damaged. */
 int brw_writer_close(brw_writer *w);
 
 /* Give up: remove the unfinished file and free `w`. For a caller whose data ended with an error. */

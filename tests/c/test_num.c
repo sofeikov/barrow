@@ -60,12 +60,12 @@ static const uint64_t I64_EDGES[] = { 0, 1, UINT64_MAX, (uint64_t)INT64_MAX, (ui
 enum {
     I_CONST, I_ZERO, I_COUNT, I_RISING, I_DIGITS, I_NARROW, I_WIDE, I_ID, I_ANY, I_EDGES, I_OUTLIERS, I_RUNS2, I_RUNS50,
     I_MOSTLY, I_SPARSE_WIDE, I_CLUSTERS, I_FEW_WIDE, I_SKEWED, I_MANY, I_STEPS, I_STEPS_SORTED, I_STEPS_WIDE, I_STEPS_OUTLIERS, I_STEPS_EDGE,
-    I_FLOAT, I_FLOAT_EDGES, I_KINDS
+    I_SEGMENTS, I_FLOAT, I_FLOAT_EDGES, I_KINDS
 };
 static const char *const I_NAME[I_KINDS] = {
     "const", "zero", "count", "rising", "digits", "narrow", "wide", "id", "any", "edges", "outliers", "runs2", "runs50",
     "mostly", "sparse_wide", "clusters", "few_wide", "skewed", "many", "steps", "steps_sorted", "steps_wide", "steps_outliers", "steps_edge",
-    "float", "float_edges",
+    "segments", "float", "float_edges",
 };
 
 static uint64_t float_edge(void)
@@ -74,8 +74,17 @@ static uint64_t float_edge(void)
     return below(3) ? f32((float)((int)below(2000) - 1000) / 8) : E[below(sizeof E / 4)];
 }
 
+/* Lengths of the parts of a column that has data of another kind in each. */
+static size_t segment(size_t left)
+{
+    static const size_t LEN[] = { 1024, 1024, 256, 2048, 100, 1000, 4096 };
+    return brw_min(left, LEN[below(sizeof LEN / 8)]);
+}
+
 static void make_i64(int kind, uint64_t *v, size_t n)
 {
+    for (size_t at = 0, len; kind == I_SEGMENTS && at < n; at += len) make_i64((int)below(I_SEGMENTS), v + at, len = segment(n - at));
+    if (kind == I_SEGMENTS) return;
     uint64_t at = rnd() >> 20, few[7], cur = 0;
     for (int i = 0; i < 7; i++) few[i] = rnd();
     for (size_t i = 0; i < n; i++) {
@@ -111,10 +120,10 @@ static void make_i64(int kind, uint64_t *v, size_t n)
 }
 
 enum {
-    F_CONST, F_MINUS_ZERO, F_PRICE, F_INTS, F_ANY_BITS, F_EDGES, F_FEW, F_RUNS, F_MOSTLY, F_OUTLIERS, F_RANDOM, F_MIXED, F_SORTED, F_KINDS
+    F_CONST, F_MINUS_ZERO, F_PRICE, F_INTS, F_ANY_BITS, F_EDGES, F_FEW, F_RUNS, F_MOSTLY, F_OUTLIERS, F_RANDOM, F_MIXED, F_SORTED, F_SEGMENTS, F_KINDS
 };
 static const char *const F_NAME[F_KINDS] = {
-    "const", "minus_zero", "price", "ints", "any_bits", "edges", "few", "runs", "mostly", "outliers", "random", "mixed", "sorted",
+    "const", "minus_zero", "price", "ints", "any_bits", "edges", "few", "runs", "mostly", "outliers", "random", "mixed", "sorted", "segments",
 };
 
 static uint64_t double_edge(void)
@@ -129,6 +138,8 @@ static uint64_t double_edge(void)
 
 static void make_f64(int kind, uint64_t *v, size_t n)
 {
+    for (size_t at = 0, len; kind == F_SEGMENTS && at < n; at += len) make_f64((int)below(F_SEGMENTS), v + at, len = segment(n - at));
+    if (kind == F_SEGMENTS) return;
     double few[9], cur = 1.5;
     for (int i = 0; i < 9; i++) few[i] = (double)(int64_t)rnd() / 1e7;
     for (size_t i = 0; i < n; i++) {
@@ -447,6 +458,16 @@ static void test_data(void)
             make_f64(k, v, n);
             check_data(BRW_CLS_F64, v, n, false);
         }
+        /* Segments are never the same twice. */
+        for (int k = 0; n >= 1023 && n <= 5000 && k < 24; k++) {
+            if (!mine()) continue;
+            size_t some = 1 + below(3 * n);
+            uint64_t *w = get(some * 8);
+            snprintf(context, sizeof context, "segments %d n=%zu", k, some);
+            if (k % 2) make_f64(F_SEGMENTS, w, some); else make_i64(I_SEGMENTS, w, some);
+            check_data(k % 2 ? BRW_CLS_F64 : BRW_CLS_I64, w, some, false);
+            free(w);
+        }
         free(v);
     }
 }
@@ -611,6 +632,43 @@ static void test_corrupt(size_t rounds)
     printf("corrupt nodes: %zu tried, %zu opened and were read\n", tried, opened);
 }
 
+/* The number that brw_mix turns into h. */
+static uint64_t unmix(uint64_t h)
+{
+    const uint64_t k = UINT64_C(0xd6e8feb86659fd93);
+    uint64_t inverse = k;
+    for (int i = 0; i < 6; i++) inverse *= 2 - k * inverse;
+    for (int i = 0; i < 2; i++) h = (h ^ h >> 32) * inverse;
+    return h ^ h >> 32;
+}
+
+/* Values that all fall into the same few slots of a hash table must not make the writer slow. */
+static void test_collisions(void)
+{
+    enum { N = 120000 };
+    snprintf(context, sizeof context, "collisions");
+    uint64_t *v = get(N * 8), *back = get(brw_blocks(N) * BRW_BLOCK * 8);
+    for (size_t i = 0; i < N; i++) v[i] = unmix(i % (N / 2));
+    CHECK(brw_mix(v[777]) == 777, "unmix does not undo brw_mix");
+    brw_buf out = { 0 };
+    brw_enc_opts o = { .depth = 2 };
+    struct timespec a, b;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &a);
+    CHECK(brw_enc_num(BRW_CLS_I64, v, N, &o, &out) == 0, "%s", brw_last_error());
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &b);
+    double took = (double)(b.tv_sec - a.tv_sec) + (double)(b.tv_nsec - a.tv_nsec) * 1e-9;
+    CHECK(took < 0.5, "%.2f s", took);
+    brw_arena arena = { NULL };
+    const brw_node *nd = brw_node_open(out.p, out.len, &arena);
+    CHECK(nd, "%s", brw_last_error());
+    brw_num_decode(nd, 0, brw_blocks(N), back);
+    CHECK(memcmp(v, back, N * 8) == 0, "the values changed");
+    brw_arena_free(&arena);
+    brw_buf_free(&out);
+    free(v);
+    free(back);
+}
+
 /* No node has a flag 8. */
 static void test_flags(void)
 {
@@ -751,6 +809,7 @@ static void run_part(size_t rounds)
         test_kids();
         test_bounds_of_blocks();
         test_flags();
+        test_collisions();
     }
     test_corrupt(rounds);
     test_data();

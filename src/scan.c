@@ -260,13 +260,16 @@ static int dict_views(const brw_node *nd, const picked *p, const uint8_t *base, 
     return 0;
 }
 
-static int out_views(brw_own *o, brw_file *f, const brw_node *nd, const picked *p, scratch *s,
+static int out_views(brw_own *o, brw_file *f, const brw_chunk *ch, const brw_node *nd, const picked *p, scratch *s,
                      const uint64_t *valid, size_t nulls, struct ArrowArray *out)
 {
     brw_region r = nd->enc == BRW_ENC_FSST ? (brw_region){ NULL, 0 } : region_of(nd);
     brw_sv *v = brw_alloc_raw(&o->arena, p->m * sizeof *v), one;
     if (!v) return -1;
-    if (r.len) brw_own_pin(o, f);
+    if (r.len) {
+        brw_own_pin(o, f);
+        if (nd->enc != BRW_ENC_STR_RAW && brw_own_keep(o, ch)) return -1;      /* the strings of a dictionary may lie in the chunk */
+    }
     switch (nd->enc) {
     case BRW_ENC_FSST:
         if (decompress(o, nd, p, v, &r)) return -1;
@@ -360,30 +363,36 @@ static int out_dict(brw_own *o, const brw_col *c, const brw_node *nd, const pick
 
 /* ---- one column of one row group ---- */
 
-static int out_strings(brw_own *o, brw_file *f, const brw_col *c, const brw_node *nd, picked p, int strings, memory *w,
+static int out_strings(brw_own *o, brw_file *f, const brw_col *c, const brw_chunk *ch, picked p, int strings, memory *w,
                        const uint64_t *valid, size_t nulls, struct ArrowArray *out)
 {
+    const brw_node empty = { .enc = BRW_ENC_CONST, .cls = BRW_CLS_STR, .n = ch->n };    /* where all are null */
+    const brw_node *nd = ch->root ? ch->root : &empty;
     if (p.mask && !p.idx && p.m <= p.live * few_in_block(nd->enc)) {
         uint32_t *idx = scratch_get(&w->rows, p.m * sizeof *idx);
         if (!idx) return -1;
         list_rows(p.mask, p.n, idx);
         p.idx = idx;
     }
-    if (strings == BRW_STR_VIEW) return out_views(o, f, nd, &p, &w->values, valid, nulls, out);
+    if (strings == BRW_STR_VIEW) return out_views(o, f, ch, nd, &p, &w->values, valid, nulls, out);
     if (strings == BRW_STR_UTF8) return out_text(o, f, c, nd, &p, &w->values, valid, nulls, out);
     return out_dict(o, c, nd, &p, &w->values, valid, nulls, out);
 }
 
+/* The chunk is not kept in the file: whoever reads all of a file seldom does it twice, and the
+ * dictionaries of all chunks may need several times the memory of the file. */
 static int out_chunk(brw_own *o, brw_file *f, uint32_t rg, uint32_t col, const picked *p, int strings, memory *w, struct ArrowArray *out)
 {
     const brw_col *c = brw_file_col(f, col);
-    const brw_chunk *ch = brw_file_chunk(f, rg, col);
+    const brw_chunk *ch = brw_file_chunk_once(f, rg, col);
     const uint64_t *valid;
     size_t nulls;
-    if (!ch || out_valid(o, ch, p, &w->values, &valid, &nulls)) return -1;
-    if (c->cls != BRW_CLS_STR) return out_numbers(o, f, c, ch->root, p, &w->values, valid, nulls, out);
-    const brw_node empty = { .enc = BRW_ENC_CONST, .cls = BRW_CLS_STR, .n = ch->n };    /* where all are null */
-    return out_strings(o, f, c, ch->root ? ch->root : &empty, *p, strings, w, valid, nulls, out);
+    if (!ch) return -1;
+    int bad = out_valid(o, ch, p, &w->values, &valid, &nulls);
+    if (!bad) bad = c->cls != BRW_CLS_STR ? out_numbers(o, f, c, ch->root, p, &w->values, valid, nulls, out)
+                                          : out_strings(o, f, c, ch, *p, strings, w, valid, nulls, out);
+    brw_chunk_release(ch);
+    return bad;
 }
 
 /* ---- the columns of a result ---- */

@@ -1,6 +1,6 @@
 # make            build/libbarrow.dylib (or .so), what Python loads
 # make test       C tests, then Python tests; add -j4 to run them side by side
-# make test-long  the random Python tests with many more examples, some minutes
+# make test-long  the random tests with many more examples, some minutes
 # make asan       the C tests under AddressSanitizer and UndefinedBehaviorSanitizer
 # make asan-lib   build/asan/libbarrow, for Python tests: see tests/README.md
 CC ?= cc
@@ -67,7 +67,12 @@ test-c: $(CRUN)
 asan: $(ARUN)
 test-py: $(LIB) build/tests/libhelper.$(EXT)
 	.venv/bin/python -m pytest -q tests/py
-test-long: $(LIB) build/tests/libhelper.$(EXT)
+test-long: $(LIB) build/tests/libhelper.$(EXT) $(TESTS:tests/c/%.c=build/tests/%)
+	build/tests/test_num 2 20000
+	build/tests/test_str 2000 2
+	build/tests/test_exec all 400 2
+	build/tests/test_file corrupt 200
+	for seed in 1 2 3 4 5 6 7 8 9 10; do build/tests/test_scan all $$seed || exit 1; done
 	.venv/bin/python -m pytest -q tests/py -m long
 test: test-c test-py
 

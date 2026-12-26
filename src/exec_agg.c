@@ -152,32 +152,46 @@ static int add_strings(x_worker *w, int op, brw_sv *state, const uint32_t *gid, 
 int brw_x_agg_init(x_worker *w)
 {
     const x_query *x = w->x;
-    w->stack = brw_alloc_raw(&w->arena, (size_t)x->depth * VEC * sizeof *w->stack);
+    w->stack = brw_alloc_raw(&w->arena, 2 * (size_t)x->depth * VEC * sizeof *w->stack);
+    w->as_double = brw_alloc(&w->arena, (size_t)x->ncols * sizeof *w->as_double);
+    w->as_double_seen = brw_alloc(&w->arena, (size_t)x->ncols * sizeof *w->as_double_seen);
     w->done = brw_alloc(&w->arena, (size_t)x->nslots);
     w->need = brw_alloc(&w->arena, (size_t)x->ninputs);
-    return w->stack && w->done && w->need ? 0 : -1;
+    return w->stack && w->as_double && w->as_double_seen && w->done && w->need ? 0 : -1;
 }
 
 static void to_doubles(const brw_col *type, const uint64_t *v, size_t n, double *out)
 {
-    if (type->cls == BRW_CLS_F64) memcpy(out, v, n * 8);
-    else if (type->xform == BRW_XF_F32) for (size_t i = 0; i < n; i++) out[i] = brw_bits_f32(v[i]);
+    if (type->xform == BRW_XF_F32) for (size_t i = 0; i < n; i++) out[i] = brw_bits_f32(v[i]);
     else if (type->xform == BRW_XF_U64) for (size_t i = 0; i < n; i++) out[i] = (double)(v[i] ^ UINT64_C(1) << 63);
     else for (size_t i = 0; i < n; i++) out[i] = (double)(int64_t)v[i];
 }
 
+/* A numeric column as doubles. Many expressions may use it, so it is converted once. NULL on error. */
+static const double *column_doubles(x_worker *w, int c, const x_vec *v)
+{
+    const brw_col *type = w->x->col[c].type;
+    const uint64_t *num = brw_x_num(w, c, v);
+    if (type->cls == BRW_CLS_F64) return (const double *)num;
+    if (!w->as_double[c] && !(w->as_double[c] = brw_alloc_raw(&w->arena, VEC * sizeof(double)))) return NULL;
+    if (w->as_double_seen[c] != w->now) to_doubles(type, num, v->n, w->as_double[c]);
+    w->as_double_seen[c] = w->now;
+    return w->as_double[c];
+}
+
 /* An operand on the stack: a constant, or VEC doubles. */
 typedef struct {
-    bool constant;
+    const double *v;           /* NULL for a constant */
     double c;
 } operand;
 
-static void combine(int op, const operand *a, const operand *b, double *restrict x, const double *restrict y, size_t n)
+static void combine(int op, const operand *a, const operand *b, double *restrict out, size_t n)
 {
-#define EACH(EXPR) for (size_t i = 0; i < n; i++) x[i] = EXPR; break
+    const double *x = a->v, *y = b->v;
+#define EACH(EXPR) for (size_t i = 0; i < n; i++) out[i] = EXPR; break
 #define OP(SIGN) \
-    if (a->constant) { EACH(a->c SIGN y[i]); } \
-    if (b->constant) { EACH(x[i] SIGN b->c); } \
+    if (!x) { EACH(a->c SIGN y[i]); } \
+    if (!y) { EACH(x[i] SIGN b->c); } \
     EACH(x[i] SIGN y[i])
     switch (op) {
     case BRW_X_ADD: OP(+);
@@ -194,26 +208,29 @@ static double combine_constants(int op, double a, double b)
     return op == BRW_X_ADD ? a + b : op == BRW_X_SUB ? a - b : op == BRW_X_MUL ? a * b : a / b;
 }
 
-/* The values of an expression, whose columns have a root in this row group. */
+/* The values of an expression, whose columns have a root in this row group. NULL on error. */
 static const uint64_t *eval(x_worker *w, const x_input *in, const x_vec *v)
 {
     operand stack[BRW_X_MAX_DEPTH];
     int top = 0;
     for (int k = 0; k < in->nexpr; k++) {
         const brw_expr *e = &in->expr[k];
-        if (e->op == BRW_X_CONST) { stack[top++] = (operand){ true, e->value }; continue; }
+        if (e->op == BRW_X_CONST) { stack[top++] = (operand){ NULL, e->value }; continue; }
         if (e->op == BRW_X_COL) {
-            to_doubles(w->x->col[e->col].type, brw_x_num(w, e->col, v), v->n, w->stack + (size_t)top * VEC);
-            stack[top++].constant = false;
+            stack[top].v = column_doubles(w, e->col, v);
+            if (!stack[top++].v) return NULL;
             continue;
         }
         operand *a = &stack[top - 2], *b = &stack[top - 1];
-        double *x = w->stack + (size_t)(top - 2) * VEC;
-        if (a->constant && b->constant) a->c = combine_constants(e->op, a->c, b->c);
-        else { combine(e->op, a, b, x, x + VEC, v->n); a->constant = false; }
+        /* Never over an operand, so that the loops can be vectorized. */
+        double *out = w->stack + 2 * (size_t)(top - 2) * VEC;
+        if (a->v == out) out += VEC;
+        if (!a->v && !b->v) a->c = combine_constants(e->op, a->c, b->c);
+        else { combine(e->op, a, b, out, v->n); a->v = out; }
         top--;
     }
-    if (stack[0].constant) for (size_t i = 0; i < v->n; i++) w->stack[i] = stack[0].c;
+    if (stack[0].v) return (const uint64_t *)stack[0].v;
+    for (size_t i = 0; i < v->n; i++) w->stack[i] = stack[0].c;
     return (const uint64_t *)w->stack;
 }
 
@@ -259,11 +276,12 @@ static int update_strings(x_worker *w, const x_input *in, const x_vec *v, const 
     return 0;
 }
 
-static void update_numbers(x_worker *w, const x_input *in, const x_vec *v, const uint32_t *gid, const uint16_t *some, size_t n)
+static int update_numbers(x_worker *w, const x_input *in, const x_vec *v, const uint32_t *gid, const uint16_t *some, size_t n)
 {
     const x_query *x = w->x;
     uint64_t dense[VEC], key[VEC];
     const uint64_t *u = in->col < 0 ? eval(w, in, v) : brw_x_num(w, in->col, v);
+    if (!u) return -1;
     if (in->col >= 0 && x->col[in->col].type->xform == BRW_XF_F32) {
         for (size_t i = 0; i < v->n; i++) dense[i] = brw_f64_bits(brw_bits_f32(u[i]));
         u = dense;
@@ -285,6 +303,7 @@ static void update_numbers(x_worker *w, const x_input *in, const x_vec *v, const
         if (gid) add_to_groups(op, w->g.state[k], gid, from, n, w->g.n);
         else add_to_one(op, w->g.state[k], from, n);
     }
+    return 0;
 }
 
 static void add_counts(x_worker *w, int slot, const uint32_t *gid, size_t n)
@@ -313,8 +332,7 @@ int brw_x_update(x_worker *w, const x_vec *v, const uint32_t *gid)
         for (int k = in->slot; k < in->slot + in->slots; k++)
             if (x->slot[k].op == S_COUNT && !w->done[k]) add_counts(w, k, g, n);
         if (w->need[i] == NEED_COUNT) continue;
-        if (in->form != X_STR) update_numbers(w, in, v, g, some, n);
-        else if (update_strings(w, in, v, g, some, n)) return -1;
+        if (in->form == X_STR ? update_strings(w, in, v, g, some, n) : update_numbers(w, in, v, g, some, n)) return -1;
     }
     return 0;
 }

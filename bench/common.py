@@ -1,5 +1,6 @@
 """What the benchmarks share: datasets, files in every format, and timing."""
 
+import ctypes
 import gc
 import json
 import os
@@ -101,6 +102,56 @@ def best(fn, rounds: int = 7, min_time: float = 0.0):
     return min(times), statistics.median(times), result
 
 
+def thread_env(n: int) -> dict[str, str]:
+    """Environment variables for libraries that read their number of threads when they start."""
+    return {k: str(n) for k in ("POLARS_MAX_THREADS", "LANCE_CPU_THREADS", "LANCE_IO_THREADS", "TOKIO_WORKER_THREADS", "RAYON_NUM_THREADS")}
+
+
+def limited(script: str, threads: int, *args: str):
+    """Run `script --part threads args` in a process where every library has so many threads, and return what
+    it gives to `answer`."""
+    run = subprocess.run([sys.executable, script, "--part", str(threads), *args], env={**os.environ, **thread_env(threads)},
+                         stdout=subprocess.PIPE, text=True)
+    if run.returncode:
+        raise SystemExit(f"{Path(script).name} {' '.join(args)}: failed with {threads} threads")
+    *lines, last = run.stdout.rstrip("\n").split("\n")
+    print(*lines, sep="\n", flush=True)
+    return json.loads(last)
+
+
+def part() -> tuple[int, list[str]] | None:
+    """In a process started by `limited`: the number of threads, set where a call sets it, and the arguments."""
+    if sys.argv[1:2] != ["--part"]:
+        return None
+    n = int(sys.argv[2])
+    pa.set_cpu_count(n)
+    pa.set_io_thread_count(n)
+    import vortex
+    vortex.set_worker_threads(n - 1)        # the thread that calls works too
+    return n, sys.argv[3:]
+
+
+def answer(rows) -> None:
+    print(json.dumps(rows, default=str))
+
+
+def timed(fn, rounds: int = 3, warmup: bool = True):
+    """(fastest seconds, median, threads that were busy on average, last result)"""
+    if warmup:
+        fn()
+    times, cpu, result = [], 0.0, None
+    for _ in range(rounds):
+        result = None               # give its memory back before the clock starts
+        gc.collect()
+        gc.disable()
+        c, t = time.process_time(), time.perf_counter()
+        result = fn()
+        times.append(time.perf_counter() - t)
+        cpu += time.process_time() - c
+        gc.enable()
+    return min(times), statistics.median(times), cpu / sum(times), result
+
+
 def machine() -> dict:
     def sysctl(key):
         try:
@@ -119,5 +170,25 @@ def machine() -> dict:
     return {"cpu": sysctl("machdep.cpu.brand_string") or platform.processor(), "cores": os.cpu_count(), "versions": versions}
 
 
+class _Heap(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_size_t) for n in ("total", "chunks_used", "used", "chunks_free", "free")]
+
+
+def heap_bytes() -> int:
+    """What malloc has handed out and did not get back. 0 where there is no way to ask (all but macOS)."""
+    if sys.platform != "darwin":
+        return 0
+    gc.collect()
+    mstats = ctypes.CDLL(None).mstats
+    mstats.restype = _Heap
+    return mstats().used
+
+
 def save(name: str, rows) -> None:
-    (RESULTS / f"{name}.json").write_text(json.dumps({"machine": machine(), "rows": rows}, indent=1, default=str))
+    """Write bench/results/`name`.json. Rows with a key "data" replace those of the same datasets only, so the
+    datasets can be measured one by one."""
+    path = RESULTS / f"{name}.json"
+    new = {r.get("data") for r in rows}
+    old = json.loads(path.read_text())["rows"] if path.exists() and None not in new else []
+    rows = [r for r in old if r.get("data") not in new] + rows
+    path.write_text(json.dumps({"machine": machine(), "rows": rows}, indent=1, default=str))

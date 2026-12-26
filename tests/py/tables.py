@@ -122,6 +122,7 @@ def table_of(cols: list[Column], prefix: str) -> pa.Table:
 @dataclass
 class Test:
     """A condition in three forms: for barrow, for DuckDB, and what it compares."""
+    __test__ = False                # it is no test for pytest
     column: str
     op: str
     constants: list                 # as they are stored

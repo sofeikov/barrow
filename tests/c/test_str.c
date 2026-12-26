@@ -52,9 +52,14 @@ static size_t put_url(uint8_t *to)
     return n + (size_t)snprintf((char *)to + n, 40, "%zu", below(100000));
 }
 
+/* The last one takes another of the kinds before it in every 700 rows. */
+static const char *const KINDS[] = { "empty", "equal", "distinct", "short", "long", "url", "sparse", "runs", "bytes", "nested", "ladder", "few", "segments" };
+#define NKINDS (sizeof KINDS / sizeof KINDS[0])
+
 /* One string of at most 20,000 bytes. */
 static size_t put_kind(const char *kind, size_t i, uint8_t *to)
 {
+    if (!strcmp(kind, "segments")) kind = KINDS[brw_mix(i / 700 + 3) % (NKINDS - 1)];
     if (!strcmp(kind, "empty")) return 0;
     if (!strcmp(kind, "equal")) return put_text(to, "all rows hold this string");
     if (!strcmp(kind, "distinct")) return (size_t)snprintf((char *)to, 60, "%zu-%zx", i * 7919 % 1000003, i);
@@ -82,9 +87,6 @@ static size_t put_kind(const char *kind, size_t i, uint8_t *to)
     size_t k = below(12);                  /* "few" */
     return k == 0 ? 0 : (size_t)snprintf((char *)to, 60, k < 6 ? "%zu" : "category %zu, a longer name", k);
 }
-
-static const char *const KINDS[] = { "empty", "equal", "distinct", "short", "long", "url", "sparse", "runs", "bytes", "nested", "ladder", "few" };
-#define NKINDS (sizeof KINDS / sizeof KINDS[0])
 
 static column make_column(const char *kind, size_t n)
 {
@@ -197,6 +199,7 @@ static void make_trial(trial *t, const column *c, int which)
     }
 }
 #define NTRIALS 12
+#define NONE_YET UINT32_MAX
 
 /* ---- encodings to force ---- */
 
@@ -230,7 +233,7 @@ static uint8_t *encode(const column *c, size_t f, size_t *len)
     brw_enc_opts o = { FORCED[f].depth, FORCED[f].disable };
     uint64_t before = 0x1122334455667788;       /* a node may start anywhere in the buffer */
     brw_buf_put(&out, &before, 8);
-    CHECK(brw_enc_str((brw_strs){ c->v, c->n }, &o, &out) == 0, "%s as %s: %s", c->name, FORCED[f].name, brw_last_error());
+    CHECK(brw_enc_str((brw_strs){ .v = c->v, .n = c->n }, &o, &out) == 0, "%s as %s: %s", c->name, FORCED[f].name, brw_last_error());
     *len = out.len - 8;
     uint8_t *p = xmalloc(*len);
     memcpy(p, out.p + 8, *len);
@@ -439,7 +442,7 @@ static void test_overlap(uint32_t front)
     }
     brw_buf out = { 0 };
     brw_enc_opts o = { 2, ONLY(BIT(DICT) | BIT(FSST) | front) };
-    CHECK(brw_enc_str((brw_strs){ c.v, N }, &o, &out) == 0, "%s", brw_last_error());
+    CHECK(brw_enc_str((brw_strs){ .v = c.v, .n = N }, &o, &out) == 0, "%s", brw_last_error());
     /* The offsets are the last node: 16 bytes of header, the base, the width, then plain numbers.
      * Only the shared bytes of each entry may follow. */
     const uint8_t *stop = out.p + out.len - (front ? N : 0);
@@ -480,7 +483,7 @@ static void test_front(void)
     for (int i = 0; i < 3; i++) v[i] = brw_sv_make((const uint8_t *)TEXT[i], strlen(TEXT[i]));
     brw_buf out = { 0 };
     brw_enc_opts o = { 1, ONLY(BIT(DICT) | BIT(FRONT)) };
-    CHECK(brw_enc_str((brw_strs){ v, 3 }, &o, &out) == 0, "%s", brw_last_error());
+    CHECK(brw_enc_str((brw_strs){ .v = v, .n = 3 }, &o, &out) == 0, "%s", brw_last_error());
     uint8_t *shared = out.p + out.len - 8;      /* the last thing in the node */
     CHECK(shared[0] == 0 && shared[1] == 3 && shared[2] == 2, "shared bytes %u %u %u", shared[0], shared[1], shared[2]);
     CHECK(opens(&out), "%s", brw_last_error());
@@ -499,11 +502,146 @@ static void test_front(void)
     for (size_t f = 0; f < NFORCED; f++) {
         brw_enc_opts fo = { FORCED[f].depth, FORCED[f].disable };
         brw_buf b = { 0 };
-        CHECK(brw_enc_str((brw_strs){ c.v, c.n }, &fo, &b) == 0 && opens(&b), "%s: %s", FORCED[f].name, brw_last_error());
+        CHECK(brw_enc_str((brw_strs){ .v = c.v, .n = c.n }, &fo, &b) == 0 && opens(&b), "%s: %s", FORCED[f].name, brw_last_error());
         b.p[offsetof(brw_node_hdr, flags)] |= 2;
         CHECK(!opens(&b), "%s: an unknown flag was accepted", FORCED[f].name);
         brw_buf_free(&b);
     }
+    column_free(&c);
+}
+
+static double cpu(void) { struct timespec t; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t); return (double)t.tv_sec + (double)t.tv_nsec * 1e-9; }
+
+/* Strings chosen to make the pivots of `sort_items` as bad as they can be (McIlroy, "A Killer
+ * Adversary for Quicksort"): this is the same sort on numbers, whose values are only decided when
+ * they are compared. */
+static uint32_t *killer, solid, candidate;
+static int decide(uint32_t x, uint32_t y)
+{
+    if (killer[x] == NONE_YET && killer[y] == NONE_YET) killer[x == candidate ? x : y] = solid++;
+    if (killer[x] == NONE_YET) candidate = x;
+    else if (killer[y] == NONE_YET) candidate = y;
+    return (killer[x] > killer[y]) - (killer[x] < killer[y]);
+}
+
+static void sort_killer(uint32_t *v, size_t n)
+{
+    while (n > 16) {
+        uint32_t a = v[n / 4], b = v[n / 2], c = v[n - n / 4], t;
+        uint32_t p = decide(a, b) < 0 ? (decide(b, c) < 0 ? b : decide(a, c) < 0 ? c : a) : (decide(a, c) < 0 ? a : decide(b, c) < 0 ? c : b);
+        size_t lo = 0, hi = n;
+        for (size_t i = 0; i < hi;) {
+            int order = v[i] == p ? 0 : decide(v[i], p);
+            if (order < 0) { t = v[i]; v[i++] = v[lo]; v[lo++] = t; }
+            else if (order > 0) { t = v[i]; v[i] = v[--hi]; v[hi] = t; }
+            else i++;
+        }
+        if (lo >= n - hi) { sort_killer(v + hi, n - hi); n = lo; }
+        else { sort_killer(v, lo); v += hi; n -= hi; }
+    }
+    for (size_t i = 1; i < n; i++) for (size_t j = i; j > 0 && decide(v[j], v[j - 1]) < 0; j--) { uint32_t t = v[j]; v[j] = v[j - 1]; v[j - 1] = t; }
+}
+
+static void test_bad_pivots(void)
+{
+    enum { N = 60000 };
+    uint32_t *order = xmalloc(N * sizeof *order);
+    killer = xmalloc(N * sizeof *killer);
+    column c = { "killer", 2 * N, xmalloc(2 * N * sizeof(brw_sv)), xmalloc(9 * N) };
+    for (uint32_t i = 0; i < N; i++) { killer[i] = NONE_YET; order[i] = i; }
+    sort_killer(order, N);
+    for (uint32_t i = 0; i < N; i++) {
+        if (killer[i] == NONE_YET) killer[i] = solid++;
+        snprintf((char *)c.bytes + 9 * i, 9, "%08x", killer[i]);
+        c.v[i] = c.v[N + i] = brw_sv_make(c.bytes + 9 * i, 8);
+    }
+    brw_buf out = { 0 };
+    brw_enc_opts o = { 1, ONLY(BIT(DICT)) };
+    double before = cpu();
+    CHECK(brw_enc_str((brw_strs){ .v = c.v, .n = 2 * N }, &o, &out) == 0, "%s", brw_last_error());
+    double took = cpu() - before;
+    CHECK(took < 0.5, "sorting %d strings took %.2f s", N, took);
+    brw_arena arena = { NULL };
+    const brw_node *nd = brw_node_open(out.p, out.len, &arena);
+    CHECK(nd && nd->enc == BRW_ENC_DICT && nd->u.dict.size == N, "%s", brw_last_error());
+    for (size_t i = 1; nd && i < N; i++) CHECK(plain_cmp(&nd->u.dict.sv[i - 1], &nd->u.dict.sv[i]) < 0, "entry %zu", i);
+    if (nd) check_reads(&c, nd, "killer");
+    brw_arena_free(&arena);
+    brw_buf_free(&out);
+    free(order);
+    free(killer);
+    column_free(&c);
+}
+
+/* A dictionary may be larger than the text, because it is faster, but only by the 10% that
+ * node_str.c allows, and by a little more where the size of the text is an estimate. */
+static void test_margin(void)
+{
+    enum { N = 131072 };
+    column c = { "margin", N, xmalloc(N * sizeof(brw_sv)), xmalloc(N * 20) };
+    size_t dicts = 0;
+    for (size_t round = 0; round < 60; round++) {
+        size_t common = 25 + 5 * (round % 10), distinct = 20000 + 20000 * (round / 10 % 3), len = 2 + round / 30 + round % 3;
+        for (size_t i = 0; i < N; i++) {
+            uint64_t x = below(100) < common ? 0 : brw_mix(below(distinct));
+            memcpy(c.bytes + 20 * i, &x, 8);
+            c.v[i] = brw_sv_make(c.bytes + 20 * i, len);
+        }
+        size_t bytes[2];
+        for (int k = 0; k < 2; k++) {
+            brw_buf out = { 0 };
+            brw_enc_opts o = { 2, k ? BIT(DICT) : 0 };
+            CHECK(brw_enc_str((brw_strs){ .v = c.v, .n = N }, &o, &out) == 0, "%s", brw_last_error());
+            bytes[k] = out.len;
+            brw_node_hdr h;
+            memcpy(&h, out.p, sizeof h);
+            dicts += h.enc == BRW_ENC_DICT;
+            brw_buf_free(&out);
+        }
+        CHECK((double)bytes[0] <= 1.2 * (double)bytes[1], "%zu%% common, %zu distinct, %zu bytes long: %zu bytes, and %zu without a dictionary", common, distinct, len, bytes[0], bytes[1]);
+    }
+    CHECK(dicts > 10 && dicts < 50, "%zu dictionaries: the test does not see the margin", dicts);
+    column_free(&c);
+}
+
+/* The slot of a null holds the string before it. A text node must not store that string again. */
+static void test_nulls(const char *kind, size_t n)
+{
+    column c = make_column(kind, n);
+    uint64_t *valid = xmalloc(brw_words(n) * 8);
+    memset(valid, 0, brw_words(n) * 8);
+    size_t bytes = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (i == 0 || below(3) == 0) {
+            valid[i / 64] |= UINT64_C(1) << (i % 64);
+            bytes += c.v[i].len;
+        } else {
+            c.v[i] = c.v[i - 1];
+        }
+    }
+    brw_sv *got = xmalloc(n * sizeof *got);
+    for (size_t f = 0; f < NFORCED; f++) {
+        brw_buf out = { 0 };
+        brw_enc_opts o = { FORCED[f].depth, FORCED[f].disable };
+        CHECK(brw_enc_str((brw_strs){ c.v, n, valid }, &o, &out) == 0, "%s as %s: %s", kind, FORCED[f].name, brw_last_error());
+        brw_arena arena = { NULL };
+        brw_heap heap = { .cur = NULL };
+        const brw_node *nd = brw_node_open(out.p, out.len, &arena);
+        CHECK(nd, "%s as %s: %s", kind, FORCED[f].name, brw_last_error());
+        if (!nd) exit(1);
+        bool text = nd->enc == BRW_ENC_STR_RAW || nd->enc == BRW_ENC_FSST;
+        brw_str_decode(nd, 0, brw_blocks(n), got, &heap);
+        for (size_t i = 0; i < n; i++) {
+            bool null = !(valid[i / 64] >> (i % 64) & 1);
+            CHECK(null && text ? got[i].len == 0 : brw_sv_eq(&got[i], &c.v[i]), "%s as %s: row %zu", kind, FORCED[f].name, i);
+        }
+        if (nd->enc == BRW_ENC_STR_RAW) CHECK(out.len <= bytes + 5 * n + 200, "%s: %zu bytes for %zu", kind, out.len, bytes);
+        brw_heap_free(&heap);
+        brw_arena_free(&arena);
+        brw_buf_free(&out);
+    }
+    free(got);
+    free(valid);
     column_free(&c);
 }
 
@@ -625,7 +763,7 @@ static void bench(const column *c)
         brw_buf out = { 0 };
         brw_enc_opts o = { HOW[h].depth, HOW[h].disable };
         double enc = now();
-        if (brw_enc_str((brw_strs){ c->v, n }, &o, &out)) exit(1);
+        if (brw_enc_str((brw_strs){ .v = c->v, .n = n }, &o, &out)) exit(1);
         enc = now() - enc;
         brw_arena arena = { NULL };
         const brw_node *nd = NULL;
@@ -688,6 +826,9 @@ int main(int argc, char **argv)
     test_front();
     test_overlap(0);
     test_overlap(BIT(FRONT));
+    test_bad_pivots();
+    test_margin();
+    for (size_t k = 0; k < NKINDS; k++) { test_nulls(KINDS[k], 1); test_nulls(KINDS[k], 5000); }
     for (size_t s = 0; s < sizeof SIZES / sizeof SIZES[0]; s++) {
         for (size_t k = 0; k < NKINDS; k++) test_column(KINDS[k], SIZES[s]);
     }

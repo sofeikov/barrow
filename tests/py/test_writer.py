@@ -176,6 +176,20 @@ def test_other_libraries(tmp_path):
     assert_same(tmp_path / "b.brw", pa.Table.from_batches([batch]))
 
 
+@pytest.mark.long
+def test_more_than_2_gb(tmp_path):
+    """A row group whose strings do not fit behind 32-bit offsets."""
+    part = pa.array(["x" * (1 << 30)])
+    for t in (pa.string(), pa.dictionary(pa.int8(), pa.string())):
+        table = pa.table({"s": pa.chunked_array([part.cast(t)] * 3)})
+        for data in (table, table.to_reader()):
+            barrow.write_table(data, tmp_path / "t.brw")
+            f = barrow.open(tmp_path / "t.brw")
+            views = f.scan().reader().read_all()["s"].chunk(0)
+            assert [len(v.as_buffer()) for v in views] == [1 << 30] * 3
+            assert f.query(barrow.count(), barrow.col("s").contains("xy"))[0].to_pylist() == [0]
+
+
 def test_no_rows(tmp_path):
     table = mixed(10).slice(0, 0)
     barrow.write_table(table, tmp_path / "t.brw")
@@ -205,6 +219,33 @@ def test_errors(tmp_path):
         barrow.write_table(pa.RecordBatchReader.from_batches(good.schema, broken()), path, rg_rows=1024)
     assert_same(path, good)                                     # the old file is still there
     assert [p.name for p in tmp_path.iterdir()] == ["t.brw"]    # and nothing else
+
+
+def test_two_writers(tmp_path):
+    """A file that is written while another writer replaces it. The last to finish wins."""
+    path, other = tmp_path / "t.brw", tmp_path / "t.brw.tmp"
+    other.write_text("mine")
+    first, second = (pa.table({"a": np.random.default_rng(i).integers(0, 1 << 60, 5000)}) for i in range(2))
+
+    def batches():
+        yield first.slice(0, 2048).to_batches()[0]
+        barrow.write_table(second, path, rg_rows=1024)
+        assert_same(path, second, 1024)
+        yield first.slice(2048).to_batches()[0]
+
+    barrow.write_table(pa.RecordBatchReader.from_batches(first.schema, batches()), path, rg_rows=1024)
+    assert_same(path, first, 1024)
+    assert other.read_text() == "mine"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["t.brw", "t.brw.tmp"]
+
+
+def test_nulls_take_no_text(tmp_path):
+    """The slot of a null does not hold a copy of the long string before it."""
+    rng = np.random.default_rng(0)
+    table = pa.table({"s": pa.array([rng.bytes(1_000_000)] + [None] * 400 + [b"%d" % i for i in range(600)])})
+    barrow.write_table(table, tmp_path / "t.brw")
+    assert_same(tmp_path / "t.brw", table)
+    assert (tmp_path / "t.brw").stat().st_size < 1_010_000
 
 
 @pytest.mark.parametrize("name", ["taxi_2019_01", "hits_0"])
