@@ -579,6 +579,26 @@ static void test_versions(void)
             free(p);
         }
     }
+    /* Without a word on `text`, there is no zstd: not where the options leave it out, and not without options.
+     * AUTO takes it for these pairs of long pieces, which come back in many strings. */
+    enum { PIECES = 300 };
+    char piece[PIECES][24];
+    for (size_t i = 0; i < PIECES; i++) snprintf(piece[i], sizeof piece[i], "%016llx%07x", (unsigned long long)rnd(), (unsigned)(rnd() & 0xfffffff));
+    for (size_t i = 0; i < N; i++) {
+        size_t k = below(1500);
+        c[1].str[i] = brw_sv_make(c[1].bytes + i * 48, (size_t)snprintf((char *)c[1].bytes + i * 48, 48, "%s/%s", piece[k % PIECES], piece[k * k % (PIECES - 1)]));
+    }
+    for (int i = 0; i < 2; i++) {
+        char is[300];
+        write_file(c, 2, N, i ? NULL : &(brw_write_opts){ .rg_rows = 4096, .max_depth = -1 }, false);
+        brw_file *f = brw_open(PATH, 0);
+        NEED(f, "%s", brw_last_error());
+        for (uint32_t rg = 0; rg < brw_num_rgs(f); rg++) {
+            brw_describe(f, rg, 1, is, sizeof is);
+            CHECK(!strstr(is, "zstd"), "the default gives %s", is);
+        }
+        brw_close(f);
+    }
     /* A node of a newer version in a file that does not say so. */
     write_file(&c[0], 1, 100, &(brw_write_opts){ .rg_rows = 1024, .max_depth = -1 }, false);
     size_t size;

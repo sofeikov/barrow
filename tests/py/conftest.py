@@ -20,7 +20,7 @@ def files(tmp_path_factory):
 
     @functools.cache
     def get(name):
-        bw.write_table(common.dataset(name), path / f"{name}.brw")
+        bw.write_table(common.dataset(name), path / f"{name}.brw", text="auto")       # the default never uses zstd
         return bw.open(path / f"{name}.brw")
 
     def there(name):

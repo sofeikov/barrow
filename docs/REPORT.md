@@ -12,7 +12,7 @@ barrow is a columnar file format and a small query engine, built on the kernels 
 | The 22 ClickBench queries among them | Mean 1.6x and 1.7x |
 | Queries against DuckDB on zstd Parquet | Faster in 32 of 33 on 1 thread and in all on 8. Mean 4.8x and 4.4x |
 | 9 more queries written to hurt barrow, against DuckDB's file | Loses **3 on 1 thread**, 1 on 8 |
-| Size against zstd Parquet from pyarrow / DuckDB | ClickBench 7% / 19% **larger**, taxi 8% / 5% smaller, sensors 16% / 12% smaller |
+| Size against zstd Parquet from pyarrow / DuckDB | ClickBench 22% / 36% **larger**, taxi 8% / 4% smaller, sensors 16% / 12% smaller |
 | The same with `text="small"` | ClickBench 20% / 10% smaller |
 | Write, 1 thread, against zstd Parquet from pyarrow / DuckDB | 1.5x to 4.2x / 1.3x to 2.9x faster |
 | Open a file with 10,000 columns and read one | 0.13 ms. Parquet takes 9 ms, or 8 ms when its footer is already parsed |
@@ -32,8 +32,8 @@ All means of speed-ups are geometric means. These limits belong next to the numb
 | Step | Content | State |
 |---|---|---|
 | 1. Format | Footer with fixed-size records, `mmap` reader, zone maps for row groups and blocks of 1,024 values, checksums | Works |
-| 2. Encoder | Picks and nests ten encodings by their estimated size (constant, raw, bit-packed, decimal, dictionary, runs, sparse, FSST, zstd, common divisor) | Works |
-| 3. Nulls and strings | Validity bitmaps, sorted dictionaries with shared prefixes left out, FSST, zstd for dictionaries of long text, Arrow string views | Works |
+| 2. Encoder | Picks and nests ten encodings by their estimated size (constant, raw, bit-packed, decimal, dictionary, runs, sparse, FSST, common divisor, and zstd on request) | Works |
+| 3. Nulls and strings | Validity bitmaps, sorted dictionaries with shared prefixes left out, FSST, zstd for long text on request, Arrow string views | Works |
 | 4. Engine | Pruning, filters on encoded data, late materialization, hash group-by, hash join, threads that share row groups and parts of them | Works, with a small query language |
 | 5. Access | `take` by row number, Arrow C data interface. pyarrow, DuckDB and polars read the results | Works |
 
@@ -97,6 +97,8 @@ Only the reasons for adv2, adv3 and cb38 were measured. The others are inference
 | Against zstd Parquet, M1 Pro | 1.72x: 34 won, 6 tied, 3 lost | 1.51x: 38 won, 4 tied, 1 lost |
 | Against DuckDB's own file, x86-64 | 0.80x: 8 won, 13 tied, 22 lost | 0.62x: none won, 1 tied, 42 lost |
 | Against zstd Parquet, x86-64 | 1.59x: 32 won, 10 tied, 1 lost | 1.20x: 25 won, 13 tied, 5 lost |
+
+The rows for x86-64 are from an older version, with `text="auto"` and without checksums.
 
 - **So SQL makes barrow files useful, but not faster than DuckDB's own.** barrow's own `query` is 2 to 3 times as fast as the same query as SQL through DuckDB.
 - **Joins can be very slow.** DuckDB does not know how many rows a dataset has, and puts the large table into memory. A join of 15 million taxi rows with 265 zones takes 419 ms, and 78 on DuckDB's own file. On 8 threads it is 236 against 12 ms. A documented setting of DuckDB brings it down to 40 ms: see decision 67.
@@ -192,7 +194,7 @@ The fast "open file" rows have a price: barrow keeps 97 MB of decompressed Click
 
 ## On x86-64
 
-All tables above are from the Apple M1 Pro. The same scripts ran on an x86-64 desktop with AVX2 and Linux, with the same versions of all programs. Other programs used little of it. The barrow files have the same sizes there. New file handle, against DuckDB's own file:
+All tables above are from the Apple M1 Pro. The same scripts ran on an x86-64 desktop with AVX2 and Linux, with the same versions of all programs. Other programs used little of it. These runs are older than two changes: the default for long text was `text="auto"` (203 MB for ClickBench), and barrow did not compare checksums. They could not be repeated, because the computer was not reachable. So do not compare these numbers directly with the tables above. With checksums, the means of all 33 were 1.8x and 1.5x: see "What checksums cost". New file handle, against DuckDB's own file:
 
 | Data | 1 thread | 8 threads |
 |---|---|---|
@@ -208,8 +210,8 @@ All tables above are from the Apple M1 Pro. The same scripts ran on an x86-64 de
 **Times on 8 threads vary a lot there.** The processor has 6 fast and 8 slow cores, and a query may get any of them. In four runs, the mean of all 33 was 1.4x, 1.7x, 1.8x and 1.8x. So each time for 8 threads and the stored order is the median of four runs. The other rows come from one run.
 
 - **The wins are there, but smaller.** DuckDB gains more from this computer than barrow does.
-- **zstd in dictionaries pays when files are not in memory.** 13 of 16 queries on text were faster than with `text="fast"`, by up to 22%.
-- cb38 and Q29 are lost there as well, and cb40 on 1 thread.
+- **zstd in dictionaries (`text="auto"`) pays when files are not in memory.** 13 of 16 queries on text were faster than with `text="fast"`, by up to 22%.
+- cb38 and Q29 are lost there as well, and cb40 on 1 thread. cb38 is lost because of zstd. With `text="fast"`, now the default, barrow is 1.13x as fast as DuckDB there on 1 thread, and 1.69x on 8.
 - **On 8 threads, much of the lead is DuckDB's planning time.** Without it, barrow wins 17 of 32 queries, and DuckDB wins 9.
 - Writing on 1 thread is 1.1x to 2.7x faster than zstd Parquet from pyarrow, and 1.4x to 2.5x faster than from DuckDB. On 8 threads, DuckDB writes ClickBench faster than barrow (0.86 and 1.15 s).
 
@@ -320,7 +322,7 @@ One wrong result was found and fixed before the reviews. It appeared only with t
 4. Strings and FSST.
 5. The engine. It is the largest part, about 3,800 lines.
 
-As a product, I would not start one more general file format. Vortex has similar ideas, and it is an established project. Its files are 3% to 15% larger here, and any format can add zstd. The part worth keeping is narrower: **a small C library that filters, groups and fetches rows from encoded columns without decoding them.** Other tools could call it.
+As a product, I would not start one more general file format. Vortex has similar ideas, and it is an established project. Its files are only 1% to 6% larger here. The part worth keeping is narrower: **a small C library that filters, groups and fetches rows from encoded columns without decoding them.** Other tools could call it.
 
 ## Next steps
 

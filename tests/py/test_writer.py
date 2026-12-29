@@ -279,5 +279,6 @@ def test_real_data(tmp_path, name):
     if not source.exists():
         pytest.skip(f"{source} is not there")
     table = pq.read_table(source)
-    barrow.write_table(table, tmp_path / "t.brw")
-    assert_same(tmp_path / "t.brw", table)
+    for text in ("fast", "auto"):             # the default, and zstd in dictionaries
+        barrow.write_table(table, tmp_path / "t.brw", text=text)
+        assert_same(tmp_path / "t.brw", table)
