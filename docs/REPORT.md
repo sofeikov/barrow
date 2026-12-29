@@ -24,7 +24,7 @@ All means of speed-ups are geometric means. These limits belong next to the numb
 - 11 of the 33 queries were written for this project: 7 on taxi data and 4 on synthetic sensor data. The sensor data is smooth and suits barrow.
 - The files have 2 to 15 million rows and fit into memory. ClickBench here means 2 of its 100 files.
 - The speeds come from one Apple M1 Pro, except in the part "On x86-64". Other programs used less than 10% of it, but differences of a few percent are noise.
-- The tables were measured before barrow compared checksums by default. The part "What checksums cost" has the difference.
+- **The speed tables are from before two changes of the defaults.** Their files were written with `text="auto"`, and barrow did not compare checksums. Without zstd, the first query on long text is faster than in the tables: see "What zstd for long text gives and costs". With checksums, a first query is slower: see "What checksums cost". Sizes are those of the present default, unless a line says otherwise.
 - Every writer has its default settings. DuckDB's Parquet with zstd at level 9 has 147 MB for ClickBench. barrow's smallest file has 153.
 
 ## What was built
@@ -75,7 +75,7 @@ None of the queries that barrow loses in memory were in the last test.
 |---|---|---|---|---|
 | ClickBench Q29: 90 sums of one column (`adv1` in the scripts) | 1 | 43.6 | 8.3 | DuckDB probably rewrites 90 sums into one |
 | | 8 | 7.6 | 6.6 | |
-| cb38: group by URL for one site | 1 | 25.8 | 18.4 | Decompressing the URL dictionaries. 17 ms without zstd |
+| cb38: group by URL for one site | 1 | 25.8 | 18.4 | Decompressing the URL dictionaries with zstd. With the present default it takes 17 ms, and barrow wins |
 | | 8 | 6.2 | 5.6 | |
 | adv6: group by a time with many values | 1 | 29.5 | 20.5 | Groups are collected per worker and then merged |
 | adv2: few rows join a table of 2 million | 1 | 8.9 | 7.0 | barrow reads and tests all 2 million keys of the joined table |
@@ -113,9 +113,9 @@ Size in MB. Bold is the smallest with default settings. Write time in seconds, 1
 
 | | ClickBench | Taxi | Sensors (synthetic) |
 |---|---|---|---|
-| barrow | 203 (2.8 / 0.74) | **179** (2.0 / 0.41) | 93 (0.24 / 0.09) |
+| barrow | 231 (2.5 / 0.69) | **179** (2.0 / 0.41) | 93 (0.24 / 0.09) |
+| barrow, `text="auto"` | 203 (2.6 / 0.69) | the same | the same |
 | barrow, `text="small"` | 153 (4.7 / 1.66) | the same | the same |
-| barrow, `text="fast"` | 231 (2.5 / 0.69) | the same | the same |
 | Parquet snappy, pyarrow | 294 (3.7) | 257 (4.6) | 163 (0.80) |
 | Parquet zstd, pyarrow | 190 (4.3) | 194 (5.2) | 111 (1.01) |
 | Parquet zstd, DuckDB | **170** (3.6 / 1.02) | 188 (4.7 / 0.74) | 105 (0.69 / 0.14) |
@@ -172,7 +172,7 @@ Time in ms, 1 thread / 8 threads, plain strings, files in memory. DuckDB was not
 | Taxi, all columns | 295 / 58 | 928 / 142 | 497 / 84 | 549 / 136 |
 | Taxi, 3 columns | 48 / 11 | 210 / 85 | 136 / 22 | 140 / 44 |
 
-One of the 3 ClickBench columns is `URL`. With `text="fast"`, all columns of ClickBench take 373 / 74 ms, and with `"small"` 435 / 75.
+One of the 3 ClickBench columns is `URL`. These files had `text="auto"`. In a run of its own, all columns of ClickBench take 373 / 74 ms with the present default, 416 / 76 with `"auto"`, and 435 / 75 with `"small"`.
 
 ## Random rows
 
@@ -190,7 +190,7 @@ Median ms for 1 / 100 / 10,000 random rows of 4 columns.
 | Parquet, DuckDB | 8.6 / 21 / 23 | 3.5 / 20 / 42 |
 | Parquet, pyarrow | 7.3 / 113 / 113 | 1.6 / 89 / 150 |
 
-The fast "open file" rows have a price: barrow keeps 97 MB of decompressed ClickBench data in memory. With a new handle, Vortex wins in all three ClickBench cases, and Lance wins for 1 and 100 rows.
+The fast "open file" rows have a price: barrow keeps 97 MB of decompressed ClickBench data in memory. With the present default it is more, because a dictionary without zstd gets room for 8 times its compressed size. With a new handle, Vortex wins in all three ClickBench cases, and Lance wins for 1 and 100 rows.
 
 ## On x86-64
 
@@ -253,7 +253,7 @@ Each query idea can be switched off. The table shows how much slower a query get
 
 **Zone maps of row groups gave little.** The filter kernels already answer constant and run-encoded chunks almost for free. The bounds of the 1,024-value blocks stayed on in this test, so their value is not known. Zone maps should also save reads from the disk, but that was not measured.
 
-For the encoder, the table shows how much a file grows without one encoding.
+For the encoder, the table shows how much a file grows without one encoding. These files were written with `text="auto"`.
 
 | Left out | ClickBench, first file | Taxi, January |
 |---|---|---|
@@ -267,7 +267,7 @@ For the encoder, the table shows how much a file grows without one encoding.
 | Decimal (the ALP idea) | 0% | +2% |
 | FSST | 0% | 0% |
 
-- **FSST and zstd do the same job here.** Nearly all long text of this file is in dictionaries. When FSST is missing, zstd takes over, and the file does not grow. Without both it would grow a lot: before zstd, leaving out FSST cost 31%. Text outside of dictionaries needs FSST in the default files.
+- **FSST and zstd do the same job in these files.** Nearly all long text of this file is in dictionaries. When FSST is missing, zstd takes over, and the file does not grow. With the present default nothing takes over: without zstd, leaving out FSST costs 31%.
 - **One level of nesting is almost enough.** It gives files 7% and 2% larger than the default of two levels. A third level gains nothing.
 - **Decimal encoding hardly matters here.** Prices in the taxi data have few distinct values, so a dictionary already wins.
 - **Large row groups hurt ClickBench.** With 1,048,576 rows the file is 3.4x as large, because a dictionary holds at most 65,536 entries. The default of 131,072 rows is a good choice for both files.
@@ -308,7 +308,7 @@ One wrong result was found and fixed before the reviews. It appeared only with t
 - **Different from DuckDB:** `x > 5` does not find NaN, and a sum beyond 64 bits is an error.
 - **Parallel work:** all 42 queries together get 4.9x faster with 8 threads, with a new handle and with an open file. DuckDB gets 4.7x. One thread adds sums of floats in a row group, so that results do not depend on the threads. Queries with very many groups gain little.
 - **Order of groups:** without `order_by` and `limit`, up to 16,384 groups go by their keys, on any number of threads. The sort makes a query with 3,000 to 16,384 groups 9% to 70% slower on 8 threads, by up to 1 ms.
-- **Memory:** queries keep decompressed chunks until the file is closed or `drop_cache()` is called. After all benchmark queries that is 442 MB, against 766 MB in DuckDB. Only the rows of zstd text have a limit (256 MB). Dictionaries have none.
+- **Memory:** queries keep decompressed chunks until the file is closed or `drop_cache()` is called. After all benchmark queries that is 442 MB with `text="auto"`, against 766 MB in DuckDB. Without zstd it was 884 MB in an older version. About half of that is reserved and never filled. Only the rows of zstd text have a limit (256 MB). Dictionaries have none.
 - **Small text chunks** are written slower than pyarrow writes them.
 - **Hostile data:** the hash tables of groups and joins have no guard against chosen keys.
 
