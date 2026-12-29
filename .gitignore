@@ -9,3 +9,4 @@ __pycache__/
 *.brw
 .DS_Store
 .work/
+.claude/*.lock
