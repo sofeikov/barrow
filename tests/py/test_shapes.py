@@ -324,7 +324,7 @@ def check(seed: int, large: bool) -> None:
     if text == "small" and rng.random() < 0.5:
         without = [e for e in without if e != "zstd"] + ["dict", "fsst"]      # most text is zstd then
     bw.write_table(table, path / "fact.brw", rg_rows=rg_rows, disable=without, max_depth=pick(rng, [0, 1, 2, 2, 2, 3]), text=text)
-    bw.write_table(table_of(dim, "d"), path / "dim.brw", rg_rows=pick(rng, [1024, 131072]))
+    bw.write_table(table_of(dim, "d"), path / "dim.brw", rg_rows=pick(rng, [1024, 131072]), text="auto")
     with duckdb.connect() as con, bw.open(path / "fact.brw") as f, bw.open(path / "dim.brw") as d:
         con.execute("SET threads = 2")
         for name, cols in (("fact", fact), ("dim", dim)):
@@ -350,7 +350,7 @@ def test_order(tmp_path, all_shared):
     rng, n = np.random.default_rng(1), 400_000
     text = pa.array([None if x == 7 else f"key {x}" for x in rng.integers(0, 3000, n)])
     keys = {"text": text, "large": rng.integers(0, 5000, n) * 1_000_003, "more": rng.integers(0, 12_000, n) * 7919, "most": np.arange(n) % 16384}
-    bw.write_table(pa.table({**keys, "v": rng.integers(0, 9, n), "f": rng.random(n)}), tmp_path / "t.brw", rg_rows=65536)
+    bw.write_table(pa.table({**keys, "v": rng.integers(0, 9, n), "f": rng.random(n)}), tmp_path / "t.brw", rg_rows=65536, text="auto")
     with bw.open(tmp_path / "t.brw") as f:
         for key, value in ((k, v) for k in keys for v in ("v", "f")):
             one = f.query(select=[bw.sum(value)], group_by=[key], threads=1)

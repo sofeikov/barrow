@@ -130,11 +130,11 @@ def encodings(path) -> str:
 def test_disable(tmp_path, name):
     table = every_encoding()
     shown = {"str_raw": "str"}.get(name, name)
-    barrow.write_table(table, tmp_path / "all.brw")
+    barrow.write_table(table, tmp_path / "all.brw", text="auto")            # the default never uses zstd
     assert_same(tmp_path / "all.brw", table)
     if name != "str_raw":                   # nothing here is that hard to compress
         assert shown in encodings(tmp_path / "all.brw")
-    barrow.write_table(table, tmp_path / "t.brw", disable=[name])
+    barrow.write_table(table, tmp_path / "t.brw", text="auto", disable=[name])
     assert_same(tmp_path / "t.brw", table)
     if name not in ("raw", "str_raw"):      # these two are always there as the last resort
         assert shown not in encodings(tmp_path / "t.brw")
@@ -154,8 +154,8 @@ def test_text(tmp_path):
             assert has == {"fast": set(), "auto": {"pairs"}}.get(text, has | {"log", "pairs"})
             assert text != "auto" or all(d.startswith("dict") for d in f.describe("pairs"))
     assert size["small"] <= size["auto"] < size["fast"]
-    barrow.write_table(table, tmp_path / "t.brw")
-    assert (tmp_path / "t.brw").read_bytes() == (tmp_path / "auto.brw").read_bytes()
+    barrow.write_table(table, tmp_path / "t.brw")                  # "fast" is the default
+    assert (tmp_path / "t.brw").read_bytes() == (tmp_path / "fast.brw").read_bytes()
     barrow.write_table(table, tmp_path / "t.brw", text="small", disable=["zstd"])
     assert (tmp_path / "t.brw").read_bytes() == (tmp_path / "fast.brw").read_bytes()
 
@@ -231,7 +231,7 @@ def test_errors(tmp_path):
         barrow.write_table(good, path, rg_rows=1000)
     with pytest.raises(ValueError, match="lz4"):
         barrow.write_table(good, path, disable=["lz4"])
-    with pytest.raises(ValueError, match="'tiny'; it must be one of auto, fast, small"):
+    with pytest.raises(ValueError, match="'tiny'; it must be one of fast, auto, small"):
         barrow.write_table(good, path, text="tiny")
     with pytest.raises(TypeError):
         barrow.write_table([1, 2], path)
@@ -279,5 +279,6 @@ def test_real_data(tmp_path, name):
     if not source.exists():
         pytest.skip(f"{source} is not there")
     table = pq.read_table(source)
-    barrow.write_table(table, tmp_path / "t.brw")
-    assert_same(tmp_path / "t.brw", table)
+    for text in ("fast", "auto"):             # the default, and zstd in dictionaries
+        barrow.write_table(table, tmp_path / "t.brw", text=text)
+        assert_same(tmp_path / "t.brw", table)

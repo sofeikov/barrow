@@ -15,6 +15,7 @@ PARTS = re.compile(r"(SELECT .*?)( FROM hits(?: WHERE (.*?))?(?: GROUP BY .*?)?)
 @pytest.fixture(scope="module")
 def con(files):
     data = bw.dataset(files("hits"))
+    assert any("zstd" in d for d in files("hits").describe("URL"))        # so that DuckDB reads zstd, too
     con = duckdb.connect()
     con.execute("CREATE SCHEMA parquet")
     # The sources have days as numbers and text as bytes: see load_hits.

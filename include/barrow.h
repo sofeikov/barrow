@@ -94,8 +94,8 @@ typedef struct {
 /* zstd makes text smaller than FSST does, and takes 2 to 4 times as long to decompress. A file with
  * zstd needs a library that knows version 2 of the format. */
 enum {
-    BRW_TEXT_AUTO = 0,    /* in dictionaries, where it saves 15% of the text or more against FSST */
-    BRW_TEXT_FAST = 1,    /* nowhere */
+    BRW_TEXT_FAST = 0,    /* nowhere, the default */
+    BRW_TEXT_AUTO = 1,    /* in dictionaries, where it saves 15% of the text or more against FSST */
     BRW_TEXT_SMALL = 2    /* wherever the strings take 10% less than otherwise, at a higher level of zstd */
 };
 

@@ -190,7 +190,7 @@ static void fill_array(const column *c, size_t from, size_t n, struct ArrowArray
 }
 
 static uint32_t disable;       /* encodings that the writer may not use */
-static int32_t text;           /* and its profile for text */
+static int32_t text = BRW_TEXT_AUTO;           /* and its profile for text */
 
 static void write_table(const table *t, const char *path, uint32_t rg_rows)
 {

@@ -1,6 +1,6 @@
 # barrow
 
-A columnar file format and a small query engine, written to learn how such systems work. It is built on the SIMD kernels of [hotkernels](https://github.com/sofeikov/hotkernels). A copy of zstd 1.6.0 compresses dictionaries of long text.
+A columnar file format and a small query engine, written to learn how such systems work. It is built on the SIMD kernels of [hotkernels](https://github.com/sofeikov/hotkernels). A copy of zstd 1.6.0 can compress long text.
 
 The main idea: do the work on the encoded data. Filters run on packed integers, group-bys run on dictionary codes, and blocks where no row passes are never decoded.
 
@@ -57,10 +57,10 @@ Measured on an Apple M1 Pro with a new file handle for each query and files in m
 - The 33 are 22 ClickBench, 7 taxi and 4 synthetic queries. barrow's own `query` cannot run 17 of the 43 ClickBench queries, and it loses Q29 by 5x.
 - As SQL through `bw.dataset`, DuckDB runs all 43. It is then slower than on its own file (0.76x on 1 thread, 0.68x on 8), and faster than on zstd Parquet (1.7x and 1.5x). Joins can be much slower.
 - On 9 more queries written to hurt it, it loses 3 on 1 thread and 1 on 8.
-- Against zstd Parquet from pyarrow / DuckDB with their default settings, taxi files are 8% / 5% smaller. ClickBench files are 7% / 19% **larger**.
+- Against zstd Parquet from pyarrow / DuckDB with their default settings, taxi files are 8% / 4% smaller. ClickBench files are 22% / 36% **larger**.
 - `write_table(..., text="small")` compresses all long text with zstd. Then ClickBench files are 20% / 10% smaller than Parquet, but the first query on such a column is slower.
-- On an x86-64 desktop the wins are smaller: the means are 2.0x and 1.7x.
-- These numbers are without comparing checksums. With it, which is the default, barrow wins 28 and 31 of the 33, and both means are 1.8x.
+- On an x86-64 desktop the wins are smaller: the means were 1.8x and 1.5x. That was measured with an older version, whose default for long text was `"auto"`.
+- These speeds were measured with `text="auto"`, the default at that time, and without comparing checksums. With checksums, barrow wins 28 and 31 of the 33, and both means are 1.8x. Without zstd, now the default, the first query on long text is faster.
 
 [docs/REPORT.md](docs/REPORT.md) has all numbers, the losses, and what is not tested.
 

@@ -119,7 +119,7 @@ ENCODINGS = {
     "const": 0, "raw": 1, "bitpack": 2, "decimal": 3, "dict": 4, "rle": 5, "sparse": 6, "str_raw": 7, "fsst": 8,
     "scale": 9, "front": 10, "zstd": 11,
 }
-TEXT_AUTO, TEXT_FAST, TEXT_SMALL = range(3)
+TEXT_FAST, TEXT_AUTO, TEXT_SMALL = range(3)
 OPEN_NO_VERIFY = 2
 OP_GT, OP_GE, OP_LT, OP_LE, OP_EQ, OP_NE, OP_BETWEEN, OP_IN, OP_PREFIX, OP_CONTAINS, OP_NOT_CONTAINS, OP_IS_NULL, OP_NOT_NULL = range(13)
 STR_VIEW, STR_UTF8, STR_DICT, STR_AUTO = range(4)
