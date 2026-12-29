@@ -2,13 +2,14 @@
 
     .venv/bin/python docsite/record_strings.py
 
-steps      the four columns of long text of ClickBench, written with some of the encodings: how much each idea saves. Only
-           sizes and counts are kept, no text
+steps      the four columns of long text of ClickBench, written with some of the encodings: how much each idea saves. Then
+           the bytes of each row group with the default. Only sizes and counts are kept, no text
 order      how many different strings a row group of these columns has, in the stored order and in random order
 training   the symbol table of FSST after each round of its training, on the made-up addresses of record.py. This is
            src/fsst.c once more in Python, because the library gives only the last table. It must be the same one"""
 
 import json
+import struct
 import tempfile
 from collections import Counter
 from os.path import commonprefix
@@ -55,6 +56,14 @@ def _shared(column: pa.ChunkedArray) -> dict:
     return {"entries": entries, "entry_bytes": total, "shared_bytes": shared}
 
 
+def _chunk_bytes(path: Path) -> list[int]:
+    """The bytes of each row group of a file with one column, from its footer: see docs/FORMAT.md."""
+    raw = path.read_bytes()
+    footer = struct.unpack_from("<Q", raw, len(raw) - 32)[0]
+    groups = struct.unpack_from("<QII", raw, footer)[2]
+    return [struct.unpack_from("<QQ", raw, footer + 40 + 16 + 64 * g)[1] for g in range(groups)]
+
+
 def steps(table: pa.Table) -> list[dict]:
     path, out = Path(tempfile.mkdtemp()) / "x.brw", []
     for name in LONG:
@@ -64,6 +73,8 @@ def steps(table: pa.Table) -> list[dict]:
             bw.write_table(table.select([name]), path, threads=1, **options)
             with bw.open(path) as f:
                 row[step] = f.sizes()[name]
+            if step == "fast":
+                row["chunks"] = _chunk_bytes(path)
         out.append(row)
     path.unlink()
     return out

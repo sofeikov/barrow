@@ -5,11 +5,13 @@ bench/query_times.py writes. The site itself is built from the recorded JSON and
 
 journey    two queries on the taxi file: what a reader of Parquet that decodes all values reads, decompresses and decodes,
            and what barrow reads and decodes
-roworder   one million taxi trips as text, row by row and column by column, and how small zstd makes each of the two"""
+roworder   one million taxi trips as text, row by row and column by column, how small zstd makes each of the two, and the
+           size of the same trips as a barrow file"""
 
 import json
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -82,7 +84,8 @@ def journey() -> list[dict]:
                         "width": 8} for n in [*tests, *later]]
             assert stats.bytes_touched == sum(c["barrow"] for c in columns), stats
             out.append({"name": query.name, "sql": query.sql.replace("{t}", "taxi"), "rows": rows, "passed": int(passed.sum()),
-                        "decoded": decoded, "blocks": len(blocks), "blocks_with_rows": int((blocks > 0).sum()), "columns": columns})
+                        "decoded": decoded, "blocks": len(blocks), "blocks_with_rows": int((blocks > 0).sum()),
+                        "row_groups": f.num_row_groups, "parquet_row_groups": meta.num_row_groups, "columns": columns})
     return out
 
 
@@ -95,7 +98,12 @@ def roworder(n: int = 1_000_000, level: int = 3) -> dict:
     by_column = b"".join("\n".join(c.to_pylist()).encode() + b"\n" for c in text)
     assert len(by_row) == len(by_column)
     codec = pa.Codec("zstd", compression_level=level)
-    return {"rows": n, "columns": len(text), "level": level, "plain": len(by_row), "by_row": len(codec.compress(by_row)), "by_column": len(codec.compress(by_column))}
+    path = Path(tempfile.mkdtemp()) / "x.brw"
+    bw.write_table(table, path)
+    barrow = path.stat().st_size
+    path.unlink()
+    return {"rows": n, "columns": len(text), "level": level, "plain": len(by_row), "by_row": len(codec.compress(by_row)),
+            "by_column": len(codec.compress(by_column)), "barrow": barrow}
 
 
 def main(names: list[str]) -> None:

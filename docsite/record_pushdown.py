@@ -59,7 +59,7 @@ ENTRIES = [
     ("Several conditions", [("passengers = 4 OR payment = 'free'", P)],
      "DuckDB hands this over, but barrow has no OR between two columns. So barrow decodes both columns, and pyarrow tests the filter before DuckDB sees a row."),
     ("Several conditions", [("passengers = 4", B), " AND ", ("address LIKE '%Bridge%'", D)],
-     "An AND can be taken apart. barrow tests the first half, and decodes addresses only for the rows that pass. DuckDB searches in these few."),
+     "An AND can be taken apart. barrow tests the first half, and hands out addresses only for the rows that pass. DuckDB searches in these few."),
     ("Several conditions", [("fare > 4 * distance", D)],
      "A comparison of two columns has no constant to translate. barrow has no such test, and DuckDB does not hand it over."),
 ]

@@ -1,0 +1,385 @@
+<p class="lede">This page takes about a quarter of an hour. You build barrow, write a table with a million rows, look at what became of it, and ask it questions: in Python, in SQL and with polars. At the end you try it on a Parquet file of your own.</p>
+
+## What you need
+
+- A Mac with an ARM processor (M1 or later), or Linux on x86-64.
+- GCC or Clang, `make` and `git`.
+- Python 3.10 or newer, with `pyarrow` and `numpy`. DuckDB and polars are optional. This page uses both.
+
+There is no `pip` package. You build the C library and tell Python where barrow is:
+
+```bash
+git clone [[ site.repo ]]
+cd barrow
+make -j8
+python3 -m venv .venv
+. .venv/bin/activate
+pip install pyarrow numpy duckdb polars
+export PYTHONPATH="$PWD/python"
+python -c "import barrow"
+```
+
+No output from the last line means that it works. If Python cannot find the library, the error names the folder where it looked. `PYTHONPATH` lasts until you close the terminal. The library has no other dependencies: the one compressor that it contains, zstd, is part of the source code.
+
+`make test` runs the tests. It takes Python from `.venv`, and needs `pytest` and `hypothesis` there as well.
+
+## Write a file
+
+Here is a table of made-up taxi trips. It is large enough to be interesting, and every run makes the same one:
+
+```python
+import numpy as np
+import pyarrow as pa
+import barrow as bw
+
+n = 1_000_000
+rng = np.random.default_rng(1)
+distance = rng.gamma(2, 1.6, n).round(1)
+names = ("Station", "Bridge", "Church", "Park", "Mill", "Garden")
+kinds = ("Road", "Street", "Lane")
+streets = [f"{name} {kind}" for name in names for kind in kinds]
+seconds = np.sort(rng.integers(0, 90 * 86_400, n)).astype("timedelta64[s]")
+
+trips = pa.table({
+    "pickup": np.datetime64("2024-01-01") + seconds,
+    "zone": rng.integers(1, 41, n),
+    "distance": distance,
+    "passengers": rng.choice([1, 2, 3, 4], n, p=[.75, .15, .06, .04]),
+    "payment": rng.choice(["card", "cash", "free"], n, p=[.70, .28, .02]),
+    "fare": (3 + 2.5 * distance).round(2),
+    "address": [f"{number} {streets[k]}" for number, k in
+                zip(rng.integers(1, 999, n), rng.integers(0, len(streets), n))],
+})
+
+bw.write_table(trips, "trips.brw")
+```
+
+You do not say how to store a column. The writer tries out what suits it ([chapter 5](/report/choosing/)). The table takes 67 MB in memory, and the file 6.2 MB.
+
+`write_table` takes anything that can hand over Arrow data ([chapter 10](/report/sql/#a-table-that-two-programs-can-read)):
+
+| You have | Write it with |
+|---|---|
+| A pyarrow table | `bw.write_table(table, "x.brw")` |
+| A DataFrame of pandas or polars | `bw.write_table(df, "x.brw")` |
+| The result of a DuckDB query | `bw.write_table(duckdb.sql("select ..."), "x.brw")` |
+| A Parquet file | `bw.write_table(pq.read_table("x.parquet"), "x.brw")` |
+
+A Parquet file that is larger than your memory can go through in pieces. barrow writes each group of rows as it arrives:
+
+```python
+import pyarrow.parquet as pq
+
+pq.write_table(trips, "trips.parquet", compression="zstd")   # your large file
+
+big = pq.ParquetFile("trips.parquet")
+pieces = pa.RecordBatchReader.from_batches(big.schema_arrow, big.iter_batches())
+bw.write_table(pieces, "copy.brw")
+```
+
+A file appears under its name only when it is complete. If something goes wrong on the way, the old file is still there.
+
+## Look inside
+
+```python
+f = bw.open("trips.brw")
+f
+```
+
+```text
+<barrow.File 'trips.brw': 1,000,000 rows, 7 columns, 8 row groups>
+```
+
+A **row group** is a slice of the table, normally 131,072 rows, with all its columns ([chapter 2](/report/file/)). `f.schema` has the names and types. `f.sizes()` says how many bytes each column takes, and that is often a surprise:
+
+```python
+f.sizes()
+```
+
+```text
+{'pickup': 758120, 'zone': 751640, 'distance': 994440, 'passengers': 251544,
+ 'payment': 252400, 'fare': 938976, 'address': 2246280}
+```
+
+A payment type takes 4 bytes or more as text. Here, a million of them take 252,400 bytes, or about 2 bits each. `f.describe` tells how, with one line for each row group. These are the first ones:
+
+```python
+for name in ("payment", "pickup", "address"):
+    print(name, f.describe(name)[0])
+```
+
+```text
+payment dict[3](bitpack<for:2.0>, str(raw8))
+pickup bitpack<delta:6.0+patches>
+address dict[17956](bitpack<for:15.0>, front fsst(bitpack<delta:1.0>))
+```
+
+Read it from the outside to the inside:
+
+- `payment` is a **dictionary** with 3 entries. A row is only the number of its entry, and is packed into 2 bits. The entries are plain text.
+- `pickup` is sorted, so the writer keeps the **differences** between neighbours, in 6 bits. The few that are too large for that are *patches*, which are stored on the side.
+- `address` has 17,956 different texts in this row group. A row is a number of 15 bits. The texts themselves are sorted, equal beginnings are stored once (*front*), and frequent pieces of text become one byte (*fsst*).
+
+[Chapter 3](/report/numbers/) explains the numbers, and [chapter 4](/report/strings/) the text.
+
+## Ask questions
+
+`f.query` computes counts, sums, minima, maxima and averages. The result is a pyarrow table. Start with the whole file:
+
+```python
+from barrow import col
+
+f.query([bw.count(), bw.avg("fare")]).to_pylist()
+```
+
+```text
+[{'count': 1000000, 'avg_fare': 10.99502725}]
+```
+
+**Filter.** `where` takes conditions on columns. Join them with `&`, and put each one in parentheses:
+
+```python
+f.query([bw.count(), bw.avg("fare")],
+        where=(col("distance") > 10) & (col("payment") == "cash")).to_pylist()
+```
+
+```text
+[{'count': 3792, 'avg_fare': 32.69969672995781}]
+```
+
+**Group.** One result for each payment type. polars prints it more nicely:
+
+```python
+import polars as pl
+
+pl.DataFrame(f.query([bw.count(), bw.avg("fare")],
+                     where=col("distance") > 10, group_by=["payment"]))
+```
+
+```text
+┌─────────┬───────┬───────────┐
+│ payment ┆ count ┆ avg_fare  │
+│ ---     ┆ ---   ┆ ---       │
+│ str     ┆ i64   ┆ f64       │
+╞═════════╪═══════╪═══════════╡
+│ card    ┆ 9517  ┆ 32.631002 │
+│ cash    ┆ 3792  ┆ 32.699697 │
+│ free    ┆ 278   ┆ 32.564748 │
+└─────────┴───────┴───────────┘
+```
+
+**Calculate, order, limit.** An aggregate can have an expression in it, and `alias` gives it a name. Which three zones have the highest fare per mile, for addresses with "Bridge" in them?
+
+```python
+pl.DataFrame(f.query(
+    [bw.count(), bw.avg(col("fare") / col("distance")).alias("per_mile")],
+    where=(col("distance") > 0) & col("address").contains("Bridge"),
+    group_by=["zone"], order_by="per_mile", descending=True, limit=3))
+```
+
+```text
+┌──────┬───────┬──────────┐
+│ zone ┆ count ┆ per_mile │
+│ ---  ┆ ---   ┆ ---      │
+│ i64  ┆ i64   ┆ f64      │
+╞══════╪═══════╪══════════╡
+│ 26   ┆ 4259  ┆ 4.391424 │
+│ 34   ┆ 4144  ┆ 4.374732 │
+│ 17   ┆ 4044  ┆ 4.365985 │
+└──────┴───────┴──────────┘
+```
+
+**Join.** A second file says in which area each zone is. `bw.dim` names a column of that file, and the `where` of the join filters it:
+
+```python
+areas = [("north", "south", "centre")[zone % 3] for zone in range(1, 40)] + ["airport"]
+bw.write_table(pa.table({"id": range(1, 41), "area": areas}), "zones.brw")
+zones = bw.open("zones.brw")
+
+no_airport = bw.Join(zones, on=("zone", "id"), where=col("area") != "airport")
+f.query(bw.count(), group_by=[bw.dim("area")], join=no_airport).to_pylist()
+```
+
+```text
+[{'area': 'centre', 'count': 325187},
+ {'area': 'north', 'count': 324984},
+ {'area': 'south', 'count': 324749}]
+```
+
+**How much work was it?** `f.last_stats` knows:
+
+```python
+import datetime as dt
+
+f.query(bw.max("distance"), where=col("pickup") >= dt.datetime(2024, 3, 20))
+f.last_stats
+```
+
+```text
+Stats(rows_scanned=213568, rows_passed=122255,
+      rgs_total=8, rgs_pruned=6, bytes_touched=230320)
+```
+
+The trips are sorted by time, and the file knows the first and the last time of each row group. So 6 of 8 row groups were never read ([chapter 6](/report/filters/)). If you often filter by one column, sort the table by it before you write it.
+
+## Get rows
+
+When you want rows and not sums, there are two ways. `f.scan` finds them by a condition:
+
+```python
+s = f.scan(["pickup", "fare", "address"], where=col("distance") > 26)
+s.to_arrow()          # a pyarrow table
+pl.DataFrame(s)       # or a polars one
+```
+
+Without `to_arrow`, nothing is read yet: `s` is a recipe, and the program that takes it gets one row group after another. So a scan can be larger than memory.
+
+`f.take` gets rows by their number, in the order that you ask for. Numbers start at 0:
+
+```python
+f.take([999_999, 0, 500_000], ["pickup", "address"]).to_pylist()
+```
+
+```text
+[{'pickup': datetime.datetime(2024, 3, 30, 23, 59, 43),
+  'address': '663 Garden Lane'},
+ {'pickup': datetime.datetime(2024, 1, 1, 0, 0, 3),
+  'address': '624 Church Road'},
+ {'pickup': datetime.datetime(2024, 2, 14, 22, 39, 5),
+  'address': '906 Church Street'}]
+```
+
+It decodes only these rows, or a little around them ([chapter 9](/report/rows/)).
+
+## The same in SQL and polars
+
+`f.query` is small on purpose. It has no `or`, no `having` and no `count(distinct)`. DuckDB has all of that, and can work on the file:
+
+```python
+import duckdb
+
+trips = bw.dataset("trips.brw")
+duckdb.sql("""
+    select payment, count(distinct address) as addresses,
+           median(fare) as median_fare
+    from trips
+    where distance < 1 or passengers = 4
+    group by payment
+    having count(*) > 5000
+    order by payment
+""")
+```
+
+```text
+┌─────────┬───────────┬─────────────┐
+│ payment │ addresses │ median_fare │
+│ varchar │   int64   │   double    │
+├─────────┼───────────┼─────────────┤
+│ card    │     17919 │        4.75 │
+│ cash    │     16366 │        4.75 │
+└─────────┴───────────┴─────────────┘
+```
+
+DuckDB finds the variable `trips` by itself. It asks barrow only for the columns that it needs, and leaves a part of the `where` to it. One condition it never leaves to barrow is `LIKE`. Give that to the dataset, and barrow tests it:
+
+```python
+bridge = bw.dataset("trips.brw", col("address").contains("Bridge"))
+duckdb.sql("select median(fare) from bridge")
+```
+
+polars gets a lazy frame. Its simple filters go to barrow, too:
+
+```python
+(bw.scan_polars("trips.brw")
+   .filter(pl.col("payment") == "cash", pl.col("fare") > 4 * pl.col("distance"))
+   .group_by("passengers").agg(pl.col("fare").median())
+   .sort("passengers")
+   .collect())
+```
+
+[Chapter 10](/report/sql/) shows who does what, and where it is slow. Joins in SQL are the main case.
+
+## Which one to use
+
+| If you want to ... | use ... |
+|---|---|
+| count, add up or average, by group, with simple conditions | `f.query`. It is the fastest way, often two to three times as fast as the same in SQL |
+| use `or`, `having`, `count(distinct)`, windows, or any other SQL | `bw.dataset` and DuckDB |
+| search in text and then use SQL | `bw.dataset(path, col("url").contains("..."))` |
+| join two files on one key | `f.query` with `bw.Join`. Through DuckDB it can be [very slow](/report/sql/#joins-or-what-happens-when-nobody-knows-the-size) |
+| work with polars expressions | `bw.scan_polars` |
+| hand many rows to another program | `f.scan(columns, where=...)` |
+| get a few rows by their number | `f.take(rows, columns)` |
+| see what a file is made of | `f.schema`, `f.sizes()`, `f.describe(column)` |
+| check that a file is undamaged | `f.verify()` |
+
+## Options that matter
+
+Most of the time you need none of them.
+
+| Option | What it does | Advice |
+|---|---|---|
+| `write_table(text="fast")` | The default. Long text gets FSST, and any single row is quick to read | Keep it, unless the file is too large |
+| `text="auto"` | Dictionaries of long text also get zstd, where it saves much | For columns with long texts that repeat, such as web addresses |
+| `text="small"` | zstd wherever it saves something | For logs, comments, JSON. Smallest file, slowest to write, and single rows of long text take longer |
+| `write_table(rg_rows=131072)` | Rows in a row group, a multiple of 1,024 | Keep it |
+| `threads=0` | For writing, `scan`, `take` and `query`: 0 takes all processors, on a Mac all performance cores | `threads=1` leaves the others to other programs |
+| `open(verify=True)` | Compares the checksum of each piece of the file when it is used first | Keep it. Without, damage can give a wrong answer and no error ([chapter 11](/report/trust/)) |
+
+The [reference](/api/#long-text) has sizes and times for the three values of `text`.
+
+## Try your own Parquet file
+
+Put your file, your columns and your question into this:
+
+```python
+import os
+from timeit import repeat
+
+mine, copy = "trips.parquet", "copy.brw"
+bw.write_table(pq.read_table(mine), copy)
+data = bw.dataset(copy)
+
+for path, table in {mine: f"'{mine}'", copy: "data"}.items():
+    sql = f"select payment, avg(fare) from {table} group by payment"
+    best = min(repeat(lambda: duckdb.sql(sql).fetchall(), number=1, repeat=9))
+    print(f"{path}: {os.path.getsize(path) / 1e6:.1f} MB, {best * 1000:.1f} ms")
+```
+
+```text
+trips.parquet: 7.0 MB, 9.2 ms
+copy.brw: 6.2 MB, 2.1 ms
+```
+
+DuckDB runs the same SQL on both files. The times change a little from run to run. Do not expect the same gap from your data. This table is small, regular and in memory. Over the 43 queries of ClickBench, a public benchmark on the log of a web site, the mean against Parquet is [[ data.sql.clickbench_t1.parquet.mean | x ]] on one thread, and not every query is faster. Text that hardly repeats makes the file larger than Parquet, and then `text="small"` is worth a try. [Results](/report/results/) has the whole picture.
+
+## Good to know
+
+**Some types are refused.** Decimals, lists, structs, half floats and binary of a fixed length raise a `BarrowError` that names the column. Integers, floats, booleans, text, binary, dates, times, timestamps and durations work. A column of categories comes back as plain text.
+
+**Some questions are refused.** `f.query` has no `or`, `not`, `having`, `offset` or `count(distinct)`, and it cannot compare two columns. If you write `and` for `&`, you get an error and not half of your filter. SQL is the way around all of these.
+
+**Nulls** never pass a condition, `!=` included. Only `is_null()` finds them. In a result they come last, in both directions.
+
+**NaN** is a value and not a null, so one NaN makes a sum NaN. `f.query` does not count it as greater than 5, and DuckDB does ([why](/report/sql/#the-same-word-with-another-meaning)).
+
+**An open file keeps memory.** `query`, `take` and filters keep what they have opened, so that the next query on these columns is faster. That can be several times the size of these parts in the file. `f.drop_cache()` gives it back, and so does `f.close()`. A `with` block closes the file for you: `with bw.open("trips.brw") as f:`.
+
+**A damaged file raises an error** as soon as you use the damaged part, and the error says where it is. Other columns still work:
+
+```text
+BarrowError: bad.brw: column 6 'address', row group 3:
+the bytes do not match their checksum
+```
+
+**A file never changes.** To add rows or correct a value, write a new file.
+
+## What it is for, and what it is not for
+
+barrow is a proof of concept, and a system to learn from. It is good for trying out ideas about storage and queries, and for asking many questions of a table that does not change. It is tested with care ([chapter 11](/report/trust/)). But nothing is released yet, and the format may still change.
+
+::: warning Keep your originals
+Do not let a barrow file be the only copy of data that you need. It has no transactions, no encryption, no tables of many files, and only C and Python can read it. For data that has to last or that others must read, use Parquet. For a database, use a database.
+:::
+
+Every function, option and error is in the [Python interface](/api/). If you wonder why a million payment types fit into 252,400 bytes and can be searched there, start with [chapter 1](/report/columns/).
