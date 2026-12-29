@@ -101,7 +101,7 @@ Only the reasons for adv2, adv3 and cb38 were measured. The others are inference
 All rows were measured with `text="auto"` and without checksums. Those for x86-64 are also from an older version.
 
 - **So SQL makes barrow files useful, but not faster than DuckDB's own.** As a geometric mean, barrow's own `query` is 2 to 3 times as fast as the same query as SQL through DuckDB. Single queries go from 0.8 to 35 times.
-- **Joins can be very slow.** DuckDB does not know how many rows a dataset has, and puts the large table into memory. A join of 15 million taxi rows with 265 zones takes 419 ms, and 78 on DuckDB's own file. On 8 threads it is 242 against 12 ms. A documented setting of DuckDB brings it down to 40 ms: see decision 67.
+- **Joins can be very slow.** DuckDB does not know how many rows a dataset has, and puts the large table into memory. A join of 15 million taxi rows with 265 zones takes 419 ms, and 78 on DuckDB's own file. On 8 threads it is 242 against 12 ms. A setting of DuckDB that keeps the order of the query helps: with it, a later test took 275 ms and not 433 on 1 thread, and 45 ms and not 251 on 8. See decision 67.
 - The worst ClickBench query is Q23, `SELECT *` with a `LIKE`: 375 ms, against 38 ms on DuckDB's own file and 254 ms on Parquet. DuckDB does not hand over the `LIKE`. As a condition of the dataset (`where`), it takes 144 ms.
 - On 19 other queries, on taxi, sensor and ClickBench data, the mean against DuckDB's own file is 0.77x on 1 thread and 0.52x on 8. Against zstd Parquet it is 2.0x and 1.3x.
 
