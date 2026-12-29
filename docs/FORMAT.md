@@ -34,7 +34,7 @@ The version is 2 when any node of the file is a ZSTD node, and 1 otherwise. It i
 
 ## Footer
 
-The footer has fixed-size records, so a reader finds the record of any chunk by arithmetic. It does not parse the records of other columns. Example: in a table of 10,000 columns, opening one column reads one column record and one chunk record for each row group.
+The footer has fixed-size records, so a reader finds the record of any chunk by arithmetic. It does not parse the records of other columns. Example: in a table of 10,000 columns, the records of one column are one column record and one chunk record for each row group. Two things still touch more of the footer. When a file is opened, the checksum of the whole footer is compared. And a column that is asked for by its name is searched in the column records, one after the other.
 
 | Part | Content |
 |---|---|
@@ -157,7 +157,7 @@ Scaled integers with exceptions as `src/kernels/_decimal.h` defines them.
 
 ### DICT (4), all classes
 
-Body: uint64 number of distinct values, 1 to 65,536. Kid 0 holds the codes, kid 1 the distinct values in rising order (integers as int64, floats by their bits as uint64, strings by bytes). A comparison on sorted values is a range of codes, so it runs on the packed codes and uses their block bounds as zone maps. The codes may not be a SCALE node.
+Body: uint64 number of distinct values, 1 to 65,536. Kid 0 holds the codes, kid 1 the distinct values in rising order (integers as int64, floats by their bits as uint64, strings by bytes). A comparison on sorted values is a range of codes, so it runs on the packed codes and uses their block bounds as zone maps. For floats this holds only where the values that pass are neighbours in the order of their bits. That order puts negative numbers last, from the one nearest to zero to the smallest. Example: with values below zero, `x > 5` is one range, and `x > -5` is not. The codes may not be a SCALE node.
 
 **Shared prefixes.** Sorted strings often start as the one before does. With flag 1, which only a dictionary of strings may have, each entry leaves out these bytes. Kid 1 then holds what is left of each string, as STR_RAW, FSST or ZSTD, and one uint8 for each entry follows it, padded: how many bytes the entry shares with the one before, 0 for the first. Example: `["http://a.com", "http://a.com/x", "http://b.com"]` is stored as the strings `"http://a.com", "/x", "b.com"` and the bytes `0, 12, 7`. A reader puts the entries together once, when it opens the chunk. So this costs nothing later. Opening takes about as long as without it, because there is less to decompress.
 

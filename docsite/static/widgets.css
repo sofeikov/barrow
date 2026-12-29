@@ -1,0 +1,166 @@
+/* Shared pieces of the interactive figures. A widget mounts inside
+   <figure class="widget"><div data-widget="name"></div><figcaption>…</figcaption></figure>
+   and builds its interface from these classes. Anything specific to one widget
+   is in that widget's own module, exported as `css`. */
+
+figure.widget { font-family: var(--sans); }
+/* Scoped to the widget's own element: Pygments marks whitespace in code with a class of the same name. */
+[data-widget].w {
+  background: var(--bg-raised); border: 1px solid var(--rule); border-radius: 12px;
+  box-shadow: var(--shadow); padding: 1.1rem 1.2rem 1.2rem; font-size: .9rem; line-height: 1.45; color: var(--ink);
+}
+.w-loading, .w-error { color: var(--muted); font-size: .86rem; padding: 2rem 0; text-align: center; }
+.w-error { color: var(--bad); }
+
+/* a row of controls above or below the stage */
+.w-controls { display: flex; flex-wrap: wrap; gap: .7rem 1.2rem; align-items: center; margin-bottom: 1rem; }
+.w-controls.bottom { margin: 1rem 0 0; }
+.w-label { font-size: .74rem; font-weight: 650; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin-right: .1rem; }
+.w-spacer { flex: 1; }
+
+/* buttons */
+.w-btn {
+  font: inherit; font-size: .84rem; font-weight: 600; padding: .38rem .8rem; border-radius: 8px; cursor: pointer;
+  border: 1px solid var(--rule-strong); background: var(--bg-raised); color: var(--ink);
+}
+.w-btn:hover { border-color: var(--hot); }
+.w-btn.primary { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.w-btn.primary:hover { background: var(--hot); border-color: var(--hot); color: #fff; }
+.w-btn:disabled { opacity: .45; cursor: default; border-color: var(--rule); }
+
+/* segmented control: one of a few options */
+.w-seg { display: inline-flex; border: 1px solid var(--rule-strong); border-radius: 8px; overflow: hidden; }
+.w-seg button { font: inherit; font-size: .82rem; font-weight: 600; padding: .36rem .75rem; border: 0; border-right: 1px solid var(--rule-strong); background: transparent; color: var(--muted); cursor: pointer; }
+.w-seg button:last-child { border-right: 0; }
+.w-seg button:hover { color: var(--ink); }
+.w-seg button.on { background: var(--ink); color: var(--bg); }
+
+/* slider with its value */
+.w-range { display: inline-flex; align-items: center; gap: .6rem; }
+.w-range input[type="range"] { width: 9rem; accent-color: var(--hot); }
+.w-range output { font-family: var(--mono); font-size: .84rem; min-width: 2.6rem; font-variant-numeric: tabular-nums; }
+
+/* select */
+.w-select { font: inherit; font-size: .86rem; padding: .36rem .6rem; border-radius: 8px; border: 1px solid var(--rule-strong); background: var(--bg-raised); color: var(--ink); max-width: 100%; }
+
+/* where the drawing goes */
+.w-stage { position: relative; overflow-x: auto; }
+.w-stage svg { display: block; max-width: 100%; height: auto; }
+.w svg text { font-family: var(--sans); fill: var(--ink); }
+.w svg .axis text, .w svg text.muted { fill: var(--muted); }
+.w svg .axis line, .w svg .axis path, .w svg .grid line { stroke: var(--rule); }
+
+/* a row of numbers under the stage */
+.w-readout { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); gap: 1px; background: var(--rule); border: 1px solid var(--rule); border-radius: 10px; overflow: hidden; margin-top: 1rem; }
+.w-stat { background: var(--bg-raised); padding: .7rem .9rem; }
+.w-stat-v { display: block; font-size: 1.35rem; font-weight: 720; letter-spacing: -.02em; font-variant-numeric: tabular-nums; line-height: 1.2; }
+.w-stat-l { display: block; font-size: .76rem; color: var(--muted); margin-top: .15rem; }
+.w-stat.hot .w-stat-v { color: var(--hot); }
+.w-stat.np .w-stat-v { color: var(--np); }
+.w-stat.good .w-stat-v { color: var(--good); }
+.w-stat.bad .w-stat-v { color: var(--bad); }
+
+/* Notes and verdicts are often paragraphs; `.prose p` would otherwise set their margins. */
+.w p { margin: 0; max-width: none; }
+.w p.w-note, .w p.w-verdict { margin: .9rem 0 0; }
+.w-note { font-size: .84rem; color: var(--muted); margin: .9rem 0 0; line-height: 1.5; }
+.w-note b, .w-note strong { color: var(--ink); }
+.w-verdict { font-size: .95rem; font-weight: 650; margin: .9rem 0 0; padding: .55rem .8rem; border-radius: 8px; background: var(--panel); }
+.w-verdict.good { background: var(--good-soft); color: var(--good); }
+.w-verdict.bad { background: var(--bad-soft); color: var(--bad); }
+.w-verdict.hot { background: var(--hot-soft); color: var(--hot); }
+
+/* a row of array elements */
+.cells { display: flex; flex-wrap: wrap; gap: 3px; }
+.cells.nowrap { flex-wrap: nowrap; }
+.cell {
+  width: 2.1rem; height: 2.1rem; flex: none; display: grid; place-items: center;
+  border: 1px solid var(--rule-strong); border-radius: 5px; background: var(--bg-raised);
+  font-family: var(--mono); font-size: .72rem; font-variant-numeric: tabular-nums; color: var(--ink);
+  transition: background .18s, border-color .18s, color .18s, transform .18s, opacity .18s;
+}
+.cell.small { width: 1.35rem; height: 1.35rem; font-size: .7rem; border-radius: 4px; }
+.cell.hot { background: var(--hot-soft); border-color: var(--hot); color: var(--hot); }
+.cell.np { background: var(--np-soft); border-color: var(--np); color: var(--np); }
+.cell.good { background: var(--good-soft); border-color: var(--good); color: var(--good); }
+.cell.bad { background: var(--bad-soft); border-color: var(--bad); color: var(--bad); }
+.cell.dim { opacity: .35; }
+.cell.ghost { border-style: dashed; color: var(--muted); background: transparent; }
+.cell.done { background: var(--panel); color: var(--muted); }
+button.cell { cursor: pointer; padding: 0; }
+button.cell:hover { border-color: var(--hot); }
+
+/* legend */
+.w-legend { display: flex; flex-wrap: wrap; gap: .4rem 1.1rem; font-size: .8rem; color: var(--muted); margin-top: .8rem; }
+.w-legend i { display: inline-block; width: .8rem; height: .8rem; border-radius: 3px; margin-right: .4rem; vertical-align: -1px; background: var(--muted); }
+.w-legend i.hot { background: var(--hot); } .w-legend i.np { background: var(--np); } .w-legend i.cc { background: var(--cc); }
+.w-legend i.good { background: var(--good); } .w-legend i.bad { background: var(--bad); }
+
+@media (max-width: 40rem) {
+  [data-widget].w { padding: .9rem; }
+  .w-range input[type="range"] { width: 7rem; }
+}
+
+/* The kinds of encoding, shared by the figures that show how a column is stored: a line colour and a soft fill for each.
+   A figure always writes the name beside the colour. */
+:root {
+  --e-const: #8a8172;    --e-const-soft: #f1ece2;
+  --e-bitpack: #3f6fa8;  --e-bitpack-soft: #dfe9f5;
+  --e-dict: #c23d0a;     --e-dict-soft: #fbe3d6;
+  --e-rle: #2f8a74;      --e-rle-soft: #dcf0e9;
+  --e-sparse: #6f8a1f;   --e-sparse-soft: #ebf2d3;
+  --e-decimal: #7b5cc4;  --e-decimal-soft: #ece5fa;
+  --e-scale: #c27a12;    --e-scale-soft: #fbecd2;
+  --e-text: #a8489c;     --e-text-soft: #f6e2f3;
+  --e-raw: #6d7f78;      --e-raw-soft: #e3e9e6;
+}
+:root[data-theme="dark"] {
+  --e-const: #a0988a;    --e-const-soft: #27231d;
+  --e-bitpack: #86aee4;  --e-bitpack-soft: #1b2a3f;
+  --e-dict: #ff8a4c;     --e-dict-soft: #40210f;
+  --e-rle: #6cc5ab;      --e-rle-soft: #15302a;
+  --e-sparse: #b5cf5e;   --e-sparse-soft: #27301a;
+  --e-decimal: #b59cf0;  --e-decimal-soft: #2a2140;
+  --e-scale: #e7a94a;    --e-scale-soft: #3a2a10;
+  --e-text: #dd8fd2;     --e-text-soft: #3a1c36;
+  --e-raw: #9db0a8;      --e-raw-soft: #232b28;
+}
+
+/* horizontal bars: see hbars() in charts.js */
+.hb { display: grid; grid-template-columns: minmax(6rem, max-content) minmax(8rem, 1fr) max-content; column-gap: .9rem; align-items: center; }
+.hb-row { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: center; padding: .16rem 0; border-radius: 6px; }
+.hb-row.can:hover, .hb-row.can:focus-visible { background: color-mix(in srgb, var(--panel) 70%, transparent); }
+.hb-label { font-size: .82rem; line-height: 1.3; max-width: 19rem; }
+.hb-label span { display: block; color: var(--muted); font-size: .76rem; }
+.hb-track { position: relative; display: grid; gap: 2px; align-self: stretch; align-content: center; min-height: 1.1rem; }
+.hb-line { position: relative; height: .78rem; }
+.hb-bar { position: absolute; top: 0; bottom: 0; min-width: 2px; background: var(--c-other); transition: left .35s, width .35s; }
+.hb-bar.right { border-radius: 0 4px 4px 0; } .hb-bar.left { border-radius: 4px 0 0 4px; }
+.hb-bar.barrow { background: var(--c-barrow); } .hb-bar.duckdb { background: var(--c-duckdb); } .hb-bar.parquet { background: var(--c-parquet); }
+.hb-tick { position: absolute; top: -.2rem; bottom: -.2rem; width: 1px; background: var(--rule); }
+.hb-tick.base { background: var(--rule-strong); }
+.hb-axis { font-size: .72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.hb-axis .hb-track { min-height: 1.2rem; }
+.hb-axis span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+.hb-axis span:first-child { transform: none; } .hb-axis span:last-child { transform: translateX(-100%); }
+.hb-axis span.mid { transform: translateX(-50%); }
+.hb-value { font-size: .82rem; font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; display: grid; gap: 2px; line-height: .78rem; }
+.hb-value.one { line-height: 1.3; }
+.hb-head { grid-column: 1 / -1; font-size: .74rem; font-weight: 650; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); padding: .8rem 0 .25rem; }
+.w-tip { position: fixed; z-index: 90; pointer-events: none; max-width: 22rem; background: var(--ink); color: var(--bg); border-radius: 8px; padding: .55rem .75rem; font-family: var(--sans); font-size: .8rem; line-height: 1.45; box-shadow: var(--shadow); }
+.w-tip b { font-weight: 700; } .w-tip div { display: flex; gap: 1rem; justify-content: space-between; font-variant-numeric: tabular-nums; } .w-tip p { margin: 0 0 .3rem; opacity: .85; }
+.w-table { margin-top: .9rem; font-size: .84rem; } .w-table summary { cursor: pointer; color: var(--muted); font-size: .8rem; } .w-table .table-wrap { margin: .6rem 0 0; max-height: 24rem; overflow: auto; } .w-table td.short { white-space: nowrap; } .w-table th { white-space: normal; vertical-align: bottom; }
+.w-legend i.barrow { background: var(--c-barrow); } .w-legend i.duckdb { background: var(--c-duckdb); } .w-legend i.parquet { background: var(--c-parquet); } .w-legend i.other { background: var(--c-other); }
+@media (max-width: 40rem) {
+  .hb { grid-template-columns: minmax(0, 1fr) max-content; }
+  .hb-label { grid-column: 1 / -1; max-width: none; margin-top: .3rem; }
+  .hb-label span { display: inline; margin-left: .4rem; }
+  .hb-axis .hb-label { display: none; }
+  .hb-tick { top: 0; }                                             /* the label stands above the bars here, so the lines stay below it */
+}
+
+@media (max-width: 40rem) {
+  .hb-axis .extra { display: none; }
+  .w-readout { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .w-readout > .w-stat:last-child:nth-child(odd) { grid-column: 1 / -1; }      /* no empty cell after an odd number of values */
+}
