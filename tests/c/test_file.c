@@ -429,7 +429,7 @@ static void test_types(void)
         brw_write_opts o = { .rg_rows = round % 2 ? 1024 : 4096, .max_depth = (int32_t)(round % 4) - 1, .nthreads = (int32_t)(round % 3),
                              .text = (int32_t)(round / 2 % 3), .disable = round / 6 % 2 ? NO_DICT_OR_FSST : 0 };
         write_file(cols, NFORMATS, n, &o, round % 4 != 0);
-        check_file(cols, NFORMATS, n, o.rg_rows, round % 2 ? BRW_OPEN_VERIFY : 0);
+        check_file(cols, NFORMATS, n, o.rg_rows, round % 2 ? 0 : BRW_OPEN_NO_VERIFY);
         for (size_t c = 0; c < NFORMATS; c++) column_free(&cols[c]);
     }
 }
@@ -584,8 +584,8 @@ static void test_versions(void)
     uint8_t *p = load(&size);
     p[64 + 16] = 77;           /* behind the head of the file and that of the chunk */
     store(p, size);
-    brw_file *f = brw_open(PATH, 0);
-    CHECK(f && !brw_file_chunk(f, 0, 0) && error_has("column 'n', row group 0") && error_has("unknown encoding 77") && error_has("newer"), "%s", brw_last_error());
+    brw_file *f = brw_open(PATH, BRW_OPEN_NO_VERIFY);
+    CHECK(f && !brw_file_chunk(f, 0, 0) && error_has("column 0 'n', row group 0") && error_has("unknown encoding 77") && error_has("newer"), "%s", brw_last_error());
     brw_close(f);
     free(p);
     column_free(&c[0]);
@@ -976,7 +976,7 @@ static void test_corrupt(void)
         uint64_t tail[4];
         memcpy(tail, good + size - 32, 32);
         size_t foot = tail[0], chunks = foot + 40 + 16 * CORRUPT_COLS;
-        CHECK(use_everything(BRW_OPEN_VERIFY) == 0, "%s", brw_last_error());
+        CHECK(use_everything(0) == 0, "%s", brw_last_error());
 
         if (round < 2) {
             for (size_t len = 0; len < size; len++) {
@@ -986,13 +986,28 @@ static void test_corrupt(void)
             memcpy(bad, good, size);
             store(bad, size + 8);
             CHECK(use_everything(0) == -1, "a file with bytes behind its end");
-            /* Any bit of the magic number and version in front, of the footer, and of the tail. */
-            for (size_t at = 0; at < size; at = at == 7 ? foot : at + 1) {
+            /* A wrong bit in any byte. Only zeros between the parts of the file may change unnoticed, and brw_verify
+             * notices that as well. Without the checks for chunks, the rest of the file is still checked. */
+            uint8_t *covered = mem(size);
+            memset(covered, 1, 8);
+            memset(covered + foot, 1, size - foot);
+            for (size_t c = 0; c < CORRUPT_COLS; c++) {
+                uint64_t at, len;
+                memcpy(&at, good + chunks + 64 * c, 8);
+                memcpy(&len, good + chunks + 64 * c + 8, 8);
+                memset(covered + at, 2, len);
+            }
+            for (size_t at = 0; at < size; at++) {
                 memcpy(bad, good, size);
                 bad[at] ^= (uint8_t)(1u << below(8));
                 store(bad, size);
-                CHECK(use_everything(0) == -1, "a wrong bit in byte %zu", at);
+                CHECK(use_everything(0) == (covered[at] ? -1 : 0), "a wrong bit in byte %zu", at);
+                if (covered[at] == 1) CHECK(use_everything(BRW_OPEN_NO_VERIFY) == -1, "a wrong bit in byte %zu", at);
+                brw_file *f = brw_open(PATH, BRW_OPEN_NO_VERIFY);
+                CHECK((f != NULL) == (covered[at] != 1) && (!f || brw_verify(f) == -1), "a wrong bit in byte %zu", at);
+                brw_close(f);
             }
+            free(covered);
         }
         for (size_t rec = chunks; rec < chunks + (size - 32 - chunks) / 64 * 64; rec += 64) {
             uint64_t at, len;
@@ -1003,16 +1018,16 @@ static void test_corrupt(void)
                 memcpy(bad, good, size);
                 bad[at + below(len)] ^= (uint8_t)(1u << below(8));
                 store(bad, size);
-                CHECK(use_everything(BRW_OPEN_VERIFY) == -1, "a wrong bit in the chunk at %zu", (size_t)at);
+                CHECK(use_everything(0) == -1, "a wrong bit in the chunk at %zu", (size_t)at);
                 brw_file *f = brw_open(PATH, 0);
-                CHECK(f && brw_verify(f) == -1 && error_has("checksum"), "%s", brw_last_error());
+                CHECK(f && brw_verify(f) == -1 && error_has("checksum") && error_has(PATH), "%s", brw_last_error());
                 brw_close(f);
             }
             for (int k = 0; k < 40; k++) {               /* nobody checks: it must not crash */
                 memcpy(bad, good, size);
                 for (size_t m = 1 + below(3); m > 0; m--) damage(bad, foot, at + below(below(2) ? len : brw_min(len, 64)));
                 store(bad, size);
-                use_everything(0);
+                use_everything(BRW_OPEN_NO_VERIFY);
             }
         }
         for (int k = 0; k < 400; k++) {                  /* a wrong footer with the right checksum */
@@ -1021,7 +1036,7 @@ static void test_corrupt(void)
             uint64_t sum = brw_xxh64(bad + foot, size - 32 - foot, 0);
             memcpy(bad + size - 16, &sum, 8);
             store(bad, size);
-            use_everything(k % 2);
+            use_everything(k % 2 ? 0 : BRW_OPEN_NO_VERIFY);
         }
         free(good);
         free(bad);
@@ -1080,7 +1095,7 @@ static void test_threads(void)
     write_file(cols, NCOLS, N, &(brw_write_opts){ .rg_rows = 1024, .max_depth = -1 }, true);
     for (int round = 0; round < 20; round++) {
         race r = { .cols = cols, .ncols = NCOLS };
-        r.f = brw_open(PATH, round % 2);
+        r.f = brw_open(PATH, round % 2 ? 0 : BRW_OPEN_NO_VERIFY);
         NEED(r.f, "%s", brw_last_error());
         for (int again = 0; again < 2; again++) {
             r.seen = mem((size_t)brw_num_rgs(r.f) * NCOLS * sizeof *r.seen);

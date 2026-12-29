@@ -15,7 +15,7 @@ from ._lib import ArrowArray, ArrowArrayStream, ArrowSchema, BarrowError, Pred, 
 from .convert import Type, make_pred, parse_type
 from .expr import Agg, Column, Condition, Dim, Join
 
-_STRINGS = {"view": _lib.STR_VIEW, "utf8": _lib.STR_UTF8, "dict": _lib.STR_DICT}
+_STRINGS = {"view": _lib.STR_VIEW, "utf8": _lib.STR_UTF8, "dict": _lib.STR_DICT, "auto": _lib.STR_AUTO}
 
 
 class Stats(NamedTuple):
@@ -33,11 +33,11 @@ class File:
     Chunks stay open once they were used, so later queries on the same columns are faster.
     """
 
-    def __init__(self, path, *, verify: bool = False):
+    def __init__(self, path, *, verify: bool = True):
         self._file = None
         self._columns: dict[str, tuple[int, Type]] = {}
         self._stats = None
-        self._file = lib.brw_open(_lib.c_text(os.fsencode(path)), _lib.OPEN_VERIFY if verify else 0)
+        self._file = lib.brw_open(_lib.c_text(os.fsencode(path)), 0 if verify else _lib.OPEN_NO_VERIFY)
         self.path = os.fspath(path)
         self.num_rows: int = lib.brw_num_rows(self._file)
         self.num_columns: int = lib.brw_num_cols(self._file)
@@ -80,7 +80,7 @@ class File:
         return sizes
 
     def verify(self) -> None:
-        """Compare all bytes with their checksums. Raises BarrowError when some differ."""
+        """Check all of the file as it is now. Raises BarrowError when any byte is not the one that was written."""
         lib.brw_verify(self._handle())
 
     def drop_cache(self) -> None:
@@ -96,9 +96,10 @@ class File:
         The result has `__arrow_c_stream__`, so polars, DuckDB and pyarrow read it. Each use reads
         the file again.
 
-        strings    how text columns are handed over: 'view' (utf8_view), 'utf8', or 'dict' (codes
-                   into a dictionary). By default other libraries get views, which are the fastest,
-                   and to_arrow() gives utf8, because pyarrow cannot sort or filter views.
+        strings    how text columns are handed over: 'view' (utf8_view), 'utf8', 'dict' (codes into a
+                   dictionary), or 'auto' ('dict' for columns with few different strings, 'view' for
+                   the others). By default other libraries get views, which are the fastest for most
+                   text, and to_arrow() gives utf8, because pyarrow cannot sort or filter views.
         threads    that decode; 0 takes all performance cores
         """
         self._handle()
@@ -228,8 +229,12 @@ class Scan:
             raise BarrowError(str(e)) from None
 
 
-def open(path, *, verify: bool = False) -> File:
-    """Open a barrow file. With `verify`, a column chunk is compared with its checksum before its first use."""
+def open(path, *, verify: bool = True) -> File:
+    """Open a barrow file.
+
+    verify     compare a column chunk with its checksum before its first use. Without it, damage to
+               the file may give a wrong result and no error.
+    """
     return File(path, verify=verify)
 
 

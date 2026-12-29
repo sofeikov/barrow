@@ -227,12 +227,16 @@ static void check_array(const struct ArrowArray *a, const struct ArrowSchema *s,
     CHECK(a->null_count == (int64_t)nulls && (nulls == 0 || a->buffers[0]), "%s: %lld nulls, not %zu", c->name, (long long)a->null_count, nulls);
 }
 
-static void check_schema(const struct ArrowSchema *s, const column *cols, const int32_t *which, size_t ncols, int strings)
+static size_t auto_layouts[2];  /* columns that AUTO gave as views, and as dictionaries */
+
+static void check_schema(const struct ArrowSchema *s, const column *cols, const int32_t *which, size_t ncols, int layout)
 {
     CHECK(s->release && !strcmp(s->format, "+s") && s->n_children == (int64_t)ncols, "schema");
     for (size_t i = 0; i < ncols; i++) {
         const struct ArrowSchema *k = s->children[i];
         const column *c = &cols[which[i]];
+        int strings = layout != BRW_STR_AUTO ? layout : k->dictionary ? BRW_STR_DICT : BRW_STR_VIEW;
+        if (is_str(c) && layout == BRW_STR_AUTO) auto_layouts[strings == BRW_STR_DICT]++;
         const char *want = !is_str(c) || strings == BRW_STR_UTF8 ? c->format : strings == BRW_STR_DICT ? "I" : c->type.is_utf8 ? "vu" : "vz";
         CHECK(!strcmp(k->format, want) && !strcmp(k->name, c->name) && k->flags == ARROW_FLAG_NULLABLE, "%s: %s", c->name, k->format);
         CHECK((k->dictionary != NULL) == (is_str(c) && strings == BRW_STR_DICT), "%s", c->name);
@@ -388,7 +392,7 @@ typedef struct {
 static request random_request(const table *t)
 {
     static const int THREADS[] = { 1, 1, 3, 8 };
-    request q = { .strings = (int)below(3), .nthreads = THREADS[below(4)] };
+    request q = { .strings = (int)below(4), .nthreads = THREADS[below(4)] };
     q.ncols = below(4) == 0 ? -1 : (int32_t)below(8);
     q.nout = q.ncols < 0 ? t->ncols : (size_t)q.ncols;
     for (size_t i = 0; i < q.nout; i++) q.cols[i] = q.ncols < 0 ? (int32_t)i : (int32_t)below(t->ncols);
@@ -737,7 +741,7 @@ static void test_bad_requests(void)
     int64_t rows[] = { 1, 4999, 5000, -7 };
     expect_error(brw_scan(f, cols, 2, NULL, 0, 0, 1, &st), "column 3; the file has 3 columns");
     expect_error(brw_scan(f, cols + 2, 1, NULL, 0, 0, 1, &st), "column -1");
-    expect_error(brw_scan(f, cols, 1, NULL, 0, 3, 1, &st), "layout 3");
+    expect_error(brw_scan(f, cols, 1, NULL, 0, 4, 1, &st), "layout 4");
     expect_error(brw_scan(f, cols, 1, NULL, -1, 0, 1, &st), "-1 predicates");
     expect_error(brw_scan(f, cols, 1, &(brw_pred){ .col = 9, .op = BRW_OP_IS_NULL }, 1, 0, 1, &st), "column 9");
     expect_error(brw_take(f, cols, 2, rows, 1, 0, 1, &a, &s), "column 3");
@@ -802,7 +806,7 @@ static void test_damage(void)
         for (int i = 0; i < 2; i++) {
             CHECK(st.get_next(&st, &a) == EIO && !a.release, "the error");
             const char *why = st.get_last_error(&st);
-            CHECK(why && strstr(why, "column 'col 0', row group 2") && strstr(why, "checksum"), "%s", why ? why : "no message");
+            CHECK(why && strstr(why, "column 0 'col 0', row group 2") && strstr(why, "checksum"), "%s", why ? why : "no message");
         }
         st.release(&st);
         int64_t rows[] = { 9000, 1, 5000, 3 };
@@ -853,7 +857,7 @@ static void test_garbage(void)
         for (int hit = 0; hit < 6; hit++) {
             for (int i = 0; i < 4; i++) bytes[64 + below(footer - 64)] = (uint8_t)rnd();
             write_all(bytes, size);
-            brw_file *f = brw_open(PATH, 0);
+            brw_file *f = brw_open(PATH, BRW_OPEN_NO_VERIFY);
             NEED(f, "%s", brw_last_error());
             struct ArrowArrayStream st;
             struct ArrowSchema s;
@@ -1071,21 +1075,24 @@ static void test_damaged_frame(void)
     brw_close(f);
     memset(bytes + at + 9, 0xff, 3);       /* the header of the first block, which now has a type that does not exist */
     write_all(bytes, size);
-    const char *WHY = "column 'col 1', row group 1: corrupt node: a frame of text that does not decompress";
-    for (int round = 0; round < 12; round++) {
+    for (int round = 0; round < 24; round++) {
+        bool verify = round >= 12;
+        const char *WHY = verify ? "checksum" : "column 1 'col 1', row group 1: corrupt node: a frame of text that does not decompress";
         struct ArrowArrayStream st;
         struct ArrowArray a;
         struct ArrowSchema s;
         int threads = round % 2 ? 8 : 1;
-        f = open_file();
+        f = brw_open(PATH, verify ? 0 : BRW_OPEN_NO_VERIFY);
+        NEED(f, "%s", brw_last_error());
         brw_bytes seven = { (const uint8_t *)"7", 1 };
         brw_pred p = { .col = 1, .op = BRW_OP_CONTAINS, .nvals = 1, .str = &seven };
-        NEED(brw_scan(f, (int32_t[]){ 0, 1 }, round < 6 ? 2 : 1, &p, round >= 6, round / 2 % 3, threads, &st) == 0, "%s", brw_last_error());
+        NEED(brw_scan(f, (int32_t[]){ 0, 1 }, round % 12 < 6 ? 2 : 1, &p, round % 12 >= 6, round / 2 % 3, threads, &st) == 0, "%s", brw_last_error());
         CHECK(st.get_next(&st, &a) == 0 && a.release, "the first batch");
         if (a.release) a.release(&a);
         CHECK(st.get_next(&st, &a) == EIO && !a.release && strstr(st.get_last_error(&st), WHY), "the damaged one");
         st.release(&st);
-        int64_t good[] = { first - 1, 3, t.rg_rows, 70000 }, bad[] = { 3, first, 70000 };
+        /* Without the check, only the rows of the damaged frame are lost. */
+        int64_t good[] = { verify ? 70001 : first - 1, 3, verify ? 4 : t.rg_rows, 70000 }, bad[] = { 3, first, 70000 };
         brw_drop_cache(f);
         CHECK(brw_take(f, NULL, -1, good, 4, round % 3, threads, &a, &s) == 0, "%s", brw_last_error());
         a.release(&a);
@@ -1112,6 +1119,8 @@ static void test_arrow_out(void)
         const char *names[NFORMATS];
         int32_t which[NFORMATS];
         int strings = round % 2 ? BRW_STR_UTF8 : BRW_STR_VIEW;
+        uint8_t layouts[NFORMATS];
+        memset(layouts, strings, sizeof layouts);
         brw_own *o = brw_own_new();
         for (size_t i = 0; i < NFORMATS; i++) {
             column *c = &cols[i];
@@ -1127,7 +1136,7 @@ static void test_arrow_out(void)
             NEED(bad == 0, "%s", brw_last_error());
         }
         memset(v, 0xee, n * 8);
-        NEED(brw_out_struct(o, kids, NFORMATS, n, &a) == 0 && brw_out_schema(types, names, NFORMATS, strings, &s) == 0, "%s", brw_last_error());
+        NEED(brw_out_struct(o, kids, NFORMATS, n, &a) == 0 && brw_out_schema(types, names, NFORMATS, layouts, &s) == 0, "%s", brw_last_error());
         check_schema(&s, cols, which, NFORMATS, strings);
         for (size_t i = 0; i < NFORMATS; i++) {
             CHECK(!kids[i].release, "a kid that was moved");
@@ -1192,5 +1201,6 @@ int main(int argc, char **argv)
     }
     unlink(PATH);
     if (argc == 1) CHECK(zstd_chunks > 50, "only %zu ZSTD chunks in the random tables", zstd_chunks);
+    if (argc == 1) CHECK(auto_layouts[0] > 50 && auto_layouts[1] > 50, "AUTO gave %zu columns as views and %zu as dictionaries", auto_layouts[0], auto_layouts[1]);
     return failures != 0;
 }

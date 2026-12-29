@@ -471,24 +471,37 @@ static int out_chunk(brw_own *o, brw_file *f, uint32_t rg, uint32_t col, const p
 
 /* ---- the columns of a result ---- */
 
-/* Copy the list of columns, or make one of all of them. NULL on error. */
-static uint32_t *choose_columns(const brw_file *f, const int32_t *cols, int32_t ncols, int strings, brw_arena *a, int32_t *count)
+/* What AUTO is for a column. When a chunk takes at most 2 bytes for each row, the rows share few strings.
+ * The footer has the size, so nothing is read for this. The text of a chunk of 4 MB is always shorter than
+ * the 2 GB that a dictionary can have: zstd gives at most 256 times the bytes. */
+static uint8_t auto_layout(const brw_file *f, uint32_t col)
+{
+    for (uint32_t rg = 0; rg < brw_num_rgs(f); rg++)
+        if (brw_chunk_bytes(f, rg, col) > brw_min((size_t)brw_rg_rows(f, rg) * 2, 4 << 20)) return BRW_STR_VIEW;
+    return BRW_STR_DICT;
+}
+
+/* Copy the list of columns, or make one of all of them. `layout` gets the layout of each, if it has strings.
+ * NULL on error. */
+static uint32_t *choose_columns(const brw_file *f, const int32_t *cols, int32_t ncols, int strings, brw_arena *a, int32_t *count, uint8_t **layout)
 {
     uint32_t all = brw_num_cols(f);
-    if (strings < BRW_STR_VIEW || strings > BRW_STR_DICT) { brw_fail("unknown layout %d for strings", strings); return NULL; }
+    if (strings < BRW_STR_VIEW || strings > BRW_STR_AUTO) { brw_fail("unknown layout %d for strings", strings); return NULL; }
     if (ncols < 0 && all > INT32_MAX) { brw_fail("%u columns", all); return NULL; }
     *count = ncols < 0 ? (int32_t)all : ncols;
     uint32_t *out = brw_alloc_raw(a, (size_t)*count * sizeof *out);
+    if (!(*layout = brw_alloc_raw(a, (size_t)*count))) return NULL;
     for (int32_t i = 0; out && i < *count; i++) {
         int64_t c = ncols < 0 ? i : cols[i];
         if (c < 0 || c >= all) { brw_fail("column %lld; the file has %u columns", (long long)c, all); return NULL; }
         if (brw_file_col(f, (uint32_t)c)->format[0] == 0) { brw_fail("column %lld: the footer describes the column wrongly", (long long)c); return NULL; }
         out[i] = (uint32_t)c;
+        (*layout)[i] = strings == BRW_STR_AUTO ? auto_layout(f, out[i]) : (uint8_t)strings;
     }
     return out;
 }
 
-static int columns_schema(const brw_file *f, const uint32_t *cols, int32_t ncols, int strings, struct ArrowSchema *out)
+static int columns_schema(const brw_file *f, const uint32_t *cols, int32_t ncols, const uint8_t *strings, struct ArrowSchema *out)
 {
     brw_arena tmp = { NULL };
     const brw_col **types = brw_alloc_raw(&tmp, (size_t)ncols * sizeof *types);
@@ -537,9 +550,10 @@ typedef struct {
     brw_file *f;
     brw_arena arena;
     uint32_t *cols;
+    uint8_t *strings;          /* the layout of each column */
     int32_t ncols, npreds;
     brw_fpred *preds;
-    int strings, nthreads, workers;
+    int nthreads, workers;
     memory *memory;            /* one for each worker */
     /* The window: row groups that are filtered together. slots[at .. ready) are decoded as well. */
     slot *slots;
@@ -601,7 +615,7 @@ static void filter_task(void *ctx, size_t task, int worker)
 static int scan_column(scan *s, slot *t, size_t i, int worker)
 {
     brw_own *o = worker_own(t->owns, worker);
-    return o ? out_chunk(o, s->f, t->rg, s->cols[i], &t->rows, s->strings, &s->memory[worker], &t->kids[i]) : -1;
+    return o ? out_chunk(o, s->f, t->rg, s->cols[i], &t->rows, s->strings[i], &s->memory[worker], &t->kids[i]) : -1;
 }
 
 static void column_task(void *ctx, size_t task, int worker)
@@ -757,10 +771,9 @@ int brw_scan(brw_file *f, const int32_t *cols, int32_t ncols, const brw_pred *pr
     if (!s) return brw_fail("out of memory");
     brw_file_retain(f);
     s->f = f;
-    s->strings = strings;
     s->nthreads = nthreads;
     s->workers = brw_workers(nthreads);
-    s->cols = choose_columns(f, cols, ncols, strings, &s->arena, &s->ncols);
+    s->cols = choose_columns(f, cols, ncols, strings, &s->arena, &s->ncols, &s->strings);
     if (!s->cols || copy_preds(s, preds, npreds)) { scan_free(s); return -1; }
     size_window(s);
     if (scan_memory(s)) { scan_free(s); return -1; }
@@ -1062,8 +1075,9 @@ typedef struct {
     brw_file *f;
     plan p;
     const uint32_t *cols;
+    uint8_t *strings;          /* the layout of each column */
     int32_t ncols;
-    int strings, nthreads, workers;
+    int nthreads, workers;
     brw_own **owns;            /* one for each worker */
     struct ArrowArray *kids;   /* released where the column failed */
 } take;
@@ -1074,7 +1088,7 @@ static int take_column(take *t, size_t i, int worker)
     take_job j = { .f = t->f, .p = &t->p, .col = t->cols[i], .c = brw_file_col(t->f, t->cols[i]) };
     brw_arena tmp = { NULL };
     if (!o) return -1;
-    int bad = run_take(&j, o, &tmp, t->strings, t->nthreads, &t->kids[i]);
+    int bad = run_take(&j, o, &tmp, t->strings[i], t->nthreads, &t->kids[i]);
     for (size_t k = 0; j.heaps && k < t->p.nparts; k++) brw_heap_free(&j.heaps[k]);
     brw_arena_free(&tmp);
     return bad;
@@ -1109,9 +1123,9 @@ int brw_take(brw_file *f, const int32_t *cols, int32_t ncols, const int64_t *row
 {
     brw_arena a = { NULL };
     struct ArrowSchema schema;
-    take t = { .f = f, .strings = strings, .nthreads = nthreads };
-    t.cols = choose_columns(f, cols, ncols, strings, &a, &t.ncols);
-    int bad = !t.cols || make_plan(&t.p, f, rows, nrows, nthreads, &a) || columns_schema(f, t.cols, t.ncols, strings, &schema) ? -1 : 0;
+    take t = { .f = f, .nthreads = nthreads };
+    t.cols = choose_columns(f, cols, ncols, strings, &a, &t.ncols, &t.strings);
+    int bad = !t.cols || make_plan(&t.p, f, rows, nrows, nthreads, &a) || columns_schema(f, t.cols, t.ncols, t.strings, &schema) ? -1 : 0;
     if (!bad) {
         bad = take_all(&t, &a, out);
         if (bad) schema.release(&schema);

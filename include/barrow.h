@@ -122,11 +122,15 @@ void brw_writer_abort(brw_writer *w);
 
 typedef struct brw_file brw_file;
 
-#define BRW_OPEN_VERIFY 1   /* check the checksum of a column chunk before its first use */
+/* With flags = 0, a column chunk is compared with its checksum before its first use, so before any of
+ * its values goes out. When it matched, it is not compared again until brw_drop_cache. brw_open always
+ * checks the footer, with the zone maps and names in it. */
+#define BRW_OPEN_NO_VERIFY 2   /* do not check the chunks: a damaged one may give wrong values without an error */
+#define BRW_OPEN_VERIFY 0      /* the old name of the default. It was 1, which has no effect now */
 
 brw_file *brw_open(const char *path, int flags);
 void brw_close(brw_file *f);
-/* Drop every opened chunk, so that the next use parses it again. For benchmarks. No other call may
+/* Drop every opened chunk, so that the next use checks and parses it again. For benchmarks. No other call may
  * run on `f` meanwhile. Arrays and streams made from `f` stay valid: while there are any, the memory
  * of the chunks is kept, until a later call or until the file is closed. It also counts for the limit
  * of text that a file keeps. */
@@ -142,7 +146,8 @@ int brw_col_index(const brw_file *f, const char *name);       /* -1 when there i
 uint64_t brw_chunk_bytes(const brw_file *f, uint32_t rg, uint32_t col);
 /* The encoding tree of a chunk as text, such as "dict[23](bitpack, fsst)". Returns its length. */
 int brw_describe(brw_file *f, uint32_t rg, uint32_t col, char *out, size_t cap);
-/* Check every checksum in the file. */
+/* Check all of the file as it is now: every checksum, and that the bytes without one are what they
+ * should be. So a change of any single byte is an error. */
 int brw_verify(brw_file *f);
 
 /* ---- predicates ---- */
@@ -183,7 +188,8 @@ typedef struct {
 enum {
     BRW_STR_VIEW = 0,   /* utf8_view / binary_view: 16-byte views; dictionary values are not copied per row */
     BRW_STR_UTF8 = 1,   /* utf8 / binary: 32-bit offsets and bytes */
-    BRW_STR_DICT = 2    /* dictionary<uint32, utf8> where the chunk has a dictionary; same schema for all chunks */
+    BRW_STR_DICT = 2,   /* dictionary<uint32, utf8> where the chunk has a dictionary; same schema for all chunks */
+    BRW_STR_AUTO = 3    /* for each column DICT, where its rows share few strings in every chunk, or VIEW */
 };
 
 /* A stream with one batch for each row group, of the columns `cols` (all when ncols < 0) of the

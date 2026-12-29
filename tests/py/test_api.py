@@ -115,7 +115,7 @@ def test_scan(f, trips):
 
 def test_libraries_agree(f, trips):
     """pyarrow, polars and DuckDB read the same stream."""
-    for strings in (None, "view", "utf8", "dict"):
+    for strings in (None, "view", "utf8", "dict", "auto"):
         s = f.scan(where=col("tip").not_null(), strings=strings)
         want = trips.filter(pa.compute.is_valid(trips["tip"]))
         assert duckdb.sql("select * from s").to_arrow_table().cast(want.schema).equals(want)
@@ -211,8 +211,8 @@ def test_wrong_requests(f, zones):
         (ValueError, "there is no join", lambda: f.query(bw.count(), group_by=[bw.dim("borough")])), (TypeError, "barrow.Join", lambda: f.query(bw.count(), join=zones)),
         (ValueError, "the result has zone, count", lambda: f.query(bw.count(), group_by="zone", order_by="fare")),
         (ValueError, "1 aggregates", lambda: f.query(bw.count(), group_by="zone", order_by=1)), (ValueError, "order_by is -1", lambda: f.query(bw.count(), order_by=-1)),
-        (ValueError, "the limit is -1", lambda: f.query(bw.count(), limit=-1)), (ValueError, "view, utf8, dict", lambda: f.scan(strings="utf-8")),
-        (ValueError, "view, utf8, dict", lambda: f.take([1], strings="utf-8")), (TypeError, "a str", lambda: col(5)),
+        (ValueError, "the limit is -1", lambda: f.query(bw.count(), limit=-1)), (ValueError, "view, utf8, dict, auto", lambda: f.scan(strings="utf-8")),
+        (ValueError, "view, utf8, dict, auto", lambda: f.take([1], strings="utf-8")), (TypeError, "a str", lambda: col(5)),
     ]:
         with pytest.raises(error, match=text):
             call()
@@ -238,12 +238,12 @@ def damaged(path, tmp_path):
 
 def test_checksums(path, tmp_path):
     bad = damaged(path, tmp_path)
-    with bw.open(bad, verify=True) as f:
+    with bw.open(bad) as f:
         with pytest.raises(bw.BarrowError, match="checksum"):
             f.verify()
-        with pytest.raises(bw.BarrowError, match="column 'id', row group 0.*checksum"):
+        with pytest.raises(bw.BarrowError, match="column 0 'id', row group 0.*checksum"):
             f.scan().to_arrow()
-        with pytest.raises(bw.BarrowError, match="column 'fare', row group ..*checksum"):
+        with pytest.raises(bw.BarrowError, match="'fare', row group ..*checksum"):
             f.query(bw.sum("fare"))
         with pytest.raises(bw.BarrowError, match="checksum"):
             f.take([0])

@@ -20,10 +20,11 @@ barrow is a columnar file format and a small query engine, built on the kernels 
 
 All means of speed-ups are geometric means. These limits belong next to the numbers:
 
-- barrow cannot run 17 of the 43 ClickBench queries. Four more ran in a simpler form, in both systems. DuckDB is a full SQL system, and barrow is not.
+- barrow cannot run 17 of the 43 ClickBench queries. Four more ran in a simpler form, in both systems. DuckDB is a full SQL system, and barrow is not. DuckDB can run all 43 on barrow files: see "SQL through DuckDB".
 - 11 of the 33 queries were written for this project: 7 on taxi data and 4 on synthetic sensor data. The sensor data is smooth and suits barrow.
 - The files have 2 to 15 million rows and fit into memory. ClickBench here means 2 of its 100 files.
 - The speeds come from one Apple M1 Pro, except in the part "On x86-64". Other programs used less than 10% of it, but differences of a few percent are noise.
+- The tables were measured before barrow compared checksums by default. The part "What checksums cost" has the difference.
 - Every writer has its default settings. DuckDB's Parquet with zstd at level 9 has 147 MB for ClickBench. barrow's smallest file has 153.
 
 ## What was built
@@ -85,6 +86,24 @@ None of the queries that barrow loses in memory were in the last test.
 Only the reasons for adv2, adv3 and cb38 were measured. The others are inferences. With an open file, barrow loses only Q29 and adv6 on 1 thread, and only Q29 on 8 (7.4 against 6.6 ms).
 
 **Row order matters.** ClickBench is stored in an order that puts equal users next to each other, and that suits barrow. In random order it loses three other queries on 1 thread: cb15 (34 against 27 ms), cb35 (33 against 21) and cb16 (57 against 51). On 8 threads it loses two very short ones: cb03 (1.4 against 0.9 ms) and cb07 (1.0 against 0.8).
+
+### SQL through DuckDB
+
+`bw.dataset` lets DuckDB run any SQL on a barrow file. barrow reads the columns and tests a part of the filters, and DuckDB does the rest. All 43 ClickBench queries give the same rows as on the Parquet files. The table compares this with DuckDB on its own file and on zstd Parquet. A number above 1x means that DuckDB on barrow is faster. A tie is within 10%.
+
+| 43 ClickBench queries | 1 thread | 8 threads |
+|---|---|---|
+| Against DuckDB's own file, M1 Pro | 0.76x: 7 won, 11 tied, 25 lost | 0.68x: 1 won, 9 tied, 33 lost |
+| Against zstd Parquet, M1 Pro | 1.72x: 34 won, 6 tied, 3 lost | 1.51x: 38 won, 4 tied, 1 lost |
+| Against DuckDB's own file, x86-64 | 0.80x: 8 won, 13 tied, 22 lost | 0.62x: none won, 1 tied, 42 lost |
+| Against zstd Parquet, x86-64 | 1.59x: 32 won, 10 tied, 1 lost | 1.20x: 25 won, 13 tied, 5 lost |
+
+- **So SQL makes barrow files useful, but not faster than DuckDB's own.** barrow's own `query` is 2 to 3 times as fast as the same query as SQL through DuckDB.
+- **Joins can be very slow.** DuckDB does not know how many rows a dataset has, and puts the large table into memory. A join of 15 million taxi rows with 265 zones takes 419 ms, and 78 on DuckDB's own file. On 8 threads it is 236 against 12 ms. A documented setting of DuckDB brings it down to 40 ms: see decision 67.
+- The worst ClickBench query is Q23, `SELECT *` with a `LIKE`: 375 ms, against 38 ms on DuckDB's own file and 254 ms on Parquet. DuckDB does not hand over the `LIKE`. As a condition of the dataset (`where`), it takes 144 ms.
+- On 19 other queries, on taxi, sensor and ClickBench data, the mean against DuckDB's own file is 0.77x on 1 thread and 0.52x on 8. Against zstd Parquet it is 2.0x and 1.3x.
+
+`bench/sql.py` measures this, and `bench/results/sql.json` has all numbers.
 
 ## Size and write time
 
@@ -194,6 +213,29 @@ All tables above are from the Apple M1 Pro. The same scripts ran on an x86-64 de
 - **On 8 threads, much of the lead is DuckDB's planning time.** Without it, barrow wins 17 of 32 queries, and DuckDB wins 9.
 - Writing on 1 thread is 1.1x to 2.7x faster than zstd Parquet from pyarrow, and 1.4x to 2.5x faster than from DuckDB. On 8 threads, DuckDB writes ClickBench faster than barrow (0.86 and 1.15 s).
 
+## What checksums cost
+
+barrow compares each column chunk with its checksum before the first use. So a file that was damaged before it was opened gives an error and not a wrong result. Before this was the default, 95 of 100 files with one changed bit gave a wrong sum and no error.
+
+DuckDB's time on its own file divided by barrow's, new file handle, geometric mean of the 33 regular queries:
+
+| | Without the check | With it | All 42 queries take |
+|---|---|---|---|
+| M1 Pro, 1 thread | 2.0x, 29 won, 3 lost | 1.8x, 28 won, 3 lost | 5% longer |
+| M1 Pro, 8 threads | 1.8x, 30 won, 2 lost | 1.8x, 31 won, 2 lost | 2% longer |
+| x86-64, 1 thread | 1.9x, 27 won, 2 lost | 1.8x, 27 won, 5 lost | 9% longer |
+| x86-64, 8 threads | 1.6x, 28 won, 2 lost | 1.5x, 24 won, 4 lost | 10% longer |
+
+Single runs with 8 threads vary a lot on the x86-64 computer, because it has fast and slow cores. So that row has the medians of four runs each. The rows for x86-64 were measured before threads shared parts of a row group.
+
+- An open file checks each chunk once, so later queries cost the same as without the check.
+- Fast sums and filters over many bytes lose most: up to 1.9x as long on the M1 and 2.1x on the x86-64 computer.
+- **Calls that need few bytes of large chunks are the worst case.** They take up to 3.3x as long on the M1, and up to 24x on the x86-64 computer. Example there: counting the nulls of 4 million random floats takes 2.3 ms and not 0.09. The reason is the format, which has one checksum for a whole chunk.
+- A scan of all columns takes 1 to 2% longer on ClickBench and taxi data, and `take` with a new handle 2 to 30% longer.
+- For files that are not in memory the difference is mostly small.
+
+`bw.open(path, verify=False)` switches the check off. [PYTHON_API.md](PYTHON_API.md#damaged-files) has more numbers, and `bench/verify.py` measures them.
+
 ## What each idea is worth
 
 Each query idea can be switched off. The table shows how much slower a query gets (1 thread, open file).
@@ -254,11 +296,11 @@ One wrong result was found and fixed before the reviews. It appeared only with t
 
 - Files larger than memory. Peak memory was measured only for a few queries.
 - What happens when memory runs out. When it runs out while strings are read, the process ends.
-- Power loss. A file written just before one may be damaged. `verify()` finds that.
+- Power loss. A file written just before one may be damaged. Reading it then gives an error.
 
 ### Known limits
 
-- **Damaged files are not noticed by default.** Checksums are checked only with `verify=True` or `verify()`. Without them, a changed byte can give a wrong result and no error.
+- **Damage after the check is not noticed.** An open file checks each chunk once. When another program changes the file after that, a result can be wrong without an error.
 - **Queries:** no `or`, `not`, `having`, `offset` or `count(distinct)`, no computed group keys, no comparison of two columns, and no sorting of plain rows. A query has at most one inner join on one key.
 - **Types:** decimal, list and struct columns are refused.
 - **Different from DuckDB:** `x > 5` does not find NaN, and a sum beyond 64 bits is an error.
@@ -291,9 +333,9 @@ In order of value:
 ## Where things are
 
 - [README](../README.md): build and use.
-- [DECISIONS.md](DECISIONS.md): 61 decisions with reasons.
+- [DECISIONS.md](DECISIONS.md): 76 decisions with reasons.
 - [FORMAT.md](FORMAT.md): the file format.
 - [reviews/](reviews): the full review reports and the list of fixes.
-- `bench/`: all scripts. `bench/results/`: the raw numbers, with those of the x86-64 desktop in `x86-64/`. `bench/summary.py` computes the means.
+- `bench/`: all scripts. `bench/results/`: the raw numbers, with those of the x86-64 desktop in `x86-64/`. The files `*_checked.json` are with checksums. `bench/summary.py` computes the means.
 
 Code, documents and results are in this repository. The test data (0.5 GB) and the generated files in `build/` (13 GB) are not in git. You can delete `build/bench`, and the scripts write it again.

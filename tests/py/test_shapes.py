@@ -294,7 +294,7 @@ def check_scan(rng, table: pa.Table, fact: list[Column], f: bw.File, con) -> Non
     sql = f"SELECT {number} FROM fact" + (f" WHERE {where}" if where else "") + f" ORDER BY {number}"
     rows = con.sql(sql, params=params).to_arrow_table()[0]
     names = [table.column_names[i] for i in rng.permutation(len(fact))[:rng.integers(1, len(fact) + 1)]]
-    how = {"strings": pick(rng, ["view", "utf8", "dict"]), "threads": pick(rng, [1, 3, 8])}
+    how = {"strings": pick(rng, ["view", "utf8", "dict", "auto"]), "threads": pick(rng, [1, 3, 8])}
     got = f.scan(names, join(tests), **how).reader().read_all()
     same(got.unify_dictionaries(), table.select(names).take(rows))
     rows = rng.integers(0, len(table), pick(rng, [0, 1, 50, 5000, 100_000]))

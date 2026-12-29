@@ -9,22 +9,6 @@ import pytest
 from oracle import SWITCHES
 from queries import QUERIES
 
-import barrow as bw
-
-NEEDS = {"hits": ["hits_0", "hits_1"], "taxi": ["taxi_2019_01", "taxi_2019_02"], "sensors": []}
-
-
-@pytest.fixture(scope="session")
-def files(tmp_path_factory):
-    """name -> an open file with this dataset, written when it is first used."""
-    path = tmp_path_factory.mktemp("data")
-
-    @functools.cache
-    def get(name):
-        bw.write_table(common.dataset(name), path / f"{name}.brw")
-        return bw.open(path / f"{name}.brw")
-    return get
-
 
 @functools.cache
 def in_duckdb(sql: str, data: str) -> tuple[list[str], list[tuple]]:
@@ -59,9 +43,6 @@ def compare(query, rows: list[tuple]) -> None:
 
 @pytest.mark.parametrize("query", QUERIES, ids=lambda q: q.name)
 def test_query(files, query):
-    for name in NEEDS[query.data]:
-        if not (common.DATA / f"{name}.parquet").exists():
-            pytest.skip(f"data/{name}.parquet is not there")
     file, dims = files(query.data), {"zones": files("zones")}
     variants = [(1, {}), (8, {}), *[(8, {s: False}) for s in SWITCHES], (1, dict.fromkeys(SWITCHES, False))]
     tables = []

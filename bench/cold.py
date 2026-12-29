@@ -36,11 +36,20 @@ def evict(path) -> float:
     at = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
     if sys.platform == "darwin":
         libc.msync(at, size, 2)         # MS_INVALIDATE
+    libc.munmap(at, size)
+    os.close(fd)
+    return min(1.0, in_cache(path) / size)
+
+
+def in_cache(path) -> int:
+    """How many bytes of a file are in the page cache, in whole pages."""
+    size, fd = os.path.getsize(path), os.open(path, os.O_RDONLY)
+    at = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
     pages = (ctypes.c_ubyte * -(-size // mmap.PAGESIZE))()
     libc.mincore(at, size, pages)
     libc.munmap(at, size)
     os.close(fd)
-    return sum(p & 1 for p in pages) / len(pages)
+    return sum(p & 1 for p in pages) * mmap.PAGESIZE
 
 
 def main() -> None:

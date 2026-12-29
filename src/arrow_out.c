@@ -383,16 +383,17 @@ static const char *string_format(const brw_col *c, int strings)
     return strings == BRW_STR_DICT ? "I" : c->format;
 }
 
-static int fill_schema(brw_own *o, const brw_col *const *cols, const char *const *names, int ncols, int strings, struct ArrowSchema *out)
+static int fill_schema(brw_own *o, const brw_col *const *cols, const char *const *names, int ncols, const uint8_t *strings, struct ArrowSchema *out)
 {
     size_t n = (size_t)ncols;
     struct ArrowSchema *kids = brw_alloc(&o->arena, n * sizeof *kids), **at = brw_alloc_raw(&o->arena, n * sizeof *at);
     if (!kids || !at || schema_field(o, "+s", "", out)) return -1;
     for (size_t i = 0; i < n; i++) {
         bool text = cols[i]->cls == BRW_CLS_STR;
+        int layout = strings ? strings[i] : BRW_STR_UTF8;
         at[i] = &kids[i];
-        if (schema_field(o, text ? string_format(cols[i], strings) : cols[i]->format, names[i], &kids[i])) return -1;
-        if (!text || strings != BRW_STR_DICT) continue;
+        if (schema_field(o, text ? string_format(cols[i], layout) : cols[i]->format, names[i], &kids[i])) return -1;
+        if (!text || layout != BRW_STR_DICT) continue;
         kids[i].dictionary = brw_alloc_raw(&o->arena, sizeof *kids);
         if (!kids[i].dictionary || schema_field(o, cols[i]->format, "", kids[i].dictionary)) return -1;
     }
@@ -402,7 +403,7 @@ static int fill_schema(brw_own *o, const brw_col *const *cols, const char *const
     return 0;
 }
 
-int brw_out_schema(const brw_col *const *cols, const char *const *names, int ncols, int strings, struct ArrowSchema *out)
+int brw_out_schema(const brw_col *const *cols, const char *const *names, int ncols, const uint8_t *strings, struct ArrowSchema *out)
 {
     struct ArrowSchema s;
     brw_own *o = brw_own_new();
