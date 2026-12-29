@@ -548,7 +548,7 @@ static void test_versions(void)
     static const uint32_t DISABLE[] = { NO_DICT_OR_FSST, 1u << BRW_ENC_FSST | 1u << BRW_ENC_FRONT, 1u << BRW_ENC_FSST, 1u << BRW_ENC_ZSTD };
     static const char *const IS[] = { "zstd(", "dict[", "dict[", "dict[" };
     for (int i = 0; i < 4; i++) {
-        for (int text = BRW_TEXT_AUTO; text <= BRW_TEXT_SMALL; text++) {
+        for (int text = BRW_TEXT_FAST; text <= BRW_TEXT_SMALL; text++) {
             write_file(c, 2, N, &(brw_write_opts){ .rg_rows = 1024, .max_depth = -1, .disable = DISABLE[i], .text = text }, false);
             check_file(c, 2, N, 1024, BRW_OPEN_VERIFY);
             brw_file *f = brw_open(PATH, 0);
@@ -567,6 +567,7 @@ static void test_versions(void)
             CHECK(front == want && back == want, "versions %u and %u for %s", front, back, is);
             if (text == BRW_TEXT_SMALL) CHECK(strncmp(is, IS[i], strlen(IS[i])) == 0 && zstd == (i < 3) && !strstr(is, "front") == (i != 2 && i != 3), "%s", is);
             if (text == BRW_TEXT_FAST) CHECK(!zstd, "%s", is);
+            if (text == BRW_TEXT_AUTO && i == 1) CHECK(zstd, "%s", is);
             /* Neither a version of the future nor two different ones. */
             for (uint32_t k = 0; k < 3; k++) {
                 uint32_t v[2] = { k == 0 ? 3 : k == 1 ? 3 - want : want, k == 0 ? 3 : k == 1 ? want : 0 };
@@ -824,7 +825,7 @@ static void test_predicates(void)
         size_t n = round < 40 ? 1 + below(12) : 1 + below(6000);
         for (int c = 0; c < NCOLS; c++)
             cols[c] = random_column(FORMATS[below(NFORMATS)], "x", n, (int)below(KIND_COUNT), below(2) ? 0 : (int)below(6));
-        write_file(cols, NCOLS, n, &(brw_write_opts){ .rg_rows = 4096, .max_depth = -1 }, false);
+        write_file(cols, NCOLS, n, &(brw_write_opts){ .rg_rows = 4096, .max_depth = -1, .text = (int32_t)(round % 3) }, false);
         brw_file *f = brw_open(PATH, 0);
         NEED(f, "%s", brw_last_error());
         for (int c = 0; c < NCOLS; c++)
@@ -1092,7 +1093,7 @@ static void test_threads(void)
     static const char *const NAME[NCOLS] = { "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11" };
     column cols[NCOLS];
     for (int c = 0; c < NCOLS; c++) cols[c] = random_column(FORMATS[(size_t)c * 7 % NFORMATS], NAME[c], N, c % KIND_COUNT, c % 6);
-    write_file(cols, NCOLS, N, &(brw_write_opts){ .rg_rows = 1024, .max_depth = -1 }, true);
+    write_file(cols, NCOLS, N, &(brw_write_opts){ .rg_rows = 1024, .max_depth = -1, .text = BRW_TEXT_AUTO }, true);
     for (int round = 0; round < 20; round++) {
         race r = { .cols = cols, .ncols = NCOLS };
         r.f = brw_open(PATH, round % 2 ? 0 : BRW_OPEN_NO_VERIFY);

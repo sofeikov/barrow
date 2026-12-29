@@ -7,7 +7,7 @@ import barrow as bw
 from barrow import col
 
 bw.write_table(table, "trips.brw")                   # pyarrow Table, RecordBatchReader, polars, duckdb: anything with __arrow_c_stream__
-bw.write_table(table, "trips.brw", text="small")      # "auto", "fast" or "small": see "Long text"
+bw.write_table(table, "trips.brw", text="small")      # "fast", "auto" or "small": see "Long text"
 
 f = bw.open("trips.brw")                             # verify=False skips the checksums: see "Damaged files"
 f.num_rows, f.num_row_groups, f.schema               # schema is a pyarrow Schema
@@ -135,13 +135,13 @@ A `string` column holds at most 2 GB in one batch. For a row group with more tex
 
 ## Long text
 
-`write_table(..., text=...)` chooses where long strings are compressed with zstd. This makes them smaller than the usual encoding, FSST, and takes 2 to 4 times as long to decompress. The writer decides for each column and row group.
+`write_table(..., text=...)` chooses where long strings are compressed with zstd. This makes them smaller than the usual encoding, FSST, and takes 2 to 4 times as long to decompress. By default, zstd is not used. With `"auto"` and `"small"`, the writer decides for each column and row group.
 
 | `text` | zstd is used | ClickBench, 2 files |
 | --- | --- | --- |
-| `"auto"`, the default | for the entries of a dictionary, where it saves 15% or more of their text compared with FSST: addresses, page titles | 203 MB |
+| `"fast"`, the default | never | 231 MB |
+| `"auto"` | for the entries of a dictionary, where it saves 15% or more of their text compared with FSST: addresses, page titles | 203 MB |
 | `"small"` | wherever the strings take 10% less, and at a higher level: also strings that do not repeat, such as sentences, log lines and JSON | 153 MB |
-| `"fast"` | never | 231 MB |
 
 A query needs the entries of a dictionary all together. It often needs only a few of the strings that are not in a dictionary. FSST opens single strings, and zstd opens 256 KB or more at once. So `"auto"` leaves such strings to FSST.
 
@@ -154,8 +154,8 @@ Times in ms for the column `URL` of ClickBench, 1 thread / 8 threads, files in m
 | scan | 56 / 13 | 68 / 14 | 71 / 14 |
 
 - With `"small"`, a `File` keeps the text that it decompressed, at most 256 MB of it. So later queries are faster.
-- With `"small"`, single rows of long text take longer. Example: 100 random documents of 6 KB take 23 ms on one thread, and 4 ms with `"auto"`.
-- `"small"` takes about 1.8 times as long to write as `"auto"`.
+- With `"small"`, single rows of long text take longer. Example: 100 random documents of 6 KB take 23 ms on one thread, and 4 ms with the other two.
+- ClickBench takes 1.9 times as long to write with `"small"` as with `"fast"` on 1 thread, and 2.4 times on 8. `"auto"` takes about as long as `"fast"`.
 - Columns without long text are the same in all three. `disable=["zstd"]` does the same as `"fast"`.
 - A file with zstd needs a version of barrow that knows it. An older one raises an error that names the version of the file. Files without zstd are the same as before.
 

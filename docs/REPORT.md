@@ -123,12 +123,12 @@ Size in MB. Bold is the smallest with default settings. Write time in seconds, 1
 
 ## What zstd for long text gives and costs
 
-The first version of barrow had no general compressor, and its ClickBench file was 22% larger than Parquet from pyarrow. Four text columns were the reason. Now the writer can compress long text with zstd. The option `text` says where.
+By default, barrow has no general compressor, and its ClickBench file is 22% larger than Parquet from pyarrow. Four text columns are the reason. The writer can compress long text with zstd. The option `text` says where.
 
 | `text` | ClickBench | Used for |
 |---|---|---|
-| `"fast"` | 231 MB | never zstd. The files are the same as before, byte for byte |
-| `"auto"`, the default | 203 MB | the entries of dictionaries, where zstd saves 15% of their text: addresses, page titles |
+| `"fast"`, the default | 231 MB | never zstd |
+| `"auto"` | 203 MB | the entries of dictionaries, where zstd saves 15% of their text: addresses, page titles |
 | `"small"` | 153 MB | all text where it saves 10% of the bytes, at level 9 |
 | Parquet zstd, pyarrow / DuckDB | 190 / 170 MB | |
 
@@ -149,15 +149,15 @@ The taxi and sensor files have no long text and do not change.
 
 Bold: barrow loses by more than 10%.
 
-**The default was different at first, and that was a mistake.** I had set a rule before I measured: no ClickBench query may turn from a win of more than 10% into a loss of more than 10%. At first, `"auto"` also compressed text outside of dictionaries. That gave 165 MB, less than Parquet, and I said that it passed the rule. It did not, for two reasons:
+**The default was `"auto"` at first. Now it is `"fast"`.** I had set a rule before I measured: no ClickBench query may turn from a win of more than 10% into a loss of more than 10%. At first, `"auto"` also compressed text outside of dictionaries. That gave 165 MB, less than Parquet, and I said that it passed the rule. That was a mistake, for two reasons:
 
 - I had tested only the stored order of ClickBench, which puts equal addresses next to each other. In random order, few addresses fit into dictionaries. Then cb38 took 140 ms and not 17, because zstd opens 256 KB of text to give one string. barrow went from 4.9x to 0.6x of DuckDB's speed. Most tables are not sorted like ClickBench.
 - cb38 breaks the rule in the stored order as well. On a busy computer it had looked like a tie without zstd. On a quiet one it is a win of 1.13x.
 
-So the default now uses zstd only for dictionaries, which a query needs as a whole anyway. That costs 38 MB, and in random order no win is lost. But cb38 in the stored order still goes from 1.13x to 0.75x on 1 thread. **Taken strictly, the rule says that zstd should be off by default.** I kept it for dictionaries, because it saves 28 MB and all other wins stay. That is a judgement, and `"fast"` as the default is just as possible. [Decision 51](DECISIONS.md) has the numbers.
+So `"auto"` now uses zstd only for dictionaries, which a query needs as a whole anyway. In random order, no win is lost then. But cb38 in the stored order still goes from 1.13x to 0.75x on 1 thread. Taken strictly, the rule says that zstd should be off by default, and now it is. That costs 28 MB. Decisions 51 and 79 in [DECISIONS.md](DECISIONS.md) have the numbers and the reasons.
 
 - **`"small"` is for files that you store, or read as a whole.** Its first queries are slower, and 100 random documents of 6 KB take 23 ms and not 4. With an open file it is the fastest of the three, because it keeps the text in memory: a search in `URL` takes 5 ms and not 16.
-- **When the file is not in memory, zstd costs almost nothing.** On 8 threads, all 16 queries on text took between 6% less and 5% more time with `"auto"` than with `"fast"`. There is less to read.
+- **`"auto"` is for files that are mostly not in memory.** Then zstd costs almost nothing. On 8 threads, all 16 queries on text took between 6% less and 5% more time with `"auto"` than with `"fast"`. There is less to read.
 
 ## Reading into Arrow
 
@@ -333,7 +333,7 @@ In order of value:
 ## Where things are
 
 - [README](../README.md): build and use.
-- [DECISIONS.md](DECISIONS.md): 76 decisions with reasons.
+- [DECISIONS.md](DECISIONS.md): 78 decisions with reasons.
 - [FORMAT.md](FORMAT.md): the file format.
 - [reviews/](reviews): the full review reports and the list of fixes.
 - `bench/`: all scripts. `bench/results/`: the raw numbers, with those of the x86-64 desktop in `x86-64/`. The files `*_checked.json` are with checksums. `bench/summary.py` computes the means.

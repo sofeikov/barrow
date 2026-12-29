@@ -717,7 +717,7 @@ static size_t frames_done(const brw_node *nd)
     return k;
 }
 
-static const brw_enc_opts AS_ZSTD = { .depth = 2, .disable = ONLY(BIT(ZSTD) | BIT(BITPACK)) };
+static const brw_enc_opts AS_ZSTD = { .depth = 2, .disable = ONLY(BIT(ZSTD) | BIT(BITPACK)), .text = BRW_TEXT_AUTO };
 
 /* The bytes in the last block of a frame, or in its last string when it does not end with a block. */
 static size_t last_of(const column *c, const brw_frame *f)
@@ -791,7 +791,7 @@ static void test_frames(void)
     check_reads(&u, nd, "dictionary in one frame");
     brw_arena_free(&arena);
     brw_buf_free(&out);
-    nd = open_as(&u, &(brw_enc_opts){ .depth = 1, .disable = ONLY(BIT(DICT) | BIT(ZSTD)) }, &out, &arena);
+    nd = open_as(&u, &(brw_enc_opts){ .depth = 1, .disable = ONLY(BIT(DICT) | BIT(ZSTD)), .text = BRW_TEXT_AUTO }, &out, &arena);
     CHECK(nd->enc == BRW_ENC_DICT && nd->kid[1]->enc == BRW_ENC_ZSTD, "not a dictionary in frames");
     fr = nd->kid[1]->u.str.frames;
     for (uint32_t i = 0; i < fr->n; i++) most = brw_max(most, fr->f[i].to - fr->f[i].from);

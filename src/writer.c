@@ -133,8 +133,8 @@ static int writer_init(brw_writer *w, const char *path, const struct ArrowSchema
     w->enc.depth = !o || o->max_depth == -1 ? 2 : o->max_depth;
     if (w->enc.depth < 0 || w->enc.depth > MAX_DEPTH) return brw_fail("max_depth is %d; it must be 0 to %d, or -1", w->enc.depth, MAX_DEPTH);
     w->enc.disable = o ? o->disable & ((1u << BRW_ENC_COUNT) - 1) & ~(1u << BRW_ENC_RAW | 1u << BRW_ENC_STR_RAW) : 0;
-    w->enc.text = o ? o->text : BRW_TEXT_AUTO;
-    if (w->enc.text < BRW_TEXT_AUTO || w->enc.text > BRW_TEXT_SMALL) return brw_fail("unknown profile %d for text", w->enc.text);
+    w->enc.text = o ? o->text : BRW_TEXT_FAST;
+    if (w->enc.text < BRW_TEXT_FAST || w->enc.text > BRW_TEXT_SMALL) return brw_fail("unknown profile %d for text", w->enc.text);
     w->nthreads = o ? o->nthreads : 0;
     w->workers = brw_workers(w->nthreads);
 

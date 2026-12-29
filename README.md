@@ -1,6 +1,6 @@
 # barrow
 
-A columnar file format and a small query engine, written to learn how such systems work. It is built on the SIMD kernels of [hotkernels](https://github.com/sofeikov/hotkernels). A copy of zstd 1.6.0 compresses dictionaries of long text.
+A columnar file format and a small query engine, written to learn how such systems work. It is built on the SIMD kernels of [hotkernels](https://github.com/sofeikov/hotkernels). A copy of zstd 1.6.0 can compress long text.
 
 The main idea: do the work on the encoded data. Filters run on packed integers, group-bys run on dictionary codes, and blocks where no row passes are never decoded.
 

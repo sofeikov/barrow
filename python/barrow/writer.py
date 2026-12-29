@@ -8,11 +8,11 @@ import pyarrow as pa
 
 from ._lib import ENCODINGS, TEXT_AUTO, TEXT_FAST, TEXT_SMALL, ArrowArray, ArrowSchema, WriteOpts, c_text, lib, release
 
-_TEXT = {"auto": TEXT_AUTO, "fast": TEXT_FAST, "small": TEXT_SMALL}
+_TEXT = {"fast": TEXT_FAST, "auto": TEXT_AUTO, "small": TEXT_SMALL}
 
 
 def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disable: Iterable[str] = (), threads: int = 0,
-                text: str = "auto") -> None:
+                text: str = "fast") -> None:
     """Write `data` to `path`.
 
     `data` is a pyarrow Table, RecordBatch or RecordBatchReader, or any object with
@@ -24,9 +24,9 @@ def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disabl
     disable    encodings that the writer must not use, by name: see `barrow._lib.ENCODINGS`
     threads    threads that encode the columns of a row group; 0 takes all performance cores
     text       where long strings are compressed with zstd, which makes them smaller than the usual
-               FSST and slower to read: "auto" in dictionaries where that saves much, "small"
-               wherever the column gets 10% smaller, and at a higher level that takes longer to
-               write, "fast" nowhere
+               FSST and slower to read: "fast" nowhere, "auto" in dictionaries where that saves
+               much, "small" wherever the column gets 10% smaller, and at a higher level that takes
+               longer to write
 
     The file appears at `path` when all of it is written. After an error nothing is left of it, and
     a file that was there before stays.
