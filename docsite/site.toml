@@ -1,0 +1,169 @@
+# The pages of the site, in the order of the navigation.
+#
+# path     the URL below the root of the site, without slashes at the ends; "" is the home page
+# source   a Markdown file under pages/, or "docs:NAME.md" for a document of docs/ that is shown as it is
+# title    at the top of the page
+# label    a shorter title for the navigation (the title when missing)
+# summary  the line under the title, and the description for search engines
+# layout   "home", "doc", "report" (numbered chapters, in this order) or "reference"
+
+title = "barrow"
+tagline = "a columnar file format that answers queries without decoding"
+repo = "https://github.com/sofeikov/barrow"
+url = "https://sofeikov.github.io/barrow/"
+
+[[page]]
+path = ""
+source = "index.md"
+title = "barrow"
+summary = "A columnar file format and a small query engine. Filters, groups and joins run on the encoded data, and most values are never decoded. Every idea is explained and measured here."
+layout = "home"
+
+[[page]]
+path = "start"
+source = "start.md"
+title = "Get started"
+summary = "Build the library, write a file, and ask it questions: from Python, from SQL through DuckDB, and from polars."
+layout = "doc"
+
+[[page]]
+path = "report"
+source = "report/index.md"
+title = "How barrow works"
+label = "Overview"
+summary = "A technical report on a small columnar database, from the first byte of the file to the last thread of a query: what each part does, why it is built that way, and what it is worth."
+layout = "report"
+
+[[page]]
+path = "report/columns"
+source = "report/columns.md"
+title = "Rows, columns, and where the time goes"
+label = "Why columns"
+summary = "A query reads a few columns of many rows. This chapter starts from nothing: how a table lies on a disk, what a columnar file such as Parquet does better, and which work it still does for nothing."
+layout = "report"
+
+[[page]]
+path = "report/file"
+source = "report/file.md"
+title = "Anatomy of a file"
+label = "The file"
+summary = "Row groups, column chunks, a footer that needs no parsing, and a checksum for each piece. One real file, byte by byte."
+layout = "report"
+
+[[page]]
+path = "report/numbers"
+source = "report/numbers.md"
+title = "Encodings I: numbers"
+label = "Encoding numbers"
+summary = "Most 64-bit numbers need far fewer than 64 bits. Seven small ideas make them fit, and each one leaves the numbers in a form that a filter can still read."
+layout = "report"
+
+[[page]]
+path = "report/strings"
+source = "report/strings.md"
+title = "Encodings II: text"
+label = "Encoding text"
+summary = "Text takes most of the space in most files. Sorted dictionaries, shared prefixes and a small code for frequent pieces shrink it, and still give any single string at once."
+layout = "report"
+
+[[page]]
+path = "report/choosing"
+source = "report/choosing.md"
+title = "How the writer chooses"
+label = "Choosing an encoding"
+summary = "Nobody tells barrow how to store a column. The writer looks at a sample, estimates every encoding, nests them, and keeps the smallest. What it chose for 130 real columns, and what each encoding is worth."
+layout = "report"
+
+[[page]]
+path = "report/filters"
+source = "report/filters.md"
+title = "Filtering without decoding"
+label = "Filters"
+summary = "The idea that helps queries most. A condition is translated into the language of the encoding, blocks are decided by their bounds, and only rows that pass are ever turned back into values."
+layout = "report"
+
+[[page]]
+path = "report/engine"
+source = "report/engine.md"
+title = "Grouping, adding up and joining"
+label = "Groups and joins"
+summary = "What happens to the rows that pass a filter: groups that use dictionary codes as array positions, sums over whole runs, hash tables for the rest, and one join."
+layout = "report"
+
+[[page]]
+path = "report/threads"
+source = "report/threads.md"
+title = "Eight cores, one answer"
+label = "Threads"
+summary = "How a query is cut into pieces that threads can take, what they do when no piece is left, and why the result is the same to the last bit for any number of threads."
+layout = "report"
+
+[[page]]
+path = "report/rows"
+source = "report/rows.md"
+title = "One row out of millions"
+label = "Single rows"
+summary = "Columnar files are bad at single rows. An encoding that can find value number 1,234,567 without reading the ones before it changes that."
+layout = "report"
+
+[[page]]
+path = "report/sql"
+source = "report/sql.md"
+title = "SQL through DuckDB, and other friends"
+label = "SQL and Arrow"
+summary = "barrow has no SQL of its own. It lends its files to DuckDB and polars through Arrow, takes over the conditions that it can test on encoded data, and leaves the rest to them."
+layout = "report"
+
+[[page]]
+path = "report/trust"
+source = "report/trust.md"
+title = "Why believe any of this"
+label = "Checks and damage"
+summary = "Checksums that turn a damaged file into an error, tests that compare every query with DuckDB, files with a flipped bit in every region, and the bugs that reviews found."
+layout = "report"
+
+[[page]]
+path = "report/results"
+source = "report/results.md"
+title = "Results, and what they do not say"
+label = "Results and limits"
+summary = "All queries against DuckDB and Parquet, sizes, writing and reading. The ones that barrow loses, and the reasons to read the numbers with care."
+layout = "report"
+
+[[page]]
+path = "report/story"
+source = "report/story.md"
+title = "How it was built"
+label = "The story"
+summary = "A project of a few days, written by AI agents: the plan, the claims that turned out wrong, 78 decisions with their reasons, and how to use the code to learn."
+layout = "report"
+
+[[page]]
+path = "glossary"
+source = "glossary.md"
+title = "Words used here"
+label = "Glossary"
+summary = "Every technical word of this site in one or two sentences, with an example and the chapter that explains it."
+layout = "reference"
+
+[[page]]
+path = "api"
+source = "docs:PYTHON_API.md"
+title = "Python interface"
+summary = "Every function, option and limit of the Python package."
+layout = "reference"
+
+[[page]]
+path = "format"
+source = "docs:FORMAT.md"
+title = "The file format"
+label = "File format"
+summary = "The specification: every byte of a barrow file, precise enough to write a reader from it."
+layout = "reference"
+
+[[page]]
+path = "decisions"
+source = "docs:DECISIONS.md"
+title = "Decisions"
+summary = "What was chosen while building barrow, why, and what it costs. The numbers are fixed, so other pages can point to them."
+layout = "reference"

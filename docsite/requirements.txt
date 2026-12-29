@@ -1,0 +1,5 @@
+# What building the documentation site needs. The library itself is not needed: the site reads recorded results.
+jinja2==3.1.6
+markdown-it-py==4.0.0
+mdit-py-plugins==0.5.0
+pygments==2.19.2

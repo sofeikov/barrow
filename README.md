@@ -1,20 +1,46 @@
-# barrow
+<h1 align="center">barrow</h1>
 
-A columnar file format and a small query engine, written to learn how such systems work. It is built on the SIMD kernels of [hotkernels](https://github.com/sofeikov/hotkernels). A copy of zstd 1.6.0 can compress long text.
+<p align="center">
+  <b>A columnar file format and a small query engine that work on encoded data.</b><br>
+  Filters on packed integers, groups on dictionary codes, single rows without decompression. In C, with Python on top.
+</p>
 
-The main idea: do the work on the encoded data. Filters run on packed integers, group-bys run on dictionary codes, and blocks where no row passes are never decoded.
+<p align="center">
+  <a href="https://sofeikov.github.io/barrow/"><b>Docs</b></a> ·
+  <a href="https://sofeikov.github.io/barrow/start/">Get started</a> ·
+  <a href="https://sofeikov.github.io/barrow/report/">How it works</a> ·
+  <a href="https://sofeikov.github.io/barrow/report/results/">Results</a> ·
+  <a href="docs/PYTHON_API.md">Python interface</a> ·
+  <a href="docs/FORMAT.md">File format</a> ·
+  <a href="docs/DECISIONS.md">Decisions</a>
+</p>
 
-This is a proof of concept. Do not keep your only copy of any data in it. A file that was damaged before you open it gives an error and not a wrong result, because each column chunk is compared with its checksum before its first use. `bw.open(path, verify=False)` switches that off. See [Damaged files](docs/PYTHON_API.md#damaged-files) for the cost.
+<p align="center">
+  <a href="https://github.com/sofeikov/barrow/actions/workflows/pages.yml"><img alt="Docs" src="https://github.com/sofeikov/barrow/actions/workflows/pages.yml/badge.svg"></a>
+  <img alt="C11" src="https://img.shields.io/badge/core-C11-blue">
+  <img alt="Platforms: macOS arm64 | Linux x86-64" src="https://img.shields.io/badge/platforms-macOS%20arm64%20%7C%20Linux%20x86--64-blue">
+  <img alt="Proof of concept" src="https://img.shields.io/badge/status-proof%20of%20concept-orange">
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-green"></a>
+</p>
 
-## Build
+Most systems that read a columnar file first decompress it, then rebuild the values, and then throw most of them away in a filter. `barrow` asks how much of that work is needed at all.
 
-You need GCC or Clang, `make`, and Python with `pyarrow` and `numpy`.
+1. **The file stays searchable.** Each column gets an encoding that makes it small and leaves it readable at any place: packed integers, dictionaries, runs, differences, decimals, and short codes for pieces of text.
+2. **The query is translated, not the data.** `city = 'Leeds'` becomes a comparison of small codes that are still packed. Only the rows that pass are turned back into values.
+3. **Every idea is measured.** Each can be switched off, each has a number for what it is worth, and the losses are in the tables too.
+
+It is a proof of concept, and a system to learn from: about 13,000 lines of C, with a [documentation site](https://sofeikov.github.io/barrow/) that explains all of it from the ground up, with figures that you can play with.
+
+## Build & quickstart
+
+You need GCC or Clang, `make`, and Python with `pyarrow` and `numpy`. There is no `pip` package yet.
 
 ```bash
+git clone https://github.com/sofeikov/barrow
+cd barrow
 make -j8
+export PYTHONPATH=$PWD/python
 ```
-
-## Use
 
 ```python
 import pyarrow as pa
@@ -26,19 +52,20 @@ trips = pa.table({
     "distance": [1.5, 12.0, 30.5, 4.0, 18.0],
     "fare": [5, 25, 60, 9, 41],
 })
-bw.write_table(trips, "trips.brw")
+bw.write_table(trips, "trips.brw")       # picks an encoding for each column
 
 f = bw.open("trips.brw")
 f.query(
     select=[bw.count(), bw.sum("fare")],
-    where=col("distance") > 10,
-    group_by=["city"],
-)
-f.scan(["city", "fare"], where=col("fare") > 20).to_arrow()
-f.take([4, 0], ["city"])
+    where=col("distance") > 10,          # tested on packed integers
+    group_by=["city"],                   # dictionary codes are array positions
+)                                        # Leeds: 1 trip, 60. York: 2 trips, 66
+
+f.scan(["city", "fare"], where=col("fare") > 20).to_arrow()   # rows, as an Arrow table
+f.take([4, 0], ["city"])                                      # single rows by number
 ```
 
-DuckDB runs any SQL on a file. barrow then reads only the columns that are needed, and tests many filters on the encoded data:
+DuckDB runs any SQL on a file. It asks barrow only for the columns that it needs, and barrow tests many of the filters on the encoded data:
 
 ```python
 import duckdb
@@ -47,56 +74,121 @@ trips = bw.dataset("trips.brw")
 duckdb.sql("select city, count(distinct fare) from trips where fare > 5 group by city")
 ```
 
-Run it with `PYTHONPATH=python`. The results are Arrow tables, and DuckDB and polars can read a scan directly. See [docs/PYTHON_API.md](docs/PYTHON_API.md).
+Results are Arrow tables, so pandas and polars take them as they are. `bw.scan_polars(path)` gives a polars `LazyFrame`. More in [Get started](https://sofeikov.github.io/barrow/start/).
 
-## Results in short
+## Results
 
-Measured on an Apple M1 Pro with a new file handle for each query and files in memory.
+### Queries
 
-- Against DuckDB on its own file: faster in 29 of 33 queries on 1 thread and in 30 on 8. The geometric mean is 2.0x and 1.8x. DuckDB's times include SQL planning.
-- The 33 are 22 ClickBench, 7 taxi and 4 synthetic queries. barrow's own `query` cannot run 17 of the 43 ClickBench queries, and it loses Q29 by 5x.
-- As SQL through `bw.dataset`, DuckDB runs all 43. It is then slower than on its own file (0.76x on 1 thread, 0.68x on 8), and faster than on zstd Parquet (1.7x and 1.5x). Joins can be much slower.
-- On 9 more queries written to hurt it, it loses 3 on 1 thread and 1 on 8.
-- Against zstd Parquet from pyarrow / DuckDB with their default settings, taxi files are 8% / 4% smaller. ClickBench files are 22% / 36% **larger**.
-- `write_table(..., text="small")` compresses all long text with zstd. Then ClickBench files are 20% / 10% smaller than Parquet, but the first query on such a column is slower.
-- On an x86-64 desktop the wins are smaller: the means were 1.8x and 1.5x. That was measured with an older version, whose default for long text was `"auto"`.
-- These speeds were measured with `text="auto"`, the default at that time, and without comparing checksums. With checksums, barrow wins 28 and 31 of the 33, and both means are 1.8x. Without zstd, now the default, the first query on long text is faster.
+Compared with DuckDB on DuckDB's own file format, `barrow` is faster in **28 of 33** queries on one thread and in **31 of 33** on eight. The geometric mean is **1.8x** on both. Compared with DuckDB on zstd Parquet, the mean is **4.2x** and **4.4x**.
 
-[docs/REPORT.md](docs/REPORT.md) has all numbers, the losses, and what is not tested.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/queries-dark.svg">
+  <img src="docs/images/queries-light.svg" alt="Bar chart of 33 queries. Bars above 1x mean that barrow is faster than DuckDB on its own file: 28 queries, up to 5.5x. Below 1x are Q7, Q29 at 0.2x, Q36, Q38 and Q40.">
+</picture>
 
-## Test
+Some of them in ms, on one thread. The full table is on the [results page](https://sofeikov.github.io/barrow/report/results/).
 
-The C tests need nothing else:
+| Query | What it does | barrow | DuckDB, own file | DuckDB, zstd Parquet | against own file |
+|---|---|---|---|---|---|
+| sens2 | two filters on decimals, 8 million rows | 1.7 | 9.2 | 13.7 | **5.5x** |
+| taxi4 | a filter that keeps few of 14.7 million rows | 4.0 | 13.1 | 31.8 | **3.3x** |
+| taxi1 | two filters and a sum | 11.8 | 37.1 | 103 | **3.2x** |
+| ClickBench Q20 | search a word in long addresses | 50.1 | 95.5 | 180 | **1.9x** |
+| ClickBench Q33 | group by long text | 89.8 | 108 | 211 | **1.2x** |
+| ClickBench Q38 | few rows, long text | 26.7 | 18.1 | 49.6 | 0.68x |
+| ClickBench Q29 | 90 sums that DuckDB probably turns into one | 43.8 | 8.3 | 11.4 | 0.19x |
+
+What you should know about these numbers:
+
+- They come from an Apple M1 Pro, with the files in memory, a new file handle for each query, and checksums compared. DuckDB's times include the planning of its SQL. Without that, the means would be about 0.2x and 0.4x lower.
+- `barrow`'s own `query` cannot express 17 of the 43 ClickBench queries. **As SQL through DuckDB all 43 run**, but slower than on DuckDB's own file (0.76x and 0.68x) and faster than on zstd Parquet (1.7x and 1.5x). Joins can be much slower.
+- On 9 more queries that were written to hurt it, `barrow` loses 3 on one thread and 1 on eight.
+- On an x86-64 desktop the means are 1.8x and 1.5x, and `barrow` loses most of the 9 hard queries. That was measured with an older version.
+- The files for these runs were written with `text="auto"`, an earlier default. With the present one, `"fast"`, the first query on long text is faster, and Q38 is a win.
+
+### File size
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/sizes-dark.svg">
+  <img src="docs/images/sizes-light.svg" alt="Bar chart of file sizes in MB. ClickBench: barrow 231, barrow with text small 153, Parquet zstd from pyarrow 190 and from DuckDB 170, DuckDB 347. Taxi: 179, 194, 188, 305. Sensors: 93, 111, 105, 89.">
+</picture>
+
+Numbers do well. Long text does not, with the default setting: ClickBench is 22% larger than zstd Parquet from pyarrow, and 36% larger than from DuckDB. `write_table(..., text="small")` uses zstd for long text and makes the smallest file of the five, and then the first query on such a column is slower.
+
+### Single rows and wide tables
+
+| | barrow | the best of the others |
+|---|---|---|
+| One random row out of 14.7 million, open file | **0.014 ms** | 0.12 ms (Vortex) |
+| The same with a new file handle | **0.16 ms** | 0.37 ms (Vortex) |
+| One random row of ClickBench, new handle | 1.3 ms | **0.76 ms** (Vortex) |
+| Open a file with 10,000 columns and read one of them | **0.13 ms** | 8.2 ms (Parquet, footer given) |
+
+An open file is fast because it keeps text dictionaries in memory. [Chapter 9](https://sofeikov.github.io/barrow/report/rows/) says how much.
+
+## What it covers
+
+| Area | What works |
+|---|---|
+| **Types** | integers of 8 to 64 bits, `float32`, `float64`, booleans, strings, binary, dates, times, timestamps, durations, each with nulls |
+| **Encodings** | bit-packing with a base for each block, differences, patches for outliers, decimals, common divisors, runs, one frequent value, sorted dictionaries with shared prefixes, FSST for text, zstd on request. They nest, and the writer chooses |
+| **Filters** | comparisons of a column with constants, `between`, `isin`, nulls, *starts with*, *contains* and *does not contain*, joined with *and* |
+| **Queries** | `count`, `sum`, `avg`, `min`, `max`, also of expressions such as `fare * (1 - extra)`, `group by` on several keys, `order by`, `limit`, one join |
+| **SQL** | all that DuckDB can do, through `bw.dataset` |
+| **Exchange** | Arrow tables and streams, polars, pandas, DuckDB, without a copy where the layout allows it |
+| **Threads** | row groups are shared, and so are parts of a row group. The result has the same bits for any number of threads |
+
+What it does not have: SQL of its own, *or* across columns, `count(distinct)`, `having`, more than one join in a query, updates of a file, and columns of the types decimal, list and struct. DuckDB fills the gaps in the queries.
+
+## Why trust it
+
+| Check | Evidence |
+|---|---|
+| **Same results as DuckDB** | The benchmark queries, all 43 ClickBench queries as SQL, and more than 1,200 random tables and queries give the same results in both. |
+| **Same results without the tricks** | Each query also runs with each idea switched off, and with 1 and 8 threads. |
+| **Damage is found** | Each chunk and the footer have a checksum. The tests change one byte in every region of a file, and each way to read it gives an error or the right result. |
+| **Memory-safe by test** | The C tests read damaged bytes under AddressSanitizer and UndefinedBehaviorSanitizer. |
+| **Decisions are written down** | [78 entries](https://sofeikov.github.io/barrow/decisions/) with the reason and the measurement, also those that turned out wrong. |
+
+And why not to: AI agents wrote this code and these documents, and no person has reviewed all of it. Do not keep your only copy of any data in a `barrow` file.
+
+## How it works
+
+The [technical report](https://sofeikov.github.io/barrow/report/) explains the system in 13 chapters for a reader who knows some Python or SQL and nothing about databases.
+
+| Chapters | |
+|---|---|
+| [Rows, columns, and where the time goes](https://sofeikov.github.io/barrow/report/columns/) | why a file stores columns, and what a reader of Parquet does for nothing |
+| [Anatomy of a file](https://sofeikov.github.io/barrow/report/file/) | one real file, byte by byte |
+| [Numbers](https://sofeikov.github.io/barrow/report/numbers/), [text](https://sofeikov.github.io/barrow/report/strings/), [choosing](https://sofeikov.github.io/barrow/report/choosing/) | the encodings, and how the writer picks one |
+| [Filtering without decoding](https://sofeikov.github.io/barrow/report/filters/) | the idea that helps most |
+| [Groups and joins](https://sofeikov.github.io/barrow/report/engine/), [threads](https://sofeikov.github.io/barrow/report/threads/), [single rows](https://sofeikov.github.io/barrow/report/rows/) | the engine |
+| [SQL through DuckDB](https://sofeikov.github.io/barrow/report/sql/) | who tests which condition |
+| [Why believe any of this](https://sofeikov.github.io/barrow/report/trust/), [results](https://sofeikov.github.io/barrow/report/results/), [how it was built](https://sofeikov.github.io/barrow/report/story/) | tests, losses, wrong claims, and the code as a course |
+
+## Develop
 
 ```bash
-make -j3 test-c
-```
-
-The Python tests need a virtual environment in `.venv`:
-
-```bash
+make -j3 test-c                                                        # the C tests need nothing else
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
+make test-py                                                           # the Python tests
+make -j3 asan                                                          # the C tests with address checking
+bench/get_data.sh                                                      # the data for benchmarks and some tests, 0.6 GB
 ```
 
-```bash
-make test-py
-```
-
-`make -j3 asan` runs the C tests with address checking. `make test-long` runs many more random cases and takes several minutes.
-
-## Benchmark
-
-The benchmarks and some of the tests use two public data sets: two files of ClickBench and two months of NYC taxi trips, 0.6 GB in all. Tests that need them are skipped when they are missing.
-
-```bash
-bench/get_data.sh
-```
-
-Then run a script, for example `.venv/bin/python bench/query_times.py`. Each one writes its numbers to `bench/results/`, and `bench/summary.py` computes the means. The scripts write about 12 GB to `build/bench`.
+- **Tests:** [tests/README.md](tests/README.md) lists what each file compares. Tests that need the data are skipped without it.
+- **Benchmarks:** run a script, such as `.venv/bin/python bench/query_times.py`. Each writes its numbers to `bench/results/`. They need about 12 GB in `build/bench`.
+- **Site:** `pip install -r docsite/requirements.txt`, then `python -m docsite serve`. It reads its numbers from `bench/results/`. `python -m docsite charts` draws the two charts above again.
 
 ## Documents
 
-- [docs/REPORT.md](docs/REPORT.md): results
+- [docs/REPORT.md](docs/REPORT.md): all measurements, the losses, and what is not tested
+- [docs/PYTHON_API.md](docs/PYTHON_API.md): the Python interface
 - [docs/FORMAT.md](docs/FORMAT.md): the file format
 - [docs/DECISIONS.md](docs/DECISIONS.md): decisions and reasons
-- [docs/reviews](docs/reviews): the review reports
+- [docs/reviews](docs/reviews): what the reviews found
+
+## License and thanks
+
+MIT, see [LICENSE](LICENSE). The SIMD kernels come from [hotkernels](https://github.com/sofeikov/hotkernels), and so does the design of the site. `src/zstd` is a copy of [zstd](https://github.com/facebook/zstd) 1.6.0 with its own license. FSST is a published method by Boncz, Neumann and Leis; the code here is its own version.
