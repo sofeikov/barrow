@@ -17,6 +17,7 @@ The Python tests check the engine against other programs:
 | `test_duckdb.py` | random SQL filters over `bw.dataset` with the same on a table of DuckDB, how much of each filter barrow tests, and very long filters |
 | `test_clickbench.py` | the 43 queries of ClickBench as SQL over a barrow file with the same on the Parquet files |
 | `test_constants.py` | constants of other types with Python's own comparison |
+| `test_damage.py` | files with one changed byte in every region: each way to read them gives an error or the right result |
 | `test_api.py` | what `docs/PYTHON_API.md` promises, errors, and how long results live |
 | `test_writer.py` | every Arrow type and layout that the writer takes, with what comes back |
 

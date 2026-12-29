@@ -768,7 +768,7 @@ static void test_damage(void)
         for (int i = 0; i < 2; i++) {
             CHECK(st.get_next(&st, &a) == EIO && !a.release, "the error");
             const char *why = st.get_last_error(&st);
-            CHECK(why && strstr(why, "column 'col 0', row group 2") && strstr(why, "checksum"), "%s", why ? why : "no message");
+            CHECK(why && strstr(why, "column 0 'col 0', row group 2") && strstr(why, "checksum"), "%s", why ? why : "no message");
         }
         st.release(&st);
         int64_t rows[] = { 9000, 1, 5000, 3 };
@@ -819,7 +819,7 @@ static void test_garbage(void)
         for (int hit = 0; hit < 6; hit++) {
             for (int i = 0; i < 4; i++) bytes[64 + below(footer - 64)] = (uint8_t)rnd();
             write_all(bytes, size);
-            brw_file *f = brw_open(PATH, 0);
+            brw_file *f = brw_open(PATH, BRW_OPEN_NO_VERIFY);
             NEED(f, "%s", brw_last_error());
             struct ArrowArrayStream st;
             struct ArrowSchema s;
@@ -1037,21 +1037,24 @@ static void test_damaged_frame(void)
     brw_close(f);
     memset(bytes + at + 9, 0xff, 3);       /* the header of the first block, which now has a type that does not exist */
     write_all(bytes, size);
-    const char *WHY = "column 'col 1', row group 1: corrupt node: a frame of text that does not decompress";
-    for (int round = 0; round < 12; round++) {
+    for (int round = 0; round < 24; round++) {
+        bool verify = round >= 12;
+        const char *WHY = verify ? "checksum" : "column 1 'col 1', row group 1: corrupt node: a frame of text that does not decompress";
         struct ArrowArrayStream st;
         struct ArrowArray a;
         struct ArrowSchema s;
         int threads = round % 2 ? 8 : 1;
-        f = open_file();
+        f = brw_open(PATH, verify ? 0 : BRW_OPEN_NO_VERIFY);
+        NEED(f, "%s", brw_last_error());
         brw_bytes seven = { (const uint8_t *)"7", 1 };
         brw_pred p = { .col = 1, .op = BRW_OP_CONTAINS, .nvals = 1, .str = &seven };
-        NEED(brw_scan(f, (int32_t[]){ 0, 1 }, round < 6 ? 2 : 1, &p, round >= 6, round / 2 % 3, threads, &st) == 0, "%s", brw_last_error());
+        NEED(brw_scan(f, (int32_t[]){ 0, 1 }, round % 12 < 6 ? 2 : 1, &p, round % 12 >= 6, round / 2 % 3, threads, &st) == 0, "%s", brw_last_error());
         CHECK(st.get_next(&st, &a) == 0 && a.release, "the first batch");
         if (a.release) a.release(&a);
         CHECK(st.get_next(&st, &a) == EIO && !a.release && strstr(st.get_last_error(&st), WHY), "the damaged one");
         st.release(&st);
-        int64_t good[] = { first - 1, 3, t.rg_rows, 70000 }, bad[] = { 3, first, 70000 };
+        /* Without the check, only the rows of the damaged frame are lost. */
+        int64_t good[] = { verify ? 70001 : first - 1, 3, verify ? 4 : t.rg_rows, 70000 }, bad[] = { 3, first, 70000 };
         brw_drop_cache(f);
         CHECK(brw_take(f, NULL, -1, good, 4, round % 3, threads, &a, &s) == 0, "%s", brw_last_error());
         a.release(&a);

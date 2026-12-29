@@ -238,12 +238,12 @@ def damaged(path, tmp_path):
 
 def test_checksums(path, tmp_path):
     bad = damaged(path, tmp_path)
-    with bw.open(bad, verify=True) as f:
+    with bw.open(bad) as f:
         with pytest.raises(bw.BarrowError, match="checksum"):
             f.verify()
-        with pytest.raises(bw.BarrowError, match="column 'id', row group 0.*checksum"):
+        with pytest.raises(bw.BarrowError, match="column 0 'id', row group 0.*checksum"):
             f.scan().to_arrow()
-        with pytest.raises(bw.BarrowError, match="column 'fare', row group ..*checksum"):
+        with pytest.raises(bw.BarrowError, match="'fare', row group ..*checksum"):
             f.query(bw.sum("fare"))
         with pytest.raises(bw.BarrowError, match="checksum"):
             f.take([0])

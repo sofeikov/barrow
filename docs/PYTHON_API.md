@@ -9,11 +9,11 @@ from barrow import col
 bw.write_table(table, "trips.brw")                   # pyarrow Table, RecordBatchReader, polars, duckdb: anything with __arrow_c_stream__
 bw.write_table(table, "trips.brw", text="small")      # "auto", "fast" or "small": see "Long text"
 
-f = bw.open("trips.brw")                             # verify=True checks each chunk's checksum
+f = bw.open("trips.brw")                             # verify=False skips the checksums: see "Damaged files"
 f.num_rows, f.num_row_groups, f.schema               # schema is a pyarrow Schema
 f.describe("payment_type")                           # encoding tree of the column in each row group
 f.sizes()                                            # {column: bytes}; columns with the same name are added up
-f.verify()                                           # compare all bytes with their checksums
+f.verify()                                           # check all of the file
 
 # Projection, filter, late materialization. The result has __arrow_c_stream__.
 s = f.scan(["fare_amount", "tip_amount"], where=(col("trip_distance") > 10) & col("payment_type").isin(["Cash"]))
@@ -162,8 +162,55 @@ Times in ms for the column `URL` of ClickBench, 1 thread / 8 threads, files in m
 ## Files
 
 - A new file appears under its name only when it is complete. Until then it has another name that ends in `.tmp`. Two programs may write the same path at once; the last one to finish wins.
-- The data is not forced to the disk (`fsync`). After a loss of power, a file written shortly before may be damaged. `f.verify()` finds that.
+- The data is not forced to the disk (`fsync`). After a loss of power, a file written shortly before may be damaged. Reading it gives an error then.
 - Names of columns may be empty, and several columns may have the same one. A name with a zero byte raises `ValueError`.
+
+## Damaged files
+
+A file has a checksum for each column chunk, which is one column in one row group, and one for the footer with the schema and the zone maps.
+
+- `bw.open` checks the footer, and raises `BarrowError` when it is damaged.
+- Each chunk is checked before any of its values is used. This holds for `scan`, `take`, `query`, joins, `describe`, `scan_polars` and what other libraries read from a scan. The error names the file, the column and the row group. Example: `trips.brw: column 1 'fare', row group 2: the bytes do not match their checksum`. Both numbers count from 0, and the first one tells columns with the same name apart. Only the end of a very long path is shown.
+- A stream gives the batches before the damaged row group, and then the error. polars, DuckDB and pyarrow raise it as an error of their own.
+- Chunks that a query does not need are not checked. Example: when the zone maps rule out a row group, damage in it changes nothing.
+- `f.verify()` checks all of the file as it is now, also the bytes that no checksum covers. The error names the first damaged chunk and says how many there are.
+
+`bw.open(path, verify=False)` does not check the chunks. Damage may then give a wrong result and no error. The footer is still checked. For polars, give the open file to `scan_polars`.
+
+**What it costs.** One thread checks about 17 GB of the file in a second. Each open file pays once for each chunk, and not again before `f.drop_cache()`: repeated scans with the same `f` take the same time as without the check. This is the time with the check, divided by the time without, for a new file handle, one thread, and files in memory. The first computer is an Apple M1 Pro, the second an x86-64 desktop with Linux:
+
+| | M1 Pro | x86-64 |
+| --- | --- | --- |
+| 22 ClickBench queries | 1.00 to 1.12 | 0.99 to 1.14 |
+| 7 queries on taxi data | 1.04 to 1.52 | 1.04 to 1.72 |
+| 4 queries on sensor data | 1.15 to 1.91 | 1.13 to 2.06 |
+| 9 queries written to hurt barrow | 1.00 to 1.36 | 1.01 to 1.35 |
+| scan of all columns: ClickBench, taxi, sensors | 1.01, 1.05, 1.25 | 1.07, 1.03, 1.29 |
+| `take` of 1 to 10,000 rows of 4 columns | 1.03 to 1.76 | 1.11 to 6.9 |
+
+On 8 threads these queries take at most about 1.2 times as long on the M1, and 1.5 times on the x86-64 computer.
+
+The check reads whole chunks. So it costs most where a call needs few bytes of large chunks, or hands out the bytes of the file as they are. That is so for numbers that do not compress, and for large row groups. On the M1, such calls take up to 3.3 times as long. On the x86-64 computer they are much faster without the check, and take up to 24 times as long with it. Examples with one thread, in ms without and with the check:
+
+| | M1 Pro | x86-64 |
+| --- | --- | --- |
+| scan of a column of 8 million random floats | 1.7, 5.5 | 0.25, 4.6 |
+| the same, and pyarrow adds them up | 4.0, 7.8 | 3.5, 7.6 |
+| `take` of 100 rows spread over that column | 1.8, 5.8 | 0.41, 4.8 |
+| count of the nulls among 4 million random floats | 1.0, 3.1 | 0.09, 2.3 |
+| `take` of 1 random float from a row group of 1 million rows | 0.3, 0.8 | 0.03, 0.44 |
+| `take` of 1 row of all 10,000 columns of a table | 34, 83 | 31, 87 |
+
+More threads help when there are several chunks, because one thread checks a whole chunk. The fifth example takes as long on 8 threads.
+
+For a file that is not in memory the difference is mostly small, because barrow asks the system for whole chunks in both cases. The largest was again the scan of the random floats: 26 and 31 ms on the M1, 20 and 49 ms on the x86-64 computer.
+
+**What is not noticed.** The file is mapped into memory, and each part of it is checked once. So a change to the file while it is open can give a wrong result and no error:
+
+- in a chunk, after the chunk was checked;
+- in the footer, at any time after `bw.open`. Example: with another zone maximum, a filter skips a row group that has matching rows. `f.drop_cache()` does not help here.
+
+`f.verify()` finds such a change, and so does a new file handle. When another program cuts the file while it is open, the process ends with a signal (`SIGBUS`).
 
 ## Threads and memory
 
