@@ -14,18 +14,20 @@ The Python tests check the engine against other programs:
 | `test_shapes.py` | queries, scans and takes from seeds, on tables whose row groups differ in shape, nulls and encoding, with large joined tables, and the bits of the result for several numbers of threads |
 | `test_streams.py` | random scans with a loop in Python, and `take` with pyarrow |
 | `test_polars.py` | random polars filters on a file with the same on a DataFrame |
+| `test_duckdb.py` | random SQL filters over `bw.dataset` with the same on a table of DuckDB, how much of each filter barrow tests, and very long filters |
+| `test_clickbench.py` | the 43 queries of ClickBench as SQL over a barrow file with the same on the Parquet files |
 | `test_constants.py` | constants of other types with Python's own comparison |
 | `test_damage.py` | files with one changed byte in every region: each way to read them gives an error or the right result |
 | `test_api.py` | what `docs/PYTHON_API.md` promises, errors, and how long results live |
 | `test_writer.py` | every Arrow type and layout that the writer takes, with what comes back |
 
-`make test-long` runs the random ones, C and Python, with many more examples. It takes several minutes. A failure of `test_shapes.py` names its seed, and `pytest -s "tests/py/test_shapes.py::test_small[7]"` prints the queries of seed 7. `test_queries.py` skips datasets that are not in `data/`.
+`make test-long` runs the random ones, C and Python, with many more examples. It takes several minutes. A failure of `test_shapes.py` names its seed, and `pytest -s "tests/py/test_shapes.py::test_small[7]"` prints the queries of seed 7. `test_queries.py` and `test_clickbench.py` skip datasets that are not in `data/`.
 
 The Python tests also run on the sanitized library. On macOS:
 
 ```sh
 make asan-lib
-DYLD_INSERT_LIBRARIES=$(cc -print-file-name=libclang_rt.asan_osx_dynamic.dylib) \
+DYLD_INSERT_LIBRARIES=$(cc -print-file-name=libclang_rt.asan_osx_dynamic.dylib) ASAN_OPTIONS=strip_env=0 \
     BARROW_LIB=build/asan/libbarrow.dylib .venv/bin/python -m pytest -q tests/py
 ```
 

@@ -35,6 +35,7 @@ f.query(
 f.last_stats                                         # rows scanned and passed, row groups pruned, bytes touched
 
 bw.scan_polars("trips.brw")                          # polars LazyFrame; an open File works too
+bw.dataset("trips.brw")                              # a table for the SQL of DuckDB: see "SQL"
 f.close()                                            # or `with bw.open(...) as f`; results stay valid
 ```
 
@@ -47,8 +48,59 @@ f.close()                                            # or `with bw.open(...) as 
 - Names in a result are unique: a second `sum_x` is called `sum_x_2`.
 - Nulls come last in both directions, and ties go by the keys. Without `order_by` and `limit`, the order of many groups is not defined.
 - `sum` of integers that does not fit into int64 raises `BarrowError`.
-- There is no `or`, no `not`, and no comparison between two columns. `a < x < b`, `and` and `or` raise `TypeError`, because Python would drop a part of them without a word.
+- There is no `or`, no `not`, no `having`, no `offset` and no `count(distinct)`: use [SQL](#sql) for these. There is also no comparison between two columns. `a < x < b`, `and` and `or` raise `TypeError`, because Python would drop a part of them without a word.
 - An expression may keep at most 64 values at once. Only a chain nested to the right gets there: `a - (b - (c - ...))`. More raise `BarrowError`.
+
+## SQL
+
+DuckDB runs any SQL on a barrow file:
+
+```python
+import duckdb
+
+trips = bw.dataset("trips.brw")                      # a path or an open File
+duckdb.sql("""
+    select payment_type, count(distinct pickup_location_id), avg(tip_amount)
+    from trips
+    where passenger_count >= 2 and (payment_type = 'Cash' or extra is null)
+    group by payment_type having count(*) > 10
+""").to_arrow_table()
+trips.last_scan                                      # the columns, tests=1, and the filter, because it has an OR
+```
+
+- DuckDB finds the variable `trips`. `con.register("trips", trips)` gives it a name of its own on one connection.
+- DuckDB asks for the columns that a query needs, and hands over a part of the filter. barrow tests what it can of that part on the encoded data, and skips row groups. pyarrow tests the rest.
+- barrow tests comparisons of a column with a constant, `IN`, `NOT IN` with up to 100 constants, `IS NULL` and `IS NOT NULL`, all joined by `AND`. `x = 1 OR x = 2` works like `IN`. When a filter has anything else, such as `a = 1 OR b = 2`, pyarrow tests the whole filter on the rows that barrow leaves.
+- DuckDB 2.0 does not hand over everything. These run in DuckDB, on the decoded column: `LIKE` and other functions, comparisons of two columns, `>`, `>=`, `<>` and `BETWEEN` on floats, a boolean column alone (`WHERE paid`, but `paid = true` is handed over), an integer column with a constant such as `5.5`, durations, and times in nanoseconds.
+- `where` is for such conditions. barrow tests it, and the dataset has only the rows that pass:
+
+```python
+from barrow import col
+
+long = bw.dataset("trips.brw", col("trip_distance") > 100)
+duckdb.sql("select payment_type, count(*) from long group by all")
+```
+
+- `where` uses the names of the file, and the meaning is the one of `f.scan`: `col("x") > 5` does not find NaN. The filter of the query comes on top of it.
+- `last_scan` tells what happened in the last scan: the columns, the number of conditions of DuckDB that barrow tested, and the filter if pyarrow had to test it. A query that names the dataset twice scans it twice, and only the later scan is there.
+- `file` is the open file. `trips.file.num_rows` needs no query, and `trips.file.close()` closes it.
+- The meaning of a filter is the one of DuckDB: `x > 5` finds NaN, and `x IN (0.0)` finds -0.0.
+- Timestamps in seconds and milliseconds without a time zone are `TIMESTAMP` in DuckDB, which has microseconds. A time that does not fit, more than about 290,000 years away, raises an error.
+- `count(*)` reads the first column. When that is long text, it takes as long as reading this text.
+- To DuckDB, `x` and `X` are the same name. So a second `x`, and also an `X`, is called `x_1` or `X_1`. A column without a name is called `v` and its number.
+- `bw.dataset(..., threads=1)` sets the threads that decode. DuckDB has its own, set by `SET threads = 1`.
+- A dataset is one file. Join several with `union all`, and each gets its part of the filter.
+- Only DuckDB can read a dataset. Its methods for pyarrow and polars raise `NotImplementedError`. `pyarrow.dataset.Scanner.from_dataset` cannot be stopped in this way, and ends the process.
+- While barrow finds no row that passes, DuckDB cannot stop the query, so Ctrl-C waits for the end of the scan.
+- With more than about 900 conditions joined by `OR`, DuckDB tests a filter itself. 20,000 conditions joined by `AND` work, and 60,000 end the process. DuckDB's own tables have a lower limit on macOS: 3,000 end the process.
+
+DuckDB does not know how many rows a dataset has, and assumes one. For a join it may then put the large table into memory in place of the small one. In a test with 2,000,000 rows and 1,999 names, that took 50 ms, and 5 ms in the right order. A copy of the small table inside DuckDB does not help. To set the order yourself, turn off two optimizers and write the large table first:
+
+```python
+con = duckdb.connect()
+con.execute("SET disabled_optimizers = 'join_order,build_side_probe_side'")
+con.execute("select z.borough, count(*) from trips t join zones z on t.pickup_location_id = z.zone_id group by all")
+```
 
 ## Joins
 
@@ -75,6 +127,7 @@ A constant is converted to the type of the column, and the meaning of the compar
 | `"view"` | `string_view` | mostly the fastest, and the default when polars, DuckDB or pyarrow read a scan |
 | `"utf8"` | `string` | the default of `to_arrow()` and `take()`, because pyarrow 27 cannot sort or filter views |
 | `"dict"` | `dictionary<uint32, string>` | each batch has a dictionary of its own |
+| `"auto"` | either | `"dict"` for columns that take at most 2 bytes for each row in every row group, `"view"` for the others. `bw.dataset` uses it |
 
 Results of `query` have `string` columns.
 
@@ -169,9 +222,9 @@ For a file that is not in memory the difference is mostly small, because barrow 
 - After a `fork`, the child can use the same `File`, also when threads of the parent were reading.
 - When there is no memory left, most calls raise `BarrowError`. Reading compressed strings is the exception: it ends the process with a message.
 
-## polars and DuckDB
+## Scans in polars and DuckDB
 
 - `scan_polars` reads only the columns that a query needs. It passes on the parts of a filter that compare one column with constants, and polars does the rest. Example: of `(pl.col("a") > 5) & (pl.col("b") > pl.col("c"))`, barrow does the first part.
 - A filter with a Python function, such as `map_elements`, needs the package `cloudpickle`. polars asks for it, for every reader of this kind.
 - NaN is the largest number in polars, so `x > 5` is true for it there. When a column has a NaN, `>` and `>=` on it are left to polars, and the result is the same.
-- DuckDB reads a scan as a stream, and asks for it several times to learn its schema. It does not pass its filters on, so put them into `scan`.
+- DuckDB reads a scan as a stream, and asks for it several times to learn its schema. It does not pass its filters on to a scan, so put them into `scan`, or use `bw.dataset`.

@@ -35,15 +35,15 @@ def table(name: str, shuffled: bool):
     return t.take(np.random.default_rng(1).permutation(len(t))).combine_chunks() if shuffled and name != "zones" else t
 
 
-def prepare(shuffled: bool = False) -> tuple[duckdb.DuckDBPyConnection, dict[str, str]]:
-    """Write the files that are missing. Returns a connection with a schema for each kind of file, and the paths of
-    the barrow files."""
+def prepare(shuffled: bool = False, names=tuple(common.DATASETS)) -> tuple[duckdb.DuckDBPyConnection, dict[str, str]]:
+    """Write the files of these datasets that are missing. Returns a connection with a schema for each kind of file, and
+    the paths of the barrow files."""
     end = ".shuffled" if shuffled else ""
     con = duckdb.connect()
     con.execute(f"SET parquet_metadata_cache = true; ATTACH '{common.OUT / f'queries{end}.duckdb'}' AS native; CREATE SCHEMA parquet")
     there = {name for name, in con.execute("SELECT table_name FROM duckdb_tables() WHERE database_name = 'native'").fetchall()}
     paths = {}
-    for name in common.DATASETS:
+    for name in names:
         brw = common.written(common.OUT / f"{name}{end}.brw", lambda: table(name, shuffled))
         parquet = common.OUT / f"{name}{end}.zstd.parquet"
         if not parquet.exists():

@@ -188,7 +188,8 @@ typedef struct {
 enum {
     BRW_STR_VIEW = 0,   /* utf8_view / binary_view: 16-byte views; dictionary values are not copied per row */
     BRW_STR_UTF8 = 1,   /* utf8 / binary: 32-bit offsets and bytes */
-    BRW_STR_DICT = 2    /* dictionary<uint32, utf8> where the chunk has a dictionary; same schema for all chunks */
+    BRW_STR_DICT = 2,   /* dictionary<uint32, utf8> where the chunk has a dictionary; same schema for all chunks */
+    BRW_STR_AUTO = 3    /* for each column DICT, where its rows share few strings in every chunk, or VIEW */
 };
 
 /* A stream with one batch for each row group, of the columns `cols` (all when ncols < 0) of the

@@ -28,7 +28,7 @@ int brw_out_str(brw_own *o, const brw_col *c, const brw_sv *v, const uint64_t *v
 
 /* A struct array of the children, which are moved. On success `out` owns `o`; on failure the caller still does. */
 int brw_out_struct(brw_own *o, struct ArrowArray *kids, int nkids, size_t n, struct ArrowArray *out);
-/* "+s" with one nullable child for each column. */
-int brw_out_schema(const brw_col *const *cols, const char *const *names, int ncols, int strings, struct ArrowSchema *out);
+/* "+s" with one nullable child for each column. `strings` has the layout of each, but not AUTO. NULL: all are UTF8. */
+int brw_out_schema(const brw_col *const *cols, const char *const *names, int ncols, const uint8_t *strings, struct ArrowSchema *out);
 
 #endif

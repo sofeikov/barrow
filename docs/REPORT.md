@@ -20,7 +20,7 @@ barrow is a columnar file format and a small query engine, built on the kernels 
 
 All means of speed-ups are geometric means. These limits belong next to the numbers:
 
-- barrow cannot run 17 of the 43 ClickBench queries. Four more ran in a simpler form, in both systems. DuckDB is a full SQL system, and barrow is not.
+- barrow cannot run 17 of the 43 ClickBench queries. Four more ran in a simpler form, in both systems. DuckDB is a full SQL system, and barrow is not. DuckDB can run all 43 on barrow files: see "SQL through DuckDB".
 - 11 of the 33 queries were written for this project: 7 on taxi data and 4 on synthetic sensor data. The sensor data is smooth and suits barrow.
 - The files have 2 to 15 million rows and fit into memory. ClickBench here means 2 of its 100 files.
 - The speeds come from one Apple M1 Pro, except in the part "On x86-64". Other programs used less than 10% of it, but differences of a few percent are noise.
@@ -86,6 +86,24 @@ None of the queries that barrow loses in memory were in the last test.
 Only the reasons for adv2, adv3 and cb38 were measured. The others are inferences. With an open file, barrow loses only Q29 and adv6 on 1 thread, and none on 8.
 
 **Row order matters.** ClickBench is stored in an order that puts equal users next to each other, and that suits barrow. In random order it loses three other queries on 1 thread: cb15 (34 against 24 ms), cb35 (33 against 21) and cb16 (58 against 51). On 8 threads it loses cb03 (1.2 against 1.0 ms).
+
+### SQL through DuckDB
+
+`bw.dataset` lets DuckDB run any SQL on a barrow file. barrow reads the columns and tests a part of the filters, and DuckDB does the rest. All 43 ClickBench queries give the same rows as on the Parquet files. The table compares this with DuckDB on its own file and on zstd Parquet. A number above 1x means that DuckDB on barrow is faster. A tie is within 10%.
+
+| 43 ClickBench queries | 1 thread | 8 threads |
+|---|---|---|
+| Against DuckDB's own file, M1 Pro | 0.76x: 7 won, 11 tied, 25 lost | 0.68x: 1 won, 9 tied, 33 lost |
+| Against zstd Parquet, M1 Pro | 1.72x: 34 won, 6 tied, 3 lost | 1.51x: 38 won, 4 tied, 1 lost |
+| Against DuckDB's own file, x86-64 | 0.80x: 8 won, 13 tied, 22 lost | 0.62x: none won, 1 tied, 42 lost |
+| Against zstd Parquet, x86-64 | 1.59x: 32 won, 10 tied, 1 lost | 1.20x: 25 won, 13 tied, 5 lost |
+
+- **So SQL makes barrow files useful, but not faster than DuckDB's own.** barrow's own `query` is 2 to 3 times as fast as the same query as SQL through DuckDB.
+- **Joins can be very slow.** DuckDB does not know how many rows a dataset has, and puts the large table into memory. A join of 15 million taxi rows with 265 zones takes 419 ms, and 78 on DuckDB's own file. On 8 threads it is 236 against 12 ms. A documented setting of DuckDB brings it down to 40 ms: see decision 67.
+- The worst ClickBench query is Q23, `SELECT *` with a `LIKE`: 375 ms, against 38 ms on DuckDB's own file and 254 ms on Parquet. DuckDB does not hand over the `LIKE`. As a condition of the dataset (`where`), it takes 144 ms.
+- On 19 other queries, on taxi, sensor and ClickBench data, the mean against DuckDB's own file is 0.77x on 1 thread and 0.52x on 8. Against zstd Parquet it is 2.0x and 1.3x.
+
+`bench/sql.py` measures this, and `bench/results/sql.json` has all numbers.
 
 ## Size and write time
 
@@ -312,7 +330,7 @@ In order of value:
 ## Where things are
 
 - [README](../README.md): build and use.
-- [DECISIONS.md](DECISIONS.md): 57 decisions with reasons.
+- [DECISIONS.md](DECISIONS.md): 67 decisions with reasons.
 - [FORMAT.md](FORMAT.md): the file format.
 - [reviews/](reviews): the full review reports and the list of fixes.
 - `bench/`: all scripts. `bench/results/`: the raw numbers, with those of the x86-64 desktop in `x86-64/`. The files `*_checked.json` are with checksums. `bench/summary.py` computes the means.

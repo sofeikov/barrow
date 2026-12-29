@@ -115,7 +115,7 @@ def test_scan(f, trips):
 
 def test_libraries_agree(f, trips):
     """pyarrow, polars and DuckDB read the same stream."""
-    for strings in (None, "view", "utf8", "dict"):
+    for strings in (None, "view", "utf8", "dict", "auto"):
         s = f.scan(where=col("tip").not_null(), strings=strings)
         want = trips.filter(pa.compute.is_valid(trips["tip"]))
         assert duckdb.sql("select * from s").to_arrow_table().cast(want.schema).equals(want)
@@ -211,8 +211,8 @@ def test_wrong_requests(f, zones):
         (ValueError, "there is no join", lambda: f.query(bw.count(), group_by=[bw.dim("borough")])), (TypeError, "barrow.Join", lambda: f.query(bw.count(), join=zones)),
         (ValueError, "the result has zone, count", lambda: f.query(bw.count(), group_by="zone", order_by="fare")),
         (ValueError, "1 aggregates", lambda: f.query(bw.count(), group_by="zone", order_by=1)), (ValueError, "order_by is -1", lambda: f.query(bw.count(), order_by=-1)),
-        (ValueError, "the limit is -1", lambda: f.query(bw.count(), limit=-1)), (ValueError, "view, utf8, dict", lambda: f.scan(strings="utf-8")),
-        (ValueError, "view, utf8, dict", lambda: f.take([1], strings="utf-8")), (TypeError, "a str", lambda: col(5)),
+        (ValueError, "the limit is -1", lambda: f.query(bw.count(), limit=-1)), (ValueError, "view, utf8, dict, auto", lambda: f.scan(strings="utf-8")),
+        (ValueError, "view, utf8, dict, auto", lambda: f.take([1], strings="utf-8")), (TypeError, "a str", lambda: col(5)),
     ]:
         with pytest.raises(error, match=text):
             call()
