@@ -116,7 +116,15 @@ What you should know about these numbers:
   <img src="docs/images/sizes-light.svg" alt="Bar chart of file sizes in MB. ClickBench: barrow 231, barrow with text small 153, Parquet zstd from pyarrow 190 and from DuckDB 170, DuckDB 347. Taxi: 179, 194, 188, 305. Sensors: 93, 111, 105, 89.">
 </picture>
 
-Numbers do well. Long text does not, with the default setting: ClickBench is 22% larger than zstd Parquet from pyarrow, and 36% larger than from DuckDB. `write_table(..., text="small")` uses zstd for long text and makes the smallest file of the five, and then the first query on such a column is slower.
+Numbers do well. Long text does not, with the default setting: ClickBench is 22% larger than zstd Parquet from pyarrow, and 36% larger than from DuckDB. With its rows in random order, it is 34% and 39% larger. `write_table(..., text="small")` uses zstd for long text and makes the smallest file of the five, and then the first query on such a column is slower.
+
+You can also choose this for each column. Use `"small"` for long text that your queries rarely read:
+
+```python
+bw.write_table(hits, "hits.brw", text={"Referer": "small", "OriginalURL": "small"})
+```
+
+None of the 33 queries reads these two columns. The file then has 185 MB, 3% less than Parquet from pyarrow, and every other column has the same bytes as before.
 
 ### Single rows and wide tables
 
@@ -151,7 +159,7 @@ What it does not have: SQL of its own, *or* across columns, `count(distinct)`, `
 | **Same results without the tricks** | Each query also runs with each idea switched off, and with 1 and 8 threads. |
 | **Damage is found** | Each chunk and the footer have a checksum. The tests change one byte in every region of a file, and each way to read it gives an error or the right result. |
 | **Memory-safe by test** | The C tests read damaged bytes under AddressSanitizer and UndefinedBehaviorSanitizer. |
-| **Decisions are written down** | [78 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
+| **Decisions are written down** | [79 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
 
 And why not to: AI agents wrote this code and these documents, and no person has reviewed all of it. Do not keep your only copy of any data in a `barrow` file.
 

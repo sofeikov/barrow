@@ -159,6 +159,30 @@ Times in ms for the column `URL` of ClickBench, 1 thread / 8 threads, files in m
 - Columns without long text are the same in all three. `disable=["zstd"]` does the same as `"fast"`.
 - A file with zstd needs a version of barrow that knows it. An older one raises an error that names the version of the file. Files without zstd are the same as before.
 
+### A setting for each column
+
+`text` also takes a dict from names of columns to settings. The name `"*"` stands for all columns that the dict does not name. Without `"*"`, these are `"fast"`.
+
+```python
+bw.write_table(t, "hits.brw", text={"Referer": "small", "OriginalURL": "small"})     # the others are "fast"
+bw.write_table(t, "hits.brw", text={"URL": "fast", "*": "small"})                    # all but one are "small"
+```
+
+Use `"small"` for long text that queries rarely read, and `"fast"` for text that they filter, group by, or fetch in single rows. Example: with the first line, ClickBench has 185 MB and not 231. None of its 33 benchmark queries reads these two columns, and every other column has the same bytes as with `"fast"`.
+
+`File.sizes()` shows which columns are large. A file can be written again with other settings, without the source:
+
+```python
+with bw.open("hits.brw") as f:
+    sizes = f.sizes()
+    print(sorted(sizes, key=sizes.get, reverse=True)[:3])                            # ['URL', 'Referer', 'OriginalURL']
+    bw.write_table(f.scan(), "smaller.brw", text={"Referer": "small", "OriginalURL": "small"})
+```
+
+- A name that is not in the table, or whose columns have no text, raises `ValueError`. So a typing error does not pass in silence. `"*"` may also stand for columns without text. They are the same with every setting.
+- Several columns may have the same name. Then the setting holds for all of them that have text.
+- A column that is itself called `*` cannot be named. It gets the setting of `"*"`.
+
 ## Files
 
 - A new file appears under its name only when it is complete. Until then it has another name that ends in `.tmp`. Two programs may write the same path at once; the last one to finish wins.

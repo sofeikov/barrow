@@ -298,6 +298,6 @@ The smallest and largest value of each piece of a column. A reader looks at them
 
 ### zstd
 
-A general compressor. It usually makes text smaller than FSST does, but a frame has to be decompressed as a whole. barrow uses it only when you ask for it, with `text="auto"` or `text="small"`. [[ see(4) ]]
+A general compressor. It usually makes text smaller than FSST does, but a frame has to be decompressed as a whole. barrow uses it only when you ask for it, with `text="auto"` or `text="small"`, for the whole file or for single columns. [[ see(4) ]]
 
 </div>

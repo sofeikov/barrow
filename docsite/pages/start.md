@@ -326,11 +326,12 @@ Most of the time you need none of them.
 | `write_table(text="fast")` | The default. Long text gets FSST, and any single row is quick to read | Keep it, unless the file is too large |
 | `text="auto"` | Dictionaries of long text are also compressed with zstd, where that saves much | For columns with long texts that repeat, such as web addresses |
 | `text="small"` | zstd wherever it makes long text at least 10% smaller | For logs, comments, JSON. Smallest file, slowest to write, and single rows of long text take longer |
+| `text={"note": "small"}` | A setting for each column. The others are `"fast"`, or what `"*"` says | For a large file with long text that your queries rarely read |
 | `write_table(rg_rows=131072)` | Rows in a row group, a multiple of 1,024 | Keep it |
 | `threads=0` | For writing, `scan`, `take` and `query`: 0 takes all processors, on a Mac all performance cores | `threads=1` leaves the others to other programs |
 | `open(verify=True)` | Compares the checksum of each piece of the file when it is used first | Keep it. Without, damage can give a wrong answer and no error ([chapter 11](/report/trust/)) |
 
-The [reference](/api/#long-text) has sizes and times for the three values of `text`.
+The [reference](/api/#long-text) has sizes and times for the three settings of `text`.
 
 ## Try your own Parquet file
 
