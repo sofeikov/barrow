@@ -250,7 +250,7 @@ The last one shows how a wrong choice comes about. For the codes of a dictionary
 This is a mild test, because all three data sets were used while the writer was built. A test with 4,500 random columns found one that was 50% larger than the best way that was tried ([decision 34](/decisions/#n34)). And some things the writer does not do at all:
 
 - **It does not sort.** The order of the rows often decides more than any encoding. The shop numbers took 166,056 bytes in random order, and 26,624 in the order of the sales.
-- **It does not know your queries.** The weights are the same for every column, whether you filter by it or never read it. If a file is only kept, `text="small"` is the better choice.
+- **It does not know your queries.** The weights are the same for every column, whether you filter by it or never read it. If a file is only kept, `text="small"` is the better choice. If your queries rarely read some of its long text columns, give `"small"` [only to these](/report/strings/#a-setting-for-each-column).
 - **It looks at each column alone.** If one column follows from another, such as a city from a postal code, both are stored.
 
 ::: takeaway In short

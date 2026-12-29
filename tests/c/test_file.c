@@ -426,12 +426,63 @@ static void test_types(void)
             snprintf(names[c], sizeof names[c], "col %zu", c);
             cols[c] = random_column(FORMATS[c], names[c], n, (int)((round + c) % KIND_COUNT), (int)((round / 6 + c * 5) % 6));
         }
+        int32_t each[NFORMATS];
+        for (size_t c = 0; c < NFORMATS; c++) each[c] = (int32_t)((round + c) % 3);
         brw_write_opts o = { .rg_rows = round % 2 ? 1024 : 4096, .max_depth = (int32_t)(round % 4) - 1, .nthreads = (int32_t)(round % 3),
-                             .text = (int32_t)(round / 2 % 3), .disable = round / 6 % 2 ? NO_DICT_OR_FSST : 0 };
+                             .text = (int32_t)(round / 2 % 3), .disable = round / 6 % 2 ? NO_DICT_OR_FSST : 0, .col_text = round % 5 < 2 ? each : NULL };
         write_file(cols, NFORMATS, n, &o, round % 4 != 0);
         check_file(cols, NFORMATS, n, o.rg_rows, round % 2 ? 0 : BRW_OPEN_NO_VERIFY);
         for (size_t c = 0; c < NFORMATS; c++) column_free(&cols[c]);
     }
+}
+
+/* With `col_text`, each column gets the same nodes as in a file where `text` is its profile. The array may go
+ * away once the writer is open, and `text` does not count. */
+static void test_col_text(void)
+{
+    enum { N = 6000, COLS = 7 };
+    column cols[COLS];
+    char names[COLS][16];
+    for (int c = 0; c < COLS; c++) {
+        snprintf(names[c], sizeof names[c], "col %d", c);
+        cols[c] = random_column(c == 3 ? "l" : c % 2 ? "vu" : "z", names[c], N, KIND_SPECIAL, 0);
+    }
+    char want[3][COLS][2][128], got[128];
+    int differ = 0;
+    for (int32_t p = 0; p < 3; p++) {
+        write_file(cols, COLS, N, &(brw_write_opts){ .rg_rows = 4096, .max_depth = -1, .disable = NO_DICT_OR_FSST, .text = p }, false);
+        brw_file *f = brw_open(PATH, 0);
+        NEED(f, "%s", brw_last_error());
+        for (uint32_t c = 0; c < COLS; c++) for (uint32_t g = 0; g < 2; g++) brw_describe(f, g, c, want[p][c][g], sizeof want[p][c][g]);
+        for (uint32_t c = 0; c < COLS; c++) differ += p == BRW_TEXT_SMALL && strcmp(want[0][c][0], want[p][c][0]) != 0;
+        brw_close(f);
+    }
+    CHECK(differ == COLS - 1, "%d columns use zstd with SMALL", differ);
+    for (int32_t shift = 0; shift < 3; shift++) {
+        int32_t each[COLS];
+        for (int c = 0; c < COLS; c++) each[c] = (c + shift) % 3;
+        schema s = make_schema(cols, COLS);
+        brw_writer *w = brw_writer_open(PATH, &s.root, &(brw_write_opts){ .rg_rows = 4096, .max_depth = -1, .disable = NO_DICT_OR_FSST, .text = shift, .col_text = each });
+        NEED(w, "%s", brw_last_error());
+        memset(each, 0x7f, sizeof each);
+        for (size_t at = 0; at < N; at += 4096) {
+            struct ArrowArray batch = make_batch(cols, COLS, at, brw_min(4096, N - at), 0);
+            NEED(brw_writer_write(w, &batch) == 0, "%s", brw_last_error());
+            array_free(&batch);
+        }
+        NEED(brw_writer_close(w) == 0, "%s", brw_last_error());
+        schema_free(&s);
+        check_file(cols, COLS, N, 4096, BRW_OPEN_VERIFY);
+        brw_file *f = brw_open(PATH, 0);
+        NEED(f, "%s", brw_last_error());
+        for (uint32_t c = 0; c < COLS; c++)
+            for (uint32_t g = 0; g < 2; g++) {
+                brw_describe(f, g, c, got, sizeof got);
+                CHECK(!strcmp(got, want[(c + (uint32_t)shift) % 3][c][g]), "column %u, group %u: %s", c, g, got);
+            }
+        brw_close(f);
+    }
+    for (int c = 0; c < COLS; c++) column_free(&cols[c]);
 }
 
 static void test_shapes(void)
@@ -630,6 +681,15 @@ static void test_refusals(void)
     CHECK(!brw_writer_open(PATH, &s.root, &(brw_write_opts){ .max_depth = 99 }), "depth");
     for (int32_t text = -1; text <= 3; text += 4)
         CHECK(!brw_writer_open(PATH, &s.root, &(brw_write_opts){ .text = text }) && error_has("profile"), "profile %d", text);
+    schema two = make_schema((column[]){ { .name = "number", .format = "l" }, c }, 2);
+    for (int i = 0; i < 4; i++) {
+        int32_t each[2] = { BRW_TEXT_SMALL, BRW_TEXT_SMALL };
+        each[i % 2] = i / 2 ? -1 : 3;
+        CHECK(!brw_writer_open(PATH, &two.root, &(brw_write_opts){ .col_text = each }) && error_has(i % 2 ? "column 'text': unknown profile" : "column 'number': unknown profile"),
+              "column %d: %s", i % 2, brw_last_error());
+    }
+    schema_free(&two);
+    CHECK(unfinished() == 0, "a file from a refused option");
     CHECK(!brw_writer_open("/nonexistent directory/x", &s.root, NULL) && error_has("nonexistent"), "%s", brw_last_error());
     struct ArrowSchema dict = { .format = "u" };
     s.kids[0].dictionary = &dict;
@@ -1135,7 +1195,8 @@ int main(int argc, char **argv)
     snprintf(PATH, sizeof PATH, "%s.%d.brw", argv[0], (int)getpid());
     if (argc > 2) rounds = atoi(argv[2]);
     static const struct { const char *name; void (*run)(void); } TESTS[] = {
-        { "checksum", test_checksum }, { "types", test_types },           { "shapes", test_shapes },   { "refusals", test_refusals },
+        { "checksum", test_checksum }, { "types", test_types },           { "col text", test_col_text },
+        { "shapes", test_shapes },     { "refusals", test_refusals },
         { "two writers", test_two_writers }, { "versions", test_versions },
         { "compile", test_compile },   { "predicates", test_predicates }, { "threads", test_threads }, { "corrupt", test_corrupt },
     };

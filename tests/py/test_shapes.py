@@ -95,9 +95,9 @@ def null_mask(rng, m: int) -> np.ndarray:
     return np.repeat(rng.random(m // 700 + 1) < 0.3, 700)[:m] if share is None else rng.random(m) < share
 
 
-def column(rng, n: int, rg_rows: int, large: bool) -> Column:
+def column(rng, n: int, rg_rows: int, large: bool, types: list | None = None) -> Column:
     """Its values come from one domain, but every row group has them in another way."""
-    t = pick(rng, LARGE_TYPES if large and rng.random() < 0.6 else TYPES)
+    t = pick(rng, types or (LARGE_TYPES if large and rng.random() < 0.6 else TYPES))
     k = pick(rng, [1, 2, 5, 40, 300, 3000, *([70_000, 300_000, 300_000] if large else [9000])])
     values, nullable, at, mask = domain(rng, t, k), rng.random() < 0.5, np.empty(n, np.int64), np.zeros(n, bool)
     for a in range(0, n, rg_rows):
@@ -316,6 +316,8 @@ def check(seed: int, large: bool) -> None:
     n = pick(rng, [150_000, 300_000, 420_000] if large else [1, 1000, 1024, 5000, 20_000, 40_000])
     rg_rows = pick(rng, [16384, 65536, 131072] if large else [1024, 2048, 8192, 16384, 131072])
     fact = [column(rng, n, rg_rows, large) for _ in range(rng.integers(2, 6))]
+    own = rng.random() < 0.3       # each column has its own setting for text
+    fact += [column(rng, n, rg_rows, large, TEXTS) for _ in range(2 if own else 0)]
     fact += [Column(pa.int64(), [], pa.array(v)) for v in (rng.integers(0, 1_000_000, n), np.arange(n))]
     dim, on = second_table(rng, fact, large)
     path, table = Path(DIR.name), table_of(fact, "c")
@@ -323,6 +325,9 @@ def check(seed: int, large: bool) -> None:
     text = pick(rng, ["auto", "auto", "fast", "small", "small"])
     if text == "small" and rng.random() < 0.5:
         without = [e for e in without if e != "zstd"] + ["dict", "fsst"]      # most text is zstd then
+    if own:
+        strings = [f.name for f in table.schema if f.type in (pa.string(), pa.string_view(), pa.binary(), pa.binary_view())]
+        text = {"*": text} | {name: pick(rng, ["auto", "fast", "small"]) for name in strings if rng.random() < 0.7}
     bw.write_table(table, path / "fact.brw", rg_rows=rg_rows, disable=without, max_depth=pick(rng, [0, 1, 2, 2, 2, 3]), text=text)
     bw.write_table(table_of(dim, "d"), path / "dim.brw", rg_rows=pick(rng, [1024, 131072]), text="auto")
     with duckdb.connect() as con, bw.open(path / "fact.brw") as f, bw.open(path / "dim.brw") as d:

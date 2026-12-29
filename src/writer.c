@@ -16,6 +16,7 @@ enum { SRC_FIXED, SRC_BOOL, SRC_OFFSETS32, SRC_OFFSETS64, SRC_VIEWS };
 typedef struct {
     brw_col col;               /* its name and format are owned */
     int src;
+    int text;                  /* BRW_TEXT_* */
     brw_buf buf;               /* the chunk of the row group being written */
     uint32_t version;          /* that it needs */
     rec_chunk rec;
@@ -37,7 +38,7 @@ struct brw_writer {
     uint32_t rg_rows, ncols, nrgs;
     uint32_t version;          /* that the chunks so far need */
     int nthreads;
-    brw_enc_opts enc;
+    brw_enc_opts enc;          /* without `text`, which each column has */
     wcol *cols;
     scratch *scratch;          /* one for each worker */
     int workers;
@@ -78,6 +79,8 @@ static int add_column(wcol *c, const struct ArrowSchema *s, uint32_t i)
     c->col.format = strdup(format);
     return c->col.name && c->col.format ? 0 : brw_fail("out of memory");
 }
+
+static bool known_text(int text) { return text >= BRW_TEXT_FAST && text <= BRW_TEXT_SMALL; }
 
 static void writer_free(brw_writer *w)
 {
@@ -133,8 +136,8 @@ static int writer_init(brw_writer *w, const char *path, const struct ArrowSchema
     w->enc.depth = !o || o->max_depth == -1 ? 2 : o->max_depth;
     if (w->enc.depth < 0 || w->enc.depth > MAX_DEPTH) return brw_fail("max_depth is %d; it must be 0 to %d, or -1", w->enc.depth, MAX_DEPTH);
     w->enc.disable = o ? o->disable & ((1u << BRW_ENC_COUNT) - 1) & ~(1u << BRW_ENC_RAW | 1u << BRW_ENC_STR_RAW) : 0;
-    w->enc.text = o ? o->text : BRW_TEXT_FAST;
-    if (w->enc.text < BRW_TEXT_FAST || w->enc.text > BRW_TEXT_SMALL) return brw_fail("unknown profile %d for text", w->enc.text);
+    int text = o ? o->text : BRW_TEXT_FAST;
+    if (!known_text(text)) return brw_fail("unknown profile %d for text", text);
     w->nthreads = o ? o->nthreads : 0;
     w->workers = brw_workers(w->nthreads);
 
@@ -143,7 +146,11 @@ static int writer_init(brw_writer *w, const char *path, const struct ArrowSchema
     w->scratch = calloc((size_t)w->workers, sizeof *w->scratch);
     if (!w->path || !w->cols || !w->scratch) return brw_fail("out of memory");
     w->ncols = (uint32_t)schema->n_children;
-    for (uint32_t c = 0; c < w->ncols; c++) if (add_column(&w->cols[c], schema->children[c], c)) return -1;
+    for (uint32_t c = 0; c < w->ncols; c++) {
+        if (add_column(&w->cols[c], schema->children[c], c)) return -1;
+        w->cols[c].text = o && o->col_text ? o->col_text[c] : text;
+        if (!known_text(w->cols[c].text)) return brw_fail("column '%.80s': unknown profile %d for text", w->cols[c].col.name, w->cols[c].text);
+    }
 
     if (create_tmp(w)) return -1;
     w->version = 1;
@@ -438,7 +445,9 @@ static int encode_chunk(const brw_writer *w, wcol *c, const struct ArrowArray *a
             brw_sv *v = s->values;
             if (gather_str(c, a, from, n, valid, v)) return -1;
             zone_str(v, n, z);
-            if (brw_enc_str((brw_strs){ v, n, valid }, &w->enc, out)) return -1;
+            brw_enc_opts enc = w->enc;
+            enc.text = c->text;
+            if (brw_enc_str((brw_strs){ v, n, valid }, &enc, out)) return -1;
         } else {
             const uint64_t *v = gather_num(c, a->buffers[1], from, n, valid, s->values);
             if (c->col.cls == BRW_CLS_F64 || c->col.xform == BRW_XF_F32) zone_float(v, n, c->col.xform == BRW_XF_F32, z);

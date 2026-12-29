@@ -1,0 +1,406 @@
+{
+ "machine": {
+  "cpu": "Apple M1 Pro",
+  "cores": 10,
+  "versions": {
+   "python": "3.13.12",
+   "numpy": "2.5.5",
+   "pyarrow": "27.0.0",
+   "duckdb": "2.0.1",
+   "polars": "2.2.0",
+   "vortex": "0.99.0",
+   "lance": "15.0.0"
+  }
+ },
+ "rows": [
+  {
+   "data": "size",
+   "order": "stored",
+   "format": "fast",
+   "bytes": 231360856,
+   "write_seconds": {
+    "1": 2.5460821250017034,
+    "8": 0.718141375000414
+   }
+  },
+  {
+   "data": "size",
+   "order": "stored",
+   "format": "mixed",
+   "bytes": 184843544,
+   "write_seconds": {
+    "1": 3.7452829999965616,
+    "8": 1.526811625000846
+   }
+  },
+  {
+   "data": "size",
+   "order": "stored",
+   "format": "small",
+   "bytes": 152883288,
+   "write_seconds": {
+    "1": 4.838634166000702,
+    "8": 1.6205014160004794
+   }
+  },
+  {
+   "data": "size",
+   "order": "stored",
+   "format": "parquet pyarrow",
+   "bytes": 190135539
+  },
+  {
+   "data": "size",
+   "order": "stored",
+   "format": "parquet duckdb",
+   "bytes": 170493222
+  },
+  {
+   "data": "size",
+   "order": "random",
+   "format": "fast",
+   "bytes": 437599136,
+   "write_seconds": {}
+  },
+  {
+   "data": "size",
+   "order": "random",
+   "format": "mixed",
+   "bytes": 372545120,
+   "write_seconds": {}
+  },
+  {
+   "data": "size",
+   "order": "random",
+   "format": "small",
+   "bytes": 304241248,
+   "write_seconds": {}
+  },
+  {
+   "data": "size",
+   "order": "random",
+   "format": "parquet pyarrow",
+   "bytes": 325624176
+  },
+  {
+   "data": "size",
+   "order": "random",
+   "format": "parquet duckdb",
+   "bytes": 315264934
+  },
+  {
+   "data": "queries",
+   "query": "adv7",
+   "threads": 1,
+   "fast": 28.02716699807206,
+   "mixed": 48.17687499598833,
+   "small": 48.24116600502748,
+   "native": 52.4714999992284
+  },
+  {
+   "data": "queries",
+   "query": "adv8",
+   "threads": 1,
+   "fast": 83.77204200223787,
+   "mixed": 101.90554200380575,
+   "small": 123.54833300196333,
+   "native": 135.66524999623653
+  },
+  {
+   "data": "queries",
+   "query": "adv9",
+   "threads": 1,
+   "fast": 106.51774999860208,
+   "mixed": 132.2849169955589,
+   "small": 154.64545800205087,
+   "native": 165.36945800180547
+  },
+  {
+   "data": "queries",
+   "query": "Q23 as SQL",
+   "threads": 1,
+   "fast": 344.20445899741026,
+   "mixed": 382.06699999864213,
+   "small": 405.0563749988214,
+   "native": 38.57416699611349
+  },
+  {
+   "data": "queries",
+   "query": "Q28 as SQL",
+   "threads": 1,
+   "fast": 1367.268125002738,
+   "mixed": 1378.7837499985471,
+   "small": 1384.5258749934146,
+   "native": 1035.1689999952214
+  },
+  {
+   "data": "queries",
+   "query": "Q39 as SQL",
+   "threads": 1,
+   "fast": 100.50858400063589,
+   "mixed": 108.0279169982532,
+   "small": 114.77504100184888,
+   "native": 87.0253329994739
+  },
+  {
+   "data": "queries",
+   "query": "adv7",
+   "threads": 8,
+   "fast": 5.7521250055287965,
+   "mixed": 7.58920799853513,
+   "small": 7.680834001803305,
+   "native": 18.46800000203075
+  },
+  {
+   "data": "queries",
+   "query": "adv8",
+   "threads": 8,
+   "fast": 13.139125003363006,
+   "mixed": 16.157333004230168,
+   "small": 19.428875006269664,
+   "native": 22.834167000837624
+  },
+  {
+   "data": "queries",
+   "query": "adv9",
+   "threads": 8,
+   "fast": 18.351709004491568,
+   "mixed": 22.091499995440245,
+   "small": 24.813042000459973,
+   "native": 32.82545800175285
+  },
+  {
+   "data": "queries",
+   "query": "Q23 as SQL",
+   "threads": 8,
+   "fast": 75.34554199810373,
+   "mixed": 75.55962500191526,
+   "small": 79.83654100098647,
+   "native": 22.547125001437962
+  },
+  {
+   "data": "queries",
+   "query": "Q28 as SQL",
+   "threads": 8,
+   "fast": 237.29204100527568,
+   "mixed": 239.65512499853503,
+   "small": 239.9084579956252,
+   "native": 189.39895899529802
+  },
+  {
+   "data": "queries",
+   "query": "Q39 as SQL",
+   "threads": 8,
+   "fast": 32.3946669959696,
+   "mixed": 33.846874997834675,
+   "small": 35.2990410028724,
+   "native": 24.512583993782755
+  },
+  {
+   "data": "rows",
+   "columns": "the two",
+   "rows": 1,
+   "threads": 8,
+   "fast": 2.6653124987205956,
+   "mixed": 3.9838954980950803,
+   "small": 4.01087499994901
+  },
+  {
+   "data": "rows",
+   "columns": "the two",
+   "rows": 100,
+   "threads": 8,
+   "fast": 8.462207995762583,
+   "mixed": 12.925000002724119,
+   "small": 12.716229000943713
+  },
+  {
+   "data": "rows",
+   "columns": "the two",
+   "rows": 10000,
+   "threads": 8,
+   "fast": 8.804520497506019,
+   "mixed": 16.66308349740575,
+   "small": 16.93693749984959
+  },
+  {
+   "data": "rows",
+   "columns": "long text",
+   "rows": 1,
+   "threads": 8,
+   "fast": 3.666312499262858,
+   "mixed": 4.5806870002707,
+   "small": 5.041374999564141
+  },
+  {
+   "data": "rows",
+   "columns": "long text",
+   "rows": 100,
+   "threads": 8,
+   "fast": 18.620333496073727,
+   "mixed": 22.111562502686866,
+   "small": 26.78895800272585
+  },
+  {
+   "data": "rows",
+   "columns": "long text",
+   "rows": 10000,
+   "threads": 8,
+   "fast": 19.977353997091996,
+   "mixed": 26.502708500629524,
+   "small": 32.72481249587145
+  },
+  {
+   "data": "scan",
+   "columns": "the two",
+   "threads": 1,
+   "fast": 87.46387499559205,
+   "mixed": 125.24562500038883,
+   "small": 124.23037499684142
+  },
+  {
+   "data": "scan",
+   "columns": "the two",
+   "threads": 8,
+   "fast": 18.445791996782646,
+   "mixed": 20.200082995870616,
+   "small": 20.4761659988435
+  },
+  {
+   "data": "scan",
+   "columns": "all",
+   "threads": 1,
+   "fast": 393.4625839974615,
+   "mixed": 430.6661670052563,
+   "small": 449.61633299681125
+  },
+  {
+   "data": "scan",
+   "columns": "all",
+   "threads": 8,
+   "fast": 79.32204199460102,
+   "mixed": 75.13929199922131,
+   "small": 78.93579200026579
+  },
+  {
+   "data": "random",
+   "order": "random",
+   "query": "adv7",
+   "threads": 1,
+   "fast": 30.421499999647494,
+   "mixed": 51.452291998430155,
+   "small": 51.42225000599865,
+   "native": 64.9694579988136
+  },
+  {
+   "data": "random",
+   "order": "random",
+   "query": "adv8",
+   "threads": 1,
+   "fast": 185.40016699989792,
+   "mixed": 235.8766250035842,
+   "small": 297.0307919968036,
+   "native": 224.85937499732245
+  },
+  {
+   "data": "random",
+   "order": "random",
+   "query": "adv9",
+   "threads": 1,
+   "fast": 174.02037500141887,
+   "mixed": 232.4422500023502,
+   "small": 298.0961670036777,
+   "native": 288.4416250017239
+  },
+  {
+   "data": "random",
+   "order": "random",
+   "query": "Q23 as SQL",
+   "threads": 1,
+   "fast": 441.71033299789997,
+   "mixed": 514.0970409993315,
+   "small": 569.1514999998617,
+   "native": 180.9866659968975
+  },
+  {
+   "data": "random",
+   "order": "random",
+   "query": "Q28 as SQL",
+   "threads": 1,
+   "fast": 1444.1602919978322,
+   "mixed": 1499.2657909970148,
+   "small": 1497.0595830018283,
+   "native": 1679.834333001054
+  },
+  {
+   "data": "random",
+   "order": "random",
+   "query": "Q39 as SQL",
+   "threads": 1,
+   "fast": 136.54645800124854,
+   "mixed": 227.86108299624175,
+   "small": 323.77845799783245,
+   "native": 224.94154099695152
+  },
+  {
+   "data": "random",
+   "order": "random",
+   "query": "adv7",
+   "threads": 8,
+   "fast": 6.213916996784974,
+   "mixed": 9.95179200253915,
+   "small": 9.928749997925479,
+   "native": 11.454250001406763
+  },
+  {
+   "data": "random",
+   "order": "random",
+   "query": "adv8",
+   "threads": 8,
+   "fast": 29.05191599711543,
+   "mixed": 35.74591700453311,
+   "small": 44.61349999473896,
+   "native": 35.95345799840288
+  },
+  {
+   "data": "random",
+   "order": "random",
+   "query": "adv9",
+   "threads": 8,
+   "fast": 30.432333995122463,
+   "mixed": 38.70029200334102,
+   "small": 48.782999998365995,
+   "native": 45.98354100016877
+  },
+  {
+   "data": "random",
+   "order": "random",
+   "query": "Q23 as SQL",
+   "threads": 8,
+   "fast": 89.72754099522717,
+   "mixed": 92.88912500051083,
+   "small": 98.11420900223311,
+   "native": 33.0796249982086
+  },
+  {
+   "data": "random",
+   "order": "random",
+   "query": "Q28 as SQL",
+   "threads": 8,
+   "fast": 233.37754199746996,
+   "mixed": 240.4937079991214,
+   "small": 243.23670800367836,
+   "native": 266.15175000188174
+  },
+  {
+   "data": "random",
+   "order": "random",
+   "query": "Q39 as SQL",
+   "threads": 8,
+   "fast": 33.02337499917485,
+   "mixed": 44.62529200100107,
+   "small": 60.926291000214405,
+   "native": 42.953374999342486
+  }
+ ]
+}

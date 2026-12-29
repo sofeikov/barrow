@@ -119,7 +119,7 @@ int helper_layout(const char *name, uint32_t *out)
     LAYOUT(ArrowArrayStream, F(ArrowArrayStream, get_schema), F(ArrowArrayStream, get_next), F(ArrowArrayStream, get_last_error),
            F(ArrowArrayStream, release), F(ArrowArrayStream, private_data))
     LAYOUT(brw_write_opts, F(brw_write_opts, rg_rows), F(brw_write_opts, max_depth), F(brw_write_opts, disable), F(brw_write_opts, nthreads),
-           F(brw_write_opts, text))
+           F(brw_write_opts, text), F(brw_write_opts, col_text))
     LAYOUT(brw_bytes, F(brw_bytes, p), F(brw_bytes, len))
     LAYOUT(brw_pred, F(brw_pred, col), F(brw_pred, op), F(brw_pred, nvals), F(brw_pred, pad), F(brw_pred, i64), F(brw_pred, f64), F(brw_pred, str))
     LAYOUT(brw_expr, F(brw_expr, op), F(brw_expr, col), F(brw_expr, value))

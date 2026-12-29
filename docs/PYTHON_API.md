@@ -156,8 +156,33 @@ Times in ms for the column `URL` of ClickBench, 1 thread / 8 threads, files in m
 - With `"small"`, a `File` keeps the text that it decompressed, at most 256 MB of it. So later queries are faster.
 - With `"small"`, single rows of long text take longer. Example: 100 random documents of 6 KB take 23 ms on one thread, and 4 ms with the other two.
 - ClickBench takes 1.9 times as long to write with `"small"` as with `"fast"` on 1 thread, and 2.4 times on 8. `"auto"` takes about as long as `"fast"`.
-- Columns without long text are the same in all three. `disable=["zstd"]` does the same as `"fast"`.
+- Columns without text are the same in all three. Text with few different short values is the same or nearly so. Short strings with many different values, such as names, also get zstd with `"small"`, and can take half the space. `disable=["zstd"]` does the same as `"fast"`.
 - A file with zstd needs a version of barrow that knows it. An older one raises an error that names the version of the file. Files without zstd are the same as before.
+
+### A setting for each column
+
+`text` also takes a dict from names of columns to settings. The name `"*"` stands for all columns that the dict does not name. Without `"*"`, these are `"fast"`.
+
+```python
+bw.write_table(t, "hits.brw", text={"Referer": "small", "OriginalURL": "small"})
+bw.write_table(t, "hits.brw", text={"URL": "fast", "*": "small"})                    # "*": all that are not named
+```
+
+Use `"small"` for long text that queries rarely read, and `"fast"` for text that they filter, group by, or fetch in single rows. Example: with the first line, ClickBench has 185 MB and not 231. Of its 43 queries, only Q23, Q28 and Q39 read one of these two columns. Every other column has the same bytes as with `"fast"`.
+
+`File.sizes()` shows which columns are large. A file can be written again with other settings, without the source:
+
+```python
+with bw.open("default.brw") as f:              # written without `text`
+    sizes = f.sizes()
+    print(sorted(sizes, key=sizes.get, reverse=True)[:3])        # ['URL', 'Referer', 'OriginalURL']
+    bw.write_table(f.scan(), "smaller.brw", text={"Referer": "small", "OriginalURL": "small"})
+```
+
+- The new file does not take over the settings of the old one. A column that is not named is `"fast"` again.
+- A name that is not in the table, or whose columns have no text, raises `ValueError`. So a typing error does not pass in silence. `"*"` may also stand for columns without text. They are the same with every setting.
+- Several columns may have the same name. Then the setting holds for all of them that have text.
+- A column that is itself called `*` cannot be named. It gets the setting of `"*"`.
 
 ## Files
 

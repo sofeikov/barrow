@@ -272,11 +272,11 @@ bw.write_table(visits, "visits.brw", text="small")
 |---|---|---|---|
 | `"fast"`, the default | never | [[ sizes["barrow fast"].bytes | mb ]] | [[ sizes["barrow fast"].seconds["1"] | round(1) ]] s |
 | `"auto"` | for the entries of a dictionary, where it saves 15% of their text compared with FSST | [[ sizes["barrow auto"].bytes | mb ]] | [[ sizes["barrow auto"].seconds["1"] | round(1) ]] s |
-| `"small"` | for all text, where it makes a column 10% smaller, and with a slower and better level of zstd | [[ sizes["barrow small"].bytes | mb ]] | [[ sizes["barrow small"].seconds["1"] | round(1) ]] s |
+| `"small"` | for all text, where the strings take 10% less, and with a slower and better level of zstd | [[ sizes["barrow small"].bytes | mb ]] | [[ sizes["barrow small"].seconds["1"] | round(1) ]] s |
 | Parquet with zstd, from pyarrow | for all columns | [[ sizes["parquet zstd"].bytes | mb ]] | [[ sizes["parquet zstd"].seconds["1"] | round(1) ]] s |
 | Parquet with zstd, from DuckDB | for all columns | [[ sizes["parquet zstd duckdb"].bytes | mb ]] | [[ sizes["parquet zstd duckdb"].seconds["1"] | round(1) ]] s |
 
-The times are for one thread. The writer decides again in each column and row group, from a sample. Numbers are stored in the same way with all three settings, and short text nearly so.
+The times are for one thread. The writer decides again in each column and row group, from a sample. Numbers are stored in the same way with all three settings, and so is most text with few different short values.
 
 **With its default settings, barrow's file is [[ sizes.against["parquet zstd"] | pct ]] larger than Parquet from pyarrow, and [[ sizes.against["parquet zstd duckdb"] | pct ]] larger than Parquet from DuckDB.** With `"small"` it is smaller than both. Why is the larger file the default? The figure shows the other side.
 
@@ -301,6 +301,34 @@ So each setting has its use:
 - `"fast"` is for files that are queried from memory. The first query does not wait for zstd, and single rows are cheap. Besides the larger file, it costs memory: an open dictionary with FSST gets room for 8 times its compressed size, and much of that is never filled ([decision 79](/decisions/#n79)).
 - `"auto"` is for files that mostly come from the disk. There it costs next to nothing, because there is less to read: on 8 threads, queries on text took [[ cold.low | x(2) ]] to [[ cold.high | x(2) ]] as long as with `"fast"`.
 - `"small"` is for files that you keep, send, or read as a whole. Its worst case is a few random rows of very long text. For 100 random documents of 6 kB, barrow had to open 100 frames. That took 31 ms on one thread, and 2.3 ms with FSST. But the file had 193 MB, and 394 MB with FSST ([decision 41](/decisions/#n41)).
+
+## A setting for each column
+
+One setting for the whole file is a compromise. Most queries read only a few of the text columns. So the option also takes a dict, with a setting for each column by its name:
+
+```python
+bw.write_table(visits, "visits.brw", text={"Referer": "small", "OriginalURL": "small"})
+bw.write_table(visits, "visits.brw", text={"URL": "fast", "*": "small"})     # "*": all that are not named
+```
+
+[% set tc = data.text_columns %]
+Take the first line. None of the 33 regular queries of the [benchmark](/report/results/) reads `Referer` or `OriginalURL`. Yet these two columns are more than a third of the file. With zstd for them, and only for them:
+
+| ClickBench | Stored order | Random order |
+|---|---|---|
+| `"fast"` for all, the default | [[ tc.size.stored.fast | mb ]] | [[ tc.size.random.fast | mb ]] |
+| `"small"` for the two columns | **[[ tc.size.stored.mixed | mb ]]** | **[[ tc.size.random.mixed | mb ]]** |
+| `"small"` for all | [[ tc.size.stored.small | mb ]] | [[ tc.size.random.small | mb ]] |
+| Parquet with zstd, from pyarrow | [[ tc.size.stored["parquet pyarrow"] | mb ]] | [[ tc.size.random["parquet pyarrow"] | mb ]] |
+| Parquet with zstd, from DuckDB | [[ tc.size.stored["parquet duckdb"] | mb ]] | [[ tc.size.random["parquet duckdb"] | mb ]] |
+
+The 33 queries do not notice it. The writer decides for each column on its own, so all other columns have the same bytes as before. A query that does read one of the two waits longer the first time. A search in `OriginalURL` takes [[ tc.queries.adv7["1"].mixed | ms ]] on one thread, and [[ tc.queries.adv7["1"].fast | ms ]] with `"fast"`. DuckDB takes [[ tc.queries.adv7["1"].native | ms ]].
+
+In random order, the price is mostly higher. An example is Q39, which groups by `Referer` and other columns. On one thread it goes from [[ tc.random["Q39 as SQL"]["1"].fast | ms ]] to [[ tc.random["Q39 as SQL"]["1"].mixed | ms ]], and a clear win over DuckDB becomes a tie. No clear win becomes a clear loss. With `"small"` for all columns, two do ([report](repo:docs/REPORT.md)).
+
+The file also stays larger than Parquet there, because of `URL`. No row group has a dictionary for it, and with FSST it takes 101 MB. Parquet with zstd needs about 50. `URL` could be `"small"` too, but Q38 needs a few addresses from many places. The next part shows what that costs.
+
+**Why does the writer not choose this by itself?** It sees the data, but it does not see your queries. A good first guess: `"small"` for long text that you only keep, such as notes, raw messages or JSON, and `"fast"` for text that you filter, group by, or fetch in single rows. `f.sizes()` shows where the bytes are ([decision 81](/decisions/#n81)).
 
 ## How the default was chosen, and why it changed
 

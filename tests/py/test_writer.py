@@ -2,6 +2,7 @@
 
 import ctypes as C
 import datetime as dt
+import time
 from pathlib import Path
 
 import duckdb
@@ -11,6 +12,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from helper import assert_same, layout
+from test_damage import layout as layout_of_file
 
 import barrow
 from barrow import _lib
@@ -160,6 +162,62 @@ def test_text(tmp_path):
     assert (tmp_path / "t.brw").read_bytes() == (tmp_path / "fast.brw").read_bytes()
 
 
+def column_bytes(path) -> dict[str, list[bytes]]:
+    """The chunks of each column, as they are in the file."""
+    data = path.read_bytes()
+    with barrow.open(path) as f:
+        names = f.column_names
+    chunks = [data[at:at + size] for at, size in layout_of_file(data)[2]]
+    return {name: chunks[i::len(names)] for i, name in enumerate(names)}
+
+
+def test_text_of_columns(tmp_path):
+    """With a dict, each column has the same bytes as in a file where all columns have its profile."""
+    table, path = every_encoding(), tmp_path / "t.brw"
+    whole = {}
+    for text in ("fast", "auto", "small"):
+        barrow.write_table(table, path, text=text, rg_rows=8192)
+        whole[text] = column_bytes(path)
+    assert whole["fast"]["log"] == whole["auto"]["log"] != whole["small"]["log"]
+    assert len({whole[text]["pairs"][0] for text in whole}) == 3
+    names = ["log", "paths", "text", "pairs"]
+    for given in ({}, {"*": "auto"}, {"*": "small"}, {"log": "small"}, {"pairs": "auto"}, {"pairs": "small", "log": "fast"},
+                  {"pairs": "fast", "*": "small"}, {"*": "auto", "log": "small"}, dict(zip(names, ["small", "auto", "fast", "small"]))):
+        for data in (table, table.to_reader(3000)):
+            barrow.write_table(data, path, text=given, rg_rows=8192)
+            assert_same(path, table, 8192)
+            want = {name: whole[given.get(name, given.get("*", "fast"))][name] for name in table.column_names}
+            assert column_bytes(path) == want, given
+        zstd = any("zstd" in d for name in names for d in barrow.open(path).describe(name))
+        assert path.read_bytes()[4] == (2 if zstd else 1), given               # the version: old readers take files without zstd
+
+
+def test_text_of_other_types(tmp_path):
+    """All types of strings may be named, also dictionaries, extension types, and names that are there twice."""
+    log, path = every_encoding()["log"].combine_chunks(), tmp_path / "t.brw"
+    types = [pa.string(), pa.large_string(), pa.string_view(), pa.binary(), pa.large_binary(), pa.binary_view()]
+    columns = [log.cast(t) for t in types] + [log.dictionary_encode(), pa.ExtensionArray.from_storage(pa.json_(), log)]
+    columns += [pa.ExtensionArray.from_storage(pa.opaque(t, "text", "test"), log.cast(t)) for t in types]
+
+    def small(table, text) -> list[bool]:
+        barrow.write_table(table, path, text=text)
+        file = lib.brw_open(bytes(path), 0)
+        shown = ["zstd" in _lib.describe(file, 0, c) for c in range(lib.brw_num_cols(file))]
+        lib.brw_close(file)
+        return shown
+
+    for i, column in enumerate(columns):
+        assert small(pa.table({"a": log, "b": column, "c": log}), {"b": "small"}) == [False, True, False], i
+        assert small(pa.table({"a": log, "b": column, "c": log}), {"b": "fast", "*": "small"}) == [True, False, True], i
+    number = pa.array(np.arange(len(log)))
+    assert small(pa.table([log, number, log, log], names=["x", "x", "", "x"]), {"x": "small"}) == [True, False, False, True]
+    assert small(pa.table([number, log, number], names=["x", "x", "x"]), {"x": "small"}) == [False, True, False]
+    assert small(pa.table([log, log], names=["", "x"]), {"": "small"}) == [True, False]
+    assert small(pa.table([log, log], names=["*", "x"]), {"*": "small", "x": "fast"}) == [True, False]     # one of all that are not named
+    assert small(pa.table({"n": number}), {"*": "small"}) == [False]
+    assert small(pl.DataFrame({"x": log, "y": log}), {"y": "small"}) == [False, True]
+
+
 def test_chunks(tmp_path):
     """Chunks that end anywhere, and at other rows in each column."""
     whole = mixed(7000)
@@ -219,6 +277,24 @@ def test_no_rows(tmp_path):
     assert_same(tmp_path / "t.brw", table)
 
 
+class Once:
+    """Arrow data that can be taken one time."""
+    def __init__(self, table): self.table, self.taken = table, False
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        self.taken = True
+        return self.table.__arrow_c_stream__(requested_schema)
+
+
+def test_text_of_many_columns(tmp_path):
+    """The time to look up the names does not grow with their square. Once, 10,000 took 24 s."""
+    names = [f"c{i}" for i in range(8000)]
+    table = pa.table([pa.array(["x"])] * len(names), names=names)
+    start = time.process_time()
+    barrow.write_table(table, tmp_path / "t.brw", text=dict.fromkeys(names, "small"))
+    assert time.process_time() - start < 3
+
+
 def test_errors(tmp_path):
     path = tmp_path / "t.brw"
     good = pa.table({"a": [1, 2]})
@@ -233,6 +309,21 @@ def test_errors(tmp_path):
         barrow.write_table(good, path, disable=["lz4"])
     with pytest.raises(ValueError, match="'tiny'; it must be one of fast, auto, small"):
         barrow.write_table(good, path, text="tiny")
+    words = pa.table({"a": [1, 2], "b": ["x", "y"]})
+    for text, message in (({"b": "tiny"}, r"text\['b'\] is 'tiny'; it must be one of fast, auto, small"), ({"*": None}, r"text\['\*'\] is None"),
+                          ({"B": "small"}, "there is no column 'B'"), ({"a": "small"}, "the column has no text, its type is int64"),
+                          ({1: "small"}, "there is no column 1"), (["b"], r"text is \['b'\]; .* small, or a dict from names of columns to these"),
+                          (None, "text is None"), (2, "text is 2")):
+        with pytest.raises(ValueError, match=message):
+            barrow.write_table(words, path, text=text)
+    for column in (pa.array([1.5, 2]), pa.array([True, False]), pa.array([1, 2], pa.timestamp("us")), pa.array([1, 1]).dictionary_encode(),
+                   pa.ExtensionArray.from_storage(pa.bool8(), pa.array([0, 1], pa.int8()))):
+        with pytest.raises(ValueError, match="the column has no text"):
+            barrow.write_table(pa.table({"a": column}), path, text={"a": "small"})
+    once = Once(words)
+    with pytest.raises(ValueError, match="'tiny'"):
+        barrow.write_table(once, path, text={"b": "tiny"})
+    assert not once.taken                   # so a typing error does not cost the data, or the time of a query
     with pytest.raises(TypeError):
         barrow.write_table([1, 2], path)
 

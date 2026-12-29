@@ -161,6 +161,45 @@ So `"auto"` now uses zstd only for dictionaries, which a query needs as a whole 
 - **`"small"` is for files that you store, or read as a whole.** Its first queries are slower, and 100 random documents of 6 KB take 23 ms and not 4. With an open file it is the fastest of the three, because it keeps the text in memory: a search in `URL` takes 5 ms and not 16.
 - **`"auto"` is for files that are mostly not in memory.** Then zstd costs almost nothing. On 8 threads, all 16 queries on text took between 6% less and 5% more time with `"auto"` than with `"fast"`. There is less to read.
 
+### A setting for each column
+
+The option `text` also takes a dict with a setting for each column. So a file can use zstd for the long text that queries rarely read, and FSST for the rest. In ClickBench, `Referer` and `OriginalURL` are such columns. None of the 33 queries reads them:
+
+```python
+bw.write_table(hits, "hits.brw", text={"Referer": "small", "OriginalURL": "small"})
+```
+
+Size in MB, and the time to write in seconds on 1 / 8 threads:
+
+| | Stored order | Random order | Write |
+|---|---|---|---|
+| `"fast"`, the default | 231 | 438 | 2.5 / 0.7 |
+| `"small"` for the two columns | 185 | 373 | 3.7 / 1.5 |
+| `"small"` for all | 153 | 304 | 4.8 / 1.6 |
+| Parquet zstd, pyarrow | 190 | 326 | |
+| Parquet zstd, DuckDB | 170 | 315 | |
+
+- **The file gets 20% smaller.** It is then 3% smaller than Parquet from pyarrow, and still 8% larger than from DuckDB.
+- **In random order it stays larger than Parquet**, by 14% and 18%. By default it is 34% and 39% larger there. The reason is `URL`: without dictionaries it takes 101 MB with FSST, against about 50 in Parquet with zstd.
+- **Every other column has the same bytes as before.** A test compares them. So only queries that read one of the two columns can change.
+
+This table has all of these queries: DuckDB's time on its own file divided by barrow's with a new handle, on 1 / 8 threads. Below 1, barrow loses. The first three are from the 9 queries that were written to hurt barrow. The others are ClickBench as SQL over `bw.dataset`.
+
+| Query | Stored: `"fast"` | the two `"small"` | all `"small"` | Random: `"fast"` | the two `"small"` | all `"small"` |
+|---|---|---|---|---|---|---|
+| adv7: a word in `OriginalURL` | 1.87 / 3.21 | 1.09 / 2.43 | 1.09 / 2.40 | 2.14 / 1.84 | 1.26 / 1.15 | 1.26 / 1.15 |
+| adv8: smallest and largest strings | 1.62 / 1.74 | 1.33 / 1.41 | 1.10 / 1.18 | 1.21 / 1.24 | 0.95 / 1.01 | 0.76 / 0.81 |
+| adv9: all columns of 232 rows | 1.55 / 1.79 | 1.25 / 1.49 | 1.07 / 1.32 | 1.66 / 1.51 | 1.24 / 1.19 | 0.97 / 0.94 |
+| Q23 as SQL: the first 10 of these rows by time | 0.11 / 0.30 | 0.10 / 0.30 | 0.10 / 0.28 | 0.41 / 0.37 | 0.35 / 0.36 | 0.32 / 0.34 |
+| Q28 as SQL: a regular expression on `Referer` | 0.76 / 0.80 | 0.75 / 0.79 | 0.75 / 0.79 | 1.16 / 1.14 | 1.12 / 1.11 | 1.12 / 1.09 |
+| Q39 as SQL: group by `Referer` and more | 0.87 / 0.76 | 0.81 / 0.72 | 0.76 / 0.69 | 1.65 / 1.30 | 0.99 / 0.96 | 0.69 / 0.71 |
+
+- **No clear win turns into a clear loss.** Clear means more than 10%, as in decision 51. But some wins become ties: adv7 on one thread in the stored order, and adv8 and Q39 in random order.
+- **With `"small"` for all columns, the rule breaks.** In random order, adv8 and Q39 are clear losses then.
+- **The price is the first read of the two columns.** In the stored order and on one thread, a word in `OriginalURL` takes 48 ms and not 28. In random order, Q39 takes 228 ms and not 137. On 8 threads, 100 random rows of both columns take 13 ms and not 8.
+
+`bench/text_columns.py` measures all of this, with checksums, and `bench/results/text_columns.json` has the numbers.
+
 ## Reading into Arrow
 
 Time in ms, 1 thread / 8 threads, plain strings, files in memory. DuckDB was not measured as a reader.
@@ -335,7 +374,7 @@ In order of value:
 ## Where things are
 
 - [README](../README.md): build and use.
-- [DECISIONS.md](DECISIONS.md): 78 decisions with reasons.
+- [DECISIONS.md](DECISIONS.md): 79 decisions with reasons.
 - [FORMAT.md](FORMAT.md): the file format.
 - [reviews/](reviews): the full review reports and the list of fixes.
 - `bench/`: all scripts. `bench/results/`: the raw numbers, with those of the x86-64 desktop in `x86-64/`. The files `*_checked.json` are with checksums. `bench/summary.py` computes the means.
