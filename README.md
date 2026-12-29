@@ -4,7 +4,7 @@ A columnar file format and a small query engine, written to learn how such syste
 
 The main idea: do the work on the encoded data. Filters run on packed integers, group-bys run on dictionary codes, and blocks where no row passes are never decoded.
 
-This is a proof of concept. Do not keep your only copy of any data in it. Damage to a file is noticed only with `bw.open(path, verify=True)` or `f.verify()`.
+This is a proof of concept. Do not keep your only copy of any data in it. A file that was damaged before you open it gives an error and not a wrong result, because each column chunk is compared with its checksum before its first use. `bw.open(path, verify=False)` switches that off. See [Damaged files](docs/PYTHON_API.md#damaged-files) for the cost.
 
 ## Build
 
@@ -50,6 +50,7 @@ Measured on an Apple M1 Pro with a new file handle for each query and files in m
 - Against zstd Parquet from pyarrow / DuckDB with their default settings, taxi files are 8% / 5% smaller. ClickBench files are 7% / 19% **larger**.
 - `write_table(..., text="small")` compresses all long text with zstd. Then ClickBench files are 20% / 10% smaller than Parquet, but the first query on such a column is slower.
 - On an x86-64 desktop the wins are smaller: the means are 1.9x and 1.5x.
+- These numbers are without comparing checksums. With it, which is the default, the means on the M1 Pro are 1.8x and 1.7x.
 
 [docs/REPORT.md](docs/REPORT.md) has all numbers, the losses, and what is not tested.
 

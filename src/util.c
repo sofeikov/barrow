@@ -224,7 +224,12 @@ int64_t *brw_get_narrow_i64(brw_in *in, size_t n, brw_arena *a)
 static inline uint64_t rotl(uint64_t x, unsigned r) { return x << r | x >> (64 - r); }
 static inline uint64_t get64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 static inline uint32_t get32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
-static inline uint64_t xround(uint64_t acc, uint64_t in) { return rotl(acc + in * P2, 31) * P1; }
+static inline uint64_t xround(uint64_t acc, uint64_t in)
+{
+    uint64_t x = in * P2;
+    __asm__("" : "+r"(x));     /* as one instruction with the sum below, it can use only one of the two multipliers of an M1: 14 GB/s, not 17 */
+    return rotl(acc + x, 31) * P1;
+}
 static inline uint64_t xmerge(uint64_t h, uint64_t v) { return (h ^ xround(0, v)) * P1 + P4; }
 
 uint64_t brw_xxh64(const void *data, size_t len, uint64_t seed)

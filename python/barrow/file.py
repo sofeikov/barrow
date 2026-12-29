@@ -33,11 +33,11 @@ class File:
     Chunks stay open once they were used, so later queries on the same columns are faster.
     """
 
-    def __init__(self, path, *, verify: bool = False):
+    def __init__(self, path, *, verify: bool = True):
         self._file = None
         self._columns: dict[str, tuple[int, Type]] = {}
         self._stats = None
-        self._file = lib.brw_open(_lib.c_text(os.fsencode(path)), _lib.OPEN_VERIFY if verify else 0)
+        self._file = lib.brw_open(_lib.c_text(os.fsencode(path)), 0 if verify else _lib.OPEN_NO_VERIFY)
         self.path = os.fspath(path)
         self.num_rows: int = lib.brw_num_rows(self._file)
         self.num_columns: int = lib.brw_num_cols(self._file)
@@ -80,7 +80,7 @@ class File:
         return sizes
 
     def verify(self) -> None:
-        """Compare all bytes with their checksums. Raises BarrowError when some differ."""
+        """Check all of the file as it is now. Raises BarrowError when any byte is not the one that was written."""
         lib.brw_verify(self._handle())
 
     def drop_cache(self) -> None:
@@ -228,8 +228,12 @@ class Scan:
             raise BarrowError(str(e)) from None
 
 
-def open(path, *, verify: bool = False) -> File:
-    """Open a barrow file. With `verify`, a column chunk is compared with its checksum before its first use."""
+def open(path, *, verify: bool = True) -> File:
+    """Open a barrow file.
+
+    verify     compare a column chunk with its checksum before its first use. Without it, damage to
+               the file may give a wrong result and no error.
+    """
     return File(path, verify=verify)
 
 

@@ -15,6 +15,7 @@ The Python tests check the engine against other programs:
 | `test_streams.py` | random scans with a loop in Python, and `take` with pyarrow |
 | `test_polars.py` | random polars filters on a file with the same on a DataFrame |
 | `test_constants.py` | constants of other types with Python's own comparison |
+| `test_damage.py` | files with one changed byte in every region: each way to read them gives an error or the right result |
 | `test_api.py` | what `docs/PYTHON_API.md` promises, errors, and how long results live |
 | `test_writer.py` | every Arrow type and layout that the writer takes, with what comes back |
 

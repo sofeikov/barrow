@@ -70,14 +70,16 @@ typedef struct {
 struct brw_file {
     atomic_int refs;
     int flags;
+    char path[204];            /* for messages: of a long one the end */
     const uint8_t *map;
     size_t size;
-    uint64_t rows, footer_at, footer_len, footer_sum, strings_len;
+    uint64_t rows, footer_at, strings_len;
     uint32_t ncols, nrgs, rg_rows;
     const rec_col *cols;       /* these three point into the footer */
     const rec_chunk *chunks;
     const char *strings;
     _Atomic(opened *) *slots;  /* nrgs * ncols */
+    atomic_uchar *checked;     /* as many: the chunk matched its checksum */
     _Atomic(opened *) list;    /* those that are not NULL */
     opened *dropped;           /* by brw_drop_cache, while results may still point into them */
     _Atomic(uint64_t) text;    /* bytes of text in the frames of kept chunks, and of those in `dropped` */
@@ -97,39 +99,57 @@ __attribute__((constructor)) static void at_load(void) { pthread_atfork(before_f
  * entries in a chunk. */
 #define KEEP_TEXT ((uint64_t)256 << 20)
 
-static int check_file(brw_file *f, const char *path)
+/* The second or a later byte of a UTF-8 character. Messages are not cut in front of one: DuckDB drops a
+ * message that is not UTF-8, and its user does not learn what happened. */
+static bool inside_char(char c) { return (c & 0xC0) == 0x80; }
+
+static void keep_path(brw_file *f, const char *path)
+{
+    size_t len = strlen(path), most = sizeof f->path - 4;
+    bool cut = len > most;
+    if (cut) path += len - most;
+    while (cut && inside_char(*path)) path++;
+    snprintf(f->path, sizeof f->path, "%s%s", cut ? "..." : "", path);
+}
+
+/* What no chunk holds: both ends of the file, and the footer. */
+static int check_ends(const brw_file *f, rec_tail *t)
+{
+    uint32_t start[2];
+    if (f->size < FILE_HEAD + sizeof(rec_head) + sizeof *t) return brw_fail("%s: too short for a barrow file", f->path);
+    memcpy(start, f->map, sizeof start);
+    memcpy(t, f->map + f->size - sizeof *t, sizeof *t);
+    if (start[0] != MAGIC) return brw_fail("%s: not a barrow file", f->path);
+    if (t->magic != MAGIC) return brw_fail("%s: the end is missing, the file was cut or not finished", f->path);
+    if (t->version < 1 || t->version > VERSION)
+        return brw_fail("%s: format version %u, this library reads versions 1 to %d", f->path, t->version, VERSION);
+    if (start[1] != t->version) return brw_fail("%s: corrupt, the format version is %u in front and %u at the end", f->path, start[1], t->version);
+    size_t end = f->size - sizeof *t;
+    if (t->footer_at < FILE_HEAD || t->footer_at % 8 || t->footer_at > end || t->footer_len != end - t->footer_at
+        || t->footer_len < sizeof(rec_head))
+        return brw_fail("%s: corrupt tail", f->path);
+    if (brw_xxh64(f->map + t->footer_at, t->footer_len, 0) != t->footer_sum)
+        return brw_fail("%s: the footer does not match its checksum", f->path);
+    return 0;
+}
+
+static int check_file(brw_file *f)
 {
     rec_tail t;
-    uint32_t start[2];
-    if (f->size < FILE_HEAD + sizeof(rec_head) + sizeof t) return brw_fail("%s: too short for a barrow file", path);
-    memcpy(start, f->map, sizeof start);
-    memcpy(&t, f->map + f->size - sizeof t, sizeof t);
-    if (start[0] != MAGIC) return brw_fail("%s: not a barrow file", path);
-    if (t.magic != MAGIC) return brw_fail("%s: the end is missing, the file was cut or not finished", path);
-    if (t.version < 1 || t.version > VERSION)
-        return brw_fail("%s: format version %u, this library reads versions 1 to %d", path, t.version, VERSION);
-    if (start[1] != t.version) return brw_fail("%s: corrupt, the format version is %u in front and %u at the end", path, start[1], t.version);
-    size_t end = f->size - sizeof t;
-    if (t.footer_at < FILE_HEAD || t.footer_at % 8 || t.footer_at > end || t.footer_len != end - t.footer_at
-        || t.footer_len < sizeof(rec_head))
-        return brw_fail("%s: corrupt tail", path);
-    const uint8_t *footer = f->map + t.footer_at;
-    if (brw_xxh64(footer, t.footer_len, 0) != t.footer_sum) return brw_fail("%s: the footer does not match its checksum", path);
-
     rec_head h;
+    if (check_ends(f, &t)) return -1;
+    const uint8_t *footer = f->map + t.footer_at;
     memcpy(&h, footer, sizeof h);
     unsigned __int128 want = sizeof h + (unsigned __int128)h.cols * sizeof(rec_col)
                            + (unsigned __int128)h.cols * h.rgs * sizeof(rec_chunk) + h.strings;
     if (want != t.footer_len || h.rg_rows == 0 || h.rg_rows % BRW_BLOCK || h.rg_rows > BRW_MAX_RG
         || h.rows / h.rg_rows + (h.rows % h.rg_rows != 0) != h.rgs)
-        return brw_fail("%s: corrupt footer", path);
+        return brw_fail("%s: corrupt footer", f->path);
     f->rows = h.rows;
     f->ncols = h.cols;
     f->nrgs = h.rgs;
     f->rg_rows = h.rg_rows;
     f->footer_at = t.footer_at;
-    f->footer_len = t.footer_len;
-    f->footer_sum = t.footer_sum;
     f->cols = (const rec_col *)(footer + sizeof h);
     f->chunks = (const rec_chunk *)(f->cols + h.cols);
     f->strings = (const char *)(f->chunks + (size_t)h.rgs * h.cols);
@@ -162,6 +182,7 @@ static void file_free(brw_file *f)
     free_list(f->dropped);
     if (f->map) munmap((void *)f->map, f->size);
     free(f->slots);
+    free(f->checked);
     free(f->parsed);
     brw_arena_free(&f->arena);
     free(f);
@@ -170,16 +191,16 @@ static void file_free(brw_file *f)
 static int map_file(brw_file *f, const char *path)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return brw_fail("%s: %s", path, strerror(errno));
+    if (fd < 0) return brw_fail("%s: %s", f->path, strerror(errno));
     struct stat st;
     int bad = 0;
-    if (fstat(fd, &st) != 0) bad = brw_fail("%s: %s", path, strerror(errno));
-    else if (!S_ISREG(st.st_mode)) bad = brw_fail("%s: not a regular file", path);
-    else if (st.st_size == 0) bad = brw_fail("%s: too short for a barrow file", path);
+    if (fstat(fd, &st) != 0) bad = brw_fail("%s: %s", f->path, strerror(errno));
+    else if (!S_ISREG(st.st_mode)) bad = brw_fail("%s: not a regular file", f->path);
+    else if (st.st_size == 0) bad = brw_fail("%s: too short for a barrow file", f->path);
     else {
         /* For a file that was just written, macOS takes 80 us for a private mapping and 1 us for this. */
         void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-        if (map == MAP_FAILED) bad = brw_fail("%s: %s", path, strerror(errno));
+        if (map == MAP_FAILED) bad = brw_fail("%s: %s", f->path, strerror(errno));
         else { f->map = map; f->size = (size_t)st.st_size; }
     }
     close(fd);
@@ -193,11 +214,13 @@ brw_file *brw_open(const char *path, int flags)
     atomic_init(&f->refs, 1);
     f->flags = flags;
     f->most_text = KEEP_TEXT;
-    if (map_file(f, path) || check_file(f, path)) { file_free(f); return NULL; }
+    keep_path(f, path);
+    if (map_file(f, path) || check_file(f)) { file_free(f); return NULL; }
     /* calloc takes large arrays as fresh pages, which cost nothing until they are used. */
     f->slots = calloc(brw_max((size_t)f->nrgs * f->ncols, 1), sizeof *f->slots);
+    f->checked = calloc(brw_max((size_t)f->nrgs * f->ncols, 1), sizeof *f->checked);
     f->parsed = calloc(brw_max(f->ncols, 1), sizeof *f->parsed);
-    if (!f->slots || !f->parsed) { brw_fail("out of memory"); file_free(f); return NULL; }
+    if (!f->slots || !f->checked || !f->parsed) { brw_fail("out of memory"); file_free(f); return NULL; }
     return f;
 }
 
@@ -303,11 +326,14 @@ static const uint8_t *chunk_bytes(const brw_file *f, const rec_chunk *r)
     return f->map + r->at;
 }
 
+/* The file remembers which chunks matched. */
 static int check_sum(const brw_file *f, const rec_chunk *r)
 {
     const uint8_t *p = chunk_bytes(f, r);
-    if (!p) return -1;
-    return brw_xxh64(p, r->len, 0) == r->sum ? 0 : brw_fail("the bytes do not match their checksum");
+    bool good = p && brw_xxh64(p, r->len, 0) == r->sum;
+    atomic_store_explicit(&f->checked[r - f->chunks], good, memory_order_relaxed);
+    if (p && !good) brw_fail("the bytes do not match their checksum");
+    return good ? 0 : -1;
 }
 
 /* Validity of kind MIXED: whole blocks of words, so that a reader may load the 16 words of any. */
@@ -359,7 +385,8 @@ static int open_chunk(const brw_file *f, uint32_t rg, uint32_t col, brw_chunk *c
     const uint8_t *p = chunk_bytes(f, r);
     if (!p) return -1;
     read_ahead(f, p, r->len);
-    if ((f->flags & BRW_OPEN_VERIFY) && check_sum(f, r)) return -1;
+    bool trusted = f->flags & BRW_OPEN_NO_VERIFY || atomic_load_explicit(&f->checked[r - f->chunks], memory_order_relaxed);
+    if (!trusted && check_sum(f, r)) return -1;
     rec_chunk_head h;
     brw_in in = { p, p + r->len };
     memcpy(&h, brw_take_bytes(&in, sizeof h), sizeof h);
@@ -379,12 +406,16 @@ static int open_chunk(const brw_file *f, uint32_t rg, uint32_t col, brw_chunk *c
     return in.p == in.end ? 0 : brw_fail("corrupt chunk: bytes after its end");
 }
 
-/* Say in the error where it happened. */
+/* Say in the error where it happened. The number tells columns with the same name apart. */
+#define NAME_SHOWN 80
 static void locate_error(const brw_file *f, uint32_t rg, uint32_t col)
 {
-    char why[400];
+    char why[160];
+    const char *name = brw_file_col(f, col)->name;
+    size_t shown = brw_min(strlen(name), NAME_SHOWN);
+    while (shown > 0 && inside_char(name[shown])) shown--;
     snprintf(why, sizeof why, "%s", brw_last_error());
-    brw_fail("column '%.80s', row group %u: %s", brw_file_col(f, col)->name, rg, why);
+    brw_fail("%s: column %u '%.*s', row group %u: %s", f->path, col, (int)shown, name, rg, why);
 }
 
 static _Atomic(opened *) *slot_of(brw_file *f, uint32_t rg, uint32_t col) { return &f->slots[(size_t)rg * f->ncols + col]; }
@@ -447,6 +478,7 @@ void brw_drop_cache(brw_file *f)
         f->dropped = o;
         o = next;
     }
+    memset((void *)f->checked, 0, (size_t)f->nrgs * f->ncols);
     /* Streams and arrays have references of their own, and views may point into a chunk. */
     if (atomic_load_explicit(&f->refs, memory_order_acquire) > 1) return;
     free_list(f->dropped);
@@ -465,28 +497,45 @@ int brw_describe(brw_file *f, uint32_t rg, uint32_t col, char *out, size_t cap)
 
 typedef struct {
     const brw_file *f;
-    atomic_size_t bad;         /* the first wrong chunk */
+    atomic_size_t bad, nbad;   /* the first wrong chunk, and how many there are */
 } verify_job;
 
 static void verify_task(void *ctx, size_t task, int worker)
 {
     verify_job *j = ctx;
     if (check_sum(j->f, &j->f->chunks[task]) == 0) return;
+    atomic_fetch_add(&j->nbad, 1);
     size_t bad = atomic_load(&j->bad);
     while (task < bad && !atomic_compare_exchange_weak(&j->bad, &bad, task)) {}
 }
 
+/* No checksum covers the bytes between the version and the first chunk, and those that align a chunk.
+ * Nobody reads them, and they are zero. */
+static int check_gaps(const brw_file *f)
+{
+    uint64_t at = 8;
+    for (size_t i = 0, n = (size_t)f->nrgs * f->ncols; i <= n; i++) {
+        const rec_chunk *r = &f->chunks[i];
+        for (uint64_t to = i < n ? r->at : f->footer_at; at < to; at++)
+            if (f->map[at]) return brw_fail("%s: byte %llu belongs to no chunk and is not zero", f->path, (unsigned long long)at);
+        if (i < n) at = brw_max(at, r->at + r->len);
+    }
+    return 0;
+}
+
 int brw_verify(brw_file *f)
 {
-    if (brw_xxh64(f->map + f->footer_at, f->footer_len, 0) != f->footer_sum)
-        return brw_fail("the footer does not match its checksum");
+    rec_tail t;
+    if (check_ends(f, &t)) return -1;
     size_t n = (size_t)f->nrgs * f->ncols;
     verify_job j = { .f = f };
     atomic_init(&j.bad, n);
+    atomic_init(&j.nbad, 0);
     brw_parallel(0, n, verify_task, &j);
-    size_t bad = atomic_load(&j.bad);
-    if (bad == n) return 0;
+    size_t bad = atomic_load(&j.bad), nbad = atomic_load(&j.nbad);
+    if (nbad == 0) return check_gaps(f);
     check_sum(f, &f->chunks[bad]);     /* again, for the message in this thread */
+    if (nbad > 1) brw_fail("the bytes do not match their checksum (%zu of %zu chunks are damaged)", nbad, n);
     locate_error(f, (uint32_t)(bad / f->ncols), (uint32_t)(bad % f->ncols));
     return -1;
 }

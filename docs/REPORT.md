@@ -24,6 +24,7 @@ All means of speed-ups are geometric means. These limits belong next to the numb
 - 11 of the 33 queries were written for this project: 7 on taxi data and 4 on synthetic sensor data. The sensor data is smooth and suits barrow.
 - The files have 2 to 15 million rows and fit into memory. ClickBench here means 2 of its 100 files.
 - The speeds come from one Apple M1 Pro, except in the part "On x86-64". Other programs used less than 10% of it, but differences of a few percent are noise.
+- The tables were measured before barrow compared checksums by default. The part "What checksums cost" has the difference.
 - Every writer has its default settings. DuckDB's Parquet with zstd at level 9 has 147 MB for ClickBench. barrow's smallest file has 153.
 
 ## What was built
@@ -192,6 +193,29 @@ All tables above are from the Apple M1 Pro. The same scripts ran on an x86-64 de
 - **On 8 threads, much of the lead is DuckDB's planning time.** Without it, barrow wins 16 of 32 queries, and DuckDB wins 11.
 - Writing on 1 thread is 1.1x to 2.7x faster than zstd Parquet from pyarrow, and 1.4x to 2.5x faster than from DuckDB. On 8 threads, DuckDB writes ClickBench faster than barrow (0.86 and 1.15 s).
 
+## What checksums cost
+
+barrow compares each column chunk with its checksum before the first use. So a file that was damaged before it was opened gives an error and not a wrong result. Before this was the default, 95 of 100 files with one changed bit gave a wrong sum and no error.
+
+DuckDB's time on its own file divided by barrow's, new file handle, geometric mean of the 33 regular queries:
+
+| | Without the check | With it | All 42 queries take |
+|---|---|---|---|
+| M1 Pro, 1 thread | 2.0x, 29 won, 3 lost | 1.8x, 27 won, 3 lost | 5.5% longer |
+| M1 Pro, 8 threads | 1.8x, 30 won, 2 lost | 1.7x, 30 won, 3 lost | 2.6% longer |
+| x86-64, 1 thread | 1.9x, 27 won, 2 lost | 1.8x, 27 won, 5 lost | 9% longer |
+| x86-64, 8 threads | 1.6x, 28 won, 2 lost | 1.5x, 24 won, 4 lost | 10% longer |
+
+Single runs with 8 threads vary a lot on the x86-64 computer, because it has fast and slow cores. So that row has the medians of four runs each.
+
+- An open file checks each chunk once, so later queries cost the same as without the check.
+- Fast sums and filters over many bytes lose most: up to 1.9x as long on the M1 and 2.1x on the x86-64 computer.
+- **Calls that need few bytes of large chunks are the worst case.** They take up to 3.3x as long on the M1, and up to 24x on the x86-64 computer. Example there: counting the nulls of 4 million random floats takes 2.3 ms and not 0.09. The reason is the format, which has one checksum for a whole chunk.
+- A scan of all columns takes 1 to 2% longer on ClickBench and taxi data, and `take` with a new handle 2 to 30% longer.
+- For files that are not in memory the difference is mostly small.
+
+`bw.open(path, verify=False)` switches the check off. [PYTHON_API.md](PYTHON_API.md#damaged-files) has more numbers, and `bench/verify.py` measures them.
+
 ## What each idea is worth
 
 Each query idea can be switched off. The table shows how much slower a query gets (1 thread, open file).
@@ -252,11 +276,11 @@ One wrong result was found and fixed before the reviews. It appeared only with t
 
 - Files larger than memory. Peak memory was measured only for a few queries.
 - What happens when memory runs out. When it runs out while strings are read, the process ends.
-- Power loss. A file written just before one may be damaged. `verify()` finds that.
+- Power loss. A file written just before one may be damaged. Reading it then gives an error.
 
 ### Known limits
 
-- **Damaged files are not noticed by default.** Checksums are checked only with `verify=True` or `verify()`. Without them, a changed byte can give a wrong result and no error.
+- **Damage after the check is not noticed.** An open file checks each chunk once. When another program changes the file after that, a result can be wrong without an error.
 - **Queries:** no `or`, `not`, `having`, `offset` or `count(distinct)`, no computed group keys, no comparison of two columns, and no sorting of plain rows. A query has at most one inner join on one key.
 - **Types:** decimal, list and struct columns are refused.
 - **Different from DuckDB:** `x > 5` does not find NaN, and a sum beyond 64 bits is an error.
@@ -288,9 +312,9 @@ In order of value:
 ## Where things are
 
 - [README](../README.md): build and use.
-- [DECISIONS.md](DECISIONS.md): 52 decisions with reasons.
+- [DECISIONS.md](DECISIONS.md): 57 decisions with reasons.
 - [FORMAT.md](FORMAT.md): the file format.
 - [reviews/](reviews): the full review reports and the list of fixes.
-- `bench/`: all scripts. `bench/results/`: the raw numbers, with those of the x86-64 desktop in `x86-64/`. `bench/summary.py` computes the means.
+- `bench/`: all scripts. `bench/results/`: the raw numbers, with those of the x86-64 desktop in `x86-64/`. The files `*_checked.json` are with checksums. `bench/summary.py` computes the means.
 
 Code, documents and results are in this repository. The test data (0.5 GB) and the generated files in `build/` (13 GB) are not in git. You can delete `build/bench`, and the scripts write it again.
