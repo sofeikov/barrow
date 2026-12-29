@@ -311,17 +311,25 @@ static void make_sel(uint64_t *sel, size_t n)
     }
 }
 
+typedef struct { const brw_node *nd; const brw_cpred *p; const uint64_t *sel; uint64_t *words; } mask_job;
+static void mask_task(void *ctx, size_t task, int worker)
+{
+    const mask_job *j = ctx;
+    brw_str_mask(j->nd, j->p, 0, brw_blocks(j->nd->n), j->sel, j->words);
+}
+
+/* main lets threads share pairs of blocks: here they do so for the first two of four tests. */
 static void check_mask(const column *c, const brw_node *nd, const trial *t, const uint8_t *want, const char *what, int which)
 {
     size_t nb = brw_blocks(c->n);
     for (int k = 0; k < 4; k++) {
-        size_t b0 = k == 0 ? 0 : below(nb), some = k == 0 ? nb : 1 + below(brw_min(nb - b0, 3));
+        size_t b0 = k < 2 ? 0 : below(nb), some = k < 2 ? nb : 1 + below(brw_min(nb - b0, 3));
         size_t row0 = b0 * BRW_BLOCK, rows = brw_min(c->n - row0, some * BRW_BLOCK), nw = brw_words(rows);
         uint64_t *sel = NULL, *got = xmalloc(nw * 8);
-        if (k != 1) { sel = xmalloc(nw * 8); make_sel(sel, rows); }
-        if (k == 0) { free(sel); sel = NULL; }
+        if (k != 0 && k != 2) { sel = xmalloc(nw * 8); make_sel(sel, rows); }
         memset(got, 0xAA, nw * 8);
-        brw_str_mask(nd, &t->p, b0, some, sel, got);
+        if (k < 2) brw_parallel(4, 1, mask_task, &(mask_job){ nd, &t->p, sel, got });
+        else brw_str_mask(nd, &t->p, b0, some, sel, got);
         for (size_t i = 0; i < nw * 64; i++) {
             bool bit = got[i / 64] >> (i % 64) & 1, checked = i >= rows || !sel || (sel[i / 64] >> (i % 64) & 1);
             bool expect = i < rows && want[row0 + i];
@@ -1260,6 +1268,8 @@ int main(int argc, char **argv)
         return failures != 0;
     }
     static const size_t SIZES[] = { 1, 2, 1023, 1024, 1025, 5000, 131072 };
+    brw_help_ns = 0;
+    brw_piece = 2;
     test_fsst();
     test_front();
     test_overlap(BIT(FSST), 0);

@@ -124,9 +124,9 @@ class File:
                    Nulls come last in both directions, and ties go by the keys.
         threads    0 takes all performance cores
 
-        Without `order_by` and `limit` the order of many groups is not defined. The switches from
-        `zonemap` on turn off one idea each, to measure what it is worth. What the query touched is
-        in `last_stats`.
+        Without `order_by` and `limit`, up to 16,384 groups go by their keys, and the order of more
+        is not defined. The switches from `zonemap` on turn off one idea each, to measure what it is
+        worth. What the query touched is in `last_stats`.
         """
         select = [select] if isinstance(select, Agg) else list(select)
         group_by = [group_by] if isinstance(group_by, (str, Column, Dim)) else list(group_by)

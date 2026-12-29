@@ -138,15 +138,27 @@ uint64_t brw_xxh64(const void *data, size_t len, uint64_t seed);
 int brw_cores(void);                /* performance cores where the system tells them apart */
 /* Run fn(ctx, task, worker) for every task in [0, ntasks) on up to `nthreads` threads (0 = all
  * cores), the caller included. Threads take the next task from a shared counter, so slow tasks do
- * not hold up the others. `worker` is in [0, nthreads). Calls from several threads at once are
- * allowed, and so is a nested call, which runs on its caller alone. A forked child may call it too. */
+ * not hold up the others. `worker` is in [0, nthreads), and two threads never have the same number at
+ * the same time. Calls from several threads at once are allowed, and so is a nested call. It runs on its
+ * caller alone, or, when the outer call has only one task, on as many threads as that one may use. A
+ * forked child may call it too. */
 void brw_parallel(int nthreads, size_t ntasks, void (*fn)(void *ctx, size_t task, int worker), void *ctx);
 /* The number of workers brw_parallel uses for `nthreads`: the length of per-worker arrays. */
 int brw_workers(int nthreads);
 /* For a task of brw_parallel that has parts of its own: run fn(ctx, part, worker) for each of them,
  * with the help of threads that ran out of tasks. All together are never more than the `nthreads`
- * of the outer call. Outside of any call, the caller runs them alone. */
+ * of the outer call, and `worker` is the number of the thread in that call. Outside of any call, the
+ * caller runs them alone. */
 void brw_share(size_t ntasks, void (*fn)(void *ctx, size_t task, int worker), void *ctx);
+/* The same for parts that may be short: the caller begins alone, and shares the rest when that would
+ * take it brw_help_ns or more. With less left, waking a thread does not pay. With `again`, the first part
+ * makes what the others use, and each thread that joins makes it once more. Then only as many may join
+ * as find enough to do for that. */
+void brw_share_late(size_t ntasks, bool again, void (*fn)(void *ctx, size_t task, int worker), void *ctx);
+extern uint64_t brw_help_ns;
+/* Blocks of a row group that make one such part. Tests set this to 1 and brw_help_ns to 0, and then
+ * everything is shared. */
+extern size_t brw_piece;
 
 /* ---- strings ---- */
 

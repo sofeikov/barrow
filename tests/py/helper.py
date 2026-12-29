@@ -1,4 +1,5 @@
-"""build/tests/libhelper (tests/c/helper.c), and comparing a file with the data it was written from."""
+"""build/tests/libhelper (tests/c/helper.c), comparing a file with the data it was written from, and how threads share
+their work."""
 
 import ctypes as C
 import os
@@ -31,6 +32,12 @@ helper = _load()
 def layout(name: str) -> list[int]:
     out = (C.c_uint32 * 64)()
     return list(out[:helper.helper_layout(name.encode(), out)])
+
+
+def share_all(on: bool) -> None:
+    """Let threads share everything that they can, block by block, or only what pays."""
+    C.c_uint64.in_dll(lib._dll, "brw_help_ns").value = 0 if on else 100_000
+    C.c_size_t.in_dll(lib._dll, "brw_piece").value = 1 if on else 16
 
 
 def assert_same(path, data: pa.Table, rg_rows: int = 131072) -> None:

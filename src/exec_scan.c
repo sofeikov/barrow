@@ -22,7 +22,8 @@ int brw_x_scan_init(x_worker *w)
     w->seen = brw_alloc(&w->arena, nc * sizeof *w->seen);
     w->rank = brw_alloc_raw(&w->arena, (size_t)x->npreds * sizeof *w->rank);
     w->order = brw_alloc_raw(&w->arena, (size_t)x->npreds * sizeof *w->order);
-    if (!w->mask || !w->mask2 || !w->idx || !w->chunk || !w->num || !w->str || !w->seen || !w->rank || !w->order) return -1;
+    w->block_num = brw_alloc_raw(&w->arena, VEC * sizeof *w->block_num);
+    if (!w->mask || !w->mask2 || !w->idx || !w->chunk || !w->num || !w->str || !w->seen || !w->rank || !w->order || !w->block_num) return -1;
     for (int c = 0; c < x->ncols; c++) {
         if (!x->col[c].values && !x->col[c].codes) continue;
         bool str = x->col[c].type->cls == BRW_CLS_STR;
@@ -55,13 +56,7 @@ const brw_chunk *brw_x_chunk(x_worker *w, int c)
     return w->chunk[c];
 }
 
-void brw_x_done(x_worker *w)
-{
-    for (int c = 0; c < w->x->ncols; c++) {
-        brw_chunk_done(w->chunk[c]);
-        w->chunk[c] = NULL;
-    }
-}
+void brw_x_done(x_worker *w) { for (int c = 0; c < w->x->ncols; c++) brw_chunk_done(w->chunk[c]); }
 
 int brw_x_check(const x_worker *w)
 {
@@ -203,6 +198,7 @@ static int known_rows(x_worker *w)
 int brw_x_filter(x_worker *w)
 {
     const x_query *x = w->x;
+    memset(w->chunk, 0, (size_t)x->ncols * sizeof *w->chunk);       /* those of the row group before are given back */
     w->rows = brw_rg_rows(x->f, w->rg);
     w->blocks = (uint32_t)brw_blocks(w->rows);
     w->left = w->rows;
@@ -251,8 +247,10 @@ void brw_x_start(x_worker *w)
         const brw_node *nd = w->chunk[c] ? w->chunk[c]->root : NULL;
         if ((col->values || col->codes) && nd && nd->cls == BRW_CLS_STR) brw_str_ahead(nd, 0, w->blocks, w->all ? NULL : w->mask);
     }
-    w->at = 0;
     w->sparse = !w->all && !w->is_full && w->left < w->rows / SPARSE_SHARE;
+    w->at = 0;
+    w->end = w->sparse ? w->left : w->blocks;
+    w->list = w->idx;
     if (!w->sparse) return;
     size_t n = 0;
     for (size_t b = 0; b < w->blocks; b++) {
@@ -268,12 +266,12 @@ bool brw_x_next(x_worker *w, x_vec *v)
     w->now++;
     v->sparse = w->sparse;
     if (w->sparse) {
-        v->n = (uint32_t)brw_min(VEC, w->left - w->at);
-        v->idx = w->idx + w->at;
+        v->n = (uint32_t)brw_min(VEC, w->end - w->at);
+        v->idx = w->list + w->at;
         w->at += v->n;
         return v->n > 0;
     }
-    for (; w->at < w->blocks; w->at++) {
+    for (; w->at < w->end; w->at++) {
         size_t rows = brw_block_len(w->rows, w->at);
         v->n = (uint32_t)(w->all ? rows : rows_in_block(w, w->at, w->idx));
         v->idx = v->n == rows ? NULL : w->idx;

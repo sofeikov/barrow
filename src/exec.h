@@ -8,7 +8,8 @@
  *
  * One worker takes one row group at a time. It finds the rows that satisfy the predicates and walks
  * over them in vectors of up to 1,024. For each vector it finds the group of every row, a small
- * number, and then updates one aggregate after the other. */
+ * number, and then updates one aggregate after the other. When no row group is left to take, other
+ * workers help with pieces of this walk (brw_x_walk). */
 #ifndef BRW_EXEC_H
 #define BRW_EXEC_H
 
@@ -135,8 +136,9 @@ typedef struct {
     int npre;                   /* columns that were known then */
     x_dim dim;
 
-    uint8_t *rg_state;          /* without keys: 16 bytes for each slot of each row group of `rgs` */
-    uint8_t *rg_used;           /* those of them that had rows */
+    void **total;               /* without keys: as the state of x_groups, with a group for each worker, or when
+                                 * `ordered`, for each of `rgs` */
+    size_t ntotals;
     x_worker **worker;
     int nworkers;
 
@@ -240,6 +242,7 @@ typedef struct {
 
 struct x_worker {
     x_query *x;
+    int number;                 /* its place in x->worker */
     brw_arena arena;            /* lives until the query ends, as `keep` does */
     brw_heap keep;
     brw_heap best;              /* the smallest and largest strings of the groups, where they had to be copied */
@@ -255,8 +258,9 @@ struct x_worker {
     double *rank;               /* of the predicates that matter, and which they are */
     int *order;
 
-    size_t at;                  /* where brw_x_next is */
+    size_t at, end;             /* where brw_x_next is, and where it stops: blocks, or places in `list` */
     bool sparse;
+    const uint32_t *list;       /* when `sparse`: the rows that pass */
     uint32_t *idx;
     uint32_t now;               /* number of the vector */
 
@@ -268,7 +272,7 @@ struct x_worker {
     brw_heap heap;              /* strings of the vector */
     uint8_t *heap_at;
     size_t heap_cap;
-    uint64_t block_num[VEC];
+    uint64_t *block_num;        /* a block, or a vector */
     uint32_t block_code[VEC];
     brw_sv block_str[VEC];
     double *stack;              /* for expressions: two vectors for each value kept */
@@ -300,11 +304,17 @@ struct x_worker {
     uint32_t seg_at, seg_left;
 };
 
-/* exec.c. Keep the error of this thread for the caller of the query, and stop the others. */
+/* ---- exec.c ---- */
+
+/* Keep the error of this thread for the caller of the query, and stop the others. */
 void brw_x_fail(x_query *x);
 /* The smallest and the largest int64 of a fact column in the row groups that are read. False when
  * there is none. */
 bool brw_x_int_range(const x_query *x, uint32_t col, int64_t *min, int64_t *max);
+/* Walk over the rows of w that are left. `walk` calls brw_x_next until that returns false. It is called for
+ * one piece of the rows after the other, and threads without a row group may take some of them. They have
+ * workers of their own, which get the row group of w, and `begin` makes such a worker ready for it. */
+int brw_x_walk(x_worker *w, int (*begin)(x_worker *w), int (*walk)(x_worker *w));
 
 /* ---- exec_scan.c ---- */
 

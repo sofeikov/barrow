@@ -859,18 +859,15 @@ static void mask_all(uint32_t n, size_t b0, size_t nb, const uint64_t *sel, bool
     }
 }
 
-static void mask_text(const brw_node *nd, const test *t, size_t b0, size_t nb, const uint64_t *sel, uint64_t *words)
+/* `keys` are those of make_keys for EQ and IN, and NULL for the other tests. */
+static void mask_blocks(const brw_node *nd, const test *t, const key *keys, size_t b0, size_t nb, const uint64_t *sel, uint64_t *words)
 {
-    bool equal = t->op == BRW_OP_EQ || t->op == BRW_OP_IN;
     brw_heap heap = { .cur = NULL };
-    key *keys = NULL;
     needle x = { NULL, 0 };
     size_t limit = SIZE_MAX;         /* how much of each string decides the test */
-    if (equal) keys = make_keys(nd, t, &heap);
-    else if (t->op == BRW_OP_CONTAINS) x = (needle){ brw_sv_data(t->str), t->str[0].len };
-    else limit = (size_t)brw_max(t->str[0].len, t->str[t->nstr - 1].len) + 1;
+    if (t->op == BRW_OP_CONTAINS) x = (needle){ brw_sv_data(t->str), t->str[0].len };
+    else if (!keys) limit = (size_t)brw_max(t->str[0].len, t->str[t->nstr - 1].len) + 1;
 
-    if (!equal) brw_str_ahead(nd, b0, nb, sel);
     uint8_t *text = NULL;            /* a decompressed block; reused, and grown when needed */
     size_t cap = 0;
     for (size_t b = b0; b < b0 + nb; b++, words += BRW_BLOCK_WORDS, sel = sel ? sel + BRW_BLOCK_WORDS : NULL) {
@@ -879,11 +876,11 @@ static void mask_text(const brw_node *nd, const test *t, size_t b0, size_t nb, c
             memset(words, 0, brw_words(rows) * 8);
             continue;
         }
-        if (!equal && wanted <= FEW_ROWS && wanted < rows) {
+        if (!keys && wanted <= FEW_ROWS && wanted < rows) {
             test_few(nd, t, b, sel, wanted, rows, &heap, words);
             continue;
         }
-        if (equal) {
+        if (keys) {
             equal_rows(nd, keys, t->nstr, b, sel, words);
             if (t->neg) flip(words, rows);
             continue;
@@ -910,6 +907,32 @@ static void mask_text(const brw_node *nd, const test *t, size_t b0, size_t nb, c
         if (t->op != BRW_OP_PREFIX && t->op != BRW_OP_CONTAINS) test_views(t, v, rows, words);
         else if (t->neg) flip(words, rows);
     }
+    brw_heap_free(&heap);
+}
+
+typedef struct {
+    const brw_node *nd;
+    const test *t;
+    const key *keys;
+    size_t b0, nb;
+    const uint64_t *sel;
+    uint64_t *words;
+} text_job;
+
+static void mask_piece(void *ctx, size_t piece, int worker)
+{
+    const text_job *j = ctx;
+    size_t at = piece * brw_piece, word = at * BRW_BLOCK_WORDS;
+    mask_blocks(j->nd, j->t, j->keys, j->b0 + at, brw_min(brw_piece, j->nb - at), j->sel ? j->sel + word : NULL, j->words + word);
+}
+
+static void mask_text(const brw_node *nd, const test *t, size_t b0, size_t nb, const uint64_t *sel, uint64_t *words)
+{
+    bool equal = t->op == BRW_OP_EQ || t->op == BRW_OP_IN;
+    brw_heap heap = { .cur = NULL };
+    text_job j = { nd, t, equal ? make_keys(nd, t, &heap) : NULL, b0, nb, sel, words };
+    if (!equal) brw_str_ahead(nd, b0, nb, sel);
+    brw_share_late((nb + brw_piece - 1) / brw_piece, false, mask_piece, &j);
     brw_heap_free(&heap);
 }
 

@@ -13,6 +13,7 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
+from helper import share_all
 from oracle import SWITCHES, Aggregate, Case, Key
 from tables import FLOATS, INTS, TEXTS, TIMES, Column, Test, as_python, condition, int_range, join, stored, stored_table, table_of
 from test_streams import same
@@ -279,7 +280,7 @@ def check_query(rng, case: Case, f: bw.File, d: bw.File, con, count: int) -> Non
 def check_threads(rng, case: Case, f, d, what: str) -> None:
     """The number of threads changes no bit, also where the order goes by a sum of floats."""
     c = replace(case, order_by=int(rng.integers(len(case.aggs))), descending=bool(rng.random() < 0.5), limit=pick(rng, [None, 7]))
-    one, many = c.run(f, d), replace(c, threads=pick(rng, [2, 3, 8])).run(f, d)
+    one, many = c.run(f, d), replace(c, threads=pick(rng, [2, 3, 5, 8, 16])).run(f, d)
     names = [f"x{i}" for i in range(one.num_columns)]
     same(pa.table(many.columns, names), pa.table(one.columns, names))
     rows = frame(one).with_row_index("row")
@@ -299,6 +300,15 @@ def check_scan(rng, table: pa.Table, fact: list[Column], f: bw.File, con) -> Non
     rows = rng.integers(0, len(table), pick(rng, [0, 1, 50, 5000, 100_000]))
     rows = pick(rng, [lambda: rows, lambda: rows, lambda: np.sort(rows), lambda: np.arange(len(table))[::-1]])()
     same(f.take(rows, names, **how), table.select(names).take(pa.array(rows)))
+
+
+@pytest.fixture(autouse=True)
+def shared(request):
+    """For every second seed, and where a test asks for it, threads share all they can."""
+    given = request.node.callspec.params
+    share_all(given.get("all_shared", given.get("seed", 0) % 2 == 1))
+    yield
+    share_all(False)
 
 
 def check(seed: int, large: bool) -> None:
@@ -332,6 +342,22 @@ def test_small(seed): check(seed, False)
 
 @pytest.mark.parametrize("seed", range(8))
 def test_large(seed): check(seed, True)
+
+
+@pytest.mark.parametrize("all_shared", [False, True])
+def test_order(tmp_path, all_shared):
+    """Without `order_by` and `limit`, up to 16,384 groups go by their keys, with nulls last, on any number of threads."""
+    rng, n = np.random.default_rng(1), 400_000
+    text = pa.array([None if x == 7 else f"key {x}" for x in rng.integers(0, 3000, n)])
+    keys = {"text": text, "large": rng.integers(0, 5000, n) * 1_000_003, "more": rng.integers(0, 12_000, n) * 7919, "most": np.arange(n) % 16384}
+    bw.write_table(pa.table({**keys, "v": rng.integers(0, 9, n), "f": rng.random(n)}), tmp_path / "t.brw", rg_rows=65536)
+    with bw.open(tmp_path / "t.brw") as f:
+        for key, value in ((k, v) for k in keys for v in ("v", "f")):
+            one = f.query(select=[bw.sum(value)], group_by=[key], threads=1)
+            assert one.num_rows == {"text": 3000, "large": 5000, "more": 12_000, "most": 16384}[key]
+            assert one.equals(one.sort_by(key)), f"{key} is not in order"
+            for threads in (2, 3, 4, 8, 16):
+                assert f.query(select=[bw.sum(value)], group_by=[key], threads=threads).equals(one), f"{key}, {value}, {threads} threads"
 
 
 @pytest.mark.long

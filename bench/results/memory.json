@@ -46,13 +46,13 @@
   {
    "query": "cb12",
    "chunk_bytes": 2772344,
-   "barrow_bytes": 25904128,
+   "barrow_bytes": 22807552,
    "duckdb_bytes": 9437184
   },
   {
    "query": "cb14",
    "chunk_bytes": 3059696,
-   "barrow_bytes": 28010496,
+   "barrow_bytes": 24913920,
    "duckdb_bytes": 12320768
   },
   {
@@ -64,7 +64,7 @@
   {
    "query": "cb16",
    "chunk_bytes": 4953384,
-   "barrow_bytes": 28936192,
+   "barrow_bytes": 25839616,
    "duckdb_bytes": 14942208
   },
   {
@@ -76,19 +76,19 @@
   {
    "query": "cb21",
    "chunk_bytes": 40122352,
-   "barrow_bytes": 109758464,
-   "duckdb_bytes": 71303168
+   "barrow_bytes": 106661888,
+   "duckdb_bytes": 72351744
   },
   {
    "query": "cb30",
    "chunk_bytes": 4972864,
-   "barrow_bytes": 34354176,
+   "barrow_bytes": 34042880,
    "duckdb_bytes": 25165824
   },
   {
    "query": "cb31",
    "chunk_bytes": 20686280,
-   "barrow_bytes": 33559552,
+   "barrow_bytes": 33248256,
    "duckdb_bytes": 39059456
   },
   {
@@ -238,13 +238,13 @@
   {
    "query": "adv7",
    "chunk_bytes": 36447128,
-   "barrow_bytes": 46404608,
+   "barrow_bytes": 45896704,
    "duckdb_bytes": 49545216
   },
   {
    "query": "adv8",
    "chunk_bytes": 82456848,
-   "barrow_bytes": 211729408,
+   "barrow_bytes": 211450880,
    "duckdb_bytes": 157548544
   },
   {
@@ -268,7 +268,7 @@
   {
    "query": "all",
    "chunk_bytes": null,
-   "barrow_bytes": 453629392,
+   "barrow_bytes": 441559088,
    "duckdb_bytes": 765984768
   }
  ]

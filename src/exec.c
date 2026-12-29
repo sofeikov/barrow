@@ -590,14 +590,28 @@ static int keep_groups(x_query *x, size_t task, const x_part *p, void *ctx)
     return copy_groups(x, p, want, f);
 }
 
-/* Without `order_by`, a result that is small or cut off goes by its keys. */
 static int begin_result(x_query *x, size_t ntasks, void *ctx)
 {
     result *r = ctx;
     r->ntasks = ntasks;
-    r->sorted = x->q->order_by >= 0 || x->q->limit >= 0 || ntasks == 1;
+    r->sorted = x->q->order_by >= 0 || x->q->limit >= 0;
     r->task = brw_alloc(&x->arena, ntasks * sizeof *r->task);
     return r->task ? 0 : -1;
+}
+
+/* Without `order_by` and `limit`, a result with so many groups or fewer goes by its keys. */
+#define SORTED_GROUPS 16384
+
+/* Sort the groups of a task, all of which were kept, by their keys. */
+static void sort_task(void *ctx, size_t task, int worker)
+{
+    const result *r = ctx;
+    found *f = &r->task[task];
+    size_t n = f->p.n;
+    ref *tmp = brw_alloc_raw(&f->arena, n * sizeof *tmp);
+    if (!tmp) { brw_x_fail(r->x); return; }
+    if (n) add_second(r, task, f->ref, n);
+    merge_sort(r, f->ref, tmp, n);
 }
 
 /* Put the groups of all tasks in order. */
@@ -611,6 +625,11 @@ static int order_groups(result *r)
     r->n = limit >= 0 && (size_t)limit < total ? (size_t)limit : total;
     r->order = brw_alloc_raw(&x->arena, r->n * sizeof *r->order);
     if (!at || !head || !r->order) return -1;
+    if (!r->sorted && total <= SORTED_GROUPS) {         /* only now it is known how many there are */
+        brw_parallel(x->nthreads, r->ntasks, sort_task, r);
+        if (atomic_load(&x->failed)) return -1;
+        r->sorted = true;
+    }
     if (!r->sorted) {
         for (size_t t = 0; t < r->ntasks; t++) {
             if (r->task[t].p.n) memcpy(r->order + m, r->task[t].ref, r->task[t].p.n * sizeof *r->order);
@@ -707,21 +726,26 @@ static int write_result(result *r, struct ArrowArray *out, struct ArrowSchema *s
     return -1;
 }
 
-/* Without keys: add up the row groups, one after the other. */
+static int alloc_totals(x_query *x)
+{
+    x->ntotals = x->ordered ? x->nrgs : (size_t)x->nworkers;
+    x->total = brw_alloc(&x->arena, (size_t)x->nslots * sizeof *x->total);
+    if (!x->total) return -1;
+    for (int s = 0; s < x->nslots; s++)
+        if (!(x->total[s] = brw_alloc_raw(&x->arena, x->ntotals * x->slot[s].size))) return -1;
+    brw_x_state_init(x, x->total, 0, x->ntotals);
+    return 0;
+}
+
+/* Without keys: add up the totals, one after the other. */
 static int merge_scalars(x_query *x, result *r)
 {
-    static const uint32_t FIRST[1];
     x_part p = { .n = 1, .state = brw_alloc(&x->arena, (size_t)x->nslots * sizeof(void *)) };
-    void **src = brw_alloc(&x->arena, (size_t)x->nslots * sizeof *src);
-    uint8_t *mem = brw_alloc(&x->arena, (size_t)x->nslots * 16);
-    if (!p.state || !src || !mem || begin_result(x, 1, r)) return -1;
-    for (int s = 0; s < x->nslots; s++) p.state[s] = mem + (size_t)s * 16;
+    uint32_t *first = brw_alloc(&x->arena, x->ntotals * sizeof *first);
+    if (!p.state || !first || begin_result(x, 1, r)) return -1;
+    for (int s = 0; s < x->nslots; s++) if (!(p.state[s] = brw_alloc_raw(&x->arena, x->slot[s].size))) return -1;
     brw_x_state_init(x, p.state, 0, 1);
-    for (size_t t = 0; t < x->nrgs; t++) {
-        if (!x->rg_used[t]) continue;
-        for (int s = 0; s < x->nslots; s++) src[s] = x->rg_state + (t * (size_t)x->nslots + (size_t)s) * 16;
-        brw_x_state_merge(x, p.state, FIRST, src, 0, 1);
-    }
+    brw_x_state_merge(x, p.state, first, x->total, 0, x->ntotals);
     return keep_groups(x, 0, &p, r);
 }
 
@@ -737,14 +761,66 @@ static void free_worker(x_worker *w)
     free(w);
 }
 
-static x_worker *new_worker(x_query *x)
+static x_worker *new_worker(x_query *x, int number)
 {
     x_worker *w = calloc(1, sizeof *w);
     if (!w) { brw_fail("out of memory"); return NULL; }
     w->x = x;
+    w->number = number;
     if (brw_x_scan_init(w) == 0 && brw_x_agg_init(w) == 0 && brw_x_group_init(w) == 0) return w;
     free_worker(w);
     return NULL;
+}
+
+/* The worker with this number, ready for pieces of the row group that `w` has. NULL on error. */
+static x_worker *helper(const x_worker *w, int number, int (*begin)(x_worker *))
+{
+    x_query *x = w->x;
+    x_worker *h = x->worker[number];
+    if (h && h->task == w->task) return h;          /* w itself, or it has helped here before */
+    if (!h && !(h = x->worker[number] = new_worker(x, number))) return NULL;
+    h->task = w->task;
+    h->rg = w->rg;
+    h->rows = w->rows;
+    h->blocks = w->blocks;
+    h->all = w->all;
+    h->sparse = w->sparse;
+    h->list = w->list;
+    if (!w->all) memcpy(h->mask, w->mask, (size_t)w->blocks * BRW_BLOCK / 8);
+    memcpy(h->chunk, w->chunk, (size_t)x->ncols * sizeof *h->chunk);
+    memcpy(h->done, w->done, (size_t)x->nslots * sizeof *h->done);
+    memcpy(h->need, w->need, (size_t)x->ninputs * sizeof *h->need);
+    return begin(h) ? NULL : h;
+}
+
+typedef struct {
+    const x_worker *w;
+    int (*begin)(x_worker *), (*walk)(x_worker *);
+    size_t end, step;           /* as w->end */
+} walk_job;
+
+static void walk_piece(void *ctx, size_t piece, int worker)
+{
+    const walk_job *j = ctx;
+    x_query *x = j->w->x;
+    if (atomic_load_explicit(&x->failed, memory_order_relaxed)) return;
+    x_worker *w = helper(j->w, worker, j->begin);
+    if (!w) { brw_x_fail(x); return; }
+    w->at = piece * j->step;
+    w->end = brw_min(w->at + j->step, j->end);
+    if (j->walk(w)) brw_x_fail(x);
+}
+
+int brw_x_walk(x_worker *w, int (*begin)(x_worker *), int (*walk)(x_worker *))
+{
+    brw_x_start(w);
+    /* Sums of floats would depend on the pieces, and columns that are decoded as a whole are not copied. */
+    if (w->x->ordered || w->is_full) return walk(w);
+    /* A row that is read alone takes longer than one of a whole block. */
+    walk_job j = { w, begin, walk, w->end, w->sparse ? brw_piece * VEC / 8 : brw_piece };
+    /* Each thread has groups of its own, and most keys may be in every piece. */
+    brw_share_late((j.end + j.step - 1) / j.step, w->x->nkeys > 0, walk_piece, &j);
+    return atomic_load(&w->x->failed) ? -1 : 0;
 }
 
 static int by_bytes(const void *a, const void *b)
@@ -773,7 +849,7 @@ static void run_task(void *ctx, size_t task, int worker)
     if (x->turn) task = x->turn[task].task;
     if (atomic_load_explicit(&x->failed, memory_order_relaxed)) return;
     x_worker *w = x->worker[worker];
-    if (!w && !(w = x->worker[worker] = new_worker(x))) { brw_x_fail(x); return; }
+    if (!w && !(w = x->worker[worker] = new_worker(x, worker))) { brw_x_fail(x); return; }
     w->task = task;
     w->rg = x->rgs[task];
     if (brw_x_filter(w) || (w->left > 0 && (x->nkeys ? brw_x_group(w) : brw_x_scalar(w))) || brw_x_check(w)) brw_x_fail(x);
@@ -786,9 +862,7 @@ static int run(x_query *x, struct ArrowArray *out, struct ArrowSchema *schema)
     x->nthreads = x->q->nthreads;
     x->nworkers = brw_workers(x->nthreads);
     x->worker = brw_alloc(&x->arena, (size_t)x->nworkers * sizeof *x->worker);
-    x->rg_state = brw_alloc_raw(&x->arena, x->nkeys ? 0 : (size_t)x->nrgs * (size_t)x->nslots * 16);
-    x->rg_used = brw_alloc(&x->arena, x->nrgs);
-    if (!x->worker || !x->rg_state || !x->rg_used || order_tasks(x)) return -1;
+    if (!x->worker || (!x->nkeys && alloc_totals(x)) || order_tasks(x)) return -1;
     brw_parallel(x->nthreads, x->nrgs, run_task, x);
     int bad = atomic_load(&x->failed) ? -1 : 0;
     if (!bad) bad = x->nkeys ? brw_x_merge(x, begin_result, keep_groups, &r) : merge_scalars(x, &r);
