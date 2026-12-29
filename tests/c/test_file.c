@@ -681,8 +681,14 @@ static void test_refusals(void)
     CHECK(!brw_writer_open(PATH, &s.root, &(brw_write_opts){ .max_depth = 99 }), "depth");
     for (int32_t text = -1; text <= 3; text += 4)
         CHECK(!brw_writer_open(PATH, &s.root, &(brw_write_opts){ .text = text }) && error_has("profile"), "profile %d", text);
-    for (int32_t text = -1; text <= 3; text += 4)
-        CHECK(!brw_writer_open(PATH, &s.root, &(brw_write_opts){ .col_text = &text }) && error_has("column 'text': unknown profile"), "profile %d: %s", text, brw_last_error());
+    schema two = make_schema((column[]){ { .name = "number", .format = "l" }, c }, 2);
+    for (int i = 0; i < 4; i++) {
+        int32_t each[2] = { BRW_TEXT_SMALL, BRW_TEXT_SMALL };
+        each[i % 2] = i / 2 ? -1 : 3;
+        CHECK(!brw_writer_open(PATH, &two.root, &(brw_write_opts){ .col_text = each }) && error_has(i % 2 ? "column 'text': unknown profile" : "column 'number': unknown profile"),
+              "column %d: %s", i % 2, brw_last_error());
+    }
+    schema_free(&two);
     CHECK(unfinished() == 0, "a file from a refused option");
     CHECK(!brw_writer_open("/nonexistent directory/x", &s.root, NULL) && error_has("nonexistent"), "%s", brw_last_error());
     struct ArrowSchema dict = { .format = "u" };

@@ -94,7 +94,7 @@ An early version lost or tied half of this test. The file came in as many tiny r
 </figure>
 
 - **ClickBench is larger than Parquet by default**: [[ data.sizes.hits["barrow fast"].bytes | mb ]] against [[ data.sizes.hits["parquet zstd"].bytes | mb ]] from pyarrow and [[ data.sizes.hits["parquet zstd duckdb"].bytes | mb ]] from DuckDB. Three columns with long web addresses are the reason. zstd finds repeats that barrow's encoding for text does not see.
-- **The price can be moved.** With `text="small"` the writer uses zstd wherever it helps, and the file has [[ data.sizes.hits["barrow small"].bytes | mb ]]. Then the first query on long text is slower. With `"small"` only for the two long columns that no query here reads, it has [[ data.text_columns.size.stored.mixed | mb ]]. [Chapter 4](/report/strings/) explains the trade.
+- **The price can be moved.** With `text="small"` the writer uses zstd wherever it helps, and the file has [[ data.sizes.hits["barrow small"].bytes | mb ]]. Then the first query on long text is slower. With `"small"` only for the two long columns that none of the 33 regular queries reads, it has [[ data.text_columns.size.stored.mixed | mb ]]. [Chapter 4](/report/strings/) explains the trade.
 - **Numbers do well.** The taxi file is the smallest of all, and only DuckDB's own format stores the sensor data in less space.
 - **DuckDB can write smaller Parquet** than its default does. With zstd at level 9, ClickBench has 147 MB ([report](repo:docs/REPORT.md)), less than barrow's smallest file.
 

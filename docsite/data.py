@@ -142,15 +142,15 @@ def sizes() -> dict:
 
 def text_columns() -> dict:
     """A text setting for each column: `size.stored["mixed"]` in bytes, `write["mixed"]["1"]` in seconds, and the queries
-    that read one of the two columns, `queries["adv7"]["1"]`, in ms."""
-    out: dict[str, dict] = {"size": {}, "write": {}, "queries": {}, "rows": {}}
+    that read one of the two columns, `queries["adv7"]["1"]`, in ms, and `random` with the rows in random order."""
+    out: dict[str, dict] = {"size": {}, "write": {}, "queries": {}, "random": {}, "rows": {}}
     for r in _rows("text_columns"):
         if r["data"] == "size":
             out["size"].setdefault(r["order"], {})[r["format"]] = r["bytes"]
             if r.get("write_seconds"):
                 out["write"][r["format"]] = r["write_seconds"]
-        elif r["data"] == "queries":
-            out["queries"].setdefault(r["query"], {})[str(r["threads"])] = r
+        elif r["data"] in ("queries", "random"):
+            out[r["data"]].setdefault(r["query"], {})[str(r["threads"])] = r
         elif r["data"] == "rows":
             out["rows"].setdefault(r["columns"], {})[str(r["rows"])] = r
     return out

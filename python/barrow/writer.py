@@ -25,7 +25,7 @@ def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disabl
     threads    threads that encode the columns of a row group; 0 takes all performance cores
     text       where long strings are compressed with zstd, which makes them smaller than the usual
                FSST and slower to read: "fast" nowhere, "auto" in dictionaries where that saves
-               much, "small" wherever the column gets 10% smaller, and at a higher level that takes
+               much, "small" wherever the strings take 10% less, and at a higher level that takes
                longer to write. A dict sets it for each column by name, and "*" stands for all that are
                not named: {"url": "fast", "*": "small"}. Without "*" these are "fast"
 
@@ -34,13 +34,14 @@ def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disabl
     """
     if rg_rows <= 0:
         raise ValueError(f"rg_rows is {rg_rows}; it must be positive")
-    opts = WriteOpts(rg_rows, max_depth, _mask(disable), threads)
-    if not isinstance(text, Mapping):
-        opts.text = _profile("text", text)
-    schema, groups = _row_groups(data, rg_rows)
+    opts, named = WriteOpts(rg_rows, max_depth, _mask(disable), threads), None
     if isinstance(text, Mapping):
-        profiles = _profiles(text, schema)
-        opts.col_text = (C.c_int32 * len(profiles))(*profiles)
+        named = {column: _profile(f"text[{column!r}]", name) for column, name in text.items()}
+    else:
+        opts.text = _profile("text", text, ", or a dict from names of columns to these")
+    schema, groups = _row_groups(data, rg_rows)
+    if named is not None:
+        opts.col_text = (C.c_int32 * len(schema))(*_of_columns(named, schema))
     for name in schema.names:
         c_text(name)
     exported = ArrowSchema()
@@ -76,23 +77,26 @@ def _mask(names: Iterable[str]) -> int:
     return mask
 
 
-def _profile(what: str, name) -> int:
+def _profile(what: str, name, more: str = "") -> int:
     if not isinstance(name, str) or name not in _TEXT:
-        raise ValueError(f"{what} is {name!r}; it must be one of {', '.join(_TEXT)}")
+        raise ValueError(f"{what} is {name!r}; it must be one of {', '.join(_TEXT)}{more}")
     return _TEXT[name]
 
 
-def _profiles(text: Mapping[str, str], schema: pa.Schema) -> list[int]:
+def _of_columns(named: dict[str, int], schema: pa.Schema) -> list[int]:
     """The profile of each column. A name that can have no effect is taken for a mistake."""
-    named = {column: _profile(f"text[{column!r}]", name) for column, name in text.items()}
-    others = named.pop("*", TEXT_FAST)
+    names, types = schema.names, {}
+    for name, t in zip(names, schema.types):
+        types.setdefault(name, []).append(t)
     for column in named:
-        types = [f.type for f in schema if f.name == column]
-        if not types:
+        if column == "*":
+            continue
+        if column not in types:
             raise ValueError(f"text[{column!r}]: there is no column {column!r}")
-        if not any(_is_text(t) for t in types):
-            raise ValueError(f"text[{column!r}]: the column has no text, its type is {types[0]}")
-    return [named.get(f.name, others) for f in schema]
+        if not any(_is_text(t) for t in types[column]):
+            raise ValueError(f"text[{column!r}]: the column has no text, its type is {types[column][0]}")
+    others = named.get("*", TEXT_FAST)
+    return [named.get(name, others) for name in names]
 
 
 # ---- row groups ----

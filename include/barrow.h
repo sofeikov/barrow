@@ -89,8 +89,8 @@ typedef struct {
     uint32_t disable;     /* bit (1 << BRW_ENC_x) forbids an encoding; RAW and STR_RAW stay allowed */
     int32_t nthreads;     /* threads that encode the columns of a row group; 0 = all cores */
     int32_t text;         /* BRW_TEXT_*: where text is compressed with zstd */
-    const int32_t *col_text;   /* the same for each column of the schema, in place of `text`; NULL = `text` for all.
-                                * Columns without strings ignore theirs. brw_writer_open copies them. */
+    const int32_t *col_text;   /* a BRW_TEXT_* for each column of the schema, in place of `text`; NULL = `text` for all.
+                                * It has no effect on columns without strings. brw_writer_open copies them. */
 } brw_write_opts;
 
 /* zstd makes text smaller than FSST does, and takes 2 to 4 times as long to decompress. A file with

@@ -7,11 +7,13 @@ size      bytes of the file in the order of the source and in random order, next
 queries   those that read one of the two columns: File.query and scan of barrow, and ClickBench as SQL over bw.dataset.
           Every other column has the same bytes as with "fast" (tests/py/test_writer.py), so no other query can change.
           The file is opened anew in each round. Next to it DuckDB on its own file
+random    the same with the rows in random order, where long text is in dictionaries less often
 rows      1, 100 and 10,000 random rows of the long text columns. The median counts, as in takes.py
 scan      the two columns, and all columns, into an Arrow table with plain strings
 
-`text.py` compares the three settings for a whole file, on every query. All parts together take
-about two minutes, and 3 GB of memory. Each part may be run on its own."""
+`text.py` compares the three settings for a whole file, on every query on hits that reads text. Each part takes about
+a minute and may be run on its own. All need up to 3 GB of memory, and 2 GB on the disk for the files. `random` also
+needs the 1.1 GB file queries.shuffled.duckdb, which `query_times.py` shares."""
 
 import argparse
 import re
@@ -27,6 +29,7 @@ from text import COUNTS, LONG, THREADS, clock, duckdb_on, ensure, equal, in_duck
 import barrow as bw
 
 COLUMNS = ["Referer", "OriginalURL"]
+ORDERS = ["stored", "random"]
 SETTINGS = {"fast": "fast", "mixed": dict.fromkeys(COLUMNS, "small"), "small": "small"}
 READS = re.compile(rf"\b({'|'.join(COLUMNS)})\b|SELECT \*")
 warnings.filterwarnings("ignore", message="Arrow output on a DB-API result")
@@ -47,10 +50,25 @@ def source(order: str):
 
 
 def write_missing() -> None:
-    for setting, text in SETTINGS.items():
-        if not path(setting).exists():
-            with source("stored") as f:
-                bw.write_table(f.scan(), path(setting), text=text)
+    for order in ORDERS:
+        for setting, text in SETTINGS.items():
+            if not path(setting, order).exists():
+                with source(order) as f:
+                    bw.write_table(f.scan(), path(setting, order), text=text)
+
+
+def duckdb_in(order: str, threads: int):
+    """A connection with hits in DuckDB's own file as `native.hits`."""
+    if order == "stored":
+        return duckdb_on(threads)
+    import duckdb
+    from query_times import prepare
+    file = common.OUT / "queries.shuffled.duckdb"
+    if not file.exists():
+        prepare(True, ["hits"])[0].close()
+    con = duckdb.connect()
+    con.execute(f"SET threads = {threads}; ATTACH '{file}' AS db (READ_ONLY); CREATE SCHEMA native; CREATE VIEW native.hits AS FROM db.hits")
+    return con
 
 
 def pyarrow_zstd(f: bw.File, to) -> None:
@@ -85,13 +103,10 @@ def size(rounds: int) -> list[dict]:
         for r in rows:
             if r["order"] == order:
                 print(f"{order:<8}{r['format']:<16}{r['bytes'] / 1e6:8.1f} MB" + "".join(f"{s:8.2f} s on {n}" for n, s in r.get("write_seconds", {}).items()), flush=True)
-        if order == "random":
-            for setting in SETTINGS:
-                path(setting, order).unlink()
     return rows
 
 
-def queries(rounds: int) -> list[dict]:
+def queries(rounds: int, order: str = "stored") -> list[dict]:
     from clickbench import QUERIES as CLICKBENCH
     from queries import LARGE, QUERIES
     calls = [q for q in QUERIES + LARGE if q.data == "hits" and READS.search(q.sql)]
@@ -99,14 +114,14 @@ def queries(rounds: int) -> list[dict]:
     rows = []
     def in_barrow(query, setting, threads):
         def run():
-            with bw.open(path(setting)) as f:
+            with bw.open(path(setting, order)) as f:
                 return query.run(f, {}, threads)
         return run
 
     def over_dataset(con, text, setting, threads):
         def run():
             con.execute("USE memory.main")
-            hits = bw.dataset(path(setting), threads=threads)       # DuckDB finds it by this name
+            hits = bw.dataset(path(setting, order), threads=threads)       # DuckDB finds it by this name
             return con.execute(text).to_arrow_table()
         return run
 
@@ -116,15 +131,15 @@ def queries(rounds: int) -> list[dict]:
             return con.execute(text).to_arrow_table()
         return run
 
-    con = duckdb_on(8)
+    con = duckdb_in(order, 8)
     for name, text in sql.items():      # rows tied at a LIMIT may be any of them, so the results are compared before it
         full = re.sub(r" ORDER BY .*", "", text)
         want, *others = [over_dataset(con, full, s, 8)() for s in SETTINGS]
         ensure(all(equal(want, t) for t in others), name)
     con.close()
-    print(f"\n{'ms, new handle':<14}" + "".join(f"{s:>10}" for s in [*SETTINGS, "DuckDB"]) + "   DuckDB / fast, mixed, small")
+    print(f"\n{order} order, new handle, ms\n{'':<14}" + "".join(f"{s:>10}" for s in [*SETTINGS, "DuckDB"]) + "   DuckDB / fast, mixed, small")
     for threads in THREADS:
-        con = duckdb_on(threads)
+        con = duckdb_in(order, threads)
         todo = {q.name: {s: in_barrow(q, s, threads) for s in SETTINGS} | {"native": in_duckdb(q, con, "native")} for q in calls}
         todo |= {name: {s: over_dataset(con, text, s, threads) for s in SETTINGS} | {"native": native(con, text)} for name, text in sql.items()}
         for name, runs in todo.items():
@@ -136,7 +151,7 @@ def queries(rounds: int) -> list[dict]:
                 else:
                     ensure(got.num_rows == want.setdefault("table", got).num_rows, f"{name}, {setting}")
             ms = race(runs, min(rounds, 3) if name in sql else rounds, check)
-            rows.append({"query": name, "threads": threads, **ms})
+            rows.append({"order": order, "query": name, "threads": threads, **ms})
             print(f"{name:<11}{threads}T " + "".join(f"{t:10.2f}" for t in ms.values()) + "   " + " ".join(f"{ms['native'] / ms[s]:5.2f}" for s in SETTINGS), flush=True)
         con.close()
     return rows
@@ -185,7 +200,7 @@ def scan(rounds: int) -> list[dict]:
     return rows
 
 
-PARTS = {"size": size, "queries": queries, "rows": random_rows, "scan": scan}
+PARTS = {"size": size, "queries": queries, "random": lambda rounds: queries(rounds, "random"), "rows": random_rows, "scan": scan}
 
 
 def main() -> None:

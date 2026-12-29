@@ -2,6 +2,7 @@
 
 import ctypes as C
 import datetime as dt
+import time
 from pathlib import Path
 
 import duckdb
@@ -196,6 +197,7 @@ def test_text_of_other_types(tmp_path):
     log, path = every_encoding()["log"].combine_chunks(), tmp_path / "t.brw"
     types = [pa.string(), pa.large_string(), pa.string_view(), pa.binary(), pa.large_binary(), pa.binary_view()]
     columns = [log.cast(t) for t in types] + [log.dictionary_encode(), pa.ExtensionArray.from_storage(pa.json_(), log)]
+    columns += [pa.ExtensionArray.from_storage(pa.opaque(t, "text", "test"), log.cast(t)) for t in types]
 
     def small(table, text) -> list[bool]:
         barrow.write_table(table, path, text=text)
@@ -209,6 +211,7 @@ def test_text_of_other_types(tmp_path):
         assert small(pa.table({"a": log, "b": column, "c": log}), {"b": "fast", "*": "small"}) == [True, False, True], i
     number = pa.array(np.arange(len(log)))
     assert small(pa.table([log, number, log, log], names=["x", "x", "", "x"]), {"x": "small"}) == [True, False, False, True]
+    assert small(pa.table([number, log, number], names=["x", "x", "x"]), {"x": "small"}) == [False, True, False]
     assert small(pa.table([log, log], names=["", "x"]), {"": "small"}) == [True, False]
     assert small(pa.table([log, log], names=["*", "x"]), {"*": "small", "x": "fast"}) == [True, False]     # one of all that are not named
     assert small(pa.table({"n": number}), {"*": "small"}) == [False]
@@ -274,6 +277,24 @@ def test_no_rows(tmp_path):
     assert_same(tmp_path / "t.brw", table)
 
 
+class Once:
+    """Arrow data that can be taken one time."""
+    def __init__(self, table): self.table, self.taken = table, False
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        self.taken = True
+        return self.table.__arrow_c_stream__(requested_schema)
+
+
+def test_text_of_many_columns(tmp_path):
+    """The time to look up the names does not grow with their square. Once, 10,000 took 24 s."""
+    names = [f"c{i}" for i in range(8000)]
+    table = pa.table([pa.array(["x"])] * len(names), names=names)
+    start = time.process_time()
+    barrow.write_table(table, tmp_path / "t.brw", text=dict.fromkeys(names, "small"))
+    assert time.process_time() - start < 3
+
+
 def test_errors(tmp_path):
     path = tmp_path / "t.brw"
     good = pa.table({"a": [1, 2]})
@@ -291,9 +312,18 @@ def test_errors(tmp_path):
     words = pa.table({"a": [1, 2], "b": ["x", "y"]})
     for text, message in (({"b": "tiny"}, r"text\['b'\] is 'tiny'; it must be one of fast, auto, small"), ({"*": None}, r"text\['\*'\] is None"),
                           ({"B": "small"}, "there is no column 'B'"), ({"a": "small"}, "the column has no text, its type is int64"),
-                          ({1: "small"}, "there is no column 1"), (["small"], r"text is \['small'\]"), (None, "text is None"), (2, "text is 2")):
+                          ({1: "small"}, "there is no column 1"), (["b"], r"text is \['b'\]; .* small, or a dict from names of columns to these"),
+                          (None, "text is None"), (2, "text is 2")):
         with pytest.raises(ValueError, match=message):
             barrow.write_table(words, path, text=text)
+    for column in (pa.array([1.5, 2]), pa.array([True, False]), pa.array([1, 2], pa.timestamp("us")), pa.array([1, 1]).dictionary_encode(),
+                   pa.ExtensionArray.from_storage(pa.bool8(), pa.array([0, 1], pa.int8()))):
+        with pytest.raises(ValueError, match="the column has no text"):
+            barrow.write_table(pa.table({"a": column}), path, text={"a": "small"})
+    once = Once(words)
+    with pytest.raises(ValueError, match="'tiny'"):
+        barrow.write_table(once, path, text={"b": "tiny"})
+    assert not once.taken                   # so a typing error does not cost the data, or the time of a query
     with pytest.raises(TypeError):
         barrow.write_table([1, 2], path)
 
