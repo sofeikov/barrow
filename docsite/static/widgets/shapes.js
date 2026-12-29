@@ -16,7 +16,6 @@ const TILE = { w: 120, h: 44, pad: 4 };
 const TICKS = [0, 16, 32, 48, 64];
 const FIRST = "Times on full seconds";
 // The recorded name says "sorted", but the values are in random order; only equal ones stand together.
-const NAMES = { "Sorted keys that repeat": "Keys that repeat" };
 const LARGEST_EXACT = 2 ** 53;
 
 // In the order of the page. `needs` says when an encoding can have a bar at all.
@@ -106,7 +105,7 @@ const valueText = (v) => (Math.abs(v) > LARGEST_EXACT ? `${fmtN(Math.trunc(v / 1
 
 export default async function mount(el) {
   const [{ rows, shapes }, { dots }] = await Promise.all([loadData("shapes"), loadData("numbers")]);
-  const bitsOf = (bytes) => (bytes * 8) / rows, nameOf = (shape) => NAMES[shape.name] ?? shape.name;
+  const bitsOf = (bytes) => (bytes * 8) / rows, nameOf = (shape) => shape.name;
   const what = h("p", { class: "shp-what", "aria-live": "polite" }), first = h("p", { class: "shp-first" });
   const chart = h("div", {}), none = h("p", { class: "shp-none" }), tree = h("ul", { class: "shp-tree" }), code = h("p", { class: "shp-none shp-code" }), numbers = h("div", {});
   const plain = stat("with 8 bytes for each number"), taken = stat("in the file", "hot"), factor = stat("times smaller");

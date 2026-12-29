@@ -2,7 +2,7 @@
 //
 // Data: data/decisions.json, made by decisions() in docsite/data.py from docs/DECISIONS.md: {number, section, title, text}.
 // The text is Markdown with code, bold and links. It is turned into elements one by one and never into HTML, so nothing in
-// it can run. `text` is the first paragraph of an entry, so the entries in LONGER link to the rest.
+// it can run. `text` is the first paragraph of an entry, so the entries with `more` link to the rest.
 
 import { h, loadData, seg } from "./util.js";
 
@@ -18,7 +18,6 @@ const START = [
   [51, "A rule that was set before the measurement."],
   [79, "The same rule again, in another order of the rows. The answer changed."],
 ];
-const LONGER = new Set([42, 45, 51, 70, 77]); // entries with tables or more paragraphs in the document
 
 export const css = `
 .dec-search { font: inherit; font-size: .86rem; padding: .36rem .6rem; border-radius: 8px; border: 1px solid var(--rule-strong); background: var(--bg-raised); color: var(--ink); width: 13rem; max-width: 100%; }
@@ -81,7 +80,7 @@ export default async function mount(el) {
   const entry = (d, why, open) => h("details", { open },
     h("summary", {}, h("span", {}, d.number), h("span", {}, inline(d.title), why ? h("span", { class: "dec-why" }, why) : null)),
     h("div", { class: "dec-body" }, inline(d.text),
-      h("a", { class: "dec-link", href: `${base}decisions/#n${d.number}` }, LONGER.has(d.number) ? "The rest of this entry, with its table" : "This entry in the full list")));
+      h("a", { class: "dec-link", href: `${base}decisions/#n${d.number}` }, d.more ? "The rest of this entry, with its table" : "This entry in the full list")));
 
   function draw() {
     listing.scrollTop = 0;

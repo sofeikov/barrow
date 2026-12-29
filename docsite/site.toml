@@ -55,7 +55,7 @@ path = "report/numbers"
 source = "report/numbers.md"
 title = "Encodings I: numbers"
 label = "Encoding numbers"
-summary = "Most 64-bit numbers need far fewer than 64 bits. Seven small ideas make them fit, and each one leaves the numbers in a form that a filter can still read."
+summary = "Most 64-bit numbers need far fewer than 64 bits. Seven small ideas make them fit, and a filter can still work with the result."
 layout = "report"
 
 [[page]]
@@ -63,7 +63,7 @@ path = "report/strings"
 source = "report/strings.md"
 title = "Encodings II: text"
 label = "Encoding text"
-summary = "Text takes most of the space in most files. Sorted dictionaries, shared prefixes and a small code for frequent pieces shrink it, and still give any single string at once."
+summary = "Long text can take most of a file. Sorted dictionaries, shared prefixes and a small code for frequent pieces shrink it, and a query can still find single strings."
 layout = "report"
 
 [[page]]
@@ -71,7 +71,7 @@ path = "report/choosing"
 source = "report/choosing.md"
 title = "How the writer chooses"
 label = "Choosing an encoding"
-summary = "Nobody tells barrow how to store a column. The writer looks at a sample, estimates every encoding, nests them, and keeps the smallest. What it chose for 130 real columns, and what each encoding is worth."
+summary = "Nobody tells barrow how to store a column. The writer looks at a sample, estimates every encoding, nests them, and keeps what is small and quick to read. What it chose for 130 real columns, and what each encoding is worth."
 layout = "report"
 
 [[page]]
@@ -135,7 +135,7 @@ path = "report/story"
 source = "report/story.md"
 title = "How it was built"
 label = "The story"
-summary = "A project of a few days, written by AI agents: the plan, the claims that turned out wrong, 78 decisions with their reasons, and how to use the code to learn."
+summary = "A project of a few days, written by AI agents: the plan, the claims that turned out wrong, the decisions with their reasons, and how to use the code to learn."
 layout = "report"
 
 [[page]]

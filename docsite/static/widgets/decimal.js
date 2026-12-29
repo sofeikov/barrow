@@ -55,7 +55,7 @@ export const css = `
   .dcm-ways { grid-template-columns: repeat(19, minmax(0, 1fr)); gap: 2px; }
   .dcm-ways .lab { grid-column: 1 / -1; padding-top: .3rem; } .dcm-ways .lab.empty { display: none; }
   .dcm-path { grid-template-columns: 1fr 1fr; }
-  .dcm .w-readout { grid-template-columns: 1fr 1fr; } .dcm .w-readout > :first-child { grid-column: 1 / -1; }
+  
 }
 `;
 

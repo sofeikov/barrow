@@ -7,7 +7,7 @@ queries    name, data set and SQL of each query of bench/queries.py, and what ba
 columns    each column of the three data sets: its bytes in barrow and in Parquet, and its encoding
 anatomy    where every part of a small file lies, with the bounds and checksums of its chunks
 shapes     the size of typical columns with each encoding alone, and what the writer chooses
-symbols    what FSST does with web addresses: the symbol table, and one address in codes
+symbols    what FSST does with web addresses: the symbol table that it learns, and the sizes before and after
 blocks     smallest and largest value of each block of 1,024 rows, for some columns"""
 
 import ctypes
@@ -129,7 +129,7 @@ def _shapes(n: int) -> dict:
         "Small numbers with a few huge ones": ("random 0 to 100, and 1 row in 1,000 has a random 40-bit number", np.where(rng.random(n) < 0.001, rng.integers(0, 1 << 40, n), rng.integers(0, 101, n))),
         "Times in milliseconds": ("rising by 8 to 12 ms from row to row", 1_700_000_000_000 + walk),
         "Times on full seconds": ("milliseconds that all end in 000, in random order over a day", 1_700_000_000_000 + 1000 * rng.integers(0, 86_400, n)),
-        "Sorted keys that repeat": ("each value about 100 times in a row", np.repeat(rng.integers(0, 1 << 40, n // 100 + 1), 100)[:n]),
+        "Keys that repeat": ("each value about 100 times in a row", np.repeat(rng.integers(0, 1 << 40, n // 100 + 1), 100)[:n]),
         "Rare status": ("0, and 1 row in 500 has another value", rare),
         "Large ids, few different": ("1,000 different 60-bit ids, in random order", rng.integers(0, 1 << 60, 1000)[rng.integers(0, 1000, n)]),
         "Large ids, all different": ("random 60-bit numbers", rng.integers(0, 1 << 60, n)),

@@ -84,7 +84,7 @@ QUERIES = [
 
     q("taxi1", "taxi", "SELECT count(*), sum(total_amount) FROM {t} WHERE trip_distance > 10 AND passenger_count BETWEEN 2 AND 4", "two filters, one sum",
       select=[bw.count(), bw.sum("total_amount")], where=(col("trip_distance") > 10) & col("passenger_count").between(2, 4)),
-    q("taxi2", "taxi", "SELECT payment_type, count(*), avg(tip_amount), sum(total_amount) FROM {t} GROUP BY payment_type", "group by, five groups",
+    q("taxi2", "taxi", "SELECT payment_type, count(*), avg(tip_amount), sum(total_amount) FROM {t} GROUP BY payment_type", "group by, four groups",
       select=[bw.count(), bw.avg("tip_amount"), bw.sum("total_amount")], group_by=["payment_type"]),
     q("taxi3", "taxi", "SELECT pickup_location_id, count(*) c, avg(total_amount) FROM {t} WHERE payment_type = 'Credit card' GROUP BY pickup_location_id ORDER BY c DESC LIMIT 10", "string filter, group by integer",
       select=[bw.count(), bw.avg("total_amount")], where=col("payment_type") == "Credit card", group_by=["pickup_location_id"], order_by=0, descending=True, limit=10),

@@ -278,7 +278,7 @@ This is safe without any knowledge of the query. To DuckDB, `bridge` is simply a
 
 ## What it is worth, and what it costs
 
-ClickBench is a public list of 43 queries on the log of a web site. barrow's own `query` cannot express 17 of them. Through DuckDB all 43 run, and a test compares the rows with those from the Parquet files. The figure compares the times. The engine is DuckDB each time, and only the file differs: a barrow file, DuckDB's own format, or Parquet with zstd compression, which DuckDB reads itself. The files were written with `text="[[ data.run.text ]]"`[% if data.run.text == "auto" %], an earlier default, and barrow did not yet compare checksums in this run[% endif %].
+ClickBench is a public list of 43 queries on the log of a web site. barrow's own `query` cannot express 17 of them. Through DuckDB all 43 run, and a test compares the rows with those from the Parquet files. The figure compares the times. The engine is DuckDB each time, and only the file differs: a barrow file, DuckDB's own format, or Parquet with zstd compression, which DuckDB reads itself. The files were written with `text="[[ data.sql.run.text ]]"`[% if data.sql.run.text != "fast" %], an earlier default[% endif %][% if not data.sql.run.checksums %], and barrow did not compare checksums in this run[% endif %].
 
 <figure class="widget">
 <div data-widget="sqltimes"></div>

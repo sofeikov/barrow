@@ -37,10 +37,12 @@ export function hbars({ rows, base = 0, log = false, ticks, format = String, lab
   const f = log ? Math.log : (v) => v;
   const low = f(ticks[0]), high = f(ticks[ticks.length - 1]);
   const at = (v) => Math.max(0, Math.min(100, ((f(v) - low) / (high - low)) * 100));
+  // On a narrow screen only every second label of the axis has room, counted from the base (or the start), which stays.
+  const anchor = Math.max(0, ticks.indexOf(base));
   const grid = () => ticks.map((t) => h("div", { class: `hb-tick ${t === base ? "base" : ""}`.trim(), style: `left:${at(t)}%` }));
   const chart = h("div", { class: "hb", role: "group", "aria-label": label },
     h("div", { class: "hb-row hb-axis", "aria-hidden": "true" }, h("div", { class: "hb-label" }),
-      h("div", { class: "hb-track" }, ticks.map((t) => h("span", { style: `left:${at(t)}%` }, format(t)))), h("div", { class: "hb-value" })));
+      h("div", { class: "hb-track" }, ticks.map((t, i) => h("span", { class: ticks.length > 4 && (i - anchor) % 2 ? "extra" : null, style: `left:${at(t)}%` }, format(t)))), h("div", { class: "hb-value" })));
   for (const row of rows) {
     if (row.head) chart.append(h("div", { class: "hb-head" }, row.head));
     const el = h("div", { class: `hb-row ${row.tip ? "can" : ""}`.trim(), tabindex: row.tip ? 0 : null },

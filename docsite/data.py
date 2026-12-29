@@ -19,6 +19,7 @@ DECISIONS = ROOT / "docs" / "DECISIONS.md"
 # what a user gets, because they are on by default.
 QUERY_RUN, SCAN_RUN, TAKE_RUN = "queries_checked", "scans_checked", "takes_checked"
 RUN = {"text": "auto", "checksums": True}
+SQL_RUN = {"text": "auto", "checksums": False}      # sql.json is older: `bw.open` did not compare checksums by default then
 
 TIE = 1.1       # within 10% counts as a tie, as in bench/summary.py
 FORMATS = {     # names in sizes.json -> names on the site
@@ -40,12 +41,12 @@ def thousands(n: float) -> str:
 
 def megabytes(n: float) -> str:
     """231360856 -> 231 MB"""
-    return f"{n / 1e6:,.0f} MB" if n >= 10e6 else f"{n / 1e6:.1f} MB"
+    return f"{n / 1e6:,.0f}\u00a0MB" if n >= 10e6 else f"{n / 1e6:.1f}\u00a0MB"
 
 
 def milliseconds(ms: float) -> str:
     """Three digits that mean something: 0.0119 -> 0.012 ms, 8.61 -> 8.6 ms, 419.2 -> 419 ms"""
-    return f"{ms:.3f} ms" if ms < 0.1 else f"{ms:.2f} ms" if ms < 1 else f"{ms:.1f} ms" if ms < 100 else f"{ms:,.0f} ms"
+    return f"{ms:.3f}\u00a0ms" if ms < 0.1 else f"{ms:.2f}\u00a0ms" if ms < 1 else f"{ms:.1f}\u00a0ms" if ms < 100 else f"{ms:,.0f}\u00a0ms"
 
 
 def percent(ratio: float) -> str:
@@ -177,13 +178,16 @@ def encodings() -> dict:
 
 
 def decisions() -> list[dict]:
-    """The entries of docs/DECISIONS.md: number, section, the first bold sentence, and the rest as Markdown."""
+    """The entries of docs/DECISIONS.md: number, section, the first bold sentence, the rest of the first paragraph as Markdown,
+    and whether more paragraphs or tables follow."""
     out, section = [], ""
     for line in DECISIONS.read_text().splitlines():
         if line.startswith("## "):
             section = line[3:]
         elif match := re.match(r"(\d+)\. \*\*(.+?)\*\* ?(.*)$", line):
-            out.append({"number": int(match[1]), "section": section, "title": match[2], "text": match[3]})
+            out.append({"number": int(match[1]), "section": section, "title": match[2], "text": match[3], "more": False})
+        elif line.startswith("    ") and out:
+            out[-1]["more"] = True
     return out
 
 
@@ -198,12 +202,12 @@ def collect() -> dict:
         "queries": rows,
         "summary": summary(rows),
         "shuffled": summary(queries("queries_shuffled")),
-        "x86": {"summary": summary(queries("queries_checked", "x86-64")), "cold": cold("x86-64"), "sql": sql("x86-64")},
+        "x86": {"summary": summary(queries("queries_checked", "x86-64")), "cold": cold("x86-64"), "sql": sql("x86-64"), "verify": _rows("verify", "x86-64")},
         "cold": cold(),
         "sizes": sizes(),
         "takes": takes(),
         "scans": scans(),
-        "sql": sql(),
+        "sql": {**sql(), "run": SQL_RUN},
         "switches": switches(),
         "encodings": encodings(),
         "wide": {r["reader"]: r for r in _rows("wide")},

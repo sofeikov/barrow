@@ -157,3 +157,9 @@ button.cell:hover { border-color: var(--hot); }
   .hb-label span { display: inline; margin-left: .4rem; }
   .hb-axis .hb-label { display: none; }
 }
+
+@media (max-width: 40rem) {
+  .hb-axis .extra { display: none; }
+  .w-readout { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .w-readout > .w-stat:last-child:nth-child(odd) { grid-column: 1 / -1; }      /* no empty cell after an odd number of values */
+}

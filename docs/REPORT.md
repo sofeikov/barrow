@@ -31,13 +31,13 @@ All means of speed-ups are geometric means. These limits belong next to the numb
 
 | Step | Content | State |
 |---|---|---|
-| 1. Format | Footer with fixed-size records, `mmap` reader, zone maps for row groups and blocks of 1,024 values, checksums | Works |
-| 2. Encoder | Picks and nests ten encodings by their estimated size (constant, raw, bit-packed, decimal, dictionary, runs, sparse, FSST, common divisor, and zstd on request) | Works |
+| 1. Format | Footer with fixed-size records, `mmap` reader, zone maps for row groups and for blocks of 1,024 packed values, checksums | Works |
+| 2. Encoder | Picks and nests ten encodings by size and reading cost, from estimates and trials (constant, raw, bit-packed, decimal, dictionary, runs, sparse, FSST, common divisor, and zstd on request) | Works |
 | 3. Nulls and strings | Validity bitmaps, sorted dictionaries with shared prefixes left out, FSST, zstd for long text on request, Arrow string views | Works |
 | 4. Engine | Pruning, filters on encoded data, late materialization, hash group-by, hash join, threads that share row groups and parts of them | Works, with a small query language |
 | 5. Access | `take` by row number, Arrow C data interface. pyarrow, DuckDB and polars read the results | Works |
 
-AI agents wrote the code. No person has reviewed it yet. The core has about 13,000 lines of C, without the kernels and zstd. A thin Python layer sits on top.
+AI agents wrote the code. No person has reviewed all of it. The core has about 13,000 lines of C, without the kernels and zstd. A thin Python layer sits on top.
 
 ## Queries
 
@@ -98,10 +98,10 @@ Only the reasons for adv2, adv3 and cb38 were measured. The others are inference
 | Against DuckDB's own file, x86-64 | 0.80x: 8 won, 13 tied, 22 lost | 0.62x: none won, 1 tied, 42 lost |
 | Against zstd Parquet, x86-64 | 1.59x: 32 won, 10 tied, 1 lost | 1.20x: 25 won, 13 tied, 5 lost |
 
-The rows for x86-64 are from an older version, with `text="auto"` and without checksums.
+All rows were measured with `text="auto"` and without checksums. Those for x86-64 are also from an older version.
 
-- **So SQL makes barrow files useful, but not faster than DuckDB's own.** barrow's own `query` is 2 to 3 times as fast as the same query as SQL through DuckDB.
-- **Joins can be very slow.** DuckDB does not know how many rows a dataset has, and puts the large table into memory. A join of 15 million taxi rows with 265 zones takes 419 ms, and 78 on DuckDB's own file. On 8 threads it is 236 against 12 ms. A documented setting of DuckDB brings it down to 40 ms: see decision 67.
+- **So SQL makes barrow files useful, but not faster than DuckDB's own.** As a geometric mean, barrow's own `query` is 2 to 3 times as fast as the same query as SQL through DuckDB. Single queries go from 0.8 to 35 times.
+- **Joins can be very slow.** DuckDB does not know how many rows a dataset has, and puts the large table into memory. A join of 15 million taxi rows with 265 zones takes 419 ms, and 78 on DuckDB's own file. On 8 threads it is 242 against 12 ms. A documented setting of DuckDB brings it down to 40 ms: see decision 67.
 - The worst ClickBench query is Q23, `SELECT *` with a `LIKE`: 375 ms, against 38 ms on DuckDB's own file and 254 ms on Parquet. DuckDB does not hand over the `LIKE`. As a condition of the dataset (`where`), it takes 144 ms.
 - On 19 other queries, on taxi, sensor and ClickBench data, the mean against DuckDB's own file is 0.77x on 1 thread and 0.52x on 8. Against zstd Parquet it is 2.0x and 1.3x.
 

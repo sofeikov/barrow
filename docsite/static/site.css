@@ -402,6 +402,12 @@ a.card:hover { border-color: var(--hot); color: inherit; box-shadow: var(--shado
   .standfirst { font-size: 1.15rem; }
   .pager { grid-template-columns: 1fr; }
   .pager-next { grid-column: 1; }
+  :not(pre) > code { white-space: normal; overflow-wrap: anywhere; }
+  td code { white-space: nowrap; }
+  .topbar { position: static; }          /* two lines of navigation would cover too much of a small screen */
+  figure.diagram pre.mermaid svg { min-width: 34rem; }
+  svg.dg { min-width: 38rem; }
+  pre.code .copy { display: none; }      /* it would cover the code, and a phone can copy by touch */
 }
 
 @media (prefers-reduced-motion: reduce) {
