@@ -65,7 +65,7 @@ export default async function mount(el) {
   const stage = h("div", { class: "w-stage" });
   const sql = h("p", { class: "tc-sql" });
   const words = h("p", { class: "w-note", "aria-live": "polite" });
-  const verdict = h("p", { class: "w-verdict" });
+  const verdict = h("p", { class: "w-verdict", "aria-live": "polite" });
   const numbers = h("div");
 
   function cell(panel, item, r, most) {
@@ -109,7 +109,7 @@ export default async function mount(el) {
       : won.length === 3 ? "First query against DuckDB's own file: barrow is faster with all three settings."
         : `First query against DuckDB's own file: ${won.length ? `barrow is faster with ${quoted(won)}, and ` : ""}within 10% with ${quoted(SETTINGS.filter((s) => !won.includes(s)))}.`;
 
-    numbers.replaceChildren(table(["Query", "new, fast", "new, auto", "new, small", "open, fast", "open, auto", "open, small", "DuckDB, own file", "DuckDB, Parquet"],
+    numbers.replaceChildren(table(["Query", "First, fast", "First, auto", "First, small", "Again, fast", "Again, auto", "Again, small", "DuckDB, own file", "DuckDB, zstd Parquet"],
       times.filter((t) => t.threads === state.threads).map((t) => [about[t.query].label, ...["new", "open"].flatMap((k) => SETTINGS.map((s) => fmtMs(t[`${k} ${s}`]))), fmtMs(t.native), fmtMs(t.parquet)]),
       `Show all queries on ${state.threads === 1 ? "1 thread" : "8 threads"} as a table`));
   }

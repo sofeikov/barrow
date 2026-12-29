@@ -38,16 +38,16 @@ const QUESTIONS = [
     needs: (r, c) => c === DISTANCE || c === FARE, columns: ["trip_distance", "fare_amount"],
     answer() {
       const long = TRIPS.filter((t) => t[DISTANCE] > 10).map((t) => t[FARE]);
-      return `${(long.reduce((a, b) => a + b, 0) / long.length).toFixed(2)}, from ${long.length} trips`;
+      return `a fare of ${(long.reduce((a, b) => a + b, 0) / long.length).toFixed(2)} on average, from ${long.length} trips`;
     },
   },
   {
     key: "paid", text: "How many trips were paid in cash?", real: "The number of trips that were paid in cash",
     needs: (r, c) => c === PAID, columns: ["payment_type"],
-    answer: () => String(TRIPS.filter((t) => t[PAID] === "Cash").length),
+    answer: () => `${TRIPS.filter((t) => t[PAID] === "Cash").length} trips`,
   },
   {
-    key: "one", text: `Show me all of trip ${ONE + 1}`, real: "All columns of a single trip",
+    key: "one", text: `Show me all of trip\u00a0${ONE + 1}`, real: "All columns of a single trip",
     needs: (r) => r === ONE, columns: null, single: true,
     answer: () => TRIPS[ONE].map(show).join(", "),
   },
@@ -215,7 +215,7 @@ export default async function mount(el) {
     real.replaceChildren(
       h("div", { class: "lay-title" }, `${question.real}, out of ${fmtN(taxi.rows)} real ones`),
       h("p", { class: "w-note", style: "margin: 0 0 .45rem" }, `One taxi trip has ${taxi.columns.length} columns and takes ${Math.round(perRow(plain))} bytes. `
-        + (columns.length === taxi.columns.length ? "The question needs all of them:" : `The question needs ${Math.round(perRow(sum("arrow")))} of them:`)),
+        + (columns.length === taxi.columns.length ? "The question needs all of them:" : `The question needs ${Math.round(perRow(sum("arrow")))} of these bytes:`)),
       record,
       h("div", { class: "lay-title", style: "margin-top: 0" }, "Read from the file"),
       bars,

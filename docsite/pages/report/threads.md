@@ -2,7 +2,7 @@
 [% set q = {} %][% for x in data.queries %][% set _ = q.update({x.name: x}) %][% endfor %]
 [% macro total(threads, how) %][[ data.queries | map(attribute=threads ~ '.' ~ how) | sum | ms ]][% endmacro %]
 [% macro gain(how) %][[ ((data.queries | map(attribute='t1.' ~ how) | sum) / (data.queries | map(attribute='t8.' ~ how) | sum)) | x ]][% endmacro %]
-<p class="lede">A laptop today has eight cores or more, and each one can work on its own. So a query should take an eighth of the time. It does not. This chapter shows how barrow shares the work, what stops it from being eight times as fast, and why the answer is still the same to the last digit.</p>
+<p class="lede">Many laptops have eight cores or more, and each one can work on its own. So a query should take an eighth of the time. It does not. This chapter shows how barrow shares the work, what stops it from being eight times as fast, and why the answer is still the same to the last digit.</p>
 
 ## Cores and threads
 
@@ -21,22 +21,22 @@ The order of the list matters. Take five row groups that need 1, 1, 1, 1 and 4 m
 - In this order, both threads first do the small ones. After 2 ms, only the large one is left. One thread works on it for 4 ms, and the other one waits. The query takes 6 ms.
 - With the large one first, one thread works on it for 4 ms. In this time, the other one does the four small ones. The query takes 4 ms.
 
-So barrow begins with the largest row group ([decision 25](/decisions/#n25)). It cannot know the time before, but it knows how many bytes the needed columns have in each row group. That is a good guess.
+So barrow begins with the largest row group ([decision 25](/decisions/#n25)). It cannot know the time in advance. But it knows how many bytes the needed columns have in each row group, and takes the one with the most bytes first.
 
 ## One large row group
 
-Order alone does not solve the problem. If one row group is a third of all work, then the query takes at least a third of the time, with any number of threads. This is not rare. The ClickBench file has 16 row groups. The smallest one has [[ data.engine.row_groups.url_bytes | min | mb ]] of page addresses, and the largest one [[ data.engine.row_groups.url_bytes | max | mb ]]. A filter can make it worse. Q36 leaves rows in only [[ data.engine.row_groups.cb36_rows | select | list | length ]] of the 16.
+Order alone does not solve the problem. If one row group is a third of all work, then the query needs at least a third of the time of one thread, with any number of threads. This is not rare. The ClickBench file has 16 row groups, and all but the last one have the same number of rows. Still, the page addresses take [[ data.engine.row_groups.url_bytes[:-1] | min | mb ]] in one of these and [[ data.engine.row_groups.url_bytes | max | mb ]] in another. A filter can make it worse. Q36 leaves rows in only [[ data.engine.row_groups.cb36_rows | select | list | length ]] of the 16.
 
 So a thread without a row group helps with the row group of another one:
 
-1. The thread that took the row group is its **owner**. It opens the columns, checks them, and runs the filter, alone. Only a search in texts is cut into pieces as well ([decision 72](/decisions/#n72)).
-2. The rows that are left are cut into **pieces** of 16 blocks. A full row group of 128 blocks has 8 of them.
-3. The owner works on the first piece and measures the time. If the rest would take less than 0.1 ms, it does it alone. To wake another thread for less costs more than it brings ([decision 73](/decisions/#n73)).
-4. If more is left, other threads may take pieces, but only those that find no whole row group any more. A whole row group is always better, because help costs extra work.
+1. The thread that took the row group is its **owner**. It opens the columns, checks them, and runs the filter. It does this alone, but others help with two slow things: a search in texts ([decision 72](/decisions/#n72)), and the unpacking of texts that are stored with zstd ([decision 43](/decisions/#n43)).
+2. The rows that are left are cut into **pieces** of 16 blocks. A full row group of 128 blocks has 8 of them. If the filter leaves less than a tenth of the rows, a piece is 2,048 of these rows.
+3. The owner works on the first piece and measures the time. If the rest would take less than 0.1 ms, it does it alone. To wake another thread for very little work costs more than it brings. The exact limit matters little: with all limits from 0.03 to 0.4 ms, the queries took about the same time ([decision 73](/decisions/#n73)).
+4. If more is left, other threads may take pieces, but only those that find no whole row group any more. Whole row groups go first, because help costs extra work.
 
 <figure class="widget">
 <div data-widget="schedule"></div>
-<figcaption>Each lane is a thread, and each block is a piece of work. A number says which row group it belongs to. Switch the helpers on, and see how the long lane is cut into pieces for all. Then try “Alike” with 24 row groups: there, helpers bring nothing. The rules are those of barrow, but the times are a model. All work together is 16 ms, and a quarter of each row group belongs to its owner alone. The first sizes are those of the column with the page addresses in the ClickBench file.</figcaption>
+<figcaption>Each lane is a thread, and each block is a piece of work. A number says which row group it belongs to. Switch the helpers on, and see how the long lane is cut into pieces for all. Then try “Alike” with 24 row groups: there, helpers bring nothing. The rules are those of barrow, but the times are a model. All work together is 16 ms. That a quarter of each row group belongs to its owner alone is an assumption: in a real query, this share depends on the columns and the filter. The first sizes are those of the column with the page addresses in the ClickBench file.</figcaption>
 </figure>
 
 This is what the helpers, and a few smaller changes made with them, brought in real queries. All times are for 8 threads and a file that stays open. They are from an earlier run than the numbers below, and the names with "adv" are harder queries made for this project ([decision 70](/decisions/#n70)):
@@ -49,7 +49,7 @@ This is what the helpers, and a few smaller changes made with them, brought in r
 | adv8, smallest and largest texts | 13.7 ms | 4.0 ms |
 | all 42 queries | 179 ms | 136 ms |
 
-The gain is not everywhere. The queries on the taxi and sensor files take as long as before: they have many row groups of the same size, so no thread waited. If the rows of all files are in random order, the 42 queries gain only 2%. And Q32, where nearly every row is a group of its own, takes about 2% longer.
+The gain is not everywhere. The queries on the taxi and sensor files take as long as before: they have many row groups of the same size, so the threads hardly waited. If the rows of all files are in random order, their row groups are alike too, and the 42 queries gain only 2%. And Q32, where nearly every row is a group of its own, takes about 2% longer.
 
 ## Each thread has its own groups
 
@@ -59,7 +59,7 @@ So in barrow each thread has a table and sums of its own. No thread looks at the
 
 With few groups, this is quick. With many groups, it is real work, because each group may be in up to eight tables. Then the merge itself is shared. The groups are sorted into 256 parts by the first bits of their hash. The same key is in the same part in each table. So different threads can merge different parts, and they never meet.
 
-Many groups also make help more expensive. A thread that joins late has an empty table. It must look up all keys that the owner knows already. So for a query with groups, the owner does two pieces alone. What the first one took longer than the second is the price of a new helper. A thread may join only if the work left for each thread is at least four times this price ([decision 77](/decisions/#n77)).
+Many groups also make help more expensive. A thread that joins late has an empty table. It must look up all keys that the owner knows already. How much does that cost? For a query with groups, the owner does two pieces alone. In the first one, it has to look up every key that appears. In the second one, most are known, so it takes less time. The difference is the price that each new helper has to pay. A thread may join only if the work left for each thread is more than four times this price ([decision 77](/decisions/#n77)).
 
 ## Why a sum of floats needs an order
 
@@ -90,14 +90,14 @@ If each thread adds the rows that it happens to get, the cuts are at another pla
 So the cuts are always at the borders of the row groups. Here is the total price of [[ data.engine.sums.rows | n ]] taxi trips, added up with different numbers of threads. The exact sum is [[ data.engine.sums.exact ]].
 
 | Threads | barrow | DuckDB |
-|---:|---|---|
+|---|---|---|
 | 1 | `[[ (data.engine.sums.barrow | selectattr('threads', 'equalto', 1) | first).sum ]]` | `[[ (data.engine.sums.duckdb | selectattr('threads', 'equalto', 1) | first).sum ]]` |
 | 2 | `[[ (data.engine.sums.barrow | selectattr('threads', 'equalto', 2) | first).sum ]]` | `[[ (data.engine.sums.duckdb | selectattr('threads', 'equalto', 2) | first).sum ]]` |
 | 8 | `[[ (data.engine.sums.barrow | selectattr('threads', 'equalto', 8) | first).sum ]]` | `[[ (data.engine.sums.duckdb | selectattr('threads', 'equalto', 8) | first).sum ]]` |
 
 None of these sums is wrong. Each is the exact value with an error of less than one part in a billion. DuckDB takes the freedom to add in any order, and with several threads the last digits can change from run to run. barrow gives the same digits each time. That makes it easy to compare two runs and to find a real mistake.
 
-The rule has a price. A query that sums floats works as in the figure above with helpers off. In a file with few and uneven row groups, threads wait.
+The rule has a price. A query that sums floats works as in the figure above with helpers off. So does a sum like `sum(n + 1)`, because barrow does all arithmetic between columns and numbers in floats, even if they are whole. In a file with few and uneven row groups, threads wait. One more kind of work is not cut into pieces: groups that are found [by runs](/report/engine/#runs-of-the-same-key). That was tried, and it brought nothing ([decision 71](/decisions/#n71)).
 
 ## Waking a thread costs time
 
@@ -107,7 +107,7 @@ So a query wakes only as many threads as it has row groups to share ([decision 4
 
 ### Fast and slow cores
 
-Without `threads`, barrow takes one thread for each performance core on a Mac, so 8 on the M1 Pro and not 10. A slow core could take a large row group, and then all fast ones would wait for it. On other systems barrow takes all processors that the system reports. Some of them can be slow cores too, or the second half of a core that runs two threads.
+Without `threads`, barrow takes one thread for each performance core on a Mac, so 8 on the M1 Pro and not 10. With 10, two threads would run on slow cores. If one of them took a large row group near the end, the others would wait for the part that only its owner does. Whether 10 threads are slower was not measured. On other systems barrow takes all processors that the system reports, up to 64. Some of them can be slow cores too, or the second half of a core that runs two threads.
 
 ### A copy of a program
 
@@ -126,16 +126,17 @@ All of this together, for the 42 queries of the benchmark, on [[ data.run.machin
 
 <figure class="widget">
 <div data-widget="scaling"></div>
-<figcaption>Each dot is a query. To the right: its time on one thread. Up: how many times faster it is with eight. Long queries gain the most, and very short ones gain nothing. Point at a dot to see the same query in both engines, or use the arrow keys.</figcaption>
+<figcaption>Each dot is a query. To the right: its time on one thread. Up: how many times faster it is with eight. Long queries mostly gain more than short ones, and the shortest gain nothing. Point at a dot to see the same query in both engines, or use the arrow keys.</figcaption>
 </figure>
 
-Why not eight times? Take a query of which 5% cannot be shared. With eight threads, the other 95% take an eighth of their time. The query then takes 0.05 + 0.95 / 8 = 0.17 of the time, so it is 5.9 times as fast. A small part that is done alone costs a lot. With any number of threads, this query can never be more than 20 times as fast. This rule is known as **Amdahl's law**.
+Why not eight times? Take a query of which 5% cannot be shared. With eight threads, the other 95% take an eighth of their time. The query then takes 0.05 + 0.95 / 8 = 0.17 of the time, so it is 5.9 times as fast. A small part that is done alone costs a lot. The 5% stay, even with a thousand threads, so this query can never be more than 20 times as fast. This rule is known as **Amdahl's law**.
 
 In barrow, these parts are done alone, or not shared well:
 
 - The start: to open the file, to read the footer, and to make a plan for the query.
 - The part of each row group that only its owner does. The last row groups to finish leave threads without work.
-- With many groups: the merge, and work that is done once more in the table of each thread.
+- With many groups: the merge, and the first look at each key, which every thread has to do for its own table.
+- With a join: to build the table in memory that finds the rows of the second one. Threads share the reading of the second table, but one of them builds this table.
 - The end: to put the result together. Only large results are written by several threads.
 
 One more limit is not in the program. All cores read from the same memory, and it can deliver only so many bytes in a second. When eight cores read at once, each may get less than one core alone. This is a known limit of such computers. Its share in these numbers was not measured.

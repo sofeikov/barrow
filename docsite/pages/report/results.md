@@ -8,7 +8,7 @@ The opponent is [DuckDB](https://duckdb.org), a complete and very fast SQL syste
 - **The queries.** 33 regular ones: 22 of ClickBench, and 11 that were written for this project. Nine more were written to be bad for barrow. All SQL texts are in [bench/queries.py](repo:bench/queries.py).
 - **The clock.** Each query runs 7 times, and the fastest run counts. The files are in memory already. A separate test below reads them from the disk.
 - **A new handle.** barrow opens its file again for every run. An open file keeps dictionaries that it has unpacked once, so later queries are faster. That would flatter barrow, so the careful comparison leaves it out. You can switch it on in the figure.
-- **Checksums are on.** barrow compares each piece of the file with its checksum before it uses the piece. That is the default, and [chapter 11](/report/trust/) explains it.
+- **Checksums are on.** barrow compares each piece of the file with its checksum before it uses the piece. That is the default, and [chapter 11](/report/trust/) explains it. Two tests on this page are older and ran without this check. The text says which.
 - **The computer.** An [[ data.run.machine.cpu ]] with DuckDB [[ data.run.machine.versions.duckdb ]], pyarrow [[ data.run.machine.versions.pyarrow ]] and Python [[ data.run.machine.versions.python ]].
 
 [% if data.run.text != "fast" %]
@@ -23,7 +23,7 @@ When a page says "[[ data.summary.t1.native.mean | x ]]", that is DuckDB's time 
 
 <figure class="widget">
 <div data-widget="queries" data-hard="yes"></div>
-<figcaption>All [[ data.queries | length ]] queries. The numbers in the row at the top count the 33 regular ones. Move over a bar to see its times and its SQL. Then try "zstd Parquet", 8 threads, an open file, and the order by result.</figcaption>
+<figcaption>All [[ data.queries | length ]] queries. The numbers in the row at the top count the 33 regular ones. Point at a bar to see its times and its SQL. Then try “zstd Parquet”, 8 threads, a barrow file that stays open, and the order by result. In a bar to the left, DuckDB takes less time.</figcaption>
 </figure>
 
 The same as a table. Within 10% counts as a tie.
@@ -38,42 +38,43 @@ The same as a table. Within 10% counts as a tie.
 | the 9 written to hurt barrow | [[ cell(data.summary.t1.hard) ]] | [[ cell(data.summary.t8.hard) ]] |
 | **zstd Parquet**, all 33 | [[ cell(data.summary.t1.parquet) ]] | [[ cell(data.summary.t8.parquet) ]] |
 
-The means differ a lot between the data sets. The sensor data is smooth, regular, and written for this project, so it suits barrow. ClickBench was made by others, and it has the lowest mean. It is the most honest row of the table.
+The means differ a lot between the data sets. The sensor data is smooth, regular, and written for this project, so it suits barrow. ClickBench was made by others. On one thread it has the lowest mean of the three, and it is the most honest row of the table.
 
 ## Where barrow loses
 
+[% set q29 = data.queries | selectattr("name", "equalto", "adv1") | first %]
 [% set why = {
-  "adv1": "90 sums of one column, `sum(x)`, `sum(x + 1)` and so on. DuckDB probably rewrites them into a single sum. barrow computes 90 expressions",
-  "cb38": "Few rows need long addresses. With zstd in the dictionaries, all entries of a piece must be decompressed for them",
+  "adv1": "90 sums of one column, `sum(x)`, `sum(x + 1)` and so on. DuckDB rewrites them into one sum and one count. barrow computes 90 expressions",
+  "cb38": "Few rows need long addresses. With zstd in the dictionaries, all entries of a piece must be decompressed for them. With the present default, barrow [wins this query](/decisions/#n79)",
   "cb40": "A small query. The cause was not looked for",
-  "adv2": "Few rows are joined with a table of 2 million. barrow reads and tests all 2 million keys",
-  "adv3": "The joined table has 2 million rows and its filter leaves few. barrow still looks up every row of the large table",
+  "adv2": "Few rows are joined with a table of 2 million. barrow reads and tests all 2 million keys of that table",
+  "adv3": "A filter leaves few rows of the joined table. barrow still looks up a key for each of the 2 million rows of the first table",
   "adv6": "Very many groups that are not next to each other. Each worker collects its own groups, and then they are merged"} %]
-| Query | barrow and DuckDB, 1 thread | barrow and DuckDB, 8 threads | What is known about the reason |
+In each pair of times, the first is barrow's and the second is DuckDB's, on its own file. A query is here if it loses by more than 10% on 1 or on 8 threads.
+
+| Query | 1 thread | 8 threads | What is known about the reason |
 |---|---|---|---|
 [% for q in data.queries if q.t1.native / q.t1.new < 1 / 1.1 or q.t8.native / q.t8.new < 1 / 1.1 %]
 | [[ q.label ]] | [[ q.t1.new | ms ]] against [[ q.t1.native | ms ]] | [[ q.t8.new | ms ]] against [[ q.t8.native | ms ]] | [[ why.get(q.name, "Not examined") ]] |
 [% endfor %]
 
-A query is in this table if it loses by more than 10% on 1 or on 8 threads. DuckDB reads its own file here.
-
-The reasons for Q38, adv2 and adv3 were measured. The others are inferences.
+The reasons for Q38, adv2 and adv3 were measured, and DuckDB's `EXPLAIN` shows the one sum of Q29. The others are inferences.
 
 Q29 deserves a second look, because it shows a difference of kind. DuckDB has an **optimizer**: it changes a query into another one with the same answer and less work, before it reads any data. barrow has none. It does exactly what you ask. No encoding makes up for that.
 
 ## What the comparison leaves out
 
-**DuckDB plans, and barrow does not.** DuckDB reads SQL, checks names, and makes a plan. That takes a fraction of a millisecond, which is much for a query of one millisecond. barrow gets its query as Python calls and has nothing to plan. Without the planning time, the mean of [[ data.summary.t1.with_planning.of ]] queries falls from [[ data.summary.t1.with_planning.mean | x ]] to [[ data.summary.t1.without_planning.mean | x ]] on 1 thread, and from [[ data.summary.t8.with_planning.mean | x ]] to [[ data.summary.t8.without_planning.mean | x ]] on 8. The correction is rough, and it probably takes away too much. (Q29 and Q6 are left out of it: their planning cannot be separated in a sensible way.)
+**DuckDB plans, and barrow does not.** DuckDB reads SQL, checks names, and makes a plan. That usually takes less than a millisecond, but that is a lot when the whole query takes only one or two. barrow gets its query as Python calls and has nothing to plan. Without the planning time, the mean of [[ data.summary.t1.with_planning.of ]] queries falls from [[ data.summary.t1.with_planning.mean | x ]] to [[ data.summary.t1.without_planning.mean | x ]] on 1 thread, and from [[ data.summary.t8.with_planning.mean | x ]] to [[ data.summary.t8.without_planning.mean | x ]] on 8. The correction is rough, and it probably takes away too much. (Q29 and Q6 are left out of it. For them, DuckDB does little else than planning: [[ q29.t1.plan | ms ]] of [[ q29.t1.native | ms ]] in Q29.)
 
-**DuckDB can do far more.** barrow's own `query` cannot express 17 of the 43 ClickBench queries. It has no `count(distinct)`, no `or`, no `having`, and at most one join. A system that must be ready for everything pays for that in every query. DuckDB can run all 43 over a barrow file, and [chapter 10](/report/sql/) shows how fast that is: usually slower than on DuckDB's own file.
+**DuckDB can do far more.** barrow's own `query` cannot express 17 of the 43 ClickBench queries. It has no `count(distinct)`, no `or`, no `having`, and at most one join. Four of the 22 that it runs are simpler here than in ClickBench, for both systems: Q35 has fewer keys, and Q38, Q40 and Q41 have no `offset`. DuckDB can run all 43 over a barrow file, and [chapter 10](/report/sql/) shows how fast that is: usually slower than on DuckDB's own file.
 
-**The order of the rows matters.** ClickBench is stored in an order that puts the page views of one user next to each other. Equal values in a row are what encodings like. With all rows in random order, barrow wins [[ data.shuffled.t1.native.won ]] of the 33 on 1 thread and [[ data.shuffled.t8.native.won ]] on 8, with means of [[ data.shuffled.t1.native.mean | x ]] and [[ data.shuffled.t8.native.mean | x ]]. (That run did not compare checksums.) The files grow as well, in every format.
+**The order of the rows matters.** ClickBench is stored in an order that puts the page views of one user next to each other. Equal values in a row are what encodings like. With all rows in random order, barrow wins [[ data.shuffled.t1.native.won ]] of the 33 on 1 thread and [[ data.shuffled.t8.native.won ]] on 8, with means of [[ data.shuffled.t1.native.mean | x ]] and [[ data.shuffled.t8.native.mean | x ]]. This run did not compare checksums. The same run without checksums, but in the stored order, has means of [[ data.unchecked.t1.native.mean | x ]] and [[ data.unchecked.t8.native.mean | x ]]. The files grow as well, in every format.
 
 **The data fits into memory.** Nobody has tried barrow here with a table that is larger than the memory.
 
 ## From the disk
 
-In all tests above, the operating system holds the files in memory. When it does not, the bytes come from the disk first, and small files win. This test removes the files from memory before each run. It covers [[ data.cold.native.of ]] queries on 8 threads.
+In all tests above, the operating system holds the files in memory. When it does not, the bytes come from the disk first, and a small file has fewer of them. This test removes the files from memory before each run. It covers [[ data.cold.native.of ]] queries on 8 threads, without checksums. For queries on files that come from the disk, the check changes the times only a little ([decision 53](/decisions/#n53)).
 
 | Query | barrow | DuckDB's file | zstd Parquet |
 |---|---|---|---|
@@ -89,13 +90,13 @@ An early version lost or tied half of this test. The file came in as many tiny r
 
 <figure class="widget">
 <div data-widget="sizes"></div>
-<figcaption>The same table in nine kinds of file. Each program writes with its default settings, except for the two other text settings of barrow. Switch between the data sets, and between size and the time to write.</figcaption>
+<figcaption>The same table in several kinds of file. Each program writes with its default settings. Two things are different: Parquet has the compression that its name says, zstd at level 3, and ClickBench is also there with the two other text settings of barrow. Switch between the data sets, and between size and the time to write.</figcaption>
 </figure>
 
-- **ClickBench is larger than Parquet by default**: [[ data.sizes.hits["barrow fast"].bytes | mb ]] against [[ data.sizes.hits["parquet zstd"].bytes | mb ]] from pyarrow and [[ data.sizes.hits["parquet zstd duckdb"].bytes | mb ]] from DuckDB. Four columns with long text are the reason. zstd finds repeats that barrow's encoding for text does not see.
+- **ClickBench is larger than Parquet by default**: [[ data.sizes.hits["barrow fast"].bytes | mb ]] against [[ data.sizes.hits["parquet zstd"].bytes | mb ]] from pyarrow and [[ data.sizes.hits["parquet zstd duckdb"].bytes | mb ]] from DuckDB. Three columns with long web addresses are the reason. zstd finds repeats that barrow's encoding for text does not see.
 - **The price can be moved.** With `text="small"` the writer uses zstd wherever it helps, and the file has [[ data.sizes.hits["barrow small"].bytes | mb ]]. Then the first query on long text is slower. [Chapter 4](/report/strings/) explains the trade.
-- **Numbers do well.** The taxi file is smaller than both Parquet files, and only DuckDB's own format stores the sensor data in less space.
-- **DuckDB can write smaller Parquet** than its default does. With zstd at level 9, ClickBench has 147 MB, less than barrow's smallest file.
+- **Numbers do well.** The taxi file is the smallest of all, and only DuckDB's own format stores the sensor data in less space.
+- **DuckDB can write smaller Parquet** than its default does. With zstd at level 9, ClickBench has 147 MB ([report](repo:docs/REPORT.md)), less than barrow's smallest file.
 
 ## Reading into Arrow
 
@@ -109,7 +110,7 @@ Not every use is a query. Often a program wants whole columns as arrays. This ta
 | [[ title ]], [[ "all columns" if columns == "all" else columns ]] | [[ best(["barrow"]) ]] | [[ best(["parquet snappy", "parquet zstd", "polars snappy", "polars zstd"]) ]] | [[ best(["vortex", "vortex mmap"]) ]] | [[ best(["lance"]) ]] |
 [% endfor %][% endfor %]
 
-[Vortex](https://vortex.dev) is a younger format with ideas like those of barrow, and a team behind it. It is the nearest relative. It wins the three columns of ClickBench, one of which is the long `URL`.
+[Vortex](https://vortex.dev) is a format that is newer than Parquet, with ideas like those of barrow and a team behind it. It is the nearest relative. It wins the three columns of ClickBench, one of which is the long `URL`.
 
 ## On another computer
 
@@ -122,23 +123,23 @@ All numbers above come from one laptop. The same scripts ran on an x86-64 deskto
 | the 9 written to hurt barrow | [[ cell(data.x86.summary.t1.hard) ]] | [[ cell(data.x86.summary.t8.hard) ]] |
 | All 33, against zstd Parquet | [[ cell(data.x86.summary.t1.parquet) ]] | [[ cell(data.x86.summary.t8.parquet) ]] |
 
-The wins are there, and smaller, and most of the queries that were written to hurt barrow are losses. DuckDB gains more from that computer than barrow does. Times on 8 threads vary a lot there, because the processor has fast and slow cores, and a query may get any of them.
+On one thread the mean is about the same as on the M1 Pro. On 8 threads it is smaller. The older version may be a part of the reason: in it, threads did not yet [share a row group](/decisions/#n70). Most of the queries that were written to hurt barrow are losses. Times on 8 threads vary a lot there, because the processor has fast and slow cores, and a query may get any of them.
 
 ## What the numbers do not say
 
 - **Not how barrow does on your data.** Encodings live from regularity. Random numbers do not compress, and text that never repeats cannot use a dictionary. [Get started](/start/) shows how to try your own file in a few lines.
 - **Not that barrow replaces DuckDB.** It answers a small set of questions, on one file, with one join.
 - **Not that small differences are real.** A few percent are noise on a computer that does other things as well.
-- **Not that nobody could do better with other settings.** Every program runs with its defaults.
+- **Not what other settings could do.** Every program runs with its defaults, apart from the compression of Parquet. Somebody who tunes DuckDB may get better times.
 - **Not that the choice of queries is neutral.** 11 of the 33 were written for this project. For a neutral view, look at the ClickBench row.
 
 ::: takeaway In one sentence
-Work on encoded data makes a small engine as fast as a very good large one, or faster, for filters, groups and lookups that fit its language, and it does nothing for the questions that need an optimizer.
+A small engine that works on encoded data can be as fast as a very good large one, or faster, for filters, groups and lookups that fit its language, but it can do nothing for the questions that need an optimizer.
 :::
 
 ## Run it yourself
 
-The data sets have 0.6 GB. The scripts write about 12 GB to `build/bench`.
+The data sets have 0.5 GB. The scripts write about 12 GB to `build/bench`.
 
 ```bash
 # two files of ClickBench and two months of taxi trips
@@ -149,4 +150,6 @@ bench/get_data.sh
 .venv/bin/python bench/summary.py
 ```
 
-Each script writes its numbers to [bench/results](repo:bench/results). This site reads them from there, so it changes when they do. The original [report](repo:docs/REPORT.md) of the project has more tables, among them runs without checksums.
+Each script writes its numbers to [bench/results](repo:bench/results). This site is built from the files there. The files whose names end in `_checked` are the runs with checksums, and the tables of all queries on this page use those. The original [report](repo:docs/REPORT.md) of the project has more tables, among them runs without checksums.
+
+The first version of these numbers was too good to be true. [The last chapter](/report/story/) tells how somebody noticed, and how barrow was built.

@@ -13,7 +13,7 @@
 
 ## A column of text in memory
 
-Numbers are easy to store. Each takes the same space, so number 1,000 lies at 1,000 times the size of one. Strings have different lengths. The usual way, and the way of [Arrow](/report/columns/), is to use two pieces of memory. The **bytes** of all strings lie one after another, with nothing between them. A list of **offsets** says where each string starts.
+Numbers are easy to store. Each takes the same space, so number 1,000 lies at 1,000 times the size of one. Strings have different lengths. The usual way is to use two pieces of memory. It is also the way of **Arrow**, the form in which programs such as pyarrow, polars and DuckDB hand tables to each other ([chapter 10](/report/sql/)). The **bytes** of all strings lie one after another, with nothing between them. A list of **offsets** says where each string starts.
 
 <figure class="diagram">
 <svg class="dg" viewBox="0 0 620 232" style="min-width:36rem" role="img" aria-label="Four strings as offsets and bytes: the offsets 0, 3, 8, 8, 11 point into the bytes oakmaplefir">
@@ -39,7 +39,7 @@ Numbers are easy to store. Each takes the same space, so number 1,000 lies at 1,
 
 String number `i` starts at offset `i` and ends at offset `i + 1`. So any string can be found with two lookups, without a look at the others. Some of the ideas below keep this property, and some give it up.
 
-The offsets are numbers, and they rise. barrow stores them as [chapter 3](/report/numbers/) describes: as differences, packed into a few bits. The difference of two offsets is the length of a string. For the addresses in this chapter that takes about 8 bits, and not the 32 bits of an offset in memory. So the offsets are solved. The bytes are the problem.
+The offsets are numbers, and they rise. barrow stores them as [chapter 3](/report/numbers/) describes: as differences, packed into a few bits. The difference of two offsets is the length of a string. For the addresses in this chapter that takes about [[ ((url.plain - url.text) * 8 / url.rows) | round(1) ]] bits, and not the 32 bits of an offset in memory. So the offsets are solved. The bytes are the problem.
 
 ## Text fills the file
 
@@ -89,19 +89,19 @@ These are 34 bytes of text, but only three different strings. A **dictionary** k
 | Entries | 0 is `Cairo`, 1 is `Lima`, 2 is `Oslo` | 13 bytes |
 | Codes | 2, 1, 2, 2, 0, 1, 2, 0 | 2 bits each, 2 bytes in all |
 
-34 bytes have become 15. With a million rows and the same three cities, the entries would still take 13 bytes.
+34 bytes have become 15. With a hundred thousand rows and the same three cities, the entries would still take 13 bytes.
 
 ### Why the entries are sorted
 
 barrow sorts the entries by their bytes before it gives out the codes. That costs time when the file is written, and it pays twice.
 
-**The codes have the same order as the strings.** `Cairo` comes before `Lima`, and 0 is less than 1. So the condition `city < 'Lima'` means `code < 1`. "Starts with L" is a range of codes as well, because all strings with the same start lie next to each other. A query looks up the constant in the dictionary once, and then compares small numbers. No row needs its text. [Chapter 6](/report/filters/) builds on this.
+**The codes have the same order as the strings.** `Cairo` comes before `Lima`, and 0 is less than 1. So the condition `city < 'Lima'` means `code < 1`. "Starts with L" is a range of codes as well, because all strings with the same start lie next to each other. No row needs its text. [Chapter 6](/report/filters/) builds on this.
 
 **Neighbours look alike.** After `https://example.com/garden/rake` comes `https://example.com/garden/spade`. The next section uses that.
 
 ### Codes are numbers
 
-Everything from the last chapter works on codes. They are packed into a few bits. Where equal rows lie next to each other, they become runs. An encoding inside of another one is called a **cascade**, and `describe` shows what barrow built. This script writes 100,000 visits to 2,000 made-up pages in three ways:
+Everything from the last chapter works on codes. They are packed into a few bits. Where equal rows lie next to each other, they become runs. An encoding inside another one is called a **cascade**, and `describe` shows what barrow built. This script writes 100,000 visits to 2,000 made-up pages in three ways:
 
 ```python
 import random
@@ -169,7 +169,7 @@ Each entry keeps one number: how many bytes it has in common with the entry befo
 
 There is a price. An entry alone is not readable any more. Entry 7 in the figure needs the start of entry 6, and that one borrowed its start as well. The property from the beginning of the chapter is gone: a string cannot be found without a look at the others.
 
-barrow gets it back in two ways. It uses front coding only inside of a dictionary, never for text in rows. And it puts all entries together at once, from the first to the last, when it opens the **column chunk**, the part of a column in one row group. In this order the start of each entry is always there already, in the entry just finished. One short copy is enough. After that, the dictionary is an ordinary piece of memory with offsets. This happens once for each opened chunk, however many rows use it, and later queries on the same open file find it ready.
+barrow gets it back in two ways. It uses front coding only inside a dictionary, never for text in rows. And when it opens a **column chunk**, the part of a column in one row group, it puts all entries together at once, from the first to the last. In this order the start of each entry is always there already, in the entry just finished. After that, the dictionary is an ordinary piece of memory with offsets. This happens once for each opened chunk, however many rows use it, and later queries on the same open file find it ready.
 
 The writer uses front coding where the entries share at least 4 bytes on average. Below that, the numbers and the extra work are not worth it.
 
@@ -205,11 +205,11 @@ The table in the figure is real. barrow made it from [[ symbols.strings | n ]] i
 
 Which 255 pieces are the best? There are far too many to try them all. FSST starts with nothing and gets better in rounds. Follow them with the slider in the figure.
 
-**A sample.** The writer takes about 32 KB of the text, in pieces of at most 512 bytes from all over the column. For the figure, these were [[ training.pieces ]] of the [[ symbols.strings | n ]] addresses. The steps between the pieces look random but follow a fixed rule, so the same data always gives the same file.
+**A sample.** The writer takes about 32 kB of the text, in pieces of at most 512 bytes from all over the column. For the figure, these were [[ training.pieces ]] of the [[ symbols.strings | n ]] addresses. The steps between the pieces look random but follow a fixed rule, so the same data always gives the same file.
 
-**A round.** Compress the sample with the present table. Count how often each symbol was used, and how often each pair of symbols stood side by side. Now every used symbol is a candidate, and every pair, joined into one longer symbol and cut off after 8 bytes. The **gain** of a candidate is its count times its length: the bytes that it would cover. The 255 candidates with the largest gain are the next table.
+**A round.** Compress the sample with the present table. In the first three rounds, a part of the sample is enough. Count how often each symbol was used, and how often each pair of symbols stood side by side. Now every used symbol is a candidate, and every pair, joined into one longer symbol and cut off after 8 bytes. The **gain** of a candidate is its count times its length: the bytes that it would cover. The 255 candidates with the largest gain are the next table. But of candidates that start with the same three bytes, only the best one gets in. So the writer never has to try many symbols to find the longest one that fits.
 
-Before the first round the table is empty. Every byte is an escape, and the sample doubles from [[ training.sample | n ]] bytes to [[ training.rounds[0]["size"] | n ]]. The first round can only join single bytes, so its symbols have at most two. With them the sample takes [[ training.rounds[1]["size"] | n ]] bytes. The second round joins those to four, the third to eight, and the sample is down to [[ training.rounds[3]["size"] | n ]]. After that, progress is slow and not steady. In this example round 7 is worse than round 6, because a new table is made from counts with the old one. So barrow makes eight tables and keeps the best: here the one of round [[ training.best ]], with [[ training.rounds[training.best]["size"] | n ]] bytes.
+Before the first round the table is empty. Every byte is an escape, and the sample doubles from [[ training.sample | n ]] bytes to [[ training.rounds[0]["size"] | n ]]. The first round can only join single bytes, so its symbols have at most two. With them the sample takes [[ training.rounds[1]["size"] | n ]] bytes. The second round joins those to four, the third to eight, and the sample is down to [[ training.rounds[3]["size"] | n ]]. After that, progress is slow and not steady. In this example round 7 is worse than round 6. There `library/` takes the place of `library`, and `weather/` that of `weather`. Where no slash follows, these words now often fall apart into single letters. So barrow makes eight tables and keeps the best: here the one of round [[ training.best ]], with [[ training.rounds[training.best]["size"] | n ]] bytes.
 
 Two details in [`src/fsst.c`](repo:src/fsst.c) make a difference. Single bytes count as if they were 8 bytes long. That keeps escapes rare, and escapes make reading slow. And a symbol must earn its place: the table is stored in the file, so a symbol that saves less than it takes there is left out.
 
@@ -217,11 +217,11 @@ Two details in [`src/fsst.c`](repo:src/fsst.c) make a difference. Single bytes c
 
 The table has at most 2,296 bytes, and the reader loads it once for each column chunk. With it, any string can be opened alone: take its bytes from offset to offset, and replace each code by its symbol. So text in rows keeps the property from the beginning of the chapter.
 
-It is also fast. The reader copies 8 bytes for every code, whatever the length of the symbol is, and then moves on by the real length. The next copy overwrites what was too much. So the length needs no decision. barrow decompresses 2.5 to 7 MB of text in a millisecond this way ([decision 35](/decisions/#n35)). An address of [[ (url.text / url.rows) | round | int ]] bytes takes well under a tenth of a microsecond.
+It is also fast. The reader copies 8 bytes for every code, whatever the length of the symbol is, and then moves on by the real length. The next copy overwrites what was too much. So the program never has to choose between a short and a long copy, and such choices are slow. barrow decompresses 2.5 to 7 MB of text in a millisecond this way ([decision 35](/decisions/#n35)). An address of [[ (url.text / url.rows) | round | int ]] bytes takes well under a tenth of a microsecond.
 
 ### Equal strings, equal bytes
 
-The greedy rule has a second effect. The table is fixed for the chunk, and the writer never has a choice. So **the same text always becomes the same bytes**. And when the bytes of two strings differ, the strings differ.
+The greedy rule has a second effect. The table is fixed for the chunk, and the writer never has a choice. So **the same text always becomes the same bytes**. And two different texts never have the same bytes, because the bytes must give the text back.
 
 The condition `url = 'https://example.com/a'` uses this. barrow compresses the constant once with the table of the chunk, and gets 0, 1, 2, 3 in the tiny example. Then it looks for rows with exactly these four bytes. The lengths come first. They are in the packed offsets, and they rule out most rows before any text is read. No row is decompressed.
 
@@ -229,7 +229,7 @@ It works only for “equal”, “not equal” and lists of constants. The codes
 
 ### What FSST cannot do
 
-A symbol has at most 8 bytes, so nothing gets more than eight times smaller. In this chapter's examples it is two to five times. When a path of 60 bytes comes back in every third address, FSST pays 8 bytes for it each time. barrow uses FSST where it saves at least 15%, and never for less than 512 bytes of text, where the table would cost more than it saves.
+A symbol has at most 8 bytes, so nothing gets more than eight times smaller. On the four long columns of ClickBench it is about two times. On the made-up addresses of this chapter, which repeat more, it is about five. When a path of 60 bytes comes back in every third address, FSST pays 8 bytes for it each time. barrow uses FSST where it saves at least 15%, and never for less than 512 bytes of text, where the table would cost more than it saves.
 
 ## Repeats further apart: zstd
 
@@ -238,9 +238,9 @@ A symbol has at most 8 bytes, so nothing gets more than eight times smaller. In 
 - **It finds repeats of any length.** When a path of 60 bytes comes back, zstd writes “copy 60 bytes from 4,310 bytes ago”. That takes a few bytes, however long the repeat is.
 - **It gives frequent things fewer bits.** An FSST code always takes 8 bits. zstd counts what occurs how often, and gives short codes to what is frequent.
 
-The price is the same for both. Who wants to know what lies 4,310 bytes ago must have decompressed it. So zstd text can only be opened from its beginning. barrow keeps the beginning near: it cuts the text into **frames**, and compresses each frame for itself. For text in rows, a frame has a little more than 256 KB.
+Both have the same price. A reader can copy from 4,310 bytes ago only if it has decompressed that part already. So zstd text can only be opened from its beginning. barrow keeps the beginning near: it cuts the text into **frames**, and compresses each frame on its own. For text in rows, a frame mostly has 256 to 512 kB.
 
-Now count what one string costs. About [[ (262144 / (url.text / url.rows)) | round(-2) | int | n ]] addresses of [[ (url.text / url.rows) | round | int ]] bytes fit into 256 KB. To read one of them, the reader decompresses all of them, in about 0.2 ms ([decision 38](/decisions/#n38)). The frame then stays in memory, so its other rows are free. Smaller frames would make a string cheaper and the file larger. Equal strings lose their equal bytes as well, because what zstd writes depends on what came before.
+Now count what one string costs. About [[ (262144 / (url.text / url.rows)) | round(-2) | int | n ]] addresses of [[ (url.text / url.rows) | round | int ]] bytes fit into 256 kB. To read one of them, the reader decompresses all of them, in about 0.2 ms ([decision 38](/decisions/#n38)). The frame then stays in memory, so its other rows are free. Smaller frames would make a string cheaper and the file larger. Equal strings lose their equal bytes as well, because what zstd writes depends on what came before.
 
 ::: aside Where a frame costs nothing extra
 The entries of a dictionary are needed all together anyway: for their shared starts, and to look up a constant. So it does no harm to compress them as a whole. Only the speed counts. zstd decompresses 1 to 1.7 MB of text in a millisecond, FSST 2.5 to 7 MB ([decision 35](/decisions/#n35)). The setting `"auto"` below is built on this difference between entries and rows.
@@ -282,7 +282,7 @@ The times are for one thread. The writer decides again in each column and row gr
 
 <figure class="widget">
 <div data-widget="textcost" data-query="cb20"></div>
-<figcaption>Size and time with each setting, for ClickBench on an Apple M1 Pro. Q20 looks for a word in all addresses: the smaller the file, the longer the first query takes, but the second one is the fastest with “small”. Then choose Q38, which decided about the default, and Q12, where the setting hardly matters.</figcaption>
+<figcaption>Size and time with each setting, for ClickBench on an Apple M1 Pro. Q20 looks for a word in all addresses: the smaller the file, the longer the first query takes, but the second one is the fastest with “small”. Then choose Q38, which decided about the default, and Q12, which reads only short texts: there “auto” changes nothing.</figcaption>
 </figure>
 
 These times come from a run of their own, in which barrow did not compare [checksums](/report/trust/). Today it does by default, which adds a little to a first query. [Chapter 12](/report/results/) has all queries with checksums.
@@ -300,7 +300,7 @@ So each setting has its use:
 
 - `"fast"` is for files that are queried from memory. The first query does not wait for zstd, and single rows are cheap. Besides the larger file, it costs memory: an open dictionary with FSST gets room for 8 times its compressed size, and much of that is never filled ([decision 79](/decisions/#n79)).
 - `"auto"` is for files that mostly come from the disk. There it costs next to nothing, because there is less to read: on 8 threads, queries on text took [[ cold.low | x(2) ]] to [[ cold.high | x(2) ]] as long as with `"fast"`.
-- `"small"` is for files that you keep, send, or read as a whole. Its worst case is a few random rows of very long text. For 100 random documents of 6 KB, barrow had to open 100 frames. That took 31 ms on one thread, and 2.3 ms with FSST. But the file had 193 MB, and 394 MB with FSST ([decision 41](/decisions/#n41)).
+- `"small"` is for files that you keep, send, or read as a whole. Its worst case is a few random rows of very long text. For 100 random documents of 6 kB, barrow had to open 100 frames. That took 31 ms on one thread, and 2.3 ms with FSST. But the file had 193 MB, and 394 MB with FSST ([decision 41](/decisions/#n41)).
 
 ## How the default was chosen, and why it changed
 
@@ -321,7 +321,7 @@ The second number compares with DuckDB. Above 1x barrow is faster, below 1x Duck
 
 **The first correction.** `"auto"` now uses zstd only for dictionaries, and in random order no win is lost. But look at the first line of the table. In the stored order, Q38 gets slower than DuckDB with zstd in dictionaries, too. That run was made on a busy computer, where the win without zstd was only 1.07x. Less than 10% is a tie, so it did not count. On a quiet computer it was 1.12x, a clear win, and with zstd 0.75x, a clear loss. Taken strictly, the rule said no. `"auto"` stayed the default all the same, because it saved 28 MB. The exception was written down next to it.
 
-**The second correction.** A rule that gives way when it says no is not a rule. The owner of the project decided to follow it. Since then the default is `"fast"`, and the larger file is the price ([decision 79](/decisions/#n79)). Who wants the smaller one gets it with one word.
+**The second correction.** A rule that gives way when it says no is not a rule. The owner of the project decided to follow it. Since then the default is `"fast"`, and the larger file is the price ([decision 79](/decisions/#n79)). If you want the smaller one, the option `text` brings it back.
 
 ::: takeaway What to remember
 Text shrinks because it repeats: whole strings, their starts, and pieces of them. A sorted dictionary, front coding and FSST use these repeats, and a query can still compare strings and find single rows without opening everything. A general compressor makes the file smaller, but opens text only in large pieces. And whoever tests such a choice must test it with rows in more than one order.

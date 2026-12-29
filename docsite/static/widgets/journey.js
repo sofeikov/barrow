@@ -100,8 +100,8 @@ export default async function mount(el) {
   const sql = h("div", { class: "jo-sql" });
   const lanes = h("div", { class: "jo-lanes" });
   const note = h("p", { class: "w-note jo-note", "aria-live": "polite" });
-  const left = stat("written to memory by the plain reader"), right = stat("written to memory by barrow, at most", "hot"), ratio = stat("as much for the plain reader, or more");
-  const slower = stat("as long for barrow, when it has to decode before it compares");
+  const left = stat("written to memory by the plain reader"), right = stat("written to memory by barrow, at most", "hot"), ratio = stat("as much from the plain reader, at least");
+  const slower = stat("as long takes barrow, if it must decode before it compares (file already open)");
   const numbers = h("div");
 
   const bar = (tone, part, most) => {
@@ -144,7 +144,12 @@ export default async function mount(el) {
   }
 
   const back = button("Back", () => go(-1)), next = button("Next", () => go(1));
-  const go = (by) => { state.step = Math.max(0, Math.min(3, state.step + by)); draw(); };
+  // At either end one button is switched off. The focus moves to the other one then, or a keyboard would lose its place.
+  const go = (by) => {
+    state.step = Math.max(0, Math.min(3, state.step + by));
+    draw();
+    if (back.disabled) next.focus(); else if (next.disabled) back.focus();
+  };
   el.append(
     h("div", { class: "w-controls" },
       h("span", {}, h("span", { class: "w-label" }, "Query"), " ", seg(OPTIONS, state.name, (v) => { state.name = v; draw(); })),

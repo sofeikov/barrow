@@ -25,6 +25,7 @@ import barrow as bw
 
 LONG = ["URL", "Referer", "OriginalURL", "Title"]
 ROWS = 131_072
+MOST_ENTRIES = 65_536        # of a dictionary, and at most half as many as rows
 STEPS = {       # what the writer may use
     "plain": {"disable": ["dict", "front", "fsst"]},
     "fsst": {"disable": ["dict", "front"]},
@@ -46,10 +47,14 @@ def _long_text() -> pa.Table:
 
 
 def _shared(column: pa.ChunkedArray) -> dict:
-    """What the entries of the dictionaries have in common with the entry before, as cut_shared() in src/node_str.c counts."""
+    """What the entries of the dictionaries have in common with the entry before, as cut_shared() in src/node_str.c counts.
+    A row group with too many different strings has no dictionary, and does not count."""
     entries = total = shared = 0
     for at in range(0, len(column), ROWS):
-        texts = sorted(s.encode() for s in pc.unique(column.slice(at, ROWS)).to_pylist())
+        part = column.slice(at, ROWS)
+        texts = sorted(s.encode() for s in pc.unique(part).to_pylist())
+        if len(texts) > min(MOST_ENTRIES, len(part) // 2):
+            continue
         entries += len(texts)
         total += sum(map(len, texts))
         shared += sum(min(len(commonprefix(pair)), 255) for pair in zip(texts, texts[1:]))

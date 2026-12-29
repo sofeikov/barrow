@@ -6,7 +6,7 @@
 import barrow as bw
 from barrow import col
 
-bw.write_table(table, "trips.brw")                   # pyarrow Table, RecordBatchReader, polars, duckdb: anything with __arrow_c_stream__
+bw.write_table(table, "trips.brw")                   # from pyarrow, polars, DuckDB: anything with an Arrow stream
 bw.write_table(table, "trips.brw", text="small")      # "fast", "auto" or "small": see "Long text"
 
 f = bw.open("trips.brw")                             # verify=False skips the checksums: see "Damaged files"
@@ -71,7 +71,7 @@ trips.last_scan                                      # the columns, tests=1, and
 - DuckDB finds the variable `trips`. `con.register("trips", trips)` gives it a name of its own on one connection.
 - DuckDB asks for the columns that a query needs, and hands over a part of the filter. barrow tests what it can of that part on the encoded data, and skips row groups. pyarrow tests the rest.
 - barrow tests comparisons of a column with a constant, `IN`, `NOT IN` with up to 100 constants, `IS NULL` and `IS NOT NULL`, all joined by `AND`. `x = 1 OR x = 2` works like `IN`. When a filter has anything else, such as `a = 1 OR b = 2`, pyarrow tests the whole filter on the rows that barrow leaves.
-- DuckDB 2.0 does not hand over everything. These run in DuckDB, on the decoded column: `LIKE` and other functions, comparisons of two columns, `>`, `>=`, `<>` and `BETWEEN` on floats, a boolean column alone (`WHERE paid`, but `paid = true` is handed over), an integer column with a constant such as `5.5`, durations, and times in nanoseconds.
+- DuckDB 2.0 does not hand over everything. These run in DuckDB, on the decoded column: `LIKE '%a%'`, `LIKE 'a%'` and other functions, comparisons of two columns, `>`, `>=`, `<>`, `NOT IN` and `BETWEEN` on floats, a boolean column alone (`WHERE paid`, but `paid = true` is handed over), an integer column with a constant such as `5.5`, durations, and times in nanoseconds. DuckDB rewrites a few functions first, such as `year(t) = 2024`, and hands over the range.
 - `where` is for such conditions. barrow tests it, and the dataset has only the rows that pass:
 
 ```python

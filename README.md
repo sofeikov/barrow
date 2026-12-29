@@ -27,13 +27,13 @@ Most systems that read a columnar file first decompress it, then rebuild the val
 
 1. **The file stays searchable.** Each column gets an encoding that makes it small and leaves it readable at any place: packed integers, dictionaries, runs, differences, decimals, and short codes for pieces of text.
 2. **The query is translated, not the data.** `city = 'Leeds'` becomes a comparison of small codes that are still packed. Only the rows that pass are turned back into values.
-3. **Every idea is measured.** Each can be switched off, each has a number for what it is worth, and the losses are in the tables too.
+3. **The ideas are measured.** Most can be switched off one at a time, so there is a number for what they are worth. The losses are in the tables too.
 
 It is a proof of concept, and a system to learn from: about 13,000 lines of C, with a [documentation site](https://sofeikov.github.io/barrow/) that explains all of it from the ground up, with figures that you can play with.
 
 ## Build & quickstart
 
-You need GCC or Clang, `make`, and Python with `pyarrow` and `numpy`. There is no `pip` package yet.
+You need GCC or Clang, `make`, and Python 3.11 or newer with `pyarrow` and `numpy`. There is no `pip` package yet.
 
 ```bash
 git clone https://github.com/sofeikov/barrow
@@ -57,13 +57,15 @@ bw.write_table(trips, "trips.brw")       # picks an encoding for each column
 f = bw.open("trips.brw")
 f.query(
     select=[bw.count(), bw.sum("fare")],
-    where=col("distance") > 10,          # tested on packed integers
-    group_by=["city"],                   # dictionary codes are array positions
+    where=col("distance") > 10,
+    group_by=["city"],
 )                                        # Leeds: 1 trip, 60. York: 2 trips, 66
 
 f.scan(["city", "fare"], where=col("fare") > 20).to_arrow()   # rows, as an Arrow table
 f.take([4, 0], ["city"])                                      # single rows by number
 ```
+
+Five rows stay as they are. With many rows, `distance` becomes packed integers, and the filter runs on those. `city` becomes a dictionary, and its codes are the positions in an array of groups. `f.describe("city")` shows what the writer chose.
 
 DuckDB runs any SQL on a file. It asks barrow only for the columns that it needs, and barrow tests many of the filters on the encoded data:
 
@@ -74,7 +76,7 @@ trips = bw.dataset("trips.brw")
 duckdb.sql("select city, count(distinct fare) from trips where fare > 5 group by city")
 ```
 
-Results are Arrow tables, so pandas and polars take them as they are. `bw.scan_polars(path)` gives a polars `LazyFrame`. More in [Get started](https://sofeikov.github.io/barrow/start/).
+Results are Arrow tables: `pl.DataFrame(result)` makes one of polars, and `result.to_pandas()` one of pandas. `bw.scan_polars(path)` gives a polars `LazyFrame`. More in [Get started](https://sofeikov.github.io/barrow/start/).
 
 ## Results
 
@@ -97,7 +99,7 @@ Some of them in ms, on one thread. The full table is on the [results page](https
 | ClickBench Q20 | search a word in long addresses | 50.1 | 95.5 | 180 | **1.9x** |
 | ClickBench Q33 | group by long text | 89.8 | 108 | 211 | **1.2x** |
 | ClickBench Q38 | few rows, long text | 26.7 | 18.1 | 49.6 | 0.68x |
-| ClickBench Q29 | 90 sums that DuckDB probably turns into one | 43.8 | 8.3 | 11.4 | 0.19x |
+| ClickBench Q29 | 90 sums that DuckDB turns into one | 43.8 | 8.3 | 11.4 | 0.19x |
 
 What you should know about these numbers:
 
@@ -105,7 +107,7 @@ What you should know about these numbers:
 - `barrow`'s own `query` cannot express 17 of the 43 ClickBench queries. **As SQL through DuckDB all 43 run**, but slower than on DuckDB's own file (0.76x and 0.68x) and faster than on zstd Parquet (1.7x and 1.5x). Joins can be much slower.
 - On 9 more queries that were written to hurt it, `barrow` loses 3 on one thread and 1 on eight.
 - On an x86-64 desktop the means are 1.8x and 1.5x, and `barrow` loses most of the 9 hard queries. That was measured with an older version.
-- The files for these runs were written with `text="auto"`, an earlier default. With the present one, `"fast"`, the first query on long text is faster, and Q38 is a win.
+- The files for these runs were written with `text="auto"`, an earlier default. With the present one, `"fast"`, the first query on long text is faster: in a test of its own, without checksums, Q38 went from 0.75x to 1.13x.
 
 ### File size
 
@@ -137,7 +139,7 @@ An open file is fast because it keeps text dictionaries in memory. [Chapter 9](h
 | **Queries** | `count`, `sum`, `avg`, `min`, `max`, also of expressions such as `fare * (1 - extra)`, `group by` on several keys, `order by`, `limit`, one join |
 | **SQL** | all that DuckDB can do, through `bw.dataset` |
 | **Exchange** | Arrow tables and streams, polars, pandas, DuckDB, without a copy where the layout allows it |
-| **Threads** | row groups are shared, and so are parts of a row group. The result has the same bits for any number of threads |
+| **Threads** | row groups are shared, and so are parts of a row group. Every value of a result has the same bits for any number of threads |
 
 What it does not have: SQL of its own, *or* across columns, `count(distinct)`, `having`, more than one join in a query, updates of a file, and columns of the types decimal, list and struct. DuckDB fills the gaps in the queries.
 
@@ -149,7 +151,7 @@ What it does not have: SQL of its own, *or* across columns, `count(distinct)`, `
 | **Same results without the tricks** | Each query also runs with each idea switched off, and with 1 and 8 threads. |
 | **Damage is found** | Each chunk and the footer have a checksum. The tests change one byte in every region of a file, and each way to read it gives an error or the right result. |
 | **Memory-safe by test** | The C tests read damaged bytes under AddressSanitizer and UndefinedBehaviorSanitizer. |
-| **Decisions are written down** | [78 entries](https://sofeikov.github.io/barrow/decisions/) with the reason and the measurement, also those that turned out wrong. |
+| **Decisions are written down** | [78 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
 
 And why not to: AI agents wrote this code and these documents, and no person has reviewed all of it. Do not keep your only copy of any data in a `barrow` file.
 
@@ -171,7 +173,7 @@ The [technical report](https://sofeikov.github.io/barrow/report/) explains the s
 
 ```bash
 make -j3 test-c                                                        # the C tests need nothing else
-python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
+python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt    # Python 3.12 or newer
 make test-py                                                           # the Python tests
 make -j3 asan                                                          # the C tests with address checking
 bench/get_data.sh                                                      # the data for benchmarks and some tests, 0.6 GB

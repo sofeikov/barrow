@@ -24,6 +24,7 @@ sys.path[:0] = [str(ROOT / "bench"), str(ROOT / "python")]
 
 import common  # noqa: E402
 from queries import QUERIES  # noqa: E402
+from record import brw, first_rows  # noqa: E402
 
 import barrow as bw  # noqa: E402
 
@@ -91,7 +92,9 @@ def journey() -> list[dict]:
 
 def roworder(n: int = 1_000_000, level: int = 3) -> dict:
     """The same characters in two orders. Both start as text, so nobody has to believe in a clever encoding."""
-    table = common.dataset("taxi").slice(0, n)
+    with bw.open(brw("taxi")) as f:
+        names = f.schema.names
+    table = first_rows("taxi", names, n)
     text = [pc.fill_null(c.cast(pa.string()), "").combine_chunks() for c in table.columns]
     lines = pc.binary_join_element_wise(*text, ",")
     by_row = "\n".join(lines.to_pylist()).encode() + b"\n"

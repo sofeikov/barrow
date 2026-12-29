@@ -26,13 +26,15 @@ export const css = `
 .ft-sum .op { color: var(--muted); }
 .ft-sum .is { font-weight: 700; color: var(--hot); }
 .ft-grid { display: grid; grid-template-columns: auto repeat(var(--n), minmax(0, 1fr)); gap: 3px; align-items: center; }
-.ft-grid .name { font-size: .72rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ft-grid .name { font-size: .72rem; color: var(--muted); text-align: center; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ft-grid .name b { display: block; color: var(--ink); font-family: var(--mono); font-weight: 650; }
 .ft-grid .side { font-size: .78rem; padding-right: .6rem; white-space: nowrap; }
 .ft-rec { font: inherit; font-family: var(--mono); font-size: .74rem; font-variant-numeric: tabular-nums; border: 1px solid var(--rule-strong); border-radius: 5px; background: var(--bg-raised); color: var(--muted); padding: .34rem .1rem; cursor: pointer; min-width: 0; overflow: hidden; }
 .ft-rec:hover { border-color: var(--hot); }
 .ft-rec.before { background: color-mix(in srgb, var(--ink) 9%, var(--bg-raised)); }
 .ft-rec.on { background: var(--hot-soft); border-color: var(--hot); color: var(--hot); font-weight: 700; }
-.ft-h { font-size: .74rem; font-weight: 650; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 1.3rem 0 .5rem; }
+.ft-h { font-size: .84rem; font-weight: 650; margin: 1.3rem 0 .5rem; }
+.ft-h span { font-weight: 400; color: var(--muted); }
 .ft-fields { display: grid; grid-template-columns: max-content max-content minmax(8rem, max-content) 1fr; column-gap: 1.3rem; font-size: .82rem; }
 .ft-fields > div { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; padding: .28rem .2rem; border-top: 1px solid var(--rule); align-items: baseline; }
 .ft-fields .at, .ft-fields .for { color: var(--muted); font-size: .78rem; }
@@ -49,7 +51,7 @@ export const css = `
 @media (max-width: 40rem) {
   .ft-fields { grid-template-columns: max-content minmax(0, 1fr); column-gap: .9rem; }
   .ft-fields .hex { grid-column: 1 / -1; order: 3; } .ft-fields .for { grid-column: 1 / -1; order: 4; }
-  .ft-grid .name { font-size: .7rem; }
+  .ft-grid .name span { display: none; }                          /* six names do not fit: the heading of the table below has the one that is selected */
   .ft-sum { font-size: .88rem; }
 }
 `;
@@ -76,10 +78,11 @@ export default async function mount(el) {
   const sum = h("div", { class: "ft-sum", "aria-live": "polite" });
   const cells = file.chunks.map((chunk, i) => h("button", { type: "button", class: "ft-rec", "aria-label": `record ${i}: row group ${chunk.row_group}, ${file.columns[chunk.column].name}`,
     onclick: () => { g = chunk.row_group; c = chunk.column; rows.set(g); cols.set(c); show(); } }, String(i)));
-  const grid = h("div", { class: "ft-grid", style: `--n:${n}` }, h("span"), file.columns.map((x) => h("span", { class: "name", title: x.name }, x.name)),
+  const grid = h("div", { class: "ft-grid", style: `--n:${n}` }, h("span", { class: "side" }, "Column"), file.columns.map((x, k) => h("span", { class: "name", title: x.name }, h("b", {}, k), h("span", {}, x.name))),
     Array.from({ length: groups }, (_, k) => [h("span", { class: "side" }, h("span", {}, `Row group ${k}`)), cells.slice(k * n, (k + 1) * n)]));
   const rows = range({ label: "Row group", min: 0, max: groups - 1, value: g, onInput: (v) => { g = v; show(); } });
-  const cols = range({ label: "Column", min: 0, max: n - 1, value: c, format: (v) => `${v} ${file.columns[v].name}`, onInput: (v) => { c = v; show(); } });
+  const cols = range({ label: "Column", min: 0, max: n - 1, value: c, onInput: (v) => { c = v; show(); } });
+  const title = h("div", { class: "ft-h" });
   const fields = h("div", { class: "ft-fields" });
 
   function show() {
@@ -87,12 +90,13 @@ export default async function mount(el) {
     const term = (text, words, cls = "") => h("div", { class: cls }, text, h("small", {}, words));
     const op = (text) => h("div", { class: "op" }, text);
     sum.replaceChildren(term(fmtN(small.at), "footer begins"), op("+"), term(HEAD, "its head"), op("+"), term(`${COLUMN} × ${n}`, "column records"), op("+"),
-      term(`${CHUNK} × (${g} × ${n} + ${c})`, `the ${i} chunk records before it`), op("="), term(fmtN(place), "place of the record", "is"));
+      term(`${CHUNK} × (${g} × ${n} + ${c})`, `the ${i} chunk records before it`), op("="), term(fmtN(place), "the record begins at this byte", "is"));
+    title.replaceChildren(`The 64 bytes of record ${i}: `, h("span", {}, `row group ${g}, ${file.columns[c].name}`));
     cells.forEach((cell, k) => { cell.className = `ft-rec ${k === i ? "on" : k < i ? "before" : ""}`.trim(); cell.setAttribute("aria-pressed", k === i); });
     const u64 = (at) => fmtN(Number(view.getBigUint64(rel + at, true)));
     const type = file.columns[c].type, flags = view.getUint32(rel + 44, true);
     const list = [
-      ["Place", 0, 8, u64(0), "where the chunk begins in the file"],
+      ["Place", 0, 8, u64(0), "the byte of the file where the chunk begins"],
       ["Length", 8, 8, u64(8), "its bytes, without the zeros up to the next multiple of 64"],
       ["Checksum", 16, 8, view.getBigUint64(rel + 16, true).toString(16).padStart(16, "0"), "computed again before a value is used"],
       ["Smallest", 24, 8, bound(view, rel + 24, type), type === "string" ? "the first 8 letters as one number, so they stand backwards" : "no value of the chunk is below it"],
@@ -124,7 +128,7 @@ export default async function mount(el) {
     const marks = [mark(0, HEAD), mark(recordsAt + CHUNK * want, CHUNK), mark(own, TAIL)];
     let bytes = TAIL + HEAD + CHUNK;
     if (by === "number") { marks.push(mark(columnsAt + COLUMN * want, COLUMN)); bytes += COLUMN; }
-    else { marks.push(mark(columnsAt, COLUMN * (want + 1)), mark(namesAt, each * (want + 1))); bytes += (COLUMN + letters - 1) * (want + 1); }
+    else { marks.push(mark(columnsAt, COLUMN * (want + 1)), mark(namesAt, each * (want + 1))); bytes += (COLUMN + letters) * (want + 1); }
     barrowBar.style.width = `${(100 * (own + TAIL)) / all}%`;
     marks.forEach((m) => { m.style.left = `${(parseFloat(m.style.left) * all) / (own + TAIL)}%`; m.style.width = `${(parseFloat(m.style.width) * all) / (own + TAIL)}%`; });
     barrowBar.replaceChildren(...marks);
@@ -135,8 +139,8 @@ export default async function mount(el) {
     whole.set(fmtBytes(all));
     note.replaceChildren(by === "number"
       ? `barrow computes the place of the record: ${HEAD} + ${COLUMN} × ${fmtN(many)} + ${CHUNK} × ${fmtN(want)} = ${fmtN(recordsAt + CHUNK * want)} bytes after the start of the footer. `
-      : `A name has no place that can be computed. barrow compares it with the ${fmtN(want + 1)} names up to this one. After that, it computes the place of the record. `,
-    `In Parquet, a reader goes through the ${fmtN(want)} entries before this one, because only the end of one entry tells where the next begins. Usual readers go on to the end of the footer, ${fmtBytes(all)}, before they do anything else.`);
+      : `A name has no place that can be computed. barrow compares it with ${want ? `the ${fmtN(want + 1)} names up to this one` : "the first name, and this is the one"}. After that, it computes the place of the record. `,
+    `In Parquet, a reader goes through the list of all ${fmtN(many)} columns${want ? `, and then through ${want === 1 ? "the entry" : `the ${fmtN(want)} entries`} before this one, because only the end of one entry tells where the next begins` : ". The entry of the first column stands right after it"}. Usual readers go on to the end of the footer, ${fmtBytes(all)}, before they do anything else.`);
   }
 
   const lower = h("div", { class: "ft-wide" }, h("h4", {}, `The same question with ${fmtN(many)} columns`),
@@ -148,7 +152,7 @@ export default async function mount(el) {
     h("div", { class: "w-legend ft-key" }, h("span", {}, h("i", { class: "now" }), "must be interpreted (drawn at least 3 pixels wide)"), h("span", {}, h("i", { class: "hashed" }), "read only for the checksum")),
     note, h("div", { class: "w-readout" }, mine, theirs, hashed, whole));
 
-  el.append(h("div", { class: "w-controls" }, rows, cols), sum, grid, h("div", { class: "ft-h" }, "The 64 bytes of this record"), fields, lower);
+  el.append(h("div", { class: "w-controls" }, rows, cols), sum, grid, title, fields, lower);
   show();
   showWide();
 }

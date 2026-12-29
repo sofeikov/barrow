@@ -107,12 +107,13 @@ export function choose(x, { form = AUTO, patches = true, rules = REAL } = {}) {
   return delta.bytes > allowed ? { form: FOR, falls, ...plain } : { form: DELTA, falls, ...delta };
 }
 
-// bp_pack() of _bitpacked.c: the field of each value, and the patches as [position, offset].
+// bp_pack() of _bitpacked.c: the field of each value, and the patches as [position, offset]. The file has the offsets
+// modulo 2^64. Here a value below the base has a negative one, as one would write it.
 export function pack(x, block) {
   const list = [], room = mask(block.width);
-  const offsets = x.map((v, i) => (block.form === FOR ? unsigned(v - block.base) : i === 0 ? 0n : unsigned(v - x[i - 1] - block.base)));
+  const offsets = x.map((v, i) => (block.form === FOR ? v - block.base : i === 0 ? 0n : signed(v - x[i - 1]) - block.base));
   const fields = offsets.map((r, i) => {
-    if (r <= room && signed(r + block.base) >= block.base) return r;
+    if (r >= 0n && r <= room) return r;
     list.push([i, r]);
     return 0n;
   });
@@ -157,7 +158,7 @@ export const css = `
 .bpk-row { display: grid; }
 .bpk-seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; position: relative; background: var(--e-bitpack-soft); font-family: var(--mono); font-size: .72rem; line-height: 1.5rem; height: 1.5rem; text-align: center; margin-top: 1.05rem; }
 .bpk-seg.even { background: color-mix(in srgb, var(--e-bitpack) 34%, var(--bg-raised)); }
-.bpk-seg.patched { background: var(--hot-soft); }
+.bpk-seg.patched { background: var(--hot-soft); } .bpk-seg.patched b { font-family: var(--sans); letter-spacing: -.02em; }
 .bpk-seg.on { box-shadow: 0 0 0 1.5px var(--ink); z-index: 1; }
 .bpk-seg b { position: absolute; left: 0; right: 0; top: -1.1rem; font-size: .7rem; line-height: 1.1rem; font-weight: 600; color: var(--muted); white-space: nowrap; pointer-events: none; }
 .bpk-seg.on b { color: var(--ink); }
@@ -177,7 +178,7 @@ export const css = `
 }
 `;
 
-const text = (x) => fmtN(x);
+const text = (x) => fmtN(x).replace("-", "−");
 const plural = (n, one, many = `${one}s`) => `${text(n)} ${n === 1 || n === 1n ? one : many}`;
 
 // "48" or "1,000" as a BigInt, or null when it is no whole number of 64 bits.
@@ -200,12 +201,17 @@ export default async function mount(el) {
       oninput: () => {
         const x = parse(input.value);
         input.setAttribute("aria-invalid", x === null ? "true" : "false");
-        if (x === null) return;
+        if (x === null) { say.replaceChildren(h("b", {}, "This is not a whole number of 64 bits."), " The rest of the figure still shows the last number that was one."); return; }
         state.values[i] = x;
         state.preset = null;
         render();
       },
-      onblur: () => { input.value = text(state.values[i]); input.setAttribute("aria-invalid", "false"); },
+      onblur: () => {
+        input.value = text(state.values[i]);
+        if (input.getAttribute("aria-invalid") !== "true") return;
+        input.setAttribute("aria-invalid", "false");
+        render();                                                 // brings the paragraph back
+      },
     });
     const step = h("div", { class: "bpk-step" }), off = h("div", { class: "bpk-off" });
     const box = h("div", { class: "bpk-card" }, input, step, off);
@@ -231,7 +237,7 @@ export default async function mount(el) {
   function drawStrip(block, fields, patched) {
     strip.replaceChildren();
     if (block.width === 0) {
-      strip.append(h("div", { class: "bpk-none" }, "No bits at all. The minimum and the width 0 say everything."));
+      strip.append(h("div", { class: "bpk-none" }, `No bits at all. ${block.form === FOR ? "The minimum" : "The first number, the step"} and the width 0 say everything${patched.size ? ", except for the patches" : ""}.`));
       return;
     }
     const bits = fields.map((f) => f.toString(2).padStart(block.width, "0")).join("");
@@ -279,7 +285,7 @@ export default async function mount(el) {
     const total = blockBytes(N, block.width, SMALL);
     if (block.width === 0 && !list.length) {
       out.push(block.form === FOR ? "All numbers are equal. Every offset is 0, and a 0 needs no bits. " : "All differences are equal. What is left of each is 0, and a 0 needs no bits. ",
-        "The minimum of the block is stored once in its header.");
+        block.form === FOR ? "The minimum is stored once, in the header of the block. " : "The first number and the step are stored once, in the header of the block. ");
     } else if (block.form === FOR) {
       out.push("The ", list.length ? "base is " : "smallest number is ", b(block.base), ". The largest offset ", list.length ? "that stays is " : "is ", b(top), ", and it needs ", b(block.width),
         ` bit${block.width === 1 ? "" : "s"}. So every number gets ${plural(block.width, "bit")}: 16 × ${block.width} bits are ${plural(total, "byte")}. `);
@@ -289,20 +295,25 @@ export default async function mount(el) {
     }
     if (list.length) {
       const [at, r] = list[0], one = list.length === 1;
-      out.push(one ? h("span", {}, "Number ", b(at + 1), " does not fit: its offset is ", b(r), ". ") : h("span", {}, b(list.length), " numbers do not fit. "),
+      out.push(one ? h("span", {}, "Number ", b(at + 1), ` does not fit: its ${block.form === FOR ? "offset is" : "difference minus the step is"} `, b(r), ". ") : h("span", {}, b(list.length), " numbers do not fit. "),
         `${one ? "Its field is" : "Their fields are"} 0, and ${one ? "its" : "each"} position and exact offset go to the list of patches, 10 bytes for ${one ? "it" : "each"}. `);
       if (block.form === DELTA) out.push("Adding up the differences then puts this and all later numbers right. ");
     } else if (!state.patches) {
       const better = choose(state.values, { form: state.form, rules: SMALL });
-      if (better.patches && better.form === block.form) out.push(h("b", {}, `${N - better.patches} of the 16 numbers would fit into ${plural(better.width, "bit")}. `), "Switch the patches on.");
-      else if (better.patches && better.bytes < block.bytes) out.push(`With patches, ${better.form.toUpperCase()} would take ${better.bytes} bytes. Switch them on.`);
+      if (better.patches && better.form === block.form) out.push(h("b", {}, `${N - better.patches} of the 16 numbers would fit into ${plural(better.width, "bit")}. `), "Switch the patches on. ");
+      else if (better.patches && better.bytes < block.bytes) out.push(`With patches, ${better.form.toUpperCase()} would take ${better.bytes} bytes. Switch them on. `);
     }
     if (state.form === AUTO) {
       const other = choose(state.values, { form: block.form === FOR ? DELTA : FOR, patches: state.patches, rules: SMALL });
       if (block.form === DELTA) out.push(block.falls ? `The numbers fall somewhere, so differences had to take at most half of the ${other.bytes} bytes of FOR, and they do.`
         : `The numbers never fall, so differences only had to save 2 bits for each number. FOR would take ${other.bytes} bytes.`);
-      else if (other.bytes < block.bytes) out.push(`Differences would take ${other.bytes} bytes. ` + (block.falls ? "But the numbers fall somewhere, and then the writer wants half the size, because differences must be added up before they can be compared."
-        : "That is not 2 bits less for each number, so the writer keeps the form that is quicker to read."));
+      else if (other.bytes < block.bytes) {
+        const enough = block.falls ? Math.floor(block.bytes / DELTA_SHRINKS_UNSORTED) : block.bytes - blockBytes(N, DELTA_SAVES_SORTED, SMALL);
+        out.push(`Differences would take ${other.bytes} bytes. ` + (block.width === 0 ? "But with 0 bits for each number the writer does not try them."
+          : other.bytes <= enough ? "But the writer estimates their size before it packs, and here its estimate was too high."
+            : block.falls ? "But the numbers fall somewhere, and then the writer wants half the size, because differences must be added up before they can be compared."
+              : "That is not 2 bits less for each number, so the writer keeps the form that is quicker to read."));
+      }
     }
     say.replaceChildren(...out.map((x) => (typeof x === "string" ? document.createTextNode(x) : x)));
   }
@@ -312,6 +323,7 @@ export default async function mount(el) {
     const packed = pack(state.values, block), patched = new Set(packed.list.map(([at]) => at));
     cards.forEach((c, i) => {
       if (document.activeElement !== c.input) c.input.value = text(state.values[i]);
+      c.input.title = text(state.values[i]);                      // a card has no room for 19 digits
       const difference = i ? signed(state.values[i] - state.values[i - 1]) : null;
       c.step.textContent = block.form === FOR ? "" : i ? `${difference >= 0n ? "+" : ""}${text(difference)}` : "first";
       c.step.style.display = block.form === FOR ? "none" : "";

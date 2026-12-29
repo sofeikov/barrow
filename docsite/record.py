@@ -60,6 +60,20 @@ def queries() -> list[dict]:
     return out
 
 
+def first_rows(data: str, names: list[str], n: int) -> pa.Table:
+    """The first `n` rows of some columns, from the barrow file. The whole data set would take several GB of memory."""
+    batches, have = [], 0
+    with bw.open(brw(data)) as f:
+        for batch in pa.RecordBatchReader.from_stream(f.scan(names)):
+            batches.append(batch)
+            have += len(batch)
+            if have >= n:
+                break
+        table = pa.Table.from_batches(batches).slice(0, n)
+    schema = pa.schema([pa.field(c.name, pa.string() if pa.types.is_string_view(c.type) else c.type) for c in table.schema])
+    return table.cast(schema).combine_chunks()
+
+
 # ---- columns ----
 
 def _parquet_bytes(path: Path) -> dict[str, int]:
@@ -68,15 +82,22 @@ def _parquet_bytes(path: Path) -> dict[str, int]:
             for c in range(meta.num_columns)}
 
 
+def _plain_bytes(f, name: str) -> int:
+    """Bytes of the column as an Arrow array that is not compressed, with 32-bit offsets for text."""
+    array = f.scan([name]).to_arrow()[name]
+    if pa.types.is_string_view(array.type):
+        array = array.cast(pa.string())
+    return array.combine_chunks().nbytes
+
+
 def columns() -> dict:
     out = {}
     for data in FILES:
-        table = common.dataset(data)
         parquet = _parquet_bytes(common.OUT / f"{data}.pyarrow-zstd.parquet")
         with bw.open(brw(data)) as f:
             sizes = f.sizes()
             out[data] = {"rows": f.num_rows, "row_groups": f.num_row_groups, "bytes": brw(data).stat().st_size, "columns": [
-                {"name": c.name, "type": str(c.type), "arrow": table[c.name].nbytes, "bytes": sizes[c.name], "parquet": parquet[c.name], "encoding": f.describe(c.name)[0]}
+                {"name": c.name, "type": str(c.type), "arrow": _plain_bytes(f, c.name), "bytes": sizes[c.name], "parquet": parquet[c.name], "encoding": f.describe(c.name)[0]}
                 for c in f.schema]}
     return out
 
@@ -86,7 +107,7 @@ def columns() -> dict:
 def anatomy() -> dict:
     """A file with 300,000 taxi trips and 6 columns, read as docs/FORMAT.md describes it."""
     names = ["pickup_datetime", "passenger_count", "trip_distance", "pickup_location_id", "payment_type", "total_amount"]
-    table = common.dataset("taxi").select(names).slice(0, 300_000)
+    table = first_rows("taxi", names, 300_000)
     path = Path(tempfile.mkdtemp()) / "trips.brw"
     bw.write_table(table, path)
     raw = path.read_bytes()
@@ -207,9 +228,9 @@ def blocks() -> dict:
     wanted = {"taxi": ["pickup_datetime", "trip_distance", "pickup_location_id", "total_amount"], "sensors": ["ts", "temperature", "noise"], "hits": ["EventTime", "CounterID"]}
     n = 512 * 1024
     for data, names in wanted.items():
-        table = common.dataset(data)
+        table = first_rows(data, names, n)
         for name in names:
-            column = table[name].slice(0, n).combine_chunks()
+            column = table[name].combine_chunks()
             kind = str(column.type)
             values = np.asarray(column.cast(pa.int64()) if pa.types.is_temporal(column.type) else column.fill_null(0), dtype=np.float64)
             parts = values.reshape(512, 1024)

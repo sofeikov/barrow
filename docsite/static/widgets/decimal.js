@@ -38,9 +38,9 @@ export const css = `
 .dcm-bits i.exponent { background: var(--e-raw-soft); }
 .dcm-bits i.differs { background: var(--hot); color: var(--bg-raised); font-weight: 700; }
 .dcm-name { font-size: .78rem; color: var(--muted); margin: .5rem 0 .25rem; }
-.dcm-name b { color: var(--ink); font-family: var(--mono); font-weight: 650; }
+.dcm-name b { color: var(--ink); font-family: var(--mono); font-weight: 650; } .dcm-name b.bad { color: var(--bad); font-family: inherit; }
 .dcm-ways { display: grid; grid-template-columns: max-content repeat(19, minmax(0, 1fr)); gap: 3px; align-items: center; font-size: .78rem; }
-.dcm sup { font-size: .72em; line-height: 0; }
+.dcm sup { font-size: .7rem; line-height: 0; }
 .dcm-ways .lab { padding-right: .8rem; white-space: nowrap; }
 .dcm-ways .num { text-align: center; color: var(--muted); font-size: .7rem; font-variant-numeric: tabular-nums; }
 .dcm-ways button { font: inherit; font-size: .74rem; line-height: 1; height: 1.5rem; padding: 0; border-radius: 4px; border: 1px solid var(--rule); background: transparent; color: var(--muted); cursor: pointer; min-width: 0; }
@@ -55,7 +55,6 @@ export const css = `
   .dcm-ways { grid-template-columns: repeat(19, minmax(0, 1fr)); gap: 2px; }
   .dcm-ways .lab { grid-column: 1 / -1; padding-top: .3rem; } .dcm-ways .lab.empty { display: none; }
   .dcm-path { grid-template-columns: 1fr 1fr; }
-  
 }
 `;
 
@@ -108,10 +107,11 @@ export default async function mount(el) {
       const x = parse(input.value);
       input.setAttribute("aria-invalid", x === null ? "true" : "false");
       if (x !== null) take(x);
+      else typedName.replaceChildren(h("b", { class: "bad" }, "This is not a number."), " The figure still shows ", h("b", {}, show(state.x)), ". Try 12.5, 1/3, 0.1 + 0.2 or 1e6.");
     },
   });
   const typedBits = h("div", { class: "dcm-bits", "aria-hidden": "true" }), backBits = h("div", { class: "dcm-bits", "aria-hidden": "true" });
-  const typedName = h("div", { class: "dcm-name" }), backName = h("div", { class: "dcm-name" });
+  const typedName = h("div", { class: "dcm-name", "aria-live": "polite" }), backName = h("div", { class: "dcm-name" });
   const ways = h("div", { class: "dcm-ways" }), path = h("div", { class: "dcm-path" }), pathHeading = h("p", { class: "dcm-h" });
   const verdict = h("p", { class: "w-verdict", "aria-live": "polite" });
   const count = stat("of 55 ways give all 64 bits back"), whole = stat("the whole number"), size = stat("bits for it alone, of 64", "hot");
@@ -139,7 +139,7 @@ export default async function mount(el) {
     const differing = chosen.fits ? drawBits(backBits, chosen.back, x) : 0;
     backBits.style.display = chosen.fits ? "" : "none";
     backName.replaceChildren(...(chosen.fits ? ["What comes back: ", h("b", {}, show(chosen.back)), differing ? `. ${differing} bit${differing === 1 ? " is" : "s are"} different.` : ". All 64 bits are the same."]
-      : ["Nothing comes back: the whole number would not fit."]));
+      : [Number.isNaN(x) ? "Nothing comes back: NaN has no whole number." : "Nothing comes back: the whole number would not fit."]));
 
     const focused = ways.contains(document.activeElement) ? document.activeElement.dataset.way : null;
     ways.replaceChildren(h("span", { class: "lab empty" }), ...POWERS.map((_, s) => h("span", { class: "num" }, s)));
@@ -150,7 +150,7 @@ export default async function mount(el) {
         const w = attempt(x, s === 0 ? INT : mode, s);
         ways.append(h("button", {
           type: "button", class: w.works ? "works" : "", "data-way": key(w), "aria-pressed": key(w) === key(chosen) ? "true" : "false",
-          "aria-label": `whole number ${sign} to the power of ${mode === MUL ? -s : s}: ${w.works ? "works" : w.fits ? "other bits" : "too large"}`,
+          "aria-label": `whole number ${sign} to the power of ${mode === MUL ? -s : s}: ${w.works ? "works" : w.fits ? "other bits" : "no whole number that fits"}`,
           onclick: () => { state.chosen = w; render(); },
         }, w.works ? "✓" : w.fits ? "×" : "–"));
       }
@@ -162,7 +162,7 @@ export default async function mount(el) {
     pathHeading.replaceChildren("The way that is marked", h("span", {}, `, with s = ${scale}, step by step.`));
     path.replaceChildren(
       box(scale === 0 ? "1. Take the number" : ["1. ", mode === INT ? "Divide by " : "Multiply by ", ...power(DIV, scale)], show(chosen.scaled)),
-      box("2. Round to a whole number", chosen.fits ? show(chosen.q) : "too large"),
+      box("2. Round to a whole number", chosen.fits ? show(chosen.q) : Number.isNaN(x) ? "there is none" : "too large"),
       box(["3. Come back", scale ? ": " : "", ...back(chosen)], chosen.fits ? show(chosen.back) : "–"),
       box("4. Compare all 64 bits", chosen.works ? "the same" : chosen.fits ? `${differing} different` : "–"));
 
@@ -185,7 +185,7 @@ export default async function mount(el) {
       h("span", {}, h("i", { style: "background:var(--e-decimal-soft);border:1px solid var(--rule-strong)" }), "fraction, 52 bits"),
       h("span", {}, h("i", { class: "hot" }), "a bit that came back wrong")),
     verdict,
-    h("p", { class: "dcm-h" }, "All 55 ways", h("span", {}, ", by the scale s from 0 to 18. ✓ gives the same bits back, × gives other bits, – means that the whole number is too large. Click one to see it.")),
+    h("p", { class: "dcm-h" }, "All 55 ways", h("span", {}, ", by the scale s from 0 to 18. ✓ gives the same bits back, × gives other bits, – means that the whole number is too large, or that there is none. Click one to see it.")),
     ways, pathHeading, path,
     h("div", { class: "w-readout" }, whole, size, count));
   take(state.x);

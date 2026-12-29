@@ -14,7 +14,7 @@ The file has the first [[ trips.rows | n ]] rows of a public dataset, the yellow
 
 The writer first cuts the table across, into **row groups**. A row group is a block of consecutive rows. Here each has [[ per_group | n ]] rows, except for the last one, which gets what is left. So [[ trips.rows | n ]] rows make [[ trips.row_groups ]] row groups.
 
-Then it cuts each row group into its columns. One column of one row group is a **column chunk**, or chunk for short. Three row groups with six columns make 18 chunks. The writer compresses each chunk on its own and puts them into the file one after the other: first all chunks of row group 0, then those of row group 1, and so on.
+Then it cuts each row group into its columns. One column of one row group is a **column chunk**, or chunk for short. Three row groups with six columns make 18 chunks. The writer encodes each chunk on its own and puts them into the file one after the other: first all chunks of row group 0, then those of row group 1, and so on.
 
 At the end of the file is a table of contents, the **footer**, and behind it the **tail**, which says where the footer begins.
 
@@ -53,15 +53,15 @@ A **checksum** is a number that is computed from many bytes, and that almost sur
 
 There are two ways to get at the bytes of a file. The usual one is to ask the system to *read*: it copies a part of the file into memory that the program has prepared. The program must know in advance which part it wants.
 
-barrow uses the other one, a **memory map** (the call is `mmap`). The program asks the system: let this range of addresses stand for that file. The call comes back at once, and nothing has been read. From then on, the file looks like one long array of bytes in memory. When the program touches a byte for the first time, the processor stops, the system brings the *page* around this byte, 4 or 16 kB, and the program goes on as if the byte had always been there.
+barrow uses the other one, a **memory map** (the call is `mmap`). The program asks the system: let this range of addresses stand for that file. The call comes back at once, and nothing has been read. From then on, the file looks like one long array of bytes in memory. When the program touches a byte for the first time, it has to wait. The system brings the *page* around this byte, 4 or 16 kB. Then the program goes on as if the byte had always been there.
 
-This fits well to a file in which most pieces are not needed:
+This suits a file in which most pieces are not needed:
 
 - The reader does not plan its reading. It follows an address, and what it touches gets loaded.
 - When the data is already in the page cache, the part of memory where the system keeps files that were used before, nothing is copied. The reader works on the cached bytes themselves.
 - Several programs that map the same file share one copy.
 
-It has a price as well. Pages that come one by one are slow when the file is really on the disk. So before barrow uses a chunk of 64 kB or more, it tells the system that all of it will be needed soon. For queries on files that were not in memory, this saved a factor of 1.1 to 3.7 ([decision 32](/decisions/#n32)). And when another program cuts the file short while it is mapped, the bytes behind an address are gone, and the system ends the process.
+It has a price as well. Pages that come one by one are slow when the file is really on the disk. So before barrow uses a chunk of 64 kB or more, it tells the system that all of it will be needed soon. Queries on files that were not in memory became 1.1 to 3.7 times as fast by this ([decision 32](/decisions/#n32)). And when another program cuts the file short while it is mapped, the bytes behind an address are gone, and the system ends the process.
 
 So this is all that happens when you open a barrow file:
 
@@ -98,9 +98,9 @@ Take `trip_distance`, column [[ c ]], in row group [[ g ]]. There are 1 × 6 + 2
 <figcaption>Above: move the sliders, or click a record. The sum gives its place, and the table shows the 64 bytes that really are there, with their meaning. The numbers are little-endian: the lowest byte comes first. Below: a model of the same question for a table with 10,000 columns. It uses the sizes of two real footers and counts bytes, not time. Compare a small column number with a large one.</figcaption>
 </figure>
 
-The lower part of the figure is a comparison with Parquet. Parquet's footer is written with Thrift, a general notation for structured data. It is compact, because small numbers take fewer bytes than large ones. But then an entry has no fixed size, and only the end of one entry tells where the next one begins. The street has houses of all widths, and you must walk. Usual readers walk through the complete footer when they open a file, and build an object for each entry.
+The lower part of the figure is a comparison with Parquet. Parquet's footer is written with Thrift, a general notation for structured data. It is compact, because small numbers take fewer bytes than large ones. But then an entry has no fixed size, and only the end of one entry tells where the next one begins. The street has houses of all widths, and you must walk. Usual readers walk through the complete footer when they open a file, and build an object for each entry. This is called **parsing**.
 
-For a table with six columns nobody notices. For [[ data.footer.wide.columns | n ]] columns it is a large part of the work. A benchmark opens such a file, reads one column by its name, and closes it again. It does so for 30 columns in random places. The files are in memory:
+For a table with six columns nobody notices. For [[ data.footer.wide.columns | n ]] columns it is a large part of the work. A benchmark opens such a file, reads one column by its name, and closes it again. It does so for 30 columns in random places. The files are in memory. Vortex and Lance are two columnar formats that are newer than Parquet:
 
 | Reader | Fastest | Median |
 |---|---|---|
@@ -141,11 +141,11 @@ Each row group gets its own tree, chosen from its own data. In this file, `trip_
 
 Three small rules make reading simple for the processor:
 
-- **Alignment.** Each chunk begins at a multiple of 64 bytes, because processors load memory in lines of 64 bytes on most machines, and a chunk then begins with a line of its own.
+- **Alignment.** Each chunk begins at a multiple of 64 bytes. Most processors load memory in lines of 64 bytes, so a chunk begins with a line of its own.
 - **Padding.** Parts inside a chunk are filled with zeros up to a multiple of 8, so every 8-byte number stands where a processor likes to load it.
-- **Little-endian.** Numbers are stored with their lowest byte first, as today's usual processors keep them in memory, so a number in the file can be used without being turned around.
+- **Little-endian.** Numbers are stored with their lowest byte first. Today's usual processors do the same in memory, so barrow can use a number as it stands in the file.
 
-The price is a few wasted bytes: at most 63 for each chunk.
+The price is a few wasted bytes: up to 56 behind each chunk, and up to 7 behind each part inside it.
 
 ## Read a footer yourself
 
@@ -214,7 +214,7 @@ But why not more rows, or fewer? The main reason is the dictionary, which stores
 
 ClickBench is a log of page views with many long addresses, which repeat. In a large row group, there are more than 65,536 different ones. The dictionary is lost, and each address is stored again and again. The taxi data has few distinct values and hardly cares.
 
-Smaller row groups have costs of their own. Each one repeats the dictionaries, adds a record to the footer, and gives a thread less to do at once. The default is a compromise that suits both files. You can change it with `write_table(..., rg_rows=...)`, in steps of 1,024 rows.
+Smaller row groups have costs of their own. Each one repeats the dictionaries, adds a record for each column to the footer, and gives a thread less to do at once. The default is a compromise that suits both files. You can change it with `write_table(..., rg_rows=...)`, in steps of 1,024 rows.
 
 ## A new file appears at once
 
@@ -226,7 +226,7 @@ What does another program see while a file is being written? With a simple write
 
 So under the real name there is always a complete file: the old one until the last moment, and then the new one. When two programs write the same path at the same time, the last one to finish wins. When an error happens on the way, the old file is still there, untouched. Readers that have the old file open keep reading the old one.
 
-One thing is *not* promised. The system writes files to the disk when it finds the time, some seconds later. A program can insist on it with a call named `fsync`, and barrow does not call it, because it makes small files much slower to write ([decision 27](/decisions/#n27)). If the power fails right after writing, the new file may be damaged. The checksums tell you so when you read it, but they do not bring the data back.
+One thing is *not* promised. The system writes files to the disk when it finds the time, some seconds later. A program can insist on it with a call named `fsync`. barrow does not do that, because small files would take much longer to write ([decision 27](/decisions/#n27)). If the power fails right after writing, the new file may be damaged. The checksums tell you so when you read it, but they do not bring the data back.
 
 ::: aside Two versions
 The number after `BRW1` is 1 for most files. It is 2 when a chunk has text that is compressed with zstd, which happens only when you ask for it. The layout is the same in both. A reader that is too old for zstd can then say “this file is too new for me”, and need not guess why the bytes make no sense ([decision 47](/decisions/#n47)).

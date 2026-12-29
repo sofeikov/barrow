@@ -21,7 +21,7 @@
 [% if o.bytes / o.best > t.worst.bytes / t.worst.best %][% set t.worst = o %][% endif %]
 [% if o.bytes - o.best > t.most.bytes - t.most.best %][% set t.most = o %][% endif %]
 [% endfor %]
-<p class="lede">The last two chapters had about ten ways to store a column. The web data has [[ data.columns.hits.columns | length ]] columns in [[ data.columns.hits.row_groups ]] row groups. So for this one file, somebody has to choose [[ (data.columns.hits.columns | length * data.columns.hits.row_groups) | n ]] times. The writer does that, without asking you. This chapter shows how it decides, how one encoding ends up inside of another, and how often the choice is a bad one.</p>
+<p class="lede">The last two chapters had about ten ways to store a column. The web data has [[ data.columns.hits.columns | length ]] columns in [[ data.columns.hits.row_groups ]] row groups. So for this one file, somebody has to choose [[ (data.columns.hits.columns | length * data.columns.hits.row_groups) | n ]] times. The writer does that, without asking you. This chapter shows how it decides, how one encoding ends up inside another, and how often the choice is a bad one.</p>
 
 ## One column, four candidates
 
@@ -31,12 +31,12 @@ Take the shop number of each sale, for 131,072 sales. There are 1,000 shops. The
 |---|---|---|---|
 | Whole bytes | 4 bytes for each row | 524,288 | 524,336 |
 | Bit-packed | 20 bits for each row, because the numbers span fewer than 2<sup>20</sup> | 327,680 | 328,384 |
-| Dictionary | 10 bits for each code, and 1,000 entries of 13 bits | 165,465 | 166,056 |
+| Dictionary | 10 bits for each code, and 1,000 entries of 13 bits. They are sorted, so differences are enough | 165,465 | 166,056 |
 | Runs | One value for each run, but equal neighbours are rare here | – | – |
 
 The dictionary wins. A size that is worked out, and not measured, is an **estimate**. The writer does the same sums as this table. It only adds the small lists at the side, such as the smallest value of each block.
 
-This works because an estimate needs few facts: the smallest and the largest value, and how many different ones there are. So the writer first collects facts about the column. It does so anew for each row group.
+This works because an estimate needs few facts: the smallest and the largest value, and how many different ones there are. So the writer first collects facts about the column, separately in each row group.
 
 ## Some facts are counted, others are sampled
 
@@ -71,7 +71,7 @@ flowchart LR
   class keep good
 ```
 
-Often the first candidate is confirmed at once. If it turns out larger than promised, the next one is written too, and the better one stays. What was built for nothing is thrown away. That costs time for writing, but none for reading. For a list of up to 2,048 values, every candidate is written, because an estimate says little about so few.
+If the real size is still better than all other estimates, the search is over. If not, the next candidate is written too, and the better one stays. What was built for nothing is thrown away. That costs time for writing, but none for reading. For a list of up to 2,048 values, every candidate is written, because an estimate says little about so few.
 
 ### For text, the dictionary comes first
 
@@ -117,9 +117,9 @@ depth 3: 26,624 bytes
     rle[13023](bitpack<delta:5.0+patches>, dict[1000](bitpack<for:10.0>, bitpack<delta:13.0>))
 ```
 
-With depth 0, only packing is left. With depth 1, there are runs, but each of the 13,023 shop numbers takes 20 bits. With depth 2, a dictionary inside of the runs brings that down to 10 bits. Depth 3 finds nothing more. If you mix the rows first, with `sales.take(rng.permutation(n))`, you get the dictionary of the first section.
+With depth 0, only packing is left. With depth 1, there are runs, but each of the 13,023 shop numbers takes 20 bits. With depth 2, a dictionary inside the runs brings that down to 10 bits. Depth 3 finds nothing more. If you mix the rows first, with `sales.take(rng.permutation(n))`, you get the dictionary of the first section.
 
-**Two levels are the default**, because real files look like this example. For the web data and the taxi data, these are the sizes compared with depth 2:
+**Two levels are the default**, and this table shows why. It has the sizes of the web data and the taxi data, compared with depth 2:
 
 | Depth | ClickBench | Taxi |
 |---|---|---|
@@ -146,9 +146,9 @@ It looks like a formula, but you can read it from left to right. A bracket opens
 | `front` | The addresses are sorted. Each one leaves out the start that it shares with the address before |
 | `fsst(…)` | What is left of the text is compressed with FSST. In brackets is the list that says where each address starts |
 
-You will meet these words as well: `for` when blocks store distances from their smallest value and `mixed` when a column has both kinds of blocks, `decimal`, `scale[1000]` with the divisor, `sparse[87]` with the number of exceptions, `const`, `null`, `str` for text as it is, and `zstd`.
+Other trees have other words. `for` means that blocks store distances from their smallest value, and `mixed` that a column has both kinds of blocks. `scale[1000]` has the divisor in brackets, and `sparse[87]` the number of exceptions. `str` is text as it is. `decimal`, `const`, `null` and `zstd` mean what they say.
 
-In the figure are all [[ (data.columns.hits.columns | length) + (data.columns.taxi.columns | length) + (data.columns.sensors.columns | length) ]] columns of the three data sets.
+The figure has all [[ (data.columns.hits.columns | length) + (data.columns.taxi.columns | length) + (data.columns.sensors.columns | length) ]] columns of the three data sets.
 
 <figure class="widget">
 <div data-widget="columnlist" data-column="hits.URL"></div>
@@ -220,7 +220,7 @@ To measure an encoding, write the file once more without it. The figure shows ho
 
 - **Dictionaries do most.** Without them, the web data grows by [[ growth(hits, "no dict") | replace("+", "") ]], and the taxi data by [[ growth(taxi, "no dict") | replace("+", "") ]].
 - **An encoding can be worth nothing in one file, and a lot in another.** Without the divisor, ClickBench stays as it is ([[ growth(hits, "no scale") ]]). The taxi file changes by [[ growth(taxi, "no scale") ]], because its times are milliseconds that fall on full seconds.
-- **Storing one value once saves almost nothing** ([[ growth(hits, "no const") ]]). Without it, such a column becomes `raw0`: whole bytes, but none for each row. That is nearly as small.
+- **Storing one value once saves almost nothing** ([[ growth(hits, "no const") ]]). Without it, such a column of whole numbers becomes `raw0`: whole bytes, but none for each row. That is nearly as small.
 
 Be careful with a small number in this figure. It does not say that an encoding is useless. It says that **the others can replace it**. Decimals are an example ([[ growth(taxi, "no decimal") ]] for taxi). A price such as 12.35 fits them well. But a row group of the taxi data has only a few thousand different prices, so a dictionary is there to take over.
 
@@ -232,7 +232,7 @@ FSST and zstd are the best example. With `text="[[ data.run.text ]]"`, the web f
 
 ### The size of a row group
 
-The writer chooses for one row group at a time, so its size matters too. The last view of the figure shows it. ClickBench changes by [[ growth(hits, "rows 65,536") ]] with 65,536 rows in a row group, by [[ growth(hits, "rows 262,144") ]] with 262,144, and by [[ growth(hits, "rows 1,048,576") ]] with 1,048,576. The reason is the limit of 65,536 entries. In a large row group, the addresses have more different values than that, and the dictionary is lost. For the taxi data, the same three sizes give [[ growth(taxi, "rows 65,536") ]], [[ growth(taxi, "rows 262,144") ]] and [[ growth(taxi, "rows 1,048,576") ]]. [Chapter 2](/report/file/#why-131072-rows) explains why the default is 131,072.
+The writer chooses for one row group at a time, so its size matters too. The last view of the figure shows it. With 1,048,576 rows in a row group, ClickBench changes by [[ growth(hits, "rows 1,048,576") ]], and the taxi file by [[ growth(taxi, "rows 1,048,576") ]]. In such a large row group, the addresses have more than 65,536 different values, and the dictionary is lost. [Chapter 2](/report/file/#why-131072-rows) has the other sizes, and says why the default is 131,072.
 
 ## How good is the choice?
 

@@ -25,6 +25,7 @@ export default async function mount(el) {
   function draw(way) {
     const count = data[way];
     cells.forEach((cell, i) => { cell.className = way === "checked" ? "e" : data.map[i]; });
+    wrong.classList.toggle("bad", count.wrong > 0);
     wrong.set(fmtN(count.wrong)); error.set(fmtN(count.error)); right.set(fmtN(count.right));
     map.setAttribute("aria-label", `${fmtN(data.bytes)} bytes. ${fmtN(count.wrong)} flips gave a wrong sum, ${fmtN(count.error)} an error, ${fmtN(count.right)} the right sum.`);
     words.className = `w-verdict ${way === "checked" ? "good" : "bad"}`;

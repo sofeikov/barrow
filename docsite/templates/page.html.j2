@@ -69,6 +69,10 @@
         {% endfor %}
       </ol>
     </details>
+    <script>    /* a closed list on a small screen, before the page is drawn, and an open one at the side */
+      { const list = document.currentScript.previousElementSibling, wide = matchMedia("(min-width: 62rem)");
+        const fit = () => { list.open = wide.matches; }; fit(); wide.addEventListener("change", fit); }
+    </script>
   </nav>
   {% endif %}
 

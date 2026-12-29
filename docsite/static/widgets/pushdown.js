@@ -55,7 +55,7 @@ export default async function mount(el) {
   const sql = h("div", { class: "pd-sql" });
   const stage = h("div", { class: "w-stage", style: "margin-top:.3rem" });
   const why = h("p", { class: "w-note", "aria-live": "polite", style: "color:var(--ink);font-size:.9rem" });
-  const skipped = stat("row groups ruled out by their bounds"), out = stat("rows that barrow hands out", "hot"), width = stat("columns that DuckDB gets"), answer = stat("rows in the answer");
+  const skipped = stat("row groups skipped by bounds"), out = stat("rows that barrow hands out", "hot"), width = stat("columns that DuckDB gets"), answer = stat("rows in the answer");
 
   function flow(rows, text) {
     const total = entries[0].rows[0];

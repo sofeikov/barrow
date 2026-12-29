@@ -17,6 +17,7 @@ DECISIONS = ROOT / "docs" / "DECISIONS.md"
 
 # The run of all queries that the site shows, and how its files were made. The run with checksums is the one that says
 # what a user gets, because they are on by default.
+# bench/query_times.py writes queries.json. After a new run, copy it over queries_checked.json, or name it here.
 QUERY_RUN, SCAN_RUN, TAKE_RUN = "queries_checked", "scans_checked", "takes_checked"
 RUN = {"text": "auto", "checksums": True}
 SQL_RUN = {"text": "auto", "checksums": False}      # sql.json is older: `bw.open` did not compare checksums by default then
@@ -201,7 +202,8 @@ def collect() -> dict:
         "run": {**RUN, "machine": machine},
         "queries": rows,
         "summary": summary(rows),
-        "shuffled": summary(queries("queries_shuffled")),
+        "shuffled": summary(queries("queries_shuffled")),       # without checksums, like the next one
+        "unchecked": summary(queries("queries_unchecked")),
         "x86": {"summary": summary(queries("queries_checked", "x86-64")), "cold": cold("x86-64"), "sql": sql("x86-64"), "verify": _rows("verify", "x86-64")},
         "cold": cold(),
         "sizes": sizes(),

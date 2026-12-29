@@ -14,7 +14,7 @@
   1: ("Chapter 1", "/report/columns/"), 2: ("Chapter 2", "/report/file/"), 3: ("Chapter 3", "/report/numbers/"), 4: ("Chapter 4", "/report/strings/"),
   5: ("Chapter 5", "/report/choosing/"), 6: ("Chapter 6", "/report/filters/"), 7: ("Chapter 7", "/report/engine/"), 8: ("Chapter 8", "/report/threads/"),
   9: ("Chapter 9", "/report/rows/"), 10: ("Chapter 10", "/report/sql/"), 11: ("Chapter 11", "/report/trust/"), 12: ("Chapter 12", "/report/results/")}[n] %]<span class="gl-see">[[ "[" ~ where[0] ~ "](" ~ where[1] ~ ")" ]]</span>[% endmacro %]
-<p class="lede">Each word has one or two sentences, a small example where that helps, and the chapter that explains it. Where barrow uses a word in a narrower sense than other programs do, the entry says so.</p>
+<p class="lede">Each word has a few sentences, a small example where that helps, and the chapter that explains it. Where barrow uses a word in a narrower sense than other programs do, the entry says so.</p>
 
 <div class="gl">
 
@@ -68,7 +68,7 @@ An encoding inside an encoding. Example: a dictionary turns texts into codes, bi
 
 ### Checksum
 
-A short number that is calculated from many bytes and stored beside them. If one of the bytes changes, the number no longer fits, and the reader reports damage in place of a wrong answer. [[ see(11) ]]
+A short number that is calculated from many bytes and stored beside them. If one of the bytes changes, the number no longer fits, and the reader reports damage and gives no wrong answer. [[ see(11) ]]
 
 ### Chunk
 
@@ -90,6 +90,10 @@ A database that stores a table column by column, and not row by row. This suits 
 
 A number that divides all values of a column. The values 100, 250 and 400 can be divided by 50, so barrow can store 2, 5 and 8, and the 50 once. [[ see(3) ]]
 
+### Core
+
+A part of a processor that runs a program on its own. Many laptops have eight or more. To use them all, a program needs several [threads](#thread). [[ see(8) ]]
+
 ## D to E
 
 ### Decode
@@ -102,7 +106,7 @@ The difference from the value before. The times 1000, 1003 and 1005 become 1000,
 
 ### Dictionary
 
-A list with each different value once. The column stores places in this list in place of the values. In barrow the list is sorted and has at most 65,536 entries. [[ see(4) ]]
+A list with each different value once. The column stores only the numbers of the entries. In barrow the list is sorted and has at most 65,536 entries. [[ see(4) ]]
 
 ### Encoding
 
@@ -124,7 +128,7 @@ The part at the end of a file that says where everything is: columns, types, pla
 
 ### Frame
 
-A piece of text that zstd has compressed as a unit. One string in the middle costs the whole frame. barrow cuts long columns of text into frames of about 256 KB, so that it does not cost the whole column. [[ see(4) ]]
+A piece of text that zstd has compressed as a unit. One string in the middle costs the whole frame. barrow cuts long columns of text into frames, mostly of 256 to 512 kB, so that it does not cost the whole column. [[ see(4) ]]
 
 ### Frame of reference
 
@@ -174,9 +178,17 @@ To fetch the values of the other columns only after the filter has finished, and
 
 The time until the first byte of an answer arrives. It is about 100 nanoseconds for main memory, and about 1,000 times as long for a solid-state disk. See [throughput](#throughput). [[ see(1) ]]
 
+### Lock
+
+A mark that only one thread can hold at a time. The others wait until it is free, so that two threads never change the same number at once. [[ see(8) ]]
+
 ### mmap
 
 A service of the operating system: a file looks like a piece of memory, and its pages are read when a program touches them for the first time. barrow opens files in this way. [[ see(2) ]]
+
+### NaN
+
+"Not a number": a float that comes out of 0/0, for example. It is a value and not a null. In a filter of barrow it is not greater than 5, but in DuckDB it is. [[ see(10) ]]
 
 ### Null
 
@@ -185,6 +197,10 @@ A service of the operating system: a file looks like a piece of memory, and its 
 ### Offset
 
 The distance from a start, usually in bytes. A column of text has one offset for each string: it says where the string begins. [[ see(4) ]]
+
+### Optimizer
+
+The part of a database that changes a query into another one with the same answer and less work, before any data is read. DuckDB has one, barrow has none. [[ see(12) ]]
 
 ## P to R
 
@@ -266,7 +282,7 @@ The amount of data that arrives or is processed in a second, such as 5 GB. A dis
 
 ### Validity
 
-The information which rows have a value and which are null. barrow stores 1,024 bits for a block that has both kinds, and only a short note for a block that has one. [[ see(3) ]]
+It says which rows have a value and which are null. barrow stores 1,024 bits for a block that has both kinds, and only a short note for a block that has one. [[ see(3) ]]
 
 ### Vector register
 
@@ -278,10 +294,10 @@ The function that calculates the checksums of barrow, 8 bytes each. It is fast, 
 
 ### Zone map
 
-The smallest and largest value of each piece of a column. A reader looks at them first, and skips the pieces in which no row can pass. barrow has them for each chunk and for blocks inside a chunk. [[ see(6) ]]
+The smallest and largest value of each piece of a column. A reader looks at them first, and skips the pieces in which no row can pass. barrow has them for each chunk and for blocks inside a chunk, and this site mostly calls them *bounds*. [[ see(2) ]]
 
 ### zstd
 
-A general compressor. It makes text smaller than FSST does, but a frame has to be decompressed as a whole. barrow uses it only when you ask for it, with `text="auto"` or `text="small"`. [[ see(4) ]]
+A general compressor. It usually makes text smaller than FSST does, but a frame has to be decompressed as a whole. barrow uses it only when you ask for it, with `text="auto"` or `text="small"`. [[ see(4) ]]
 
 </div>

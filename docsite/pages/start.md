@@ -4,7 +4,8 @@
 
 - A Mac with an ARM processor (M1 or later), or Linux on x86-64.
 - GCC or Clang, `make` and `git`.
-- Python 3.10 or newer, with `pyarrow` and `numpy`. DuckDB and polars are optional. This page uses both.
+- Python 3.11 or newer, because the present pyarrow and DuckDB need it. barrow was tested with Python [[ data.run.machine.versions.python ]], pyarrow [[ data.run.machine.versions.pyarrow ]] and DuckDB [[ data.run.machine.versions.duckdb ]].
+- `pyarrow` and `numpy`. DuckDB and polars are optional. This page uses both.
 
 There is no `pip` package. You build the C library and tell Python where barrow is:
 
@@ -19,7 +20,7 @@ export PYTHONPATH="$PWD/python"
 python -c "import barrow"
 ```
 
-No output from the last line means that it works. If Python cannot find the library, the error names the folder where it looked. `PYTHONPATH` lasts until you close the terminal. The library has no other dependencies: the one compressor that it contains, zstd, is part of the source code.
+No output from the last line means that it works. If Python cannot find the library, the error names the folder where it looked. `PYTHONPATH` lasts until you close the terminal. You need no other library. The one that barrow borrows, the compressor zstd, is part of its source code.
 
 `make test` runs the tests. It takes Python from `.venv`, and needs `pytest` and `hypothesis` there as well.
 
@@ -56,7 +57,7 @@ bw.write_table(trips, "trips.brw")
 
 You do not say how to store a column. The writer tries out what suits it ([chapter 5](/report/choosing/)). The table takes 67 MB in memory, and the file 6.2 MB.
 
-`write_table` takes anything that can hand over Arrow data ([chapter 10](/report/sql/#a-table-that-two-programs-can-read)):
+`write_table` takes anything that can hand over its data as Arrow, a common way to lay out tables in memory ([chapter 10](/report/sql/#a-table-that-two-programs-can-read)):
 
 | You have | Write it with |
 |---|---|
@@ -157,6 +158,7 @@ pl.DataFrame(f.query([bw.count(), bw.avg("fare")],
 ```
 
 ```text
+shape: (3, 3)
 ┌─────────┬───────┬───────────┐
 │ payment ┆ count ┆ avg_fare  │
 │ ---     ┆ ---   ┆ ---       │
@@ -178,6 +180,7 @@ pl.DataFrame(f.query(
 ```
 
 ```text
+shape: (3, 3)
 ┌──────┬───────┬──────────┐
 │ zone ┆ count ┆ per_mile │
 │ ---  ┆ ---   ┆ ---      │
@@ -189,10 +192,11 @@ pl.DataFrame(f.query(
 └──────┴───────┴──────────┘
 ```
 
-**Join.** A second file says in which area each zone is. `bw.dim` names a column of that file, and the `where` of the join filters it:
+**Join.** A second file says in which area each zone is. `on` names the two columns that must be equal: `zone` of the trips and `id` of the zones. `bw.dim` names a column of the second file, and the `where` of the join filters that file:
 
 ```python
-areas = [("north", "south", "centre")[zone % 3] for zone in range(1, 40)] + ["airport"]
+areas = [("north", "south", "centre")[zone % 3] for zone in range(1, 40)]
+areas.append("airport")
 bw.write_table(pa.table({"id": range(1, 41), "area": areas}), "zones.brw")
 zones = bw.open("zones.brw")
 
@@ -220,7 +224,7 @@ Stats(rows_scanned=213568, rows_passed=122255,
       rgs_total=8, rgs_pruned=6, bytes_touched=230320)
 ```
 
-The trips are sorted by time, and the file knows the first and the last time of each row group. So 6 of 8 row groups were never read ([chapter 6](/report/filters/)). If you often filter by one column, sort the table by it before you write it.
+The trips are sorted by time, and the file knows the first and the last time of each row group. So 6 of 8 row groups were never read: `rgs` stands for row groups, and *pruned* for left out ([chapter 6](/report/filters/)). If you often filter by one column, sort the table by it before you write it.
 
 ## Get rows
 
@@ -280,14 +284,14 @@ duckdb.sql("""
 └─────────┴───────────┴─────────────┘
 ```
 
-DuckDB finds the variable `trips` by itself. It asks barrow only for the columns that it needs, and leaves a part of the `where` to it. One condition it never leaves to barrow is `LIKE`. Give that to the dataset, and barrow tests it:
+DuckDB finds the Python variable `trips` by itself. It asks barrow only for the columns that the query needs, and lets barrow test a part of the `where`. But it never hands over a search in text, such as `address like '%Bridge%'`. Put the search into the dataset, and barrow does it:
 
 ```python
 bridge = bw.dataset("trips.brw", col("address").contains("Bridge"))
 duckdb.sql("select median(fare) from bridge")
 ```
 
-polars gets a lazy frame. Its simple filters go to barrow, too:
+polars gets a *lazy frame*: a query that runs only when you call `collect`. Its simple filters go to barrow, too:
 
 ```python
 (bw.scan_polars("trips.brw")
@@ -297,13 +301,13 @@ polars gets a lazy frame. Its simple filters go to barrow, too:
    .collect())
 ```
 
-[Chapter 10](/report/sql/) shows who does what, and where it is slow. Joins in SQL are the main case.
+[Chapter 10](/report/sql/) shows who does what. The slow cases are joins and searches in text.
 
 ## Which one to use
 
 | If you want to ... | use ... |
 |---|---|
-| count, add up or average, by group, with simple conditions | `f.query`. It is the fastest way, often two to three times as fast as the same in SQL |
+| count, add up or average, by group, with simple conditions | `f.query`. It is mostly the fastest way, often two to three times as fast as the same in SQL |
 | use `or`, `having`, `count(distinct)`, windows, or any other SQL | `bw.dataset` and DuckDB |
 | search in text and then use SQL | `bw.dataset(path, col("url").contains("..."))` |
 | join two files on one key | `f.query` with `bw.Join`. Through DuckDB it can be [very slow](/report/sql/#joins-or-what-happens-when-nobody-knows-the-size) |
@@ -320,8 +324,8 @@ Most of the time you need none of them.
 | Option | What it does | Advice |
 |---|---|---|
 | `write_table(text="fast")` | The default. Long text gets FSST, and any single row is quick to read | Keep it, unless the file is too large |
-| `text="auto"` | Dictionaries of long text also get zstd, where it saves much | For columns with long texts that repeat, such as web addresses |
-| `text="small"` | zstd wherever it saves something | For logs, comments, JSON. Smallest file, slowest to write, and single rows of long text take longer |
+| `text="auto"` | Dictionaries of long text are also compressed with zstd, where that saves much | For columns with long texts that repeat, such as web addresses |
+| `text="small"` | zstd wherever it makes long text at least 10% smaller | For logs, comments, JSON. Smallest file, slowest to write, and single rows of long text take longer |
 | `write_table(rg_rows=131072)` | Rows in a row group, a multiple of 1,024 | Keep it |
 | `threads=0` | For writing, `scan`, `take` and `query`: 0 takes all processors, on a Mac all performance cores | `threads=1` leaves the others to other programs |
 | `open(verify=True)` | Compares the checksum of each piece of the file when it is used first | Keep it. Without, damage can give a wrong answer and no error ([chapter 11](/report/trust/)) |
@@ -351,17 +355,17 @@ trips.parquet: 7.0 MB, 9.2 ms
 copy.brw: 6.2 MB, 2.1 ms
 ```
 
-DuckDB runs the same SQL on both files. The times change a little from run to run. Do not expect the same gap from your data. This table is small, regular and in memory. Over the 43 queries of ClickBench, a public benchmark on the log of a web site, the mean against Parquet is [[ data.sql.clickbench_t1.parquet.mean | x ]] on one thread, and not every query is faster. Text that hardly repeats makes the file larger than Parquet, and then `text="small"` is worth a try. [Results](/report/results/) has the whole picture.
+DuckDB runs the same SQL on both files. The times change a little from run to run. Do not expect the same gap from your data. This table is small, regular and in memory. Over the 43 queries of ClickBench, a public benchmark on the log of a web site, SQL on the barrow file was [[ data.sql.clickbench_t1.parquet.mean | x ]] as fast as on Parquet, as a mean on one thread[% if not data.sql.run.checksums %] and without checksums[% endif %]. Not every query was faster. Long text can make the file larger than Parquet, and then `text="small"` is worth a try. [Results](/report/results/) has the whole picture.
 
 ## Good to know
 
-**Some types are refused.** Decimals, lists, structs, half floats and binary of a fixed length raise a `BarrowError` that names the column. Integers, floats, booleans, text, binary, dates, times, timestamps and durations work. A column of categories comes back as plain text.
+**Some types are refused.** Decimals, lists, structs, half floats, binary of a fixed length, and columns of nulls without a type raise a `BarrowError` that names the column. Integers, floats, booleans, text, binary, dates, times, timestamps and durations work. A column of categories comes back as plain text.
 
 **Some questions are refused.** `f.query` has no `or`, `not`, `having`, `offset` or `count(distinct)`, and it cannot compare two columns. If you write `and` for `&`, you get an error and not half of your filter. SQL is the way around all of these.
 
 **Nulls** never pass a condition, `!=` included. Only `is_null()` finds them. In a result they come last, in both directions.
 
-**NaN** is a value and not a null, so one NaN makes a sum NaN. `f.query` does not count it as greater than 5, and DuckDB does ([why](/report/sql/#the-same-word-with-another-meaning)).
+**NaN**, "not a number", is what 0/0 gives for floats. It is a value and not a null, so one NaN makes a sum NaN. `f.query` does not count it as greater than 5, and DuckDB does ([why](/report/sql/#the-same-word-with-another-meaning)).
 
 **An open file keeps memory.** `query`, `take` and filters keep what they have opened, so that the next query on these columns is faster. That can be several times the size of these parts in the file. `f.drop_cache()` gives it back, and so does `f.close()`. A `with` block closes the file for you: `with bw.open("trips.brw") as f:`.
 
@@ -376,7 +380,7 @@ the bytes do not match their checksum
 
 ## What it is for, and what it is not for
 
-barrow is a proof of concept, and a system to learn from. It is good for trying out ideas about storage and queries, and for asking many questions of a table that does not change. It is tested with care ([chapter 11](/report/trust/)). But nothing is released yet, and the format may still change.
+barrow is a proof of concept, and a system to learn from. It is good for trying out ideas about storage and queries, and for asking many questions of a table that does not change. It is tested with care ([chapter 11](/report/trust/)). But nothing is released yet, and nobody has promised that a later version will read the files of today.
 
 ::: warning Keep your originals
 Do not let a barrow file be the only copy of data that you need. It has no transactions, no encryption, no tables of many files, and only C and Python can read it. For data that has to last or that others must read, use Parquet. For a database, use a database.

@@ -15,14 +15,15 @@ const NOISE = 1.1;
 const TICKS = [1, 2, 4, 8, 16, 32, 64, 128, 256];
 const IDEAS = {
   pushdown: { label: "Filters on encoded data", off: "The switch <code>pushdown=False</code> decodes a column and then compares plain values." },
-  dict_group: { label: "Groups on codes", off: "The switch <code>dict_group=False</code> turns every key back into its value and uses the hash table. It also turns off groups over runs, and small numbers as places in an array." },
-  late: { label: "Read values late", off: "The switch <code>late=False</code> decodes all columns of a row group before the filter runs, not only what passes. It changes nothing in a query without a filter." },
+  dict_group: { label: "Groups on codes", off: "The switch <code>dict_group=False</code> turns every key back into its value and uses the hash table. It also turns off groups over runs, and small numbers as places in an array. Keys of a joined table do not change." },
+  late: { label: "Read values late", off: "The switch <code>late=False</code> decodes the columns that are needed after the filter before it runs, with all of their rows, and not only those that pass. It changes nothing in a query without a filter." },
   zonemap: { label: "Zone maps", off: "The switch <code>zonemap=False</code> ignores the bounds in the footer, so it reads all row groups, also for a smallest or largest value. The bounds of the blocks inside of a row group are still used." },
 };
 
 export const css = `
 .swt-tip-sql { font-family: var(--mono); font-size: .72rem; opacity: .8; margin: .35rem 0 0 !important; overflow-wrap: anywhere; }
-.swt-more { margin-top: .7rem; }
+.swt-axis { font-size: .8rem; font-weight: 650; text-wrap: balance; margin: 0 0 .3rem !important; }
+@media (min-width: 46.01rem) { .swt .hb { grid-template-columns: 17rem minmax(8rem, 1fr) max-content; } }
 @media (max-width: 46rem) {
   .swt .w-seg { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
   .swt .w-seg button:nth-child(2) { border-right: 0; }
@@ -53,7 +54,7 @@ export default async function mount(el) {
     });
     stage.replaceChildren(hbars({ rows, base: 1, log: true, ticks, format: (t) => `${t}x`, label: `How many times longer each query takes without: ${idea.label}` }));
     const same = times.length - changed.length, faster = times.filter((r) => r[state.idea] < 1 / NOISE).length;
-    toggle.textContent = state.all ? "Hide the queries that do not change" : `Show the other ${same} queries too`;
+    toggle.textContent = state.all ? "Hide those that do not change" : `Show the other ${same} queries too`;
     words.innerHTML = `${idea.off} ${changed.length} of ${times.length} queries then take more than 10% longer. `
       + (faster ? `${faster} ${faster === 1 ? "takes" : "take"} more than 10% less time.` : "None gets more than 10% faster.");
     slower.set(`${changed.length} of ${times.length}`);
@@ -63,11 +64,12 @@ export default async function mount(el) {
   }
 
   const toggle = button("", () => { state.all = !state.all; draw(); });
+  const axis = h("p", { class: "swt-axis" }, "How many times longer a query takes without this idea");
   el.append(h("div", { class: "swt" },
     h("div", { class: "w-controls" }, h("span", { class: "w-label" }, "Switch off"),
-      seg(Object.entries(IDEAS).map(([value, { label }]) => ({ value, label })), state.idea, (v) => { state.idea = v; draw(); })),
+      seg(Object.entries(IDEAS).map(([value, { label }]) => ({ value, label })), state.idea, (v) => { state.idea = v; draw(); }), toggle),
     h("div", { class: "w-readout", style: "margin:0 0 1rem" }, slower, most, which, whole),
-    stage, h("div", { class: "swt-more" }, toggle), words, numbers));
+    axis, stage, words, numbers));
   numbers.append(table(["Query", "What it does", "All on", ...Object.values(IDEAS).map((i) => `Without: ${i.label.toLowerCase()}`)],
     times.map((r) => [about.get(r.query).label, about.get(r.query).what, fmtMs(r.ms), ...Object.keys(IDEAS).map((i) => fmtX(r[i]))])));
   draw();

@@ -39,7 +39,7 @@ export default async function mount(el) {
   const state = { handle: el.dataset.handle === "open" ? "open" : "new" };
   const stage = h("div", { class: "w-stage scl-stage" }), numbers = h("div", {});
   const words = h("p", { class: "w-note", "aria-live": "polite" });
-  const ours = stat("barrow, all queries together", "hot"), theirs = stat("DuckDB, all queries together", "np"), top = stat("the most, in barrow"), low = stat("barrow queries that gain less than 2x");
+  const ours = stat("barrow, all queries together", "hot"), theirs = stat("DuckDB, all queries together", "np"), top = stat("the most, in barrow"), low = stat("barrow queries below 2x");
 
   const points = () => data.map((q) => {
     const barrow = { one: q.t1[state.handle], eight: q.t8[state.handle] }, duckdb = { one: q.t1.native, eight: q.t8.native };
@@ -108,7 +108,7 @@ export default async function mount(el) {
     ours.set(fmtX(all.barrow)); theirs.set(fmtX(all.duckdb)); top.set(`${fmtX(most.barrow.x)} (${most.q.label})`); low.set(`${poor.length} of ${list.length}`);
     const slowest = Math.max(...poor.map((p) => p.barrow.one)), slower = list.filter((p) => p.barrow.x < 1);
     words.textContent = `${state.handle === "new" ? "The file is opened anew for each query." : "The file stays open, so its dictionaries are already in memory."} `
-      + (poor.length ? `The ${poor.length} queries that gain less than 2x in barrow take at most ${fmtMs(slowest)} on one thread. ` : "")
+      + (poor.length ? `${poor.length === 1 ? "The one query that gains less than 2x in barrow takes" : `The ${poor.length} queries that gain less than 2x in barrow take at most`} ${fmtMs(slowest)} on one thread. ` : "")
       + (slower.length ? `${slower.length === 1 ? "One takes" : `${slower.length} take`} longer with 8 threads than with one: ${slower.map((p) => p.q.label).join(", ")}.` : "");
     numbers.replaceChildren(table(["Query", "What it does", "barrow, 1 thread", "8 threads", "Gain", "DuckDB, 1 thread", "8 threads", "Gain"],
       list.map((p) => [p.q.label, p.q.what, ...["barrow", "duckdb"].flatMap((who) => [fmtMs(p[who].one), fmtMs(p[who].eight), fmtX(p[who].x)])])));

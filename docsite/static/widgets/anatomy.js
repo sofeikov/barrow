@@ -1,6 +1,7 @@
 // A real barrow file as a map: 300,000 taxi trips with 6 columns, recorded by anatomy() in docsite/record.py.
 //
-// The upper part has one line for each row group. All pieces are to scale there. The footer and the tail are less than a
+// The upper part has one line for each row group. All pieces are to scale there, and each shows as much text as it has room for:
+// column number, size, name. The footer and the tail are less than a
 // thousandth of the file, so the strip below shows both ends of the file under a magnifying glass, again to scale.
 //
 // "Explore": a click on a piece shows what the footer says about it. The switch decides what lights up with it: the piece
@@ -39,7 +40,7 @@ const stamp = (hour) => new Date(Date.UTC(2019, 0, 1, hour)).toISOString().slice
 const kindOf = (encoding) => KINDS[encoding.match(/^[a-z]+/)[0]] || "raw";
 const number = (text) => (/^\d{4}-/.test(text) ? Date.parse(`${text.replace(" ", "T")}Z`) : Number(text));
 const plural = (n, word) => `${fmtN(n)} ${word}${n === 1 ? "" : "s"}`;
-const percent = (part, all) => { const p = (100 * part) / all; return `${p < 0.1 ? p.toFixed(2) : p < 10 ? p.toFixed(1) : Math.round(p)}%`; };
+const percent = (part, all) => { const p = (100 * part) / all; return `${p === 0 ? 0 : p < 0.1 ? p.toFixed(2) : p < 10 ? p.toFixed(1) : Math.round(p)}%`; };
 
 // What a query does with each chunk. columns: numbers of the wanted columns; condition: { column, op: ">=" or "<", value } or null.
 // Returns { groups: ["none" | "some" | "all"], chunks: ["read" | "bounds" | "decided" | "unasked"], read, bytes }.
@@ -69,7 +70,6 @@ export function plan(file, columns, condition) {
 }
 
 export const css = `
-.an-scroll { min-width: 42rem; }
 .an-line { display: grid; grid-template-columns: 6.6rem minmax(0, 1fr); gap: .8rem; align-items: center; margin-bottom: .55rem; }
 .an-side { font-size: .82rem; line-height: 1.3; font-weight: 650; }
 .an-side span { display: block; font-weight: 400; font-size: .74rem; color: var(--muted); }
@@ -79,16 +79,18 @@ export const css = `
 .an-piece:focus-visible { outline: 2px solid var(--hot); outline-offset: 2px; z-index: 2; overflow: visible; }
 .an-piece.on { border-color: var(--hot); box-shadow: inset 0 0 0 2px var(--hot); }
 .an-piece.off { opacity: .35; }
-.an-chunk { height: 3.5rem; padding: 0 .1rem 0 .3rem; font-size: .76rem; line-height: 1.3; white-space: nowrap; }
+.an-chunk { container-type: inline-size; height: 3.5rem; padding: 0; font-size: .76rem; line-height: 1.3; white-space: nowrap; }
 .an-chunk b { font-family: var(--mono); font-weight: 650; font-size: .78rem; }
-.an-chunk.thin { padding: 0; text-align: center; }
-.an-chunk > span { display: block; overflow: hidden; text-overflow: ellipsis; }
-.an-chunk small { display: block; font-size: .7rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.an-chunk > span { display: block; padding-left: .3rem; overflow: hidden; }
+.an-chunk small { display: block; padding-left: .3rem; font-size: .7rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+@container (max-width: 8.2rem) { .an-name { display: none; } }
+@container (max-width: 3.1rem) { .an-chunk small { display: none; } .an-chunk > span { padding: 0; text-align: center; } }
+@container (max-width: .55rem) { .an-chunk > span { visibility: hidden; } }
 .an-end { height: 3.5rem; flex: none; width: 3px; border: 0; border-radius: 1px; background: var(--ink); cursor: pointer; padding: 0; }
 .an-rest { font-size: .74rem; color: var(--muted); padding-left: .6rem; align-self: center; line-height: 1.35; }
 .an-why { grid-column: 2; font-size: .8rem; color: var(--muted); margin-top: -.45rem; min-height: 1.3em; }
 .an-why b { color: var(--ink); font-weight: 650; }
-.an-zoom { margin-top: 1.1rem; }
+.an-zoom { margin-top: 1.1rem; min-width: 42rem; }
 .an-strip { height: 2.7rem; }
 .an-strip .an-piece { height: 100%; }
 .an-gap { flex: 0 0 5.4rem; align-self: center; text-align: center; font-size: .7rem; line-height: 1.2; color: var(--muted); }
@@ -100,7 +102,7 @@ export const css = `
 .an-legend i { border: 1px solid; }
 .an-card { margin-top: 1rem; border-top: 1px solid var(--rule); padding-top: .9rem; min-height: 13.4rem; }
 .an-card h4 { margin: 0 0 .25rem; font-size: 1rem; }
-.an-card p { font-size: .86rem; color: var(--ink); line-height: 1.5; max-width: 46rem; }
+.an-card p { font-size: .86rem; color: var(--ink); line-height: 1.5; max-width: 46rem; overflow-wrap: anywhere; }
 .an-facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(12.5rem, 45%), 1fr)); gap: .5rem 1.2rem; margin: .8rem 0 0; }
 .an-facts div { min-width: 0; }
 .an-facts dt { font-size: .74rem; color: var(--muted); font-weight: 400; margin: 0; }
@@ -120,7 +122,13 @@ export const css = `
 .an-key i { border: 1px dashed var(--rule-strong); background: transparent; }
 .an-key i.read { border: 1px solid var(--hot); background: var(--hot-soft); }
 .an-code { font-family: var(--mono); font-size: .78rem; background: var(--panel); border-radius: 8px; padding: .5rem .75rem; margin: 0 0 1rem; white-space: pre-wrap; overflow-wrap: anywhere; }
-@media (max-width: 40rem) { .an-line { grid-template-columns: 5.2rem minmax(0, 1fr); gap: .5rem; } .an-card { min-height: 18.5rem; } .an-chunk.tiny span { visibility: hidden; } }
+@media (max-width: 40rem) {
+  .an-line { grid-template-columns: minmax(0, 1fr); gap: .25rem; margin-bottom: .8rem; }
+  .an-side span { display: inline; margin-left: .4rem; }
+  .an-why { grid-column: 1; margin: 0; }
+  .an-zoom .an-side { position: sticky; left: 0; justify-self: start; }          /* the strip scrolls, and its title stays */
+  .an-card { min-height: 18.5rem; }
+}
 `;
 
 export default async function mount(el) {
@@ -156,10 +164,10 @@ export default async function mount(el) {
         : p.type === "record" ? `record of the chunk ${file.columns[p.column].name}, row group ${p.row_group}` : names[p.type];
     const kind = p.type === "chunk" || p.type === "record" ? kindOf(file.chunks[p.row_group * n + p.column].encoding) : null;
     return h("button", {
-      type: "button", class: `an-piece ${p.type === "chunk" ? "an-chunk" : ""} ${p.length < 45000 ? "thin" : ""} ${p.length < 10000 ? "tiny" : ""}`.trim(), "aria-label": `${name}, ${plural(p.length, "byte")}`,
+      type: "button", class: `an-piece ${p.type === "chunk" ? "an-chunk" : ""}`.trim(), "aria-label": `${name}, ${plural(p.length, "byte")}`,
       style: `flex:${p.length} 1 0;${kind ? `--fill:var(--e-${kind}-soft);--line:var(--e-${kind})` : ""}`,
       onclick: () => mode === "explore" && pick(i), onkeydown: (e) => move(e, i),
-    }, p.type === "chunk" ? [h("span", {}, h("b", {}, p.column), p.length > 90000 ? ` ${file.columns[p.column].name}` : ""), h("small", {}, p.length > 40000 ? fmtBytes(p.length) : "")] : null);
+    }, p.type === "chunk" ? [h("span", {}, h("b", {}, p.column), h("span", { class: "an-name" }, ` ${file.columns[p.column].name}`)), h("small", {}, fmtBytes(p.length))] : null);
   });
   const pick = (i, focus) => { at = i; show(); if (focus) buttons[i].focus(); };
   function move(e, i) {
@@ -199,7 +207,7 @@ export default async function mount(el) {
   const key = h("div", { class: "w-legend an-key" }, [["read", "read"], ["bounds", "ruled out by its bounds, not read"], ["decided", "every row passes, not read"], ["unasked", "not asked for"]]
     .map(([cls, words]) => h("span", {}, h("i", { class: cls }), words)));
 
-  const stage = h("div", { class: "w-stage" }, h("div", { class: "an-scroll" }, lines, zoom));
+  const stage = h("div", {}, lines, h("div", { class: "w-stage" }, zoom));      // only the strip needs to scroll on a narrow screen
   const card = h("div", { class: "an-card", "aria-live": "polite" });
 
   // ---- the controls ----
@@ -215,8 +223,8 @@ export default async function mount(el) {
   function slide() {
     const c = CONDITIONS[which.value];
     ops.style.display = c ? "" : "none";
-    slider.replaceChildren(...(c ? [range({ label: "", min: c.min, max: c.max, value: places[which.value], format: c.text, onInput: (v) => { places[which.value] = v; show(); } })] : []));
-    slider.querySelector("input")?.setAttribute("aria-label", "constant of the condition");
+    slider.replaceChildren(...(c ? [range({ label: "constant of the condition", min: c.min, max: c.max, value: places[which.value], format: c.text, onInput: (v) => { places[which.value] = v; show(); } })] : []));
+    slider.querySelector(".w-label")?.remove();                                  // the row says "Where" already
   }
   const query = h("div", {}, h("div", { class: "w-controls" }, h("span", { class: "w-label" }, "Columns"), chips),
     h("div", { class: "w-controls" }, h("span", { class: "w-label" }, "Where"), which, ops, slider));
@@ -228,7 +236,7 @@ export default async function mount(el) {
 
   // ---- what each state shows ----
   function facts(p) {
-    const rec = (i) => [["Place", `${fmtN(p.offset)}`], ["Length", plural(p.length, "byte")], ...i];
+    const rec = (i) => [["Begins at byte", fmtN(p.offset)], ["Length", plural(p.length, "byte")], ...i];
     if (p.type === "head") return ["The first 64 bytes", `The letters ${file.magic} say that this is a barrow file, and the number after them which version of the format it has. Zeros fill the rest, so that the first chunk begins at a multiple of 64.`,
       rec([["Letters", file.magic], ["Version", file.version]])];
     if (p.type === "footer-head") return ["Head of the footer", "How many rows, columns and row groups there are. With these numbers, the place of every other record can be computed.",
@@ -241,12 +249,12 @@ export default async function mount(el) {
     }
     if (p.type === "strings") return ["Names and types", `All names and types in one string: “${text(footer.strings_at - footer.offset, footer.strings)}”. The records of the columns point into it.`, rec([])];
     if (p.type === "tail") return ["The tail", "The reader starts here, because the tail is always the last 32 bytes. It says where the footer is, and has its checksum.",
-      rec([["Footer begins at", fmtN(footer.offset)], ["Length of the footer", plural(footer.length, "byte")], ["Checksum of the footer", footer.checksum], ["Version and letters", `${file.version}, ${file.magic}`]])];
+      rec([["The footer begins at byte", fmtN(footer.offset)], ["Length of the footer", plural(footer.length, "byte")], ["Checksum of the footer", footer.checksum], ["Version and letters", `${file.version}, ${file.magic}`]])];
     const c = file.chunks[p.row_group * n + p.column], col = file.columns[p.column];
     if (p.type === "record") return [`Record of ${col.name}, row group ${p.row_group}`, `64 bytes with all that a reader must know before it opens this chunk. This is the record number ${p.row_group * n + p.column}, counted from 0.`,
-      rec([["Chunk begins at", fmtN(c.offset)], ["Length of the chunk", plural(c.length, "byte")], ["Checksum of the chunk", c.checksum], ["Smallest value", c.min], ["Largest value", c.max + (col.type === "string" ? " (first 8 bytes)" : "")], ["Nulls", c.nulls]])];
+      rec([["The chunk begins at byte", fmtN(c.offset)], ["Length of the chunk", plural(c.length, "byte")], ["Checksum of the chunk", c.checksum], ["Smallest value", c.min], ["Largest value", c.max + (col.type === "string" ? " (first 8 bytes)" : "")], ["Nulls", c.nulls]])];
     return [`${col.name}, row group ${p.row_group}`, `${plural(rowsOf(p.row_group), "value")}: ${WHAT[col.name]}. They take ${(c.length * 8 / rowsOf(p.row_group)).toFixed(1)} bits each.`,
-      rec([["Place / 64", fmtN(c.offset / 64)], ["Checksum", c.checksum], ["Smallest value", c.min], ["Largest value", c.max + (col.type === "string" ? " (first 8 bytes)" : "")], ["Nulls", c.nulls], ["Encoding", c.encoding]])];
+      rec([["That is 64 times", fmtN(c.offset / 64)], ["Checksum", c.checksum], ["Smallest value", c.min], ["Largest value", c.max + (col.type === "string" ? " (first 8 bytes)" : "")], ["Nulls", c.nulls], ["Encoding", c.encoding]])];
   }
 
   function lit(p) {
@@ -278,7 +286,7 @@ export default async function mount(el) {
         ? [`All of ${col.name}`, `One chunk in each row group. A query that needs only this column reads these ${mine.length} pieces and skips everything between them.${new Set(values).size > 1 ? ` The writer chooses again in each row group: here ${values.join(", ")}.` : ""}`,
           [["Together", `${fmtN(sum)} bytes`], ["Share of the file", percent(sum, file.bytes)], ...mine.map((c) => [`Row group ${c.row_group}: from, to`, `${c.min} … ${c.max}`])]]
         : [`All of row group ${here.row_group}`, `${plural(rowsOf(here.row_group), "row")} with all ${n} columns. The ${mine.length} chunks lie next to each other, and a thread can work on them without looking at the other row groups.`,
-          [["Rows", `${fmtN(here.row_group * file.row_group_rows)} to ${fmtN(here.row_group * file.row_group_rows + rowsOf(here.row_group) - 1)}`], ["Together", `${fmtN(sum)} bytes`], ["Share of the file", percent(sum, file.bytes)], ["Begins at", fmtN(mine[0].offset)]]];
+          [["Rows", `${fmtN(here.row_group * file.row_group_rows)} to ${fmtN(here.row_group * file.row_group_rows + rowsOf(here.row_group) - 1)}`], ["Together", `${fmtN(sum)} bytes`], ["Share of the file", percent(sum, file.bytes)], ["Begins at byte", fmtN(mine[0].offset)]]];
     }
     card.replaceChildren(h("h4", {}, title), h("p", {}, words), h("dl", { class: "an-facts" }, list.map(([k, v]) => h("div", {}, h("dt", {}, k), h("dd", {}, v)))));
   }

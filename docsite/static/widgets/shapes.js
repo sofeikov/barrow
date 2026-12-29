@@ -15,7 +15,6 @@ const DOTS = 60;            // the recorded dots lie between 0 and this
 const TILE = { w: 120, h: 44, pad: 4 };
 const TICKS = [0, 16, 32, 48, 64];
 const FIRST = "Times on full seconds";
-// The recorded name says "sorted", but the values are in random order; only equal ones stand together.
 const LARGEST_EXACT = 2 ** 53;
 
 // In the order of the page. `needs` says when an encoding can have a bar at all.
@@ -50,7 +49,7 @@ ${ENCODINGS.map(({ id }) => `.shp .hb-bar.shp-${id} { background: var(--e-${id})
 .shp-tree i { display: inline-block; width: .7rem; height: .7rem; border-radius: 3px; margin-right: .45rem; vertical-align: -.03rem; }
 .shp-tree em { font-style: normal; color: var(--muted); }
 .shp-code { font-size: .78rem; color: var(--muted); }
-.shp .shp-code code { white-space: normal; overflow-wrap: anywhere; }
+.shp .shp-code code { font-size: .72rem; white-space: normal; overflow-wrap: anywhere; }
 .w p.shp-none { font-size: .8rem; color: var(--muted); margin: .7rem 0 0; line-height: 1.5; }
 @media (max-width: 40rem) { .shp-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; } .shp-tile { padding: .35rem .35rem .4rem; } .shp-tile span { font-size: .7rem; }
   .shp .w-readout { grid-template-columns: 1fr 1fr; } .shp .w-readout > :last-child { grid-column: 1 / -1; } }
@@ -119,7 +118,7 @@ export default async function mount(el) {
 
   function show(shape) {
     tiles.forEach((tile, i) => tile.setAttribute("aria-pressed", shapes[i] === shape ? "true" : "false"));
-    what.replaceChildren(h("b", {}, nameOf(shape)), `: ${shape.what}.`);
+    what.replaceChildren(h("b", {}, nameOf(shape)), `: ${`${shape.what}.`.replace(/\.{3,4}$/, "…")}`);
     first.textContent = `${shape.first.map(valueText).join("  ")}  …`;
     const there = ENCODINGS.filter(({ id }) => shape.alone[id]), missing = ENCODINGS.filter(({ id }) => !shape.alone[id]);
     const chosen = inWords(parseTree(shape.encoding)).id;

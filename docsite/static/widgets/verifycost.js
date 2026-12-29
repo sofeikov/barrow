@@ -50,6 +50,8 @@ const GROUPS = {
 };
 
 export const css = `
+.vc-axis { font-size: .8rem; font-weight: 650; text-wrap: balance; margin: 0 0 .3rem !important; }
+@media (min-width: 46.01rem) { .vc .hb { grid-template-columns: 16rem minmax(8rem, 1fr) max-content; } }      /* the bars start at one place in all states */
 @media (max-width: 40rem) { .vc-three > :last-child { grid-column: 1 / -1; } }
 `;
 
@@ -61,7 +63,7 @@ export default async function mount(el) {
   const query = Object.fromEntries(queries.map((q) => [`query ${q.name}`, q]));
   const name = (r) => (query[r.what] ? [query[r.what].label, query[r.what].what] : NAMES[r.what] ?? [r.what, ""]);
   const state = { file: "new", threads: 1 };
-  const stage = h("div", { class: "w-stage" });
+  const stage = h("div", { class: "w-stage vc" });
   const words = h("p", { class: "w-note", "aria-live": "polite" });
   const middle = stat("the median of all cases"), more = stat("cases more than 10% slower"), worst = stat("the worst case");
 
@@ -84,20 +86,21 @@ export default async function mount(el) {
     const step = high > 1.6 ? 0.5 : 0.1, from = low < 1 - step / 5 ? 1 - step * Math.ceil((1 - low) / step) : 1;
     const ticks = Array.from({ length: Math.ceil((Math.max(high, 1 + 3 * step) - from) / step - 1e-9) + 1 }, (_, i) => Math.round((from + i * step) * 10) / 10);
     stage.replaceChildren(
+      h("p", { class: "vc-axis" }, "Time with the check, divided by the time without it"),
       hbars({ rows, base: 1, ticks, format: (t) => `${t}x`, label: "Time with the check, divided by the time without" }),
       table(["Case", "Data or query", "Without", "With", "With ÷ without"], [...cases].sort((a, b) => ratio(b) - ratio(a)).map((r) => [...name(r), fmtMs(r.off_ms), fmtMs(r.on_ms), fmtX(ratio(r))]), `Show all ${cases.length} cases as a table`));
 
     const slower = cases.filter((r) => ratio(r) > 1.1).length;
     middle.set(fmtX(median(cases.map(ratio)))); more.set(`${slower} of ${cases.length}`); worst.set(fmtX(ratio(top)));
     const [label, sub] = name(top), threads = state.threads === 1 ? "one thread" : "8 threads";
-    words.textContent = `${file.words}, on ${threads}: ${slower} of ${cases.length} cases take more than 10% longer with the check. `
+    words.textContent = `${file.words}, on ${threads}: ${slower ? `${slower} of ${cases.length} cases ${slower === 1 ? "takes" : "take"}` : `none of the ${cases.length} cases takes`} more than 10% longer with the check. `
       + (slower ? `The worst is “${label}” (${sub}): ${fmtMs(top.off_ms)} without the check and ${fmtMs(top.on_ms)} with it.` : "A chunk that was checked once is not checked again.");
   }
 
   el.append(
     h("div", { class: "w-controls" },
       h("span", {}, h("span", { class: "w-label" }, "Threads"), " ", seg([{ value: 1, label: "1" }, { value: 8, label: "8" }], 1, (v) => { state.threads = v; draw(); })),
-      seg(FILES, "new", (v) => { state.file = v; draw(); })),
+      h("span", {}, h("span", { class: "w-label" }, "File"), " ", seg(FILES, "new", (v) => { state.file = v; draw(); }))),
     stage, h("div", { class: "w-readout vc-three" }, middle, more, worst), words);
   draw();
 }

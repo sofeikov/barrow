@@ -34,7 +34,7 @@ You can write one trip after another. A CSV file does that. Here ⏎ is the byte
 
 <p class="co-bytes">Leeds,<b>1.5</b>,<b>5</b><i>⏎</i>York,<b>12.0</b>,<b>25</b><i>⏎</i>Leeds,<b>30.5</b>,<b>60</b><i>⏎</i>Hull,<b>4.0</b>,<b>9</b><i>⏎</i>York,<b>18.0</b>,<b>41</b><i>⏎</i></p>
 
-Or you can write one column after another. These are the same 63 bytes, in another order:
+Or you can write one column after another. These are the same values in another order, and again 63 bytes:
 
 <p class="co-bytes">Leeds,York,Leeds,Hull,York<i>⏎</i><b>1.5,12.0,30.5,4.0,18.0</b><i>⏎</i><b>5,25,60,9,41</b><i>⏎</i></p>
 
@@ -81,7 +81,7 @@ The step from memory to a disk is the large one. It has two consequences.
 
 **Read things once.** After a program has read a page of a file, the operating system keeps it in memory that nobody else needs. This memory is the **page cache**. The next program that wants the page gets it from there, and the disk does nothing. A file that lies in the page cache is called **warm**, and one that has to come from the disk is **cold**.
 
-One query shows the difference. It tests two conditions on all taxi trips, and adds up one column. barrow on 8 threads needs [[ cold.taxi1.barrow | ms ]] for it when the file is cold, and [[ q.taxi1.t8.new | ms ]] when it is warm.[^run]
+One query shows the difference. It tests two conditions on all taxi trips, and adds up one column. barrow with 8 **threads**, which work on it at the same time, needs [[ cold.taxi1.barrow | ms ]] when the file is cold, and [[ q.taxi1.t8.new | ms ]] when it is warm.[^run]
 
 Most measurements on this site are for warm files, because people ask a table more than one question. The disk is then out of the picture. How fast can bytes come from memory? One query of the benchmark adds up [[ data.columns.sensors.rows | n ]] random numbers, [[ noise.bytes | mb ]], that cannot be made smaller. With an open file, one thread of barrow needs [[ q.sens4.t1.open | ms ]]. That is about [[ "%.0f" | format(noise.bytes / q.sens4.t1.open / 1e6) ]] GB per second, with the adding.
 
@@ -89,7 +89,7 @@ Keep this number in mind, because it moves the question. The [[ (col.trip_distan
 
 ## Why columns get small
 
-The figure above showed a second saving. As plain values, the two columns take [[ (col.trip_distance.arrow + col.fare_amount.arrow) | mb ]]. In the barrow file they take [[ (col.trip_distance.bytes + col.fare_amount.bytes) | mb ]]. Where does the rest go?
+The first figure showed a second saving. As plain values, the two columns take [[ (col.trip_distance.arrow + col.fare_amount.arrow) | mb ]]. In the barrow file they take [[ (col.trip_distance.bytes + col.fare_amount.bytes) | mb ]]. Where does the rest go?
 
 A part of the answer is the order alone. In a column, neighbours are alike: a city stands next to a city, and a price next to a price. In a row, each value has neighbours of other kinds. A compressor looks for things that repeat, and it finds more of them when like stands next to like. You can test this with nothing but Python:
 
@@ -113,9 +113,9 @@ print(len(zlib.compress(rows.encode())), len(zlib.compress(columns.encode())))
 323191 279728
 ```
 
-The characters are the same, the compressor is the same, and only the order is different. Even with random trips, the column file gets smaller than the row file.
+The values are the same, the compressor is the same, and only the order is different. Even with random trips, the column file gets smaller than the row file.
 
-The larger part of the answer is that a column has one type and one kind of content, so it can have a way of writing of its own. Such a way is called an **encoding**. An encoding uses what is known about the values. Some columns of the taxi table:
+The larger part of the answer is that a column has only one kind of content. So each column can be written in a way that fits it. Such a way is called an **encoding**. An encoding uses what is known about the values. Some columns of the taxi table:
 
 [% set why = [
   ("payment_type", "four different texts", "give each text a small number, and store the numbers"),
@@ -168,7 +168,7 @@ An **encoding** knows the values. If each passenger count takes 3 bits, then num
 <figcaption>A Parquet file. The taxi file that DuckDB wrote for the benchmarks has [[ few.parquet_row_groups ]] row groups, and nearly all of its columns have a dictionary. Each page is compressed as a whole.</figcaption>
 </figure>
 
-The table is first cut across, into **row groups** of a hundred thousand rows or more. Inside a row group, each column has its own piece, a **column chunk**. So a reader can take two columns and leave the others. A chunk consists of **pages**. (They have nothing to do with the pages of the operating system.) The values of a page are encoded, often with a dictionary, and then a general compressor packs the whole page once more.
+The table is first cut across, into **row groups**, usually of a hundred thousand rows or more. Inside a row group, each column has its own piece, a **column chunk**. So a reader can take two columns and leave the others. A chunk consists of **pages**. (They have nothing to do with the pages of the operating system.) The values of a page are encoded, often with a dictionary, and then a general compressor packs the whole page once more.
 
 To find the average fare of the long trips, a plain reader does this for each row group:
 
@@ -221,7 +221,7 @@ Here is the idea of barrow, in an example that is small enough to do by hand. Tw
 
 **Ask it.** The question is `paid = "Cash"`. barrow looks up "Cash" in the dictionary, once, and finds code 0. From now on the question is "is the code 0?". That is a comparison of small numbers, and a processor compares many of them with one instruction. The answer is one bit for each row, and this row of bits is called a **bitmap**. To count the cash trips, count the ones.
 
-**Turn back only what is needed.** This question needs no text at all. If you had asked for the fares of these three trips, barrow would now fetch three fares, and leave the other nine encoded.
+**Turn back only what is needed.** This question needs no text at all. If you had asked for the fares of these trips, three fares would be enough, and the other nine could stay encoded.
 
 The same in Python, with the twelve payments repeated 10,000 times:
 
@@ -243,13 +243,13 @@ print(f.query(select=[bw.count()], where=col("paid") == "Cash").to_pylist())
 [{'count': 30000}]
 ```
 
-The text would take 1,050,000 letters. The column takes 30,320 bytes: 30,000 for the codes, and 320 for the dictionary and everything else. The second value of the output says how it is stored: a dictionary with 4 entries, and codes that are packed into 2.0 bits each. In the real taxi table, some payment types are so rare that barrow makes the codes narrower still. There a payment takes [[ "%.1f" | format(col.payment_type.bytes * 8 / taxi.rows) ]] bits on average, and [[ col.payment_type.arrow | mb ]] of text become [[ col.payment_type.bytes | mb ]].
+The text would take 1,050,000 letters. The column takes 30,320 bytes: 30,000 for the codes, and 320 for the dictionary and everything else. The second value of the output says how it is stored: a dictionary with 4 entries, and codes that are packed into 2.0 bits each. In the real taxi table, `Dispute` and `No charge` are rare. So most codes get only 1 bit there, for `Cash` or `Credit card`, and the rare ones go on a list. A payment takes [[ "%.1f" | format(col.payment_type.bytes * 8 / taxi.rows) ]] bits on average, and [[ col.payment_type.arrow | mb ]] of text become [[ col.payment_type.bytes | mb ]].
 
 A dictionary is only one of the encodings. But all of them follow the same three rules:
 
 1. **Translate the question, not the data.** The question is one constant. The data is millions of values.
 2. **Compute on the encoded values**, for as long as that is possible.
-3. **Decode at the end**, and only the rows that are left.
+3. **Decode at the end**, and only what is left: single rows, or whole blocks where many rows are left.
 
 These rules put a limit on the encodings. barrow uses those in which a single value, or at least a block of 1,024 values, can be found and read without the rest. By default it does not use zstd or any other general compressor, because that would lock the values up again. This has a price: a file with much long text is larger than Parquet. For the web data of the benchmarks it is [[ data.sizes.hits.against["parquet zstd"] | pct ]] to [[ data.sizes.hits.against["parquet zstd duckdb"] | pct ]] more, by the program that wrote the Parquet file. The files of the two other data sets are somewhat smaller than Parquet. [Chapter 5](/report/choosing/) has all sizes.
 
@@ -259,14 +259,14 @@ Now the same comparison with a real query and real sizes. One side is the plain 
 
 <figure class="widget">
 <div data-widget="journey"></div>
-<figcaption>Two queries on [[ few.rows | n ]] taxi trips, and the bytes of each step. Measured: the bytes in both files, the pages after decompression, the rows that pass, and the memory that barrow keeps. Computed: arrays of 8 bytes for each value, and bitmaps of 1 bit for each row. The bytes of a step are summed over the whole query. They never lie in memory all at once, because both ways work on small pieces.</figcaption>
+<figcaption>Two queries on [[ few.rows | n ]] taxi trips, and the bytes of each step. Measured: the bytes in both files, the pages after decompression, the rows that pass, and the memory that barrow keeps. Computed: arrays of 8 bytes for each value, and bitmaps of 1 bit for each row. The bytes of a step are summed over the whole query, and never lie in memory all at once. Go through the steps, then choose “Most rows pass”, and notice how little is left to save.</figcaption>
 </figure>
 
 In the first query, 1 trip in [[ "%.0f" | format(few.rows / few.passed) ]] passes. The plain reader writes [[ (few.rows * 24) | mb ]] of arrays, and uses [[ (few.passed * 8) | mb ]] of them. barrow decodes one value for each of the [[ few.passed | n ]] trips that pass, and beside them only the entries of its dictionaries.
 
 In the second query, [[ (most.passed / most.rows) | pct ]] of the trips pass, and it needs three more columns of each. There is little to throw away, so there is little to save. barrow still compares without decoding, but then it has to decode nearly everything as well. **The gain comes from work that is not done. So it can never be larger than the work that the answer does not need.**
 
-What does it do to the time? One thread, a new file handle, warm files:
+What does it do to the time? These are times for one thread and warm files, and the file is opened again for each query:
 
 <div>
 
@@ -277,9 +277,9 @@ What does it do to the time? One thread, a new file handle, warm files:
 
 </div>
 
-Read this table with care. It compares two whole programs, and they differ in more than one idea. DuckDB also plans its SQL, and undoing zstd takes time of its own. A fairer test of the idea keeps the program and switches the idea off. barrow has such switches. When it has to decode a column before it compares, the first query takes [[ off.taxi1.pushdown | x ]] as long, and the second one [[ off.taxi6.pushdown | x ]]. That is the shape you should expect from the figure. [Chapter 7](/report/engine/) does this for every idea, and [chapter 12](/report/results/) has the full comparison with DuckDB, also with its own file format, where the distance is smaller.
+Read this table with care. It compares two whole programs, and they differ in more than one idea. DuckDB also plans its SQL, and undoing zstd takes time of its own. A fairer test of the idea keeps the program and switches the idea off. barrow has such switches. With an open file, the first query takes [[ off.taxi1.pushdown | x ]] as long when barrow has to decode a column before it compares, and the second one [[ off.taxi6.pushdown | x ]]. That is the shape you should expect from the figure. [Chapter 7](/report/engine/) does this for every idea, and [chapter 12](/report/results/) has the full comparison with DuckDB, also with its own file format, where the distance is smaller.
 
-[^run]: The files of this run were written with `text="[[ data.run.text ]]"`, an earlier default of barrow. For the taxi and sensor tables in this chapter that changes nothing, because they have no long text. barrow compared the checksums of what it read, which is the default.
+[^run]: The files of this run were written with `text="[[ data.run.text ]]"`, an earlier default of barrow. For the taxi and sensor tables in this chapter that changes nothing, because they have no long text. barrow compared the checksums of what it read, which is the default. Only the run with the cold file is older, and did not compare them. For a cold file the check [adds little](/api/#damaged-files).
 
 ## What barrow is not
 

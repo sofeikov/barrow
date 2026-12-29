@@ -41,7 +41,7 @@ Now ask for one value. A reader has to do this:
 4. Decode the values up to the wanted one, and often to the end of the page.
 5. Keep one value, and throw away the others.
 
-This is not a mistake in the design. Parquet was made for reading long columns, and for that, large pages are good: they compress better, and each has little overhead. The price appears only when you want one row. And it appears again for each column of that row.
+This is not a mistake in the design. Parquet was made for reading long columns, and for that, large pages are good: they compress better, and a reader has fewer of them to manage. The price appears only when you want one row. And it appears again for each column of that row.
 
 ## Here, the place of a value can be computed
 
@@ -65,14 +65,14 @@ The other encodings need a little more, and each in its own way:
 | Encoding | What barrow reads for one value |
 |---|---|
 | one value for all rows | that value |
-| bit-packed | the header of the block, and the one or two words that have the bits |
+| bit-packed | the header of the block, the one or two words that have the bits, and the list of exceptions if the block has one |
 | decimals, common divisor | the same, and then one division or multiplication |
 | dictionary | the code, as above, and then one entry of the dictionary |
-| runs | about ten ends of runs, in a search that halves the rest each time |
+| runs | up to about 20 ends of runs, and then the value of one run. The search takes steps of 1, 2, 4, 8 and so on until it has gone too far, and then halves what is left |
 | one frequent value | the same search, in the list of the rows that are different |
 | differences | the packed differences from the start of the block up to the value |
 | text, FSST | two offsets, and then the bytes of this one text |
-| text, zstd | two offsets, and then a complete frame of 256 kB of text or more |
+| text, zstd | two offsets, and then a complete frame, mostly of 256 to 512 kB of text |
 
 Two rows of this table are not as good as the others.
 
@@ -80,7 +80,7 @@ Two rows of this table are not as good as the others.
 
 **zstd** brings Parquet's problem back. A *frame* is a piece of text that is compressed as a whole, and one text from it costs all of it. That is why barrow uses zstd only when you ask for it, and why it cuts long text into frames of a limited size. In one test with documents of 6 kB, 100 random ones took 23 ms with `text="small"` and 4 ms without zstd ([details](/api/#long-text)). [Chapter 4](/report/strings/) has the other side: zstd makes such text much smaller.
 
-Encodings may be nested, and then the steps follow one another. The addresses of ClickBench are a good example. barrow searches in the runs of codes, reads a code, and takes this entry from the dictionary.
+Encodings may be nested, and then the steps follow one another. The addresses of ClickBench are a good example. In some row groups, barrow searches in the runs of codes, reads a code, and takes this entry from the dictionary.
 
 ## From one row to ten thousand
 
@@ -90,7 +90,7 @@ With one row there is nothing to plan. With 10,000 there is:
 - **Unpack whole blocks when it pays.** To pick one packed number takes about 2.6 ns on the M1 Pro. To unpack all 1,024 numbers of a block takes 110 to 360 ns, because the processor does many at a time. So when enough wanted rows are in one block, barrow unpacks it all. For values of 12 bits, the limit is 64 rows.
 - **Share the work.** Threads take different columns, or different row groups, but only when there is enough to do. One row from an open file is the work of one thread.
 
-So many rows cost less for each row than one does. In the ClickBench file, 10,000 random rows of four columns take [[ hits["barrow warm"]["10000"] | ms ]] when the file is open. That is [[ (hits["barrow warm"]["10000"] * 100) | round | int ]] ns for each row.
+So many rows cost less for each row than one does. In the ClickBench file, 10,000 random rows of four columns take [[ hits["barrow warm"]["10000"] | ms ]] when the file is open. That is [[ (hits["barrow warm"]["10000"] * 100) | round | int ]] ns for each row. One row alone takes [[ (hits["barrow warm"]["1"] * 1e6) | round(-2) | n ]] ns.
 
 ## The first value is the expensive one
 
@@ -113,11 +113,11 @@ How much is that? The benchmark fetches 1, 100 and 10,000 random rows, four colu
 
 **With a new handle**, the picture changes. On ClickBench, one row takes barrow [[ hits["barrow fresh"]["1"] | ms ]]. Vortex needs [[ hits["vortex fresh"]["1"] | ms ]] and Lance [[ hits["lance fresh"]["1"] | ms ]]. Both are younger formats that care about random access as well. Both also win there with 100 rows[% if hits["vortex fresh"]["10000"] < hits["barrow fresh"]["10000"] %], and Vortex with 10,000[% endif %].
 
-The reason is one column, the addresses of web pages. In each row group, tens of thousands of different ones are in the dictionary. To give you one address, barrow decompresses all of them. The taxi data has only small dictionaries, and there barrow wins with a new handle as well: [[ taxi["barrow fresh"]["1"] | ms ]] for one row, against [[ taxi["vortex fresh"]["1"] | ms ]] for Vortex.
+The reason is one column, the addresses of web pages. In most row groups, tens of thousands of different ones are in the dictionary. To give you one address, barrow decompresses all of them. The taxi data has only small dictionaries, and there barrow wins with a new handle as well: [[ taxi["barrow fresh"]["1"] | ms ]] for one row, against [[ taxi["vortex fresh"]["1"] | ms ]] for Vortex.
 
 One more thing can be seen in the lower group. On ClickBench, 100 rows take [[ hits["barrow fresh"]["100"] | ms ]] and 10,000 rows [[ hits["barrow fresh"]["10000"] | ms ]]. That is nearly the same. The file has only [[ kept.hits_fast.row_groups ]] row groups, and 100 random rows fall into nearly all of them. So nearly all dictionaries are opened anyway, and the rows themselves cost almost nothing.
 
-Opening a dictionary only as far as it is needed would close much of this gap. It is on the list of [what could come next](/report/story/). The price of the checksum has the same shape: it is small compared with a scan, and large compared with one value. On the x86-64 computer, `take` with a new handle took between 1.1 and 6.9 times as long with the check as without it ([table](/api/#damaged-files)).
+Opening a dictionary only as far as it is needed would close much of this gap. It is on the list of [what could come next](/report/story/). The price of the checksum has the same shape: it is small compared with a scan, and large compared with one value. On the x86-64 computer and with one thread, the calls of this benchmark took between 1.1 and 6.9 times as long with the check as without it ([table](/api/#damaged-files)).
 
 ## What an open file keeps in memory
 
@@ -125,7 +125,7 @@ Speed on the second call is paid for with memory. An open file keeps for each ch
 
 - the unpacked headers, about 50 bytes for each block of 1,024 values;
 - the entries of the dictionaries, decompressed;
-- the ends and the values of runs;
+- the ends and the values of runs, and the lists of rare values;
 - frames of zstd text that were used.
 
 The packed values themselves stay where they are, in the mapped file. This is what the four columns of the benchmark leave behind when a `take` has touched all of their chunks:
@@ -136,7 +136,7 @@ The packed values themselves stay where they are, in the mapped file. This is wh
 | ClickBench, `text="auto"` | [[ kept.hits_auto.in_file | mb ]] | [[ kept.hits_auto.bytes | mb ]] |
 | Taxi | [[ kept.taxi.in_file | mb ]] | [[ kept.taxi.bytes | mb ]] |
 
-Look at the first line. The memory is several times what the columns take in the file. Nearly all of it is for the addresses. With the default, a dictionary is compressed with FSST, and nothing in the file says how long its text will be. So barrow reserves the largest size that is possible, 8 times the compressed one, and a part of it stays unused.
+Look at the first line. The memory is several times what the columns take in the file. Nearly all of it is for the addresses. With the default, a dictionary is compressed with FSST, and nothing in the file says how long its text will be. One byte of FSST stands for up to 8 bytes of text. So barrow reserves 8 times the compressed size, and a part of it stays unused. The last line is large for another reason. barrow reserves at least 64 kB for each chunk that it opens. These are 4 chunks in each of [[ kept.taxi.row_groups ]] row groups, and most of them need much less.
 
 There is a limit only for zstd text outside of dictionaries: an open file keeps at most 256 MB of it ([decision 44](/decisions/#n44)). Dictionaries have none. If you walk through many large files, close each one, or call `f.drop_cache()`. Both give the memory back. Scans do not have this problem. They forget a chunk when they are done with it, except for the columns of their filter ([decision 33](/decisions/#n33)).
 

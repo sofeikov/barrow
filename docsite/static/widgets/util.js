@@ -41,7 +41,11 @@ export async function loadData(name) {
 export function seg(options, value, onChange) {
   const el = h("div", { class: "w-seg", role: "group" });
   const set = (v, notify) => {
-    for (const b of el.children) b.classList.toggle("on", b.dataset.value === String(v));
+    for (const b of el.children) {
+      const on = b.dataset.value === String(v);
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-pressed", String(on));                 // the colour alone says nothing to a screen reader
+    }
     if (notify) onChange(v);
   };
   for (const option of options) {
@@ -49,6 +53,8 @@ export function seg(options, value, onChange) {
   }
   set(value, false);
   el.set = (v) => set(v, false);
+  // The label before the control is its name for a screen reader too. It stands there once the figure is built.
+  setTimeout(() => { const before = el.previousElementSibling; if (before?.classList.contains("w-label")) el.setAttribute("aria-label", before.textContent.trim()); });
   return el;
 }
 
@@ -56,11 +62,12 @@ export function seg(options, value, onChange) {
 export function range({ label, min, max, step = 1, value, format = String, onInput }) {
   const out = h("output", {}, format(value));
   const input = h("input", {
-    type: "range", min, max, step, value, "aria-label": label,
-    oninput: () => { const v = Number(input.value); out.textContent = format(v); onInput(v); },
+    type: "range", min, max, step, value, "aria-label": label, "aria-valuetext": format(value),
+    oninput: () => { const v = Number(input.value); say(v); onInput(v); },
   });
+  const say = (v) => { out.textContent = format(v); input.setAttribute("aria-valuetext", format(v)); };
   const el = h("label", { class: "w-range" }, h("span", { class: "w-label" }, label), input, out);
-  el.set = (v) => { input.value = v; out.textContent = format(v); };
+  el.set = (v) => { input.value = v; say(v); };
   return el;
 }
 
@@ -121,11 +128,11 @@ export function fmtMs(ms) {
   return `${ms < 0.1 ? ms.toFixed(3) : ms < 1 ? ms.toFixed(2) : ms < 100 ? ms.toFixed(1) : Math.round(ms).toLocaleString("en-US")} ms`;
 }
 
-// 40 -> "40 bytes", 114880 -> "115 kB", 231360856 -> "231 MB"
+// 40 -> "40 bytes", 114880 -> "115 kB", 231360856 -> "231 MB", 1457000000 -> "1,457 MB"
 export function fmtBytes(n) {
   if (n < 1e3) return `${Math.round(n)} byte${Math.round(n) === 1 ? "" : "s"}`;
   if (n < 1e6) return `${n < 1e4 ? (n / 1e3).toFixed(1) : (n / 1e3).toFixed(0)} kB`;
-  return `${n < 1e7 ? (n / 1e6).toFixed(1) : (n / 1e6).toFixed(0)} MB`;
+  return `${n < 1e7 ? (n / 1e6).toFixed(1) : Math.round(n / 1e6).toLocaleString("en-US")} MB`;
 }
 
 // 1048576 -> "1,048,576"

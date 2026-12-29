@@ -1,4 +1,7 @@
 [% set d = data.damage %]
+[% set null_count = data.x86.verify | selectattr("what", "equalto", "query count of null floats") | selectattr("threads", "equalto", 1) | first %]
+[% set ns = namespace(most=0, over=0, of=0) %]
+[% for r in data.verify if r.data == "memory" and r.threads == 1 and (r.what.startswith("query cb") or r.what == "query adv1") %][% set ns.of = ns.of + 1 %][% set x = r.on_ms / r.off_ms %][% if x > ns.most %][% set ns.most = x %][% endif %][% if x > 1.1 %][% set ns.over = ns.over + 1 %][% endif %][% endfor %]
 [% set worst = data.verify | selectattr("what", "equalto", "scan noise") | selectattr("data", "equalto", "memory") | selectattr("threads", "equalto", 1) | first %]
 <p class="lede">A database that is fast and wrong is worth nothing. A wrong answer is worse than no answer, because nobody looks for the mistake. Two things can make an answer wrong: the file is damaged, or the code is. This chapter shows what barrow does about both, and what it does not do.</p>
 
@@ -37,7 +40,7 @@ It is also the normal case. For the next figure, a script took one piece of a sm
 <figcaption>Each square is one byte of the piece. Its colour shows the worst that a flip in this byte did to the sum. The bytes at the start describe how the values are packed, so a flip there often gives something impossible, and barrow notices that. The rest are the values. Switch to a file that is opened as usual to see the same flips with the check.</figcaption>
 </figure>
 
-At first, barrow compared the bytes only when somebody asked for it. pyarrow and DuckDB do the same with Parquet files ([decision 13](/decisions/#n13)). In a test at that time, 95 of 100 damaged files gave a wrong sum without an error ([decision 53](/decisions/#n53)). Now the default is an error:
+At first, barrow looked for damage only when somebody asked for it. pyarrow and DuckDB do the same with Parquet files ([decision 13](/decisions/#n13)). In a test at that time, 95 of 100 damaged files gave a wrong sum without an error ([decision 53](/decisions/#n53)). Now the default is an error:
 
 ```python
 f = bw.open("damaged.brw")
@@ -84,43 +87,43 @@ The rule is short: **bytes are checked before their first use**, and only then.
 
 | You call | What is compared with its checksum |
 |---|---|
-| `bw.open(path)` | The footer. A damaged footer never opens, also not with `verify=False` |
+| `bw.open(path)` | The footer. A file with a damaged footer never opens, not even with `verify=False` |
 | `f.query`, `f.scan`, `f.take` | Each chunk that is needed, before any of its values is used |
-| the same again | Nothing. An open file remembers which chunks matched |
+| the same again | Nothing. An open file remembers which chunks matched, until you call `f.drop_cache()` |
 | `f.verify()` | Everything, also the bytes between the chunks. It names the first damaged chunk and says how many there are |
 
 Three things follow from the rule.
 
-**Damage in a chunk that nobody reads is not reported.** Say that a filter asks for fares over 30, and the zone map of a row group says that its largest fare is 18. Then barrow skips this row group and never looks at its bytes ([chapter 6](/report/filters/)). The answer is right all the same. If you want to know whether the whole file is fine, for example after a copy, call `f.verify()`.
+**Damage in a chunk that nobody reads is not reported.** Say that a filter asks for fares over 30, and the bounds of a row group say that its largest fare is 18. Then barrow skips this row group and never looks at its bytes ([chapter 6](/report/filters/)). The answer is right all the same. If you want to know whether the whole file is fine, for example after a copy, call `f.verify()`.
 
 **A stream may give good rows first.** A scan hands out its result in batches. The batches before the damaged row group are right, and then comes the error. So a program that uses batches one by one must be ready for an error in the middle.
 
-**Changes after the check are not noticed.** The file is not copied into memory. The operating system shows its bytes directly, so another program can still change them. When a chunk was checked at nine and changed at ten, the open file gives a wrong answer at eleven and no error. `f.verify()` finds the change, and so does a new `bw.open`. When another program makes the file shorter while it is open, the process ends. A copy of every chunk would prevent all this, and would cost the main advantage of a mapped file ([decision 57](/decisions/#n57)).
+**Changes after the check are not noticed.** The file is not copied into memory. The operating system shows its bytes directly, so another program can still change them. When a chunk was checked at nine and changed at ten, the open file gives a wrong answer at eleven and no error. `f.verify()` finds the change, and so does a query after a new `bw.open`. When another program makes the file shorter while it is open, and barrow then reads a part that is gone, the operating system ends the process. A copy of every chunk would prevent all this, and would cost the main advantage of a mapped file ([decision 57](/decisions/#n57)).
 
 ### What it costs
 
-One thread checks about 17 GB in a second ([decision 55](/decisions/#n55)). That sounds like nothing, and for most queries it is. A query that groups two million rows does much more work than that with each byte.
+One thread checks about 17 GB in a second ([decision 55](/decisions/#n55)). So the check costs little when a query does a lot with the bytes that it reads. On one thread, the [[ ns.of ]] queries of ClickBench take at most [[ (ns.most - 1) | pct ]] longer with it, and only [[ ns.over ]] of them more than 10%. Quick sums and filters over many bytes lose more: up to 1.9 times the time ([decision 53](/decisions/#n53)).
 
 The trouble is that barrow often needs very few bytes. There is one checksum for a whole chunk. So a program that wants a single number must first read the whole chunk around it.
 
-The worst case that was measured is a column of 8 million random numbers. Random numbers do not compress, so barrow stores them as they are: 64 MB. To read such a column, it only hands out a pointer. That takes [[ worst.off_ms | ms ]]. With the check, all 64 MB go through the processor once, and it takes [[ worst.on_ms | ms ]]: [[ (worst.on_ms / worst.off_ms) | x ]] as long.
+The worst case that was measured is a column of 8 million random numbers. Random numbers do not compress, so barrow stores them as they are: 64 MB. To read such a column, it only has to say where the numbers lie in memory. That takes [[ worst.off_ms | ms ]]. With the check, all 64 MB go through the processor once, and it takes [[ worst.on_ms | ms ]]: [[ (worst.on_ms / worst.off_ms) | x ]] as long.
 
 <figure class="widget">
 <div data-widget="verifycost"></div>
-<figcaption>The time with the check divided by the time without it, on an Apple M1 Pro. Look at the first group: those calls do almost nothing without the check. Then try 8 threads, a file that is not in memory, and a second read with the same open file.</figcaption>
+<figcaption>The time with the check divided by the time without it, on an Apple M1 Pro. Look at the first group: those calls need few bytes of the chunks that they open, or hand them out as they are. Then try 8 threads, a file that is not in memory, and a second read with the same open file.</figcaption>
 </figure>
 
 The files of this run were written with `text="[[ data.run.text ]]"`.
 
-On an x86-64 desktop the worst case looks worse. There, the same calls are faster without the check, and one of them takes 24 times as long with it: 2.3 ms and not 0.09 ([Damaged files](/api/#damaged-files)).
+On an x86-64 desktop the worst case looks worse. There, the same calls are faster without the check. To count the nulls of 4 million random numbers takes [[ (null_count.on_ms / null_count.off_ms) | round | int ]] times as long with it: [[ null_count.on_ms | ms ]] and not [[ null_count.off_ms | ms ]] ([Damaged files](/api/#damaged-files)).
 
-The limits were set before the measurement: 10% for queries and scans, and a factor of 2 for anything. Several calls are above them. The check is the default all the same. People who never think about a default get it, so it should be the safe choice. And a check only for some kinds of calls would let wrong values out just where nobody expects them. If you know that your files are good, `bw.open(path, verify=False)` switches the check of the chunks off. You then take the risk of the first figure.
+How much may a check cost? The limits were set before the measurement: 10% for queries and scans, and twice the time for any call. Several calls are above them. The check is the default all the same, for two reasons. People who never think about a default get it, so it should be the safe choice. And a check only for some kinds of calls would let wrong values out just where nobody expects them. If you know that your files are good, `bw.open(path, verify=False)` switches the check of the chunks off. You then take the risk of the first figure.
 
 ## Bytes that nobody would write
 
 A checksum finds accidents. But what if somebody builds a file on purpose, with a checksum that matches? A careless reader could then be led to read outside of its memory. It might crash, or show data of another part of the program.
 
-So barrow also checks the structure of each chunk when it opens it, with or without checksums. Example: a dictionary has 6 entries, and the values are stored as codes from 0 to 5. A code of 9 would point behind the dictionary. The reader looks at all codes once and refuses the chunk. The errors in the figure of flipped bits came from such rules. These are some of them, without the name of the file and the column:
+So barrow also checks the structure of each chunk when it opens it, with or without checksums. Example: a dictionary has 6 entries, and the values are stored as codes from 0 to 5. A code of 9 would point behind the dictionary. The reader makes sure that no code is too large, and refuses such a chunk. The errors in the figure of flipped bits came from such rules. These are some of them, without the name of the file and the column:
 
 ```text
 [% for m in d.messages if "narrow" in m or "patch" in m or "flags" in m or "header" in m %]
@@ -128,7 +131,7 @@ So barrow also checks the structure of each chunk when it opens it, with or with
 [% endfor %]
 ```
 
-The aim is that no sequence of bytes makes barrow read or write outside of its memory. Such a file may give wrong values. It must not crash the program. It can still make a query very slow, when somebody chooses the keys of a group or a join so that they collide.
+The aim is that no sequence of bytes makes barrow read or write outside of its memory. Such a file may give wrong values. It must not crash the program. It can still make a query very slow, when somebody chooses keys that all want the same box of a [hash table](/report/engine/#groups-for-someone-who-has-never-seen-a-hash-table).
 
 An aim is not a proof, so there are tests that try to break it:
 
@@ -136,7 +139,7 @@ An aim is not a proof, so there are tests that try to break it:
 - The same test writes nonsense into footers and then *repairs the checksum*, so that only the rules for the structure are left. Other tests do this for each encoding.
 - [tests/py/test_damage.py](repo:tests/py/test_damage.py) changes a byte in every region of a file, and then reads the file in 18 ways, also through polars and DuckDB. Each way must give an error or the right result.
 
-A read outside of the memory often has no visible effect. So these tests also run with **sanitizers**. That is a special build of the program in which each access to memory is checked. It is several times slower, and it stops at the first wrong read, even of a single byte.
+A read outside of the memory often has no visible effect. So these tests also run with **sanitizers**. That is a special build of the program, which checks accesses to memory while it runs. It is slower, and it stops at the first wrong one that it sees, even of a single byte.
 
 ## Is the code right?
 
@@ -197,7 +200,7 @@ The lesson: random tests are strong, but not at the edges that random numbers se
 
 | Tests | Number | What they do |
 |---|---:|---|
-| C programs | [[ data.code.tests.programs ]] | Compare each encoding, filter and thread rule with plain loops, then read damaged bytes |
+| C programs | [[ data.code.tests.programs ]] | Compare encodings, filters and the engine with plain loops, test the threads, and read damaged bytes |
 | Python tests, each time | [[ data.code.tests.default | n ]] | DuckDB, polars and pyarrow as oracles, damaged files, and what the [Python interface](/api/) promises |
 | Python tests, long run | [[ data.code.tests.long | n ]] more | The same random tests with many more seeds |
 
@@ -205,7 +208,7 @@ The number of tests says little by itself. One of the Python tests may contain h
 
 ## What the reviews found
 
-Tests find what their author thought of. So separate AI agents read the code afterwards, with the task to break it. They found no wrong query result in an undamaged file. They did find real bugs, and these teach more than the tests that passed. All are fixed.
+Tests find what their author thought of. So separate AI agents read the code afterwards, with the task to break it. They found no wrong query result in an undamaged file. They did find real bugs, and these teach more than the tests that passed. The five below are fixed. [The list of fixes](repo:docs/reviews/fixes.md) also has what was left open.
 
 **1 MB of data became a file of 401 MB.** A null has no value, but it still takes a place in the column. barrow fills this place with the value before it, because repeated numbers compress well ([decision 12](/decisions/#n12)). For text, that rule was a trap. One text of 1 MB, followed by 400 nulls, was stored 401 times. Every test had passed, because every value came back right. Nobody had asked how large the file was. Now a null in such a column stores an empty text, and the file has 1 MB.
 
@@ -213,7 +216,7 @@ Tests find what their author thought of. So separate AI agents read the code aft
 
 **The engine read one byte too many.** A query without groups looked at the first entry of an empty list. It never used what it read there, so no result was wrong. With a filter of 8,104 constants, that byte lay exactly behind the end of the memory, and the sanitizer stopped there. Without it, nobody would have known.
 
-**A process hung after `fork`.** `fork` copies a running program, but the copy has only one of its threads. When another thread held a lock at that moment, the lock stays closed in the copy for ever. In a test made for this, 8 of 9 copies hung. The fix was reviewed again, and the second look found a rarer case in the fix itself: 25 of 2,800 ([decision 48](/decisions/#n48)).
+**A process hung after `fork`.** A copy of a running program waited for ever, for a lock that nobody could open any more ([chapter 8](/report/threads/#a-copy-of-a-program)). In a test made for this, 8 of 9 copies hung. The fix was reviewed again, and the second look found a rarer case in the fix itself: 25 of 2,800 ([decision 48](/decisions/#n48)).
 
 **One search kept 421 MB in memory.** With zstd, an open file kept all text that it had decompressed. The file had 102 MB. The answer was right and fast, and the memory was gone. Now there is a limit of 256 MB ([decision 44](/decisions/#n44)).
 
@@ -222,12 +225,14 @@ None of these five is a wrong sum. They are about size, about two programs at on
 ## What nobody tested
 
 - **Files larger than the memory.** All test files fit.
-- **Running out of memory.** When this happens while text is read, the process ends with a message and not with an error that a program can catch.
-- **A loss of power.** barrow does not force a new file onto the disk. A file that was written just before may be damaged. Reading it then gives an error.
+- **A computer that is really full.** For the part with zstd, reviewers made 7,400 requests for memory fail on purpose ([review](repo:docs/reviews/long-text.md)). When memory runs out while text is read, the process ends with a message, and not with an error that a program can catch.
+- **A loss of power.** barrow does not force a new file onto the disk. A file that was written just before may be damaged. The checksums are there to find that.
 - **Keys that somebody chose to be slow.** The hash tables of groups and joins have no guard against them.
 - **Years of use.** barrow is young, and few people have used it. Some bugs only show up in the data of others.
 - **A person's eyes.** AI agents wrote the code and the tests, and AI agents reviewed them. No person has read all of it.
 
-::: takeaway
+::: takeaway What to remember
 A checksum for each chunk turns silent damage into an error that says where it is. For the code itself, the strongest test is another program that answers the same question. And after both, somebody still has to ask what no test asked.
 :::
+
+So much for right answers. The next chapter asks how fast they come, and where barrow loses: [Results, and what they do not say](/report/results/).

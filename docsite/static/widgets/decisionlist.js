@@ -12,11 +12,11 @@ const START = [
   [9, "Why a table with 10,000 columns opens quickly."],
   [12, "A simple idea with a surprising bug: chapter 11 tells it."],
   [18, "What “the same result” means, down to the last bit."],
-  [26, "The switches that make each idea testable and measurable."],
+  [26, "The switches that turn off four ideas, for tests and for measurements."],
   [53, "Safety that costs time, with the cost written down."],
   [70, "How eight threads share one row group."],
   [51, "A rule that was set before the measurement."],
-  [79, "The same rule again, in another order of the rows. The answer changed."],
+  [79, "The same rule, taken strictly. The default changed."],
 ];
 
 export const css = `

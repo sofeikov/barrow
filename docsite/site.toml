@@ -16,7 +16,7 @@ url = "https://sofeikov.github.io/barrow/"
 path = ""
 source = "index.md"
 title = "barrow"
-summary = "A columnar file format and a small query engine. Filters, groups and joins run on the encoded data, and most values are never decoded. Every idea is explained and measured here."
+summary = "A columnar file format and a small query engine. Filters, groups and joins run on the encoded data, and values are decoded last, if at all. This site explains every idea from the ground up, and measures what it is worth."
 layout = "home"
 
 [[page]]
@@ -31,7 +31,7 @@ path = "report"
 source = "report/index.md"
 title = "How barrow works"
 label = "Overview"
-summary = "A technical report on a small columnar database, from the first byte of the file to the last thread of a query: what each part does, why it is built that way, and what it is worth."
+summary = "A technical report on a small columnar file format and its query engine, from the first byte of the file to the last thread of a query: what each part does, why it is built that way, and what it is worth."
 layout = "report"
 
 [[page]]
@@ -47,7 +47,7 @@ path = "report/file"
 source = "report/file.md"
 title = "Anatomy of a file"
 label = "The file"
-summary = "Row groups, column chunks, a footer that needs no parsing, and a checksum for each piece. One real file, byte by byte."
+summary = "How a table is cut into pieces, how a reader finds any piece by arithmetic, and a checksum for each. One real file, byte by byte."
 layout = "report"
 
 [[page]]

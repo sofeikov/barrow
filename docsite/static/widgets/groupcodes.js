@@ -7,8 +7,8 @@
 //
 // The rules are those of src/exec_group.c: a table at most half full, the next box when one is taken, the hash beside the
 // number of the group so that texts are compared only when their hashes are equal, and an array that is filled when a code
-// first appears (look_up_all). Three things are smaller here: the table has 8 boxes and not 1,024, the hash only adds up
-// the letters, and barrow looks up the new codes of 1,024 rows together.
+// first appears (look_up_all). Three things are smaller here: the table has 8 boxes, and that of barrow begins with
+// 2,048 for texts; the hash only adds up the letters; and barrow looks up the new codes of 1,024 rows together.
 //
 // Attributes:
 //   data-mode  "codes" (default) or "text"
@@ -25,8 +25,10 @@ const STEP_MS = 1100;
 // The entries of a dictionary are sorted.
 const DICTS = [0, 1].map((rg) => [...new Set(ROWS.slice(rg * GROUP_ROWS, (rg + 1) * GROUP_ROWS).map(([city]) => city))].sort());
 
+const CITIES = new Set(ROWS.map(([city]) => city)).size;
+
 const hash = (text) => [...text].reduce((sum, letter) => sum + letter.charCodeAt(0), 0);
-const money = (cents) => (cents / 100).toFixed(2);
+const money = (cents) => `$${(cents / 100).toFixed(2)}`;
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 export const css = `
@@ -35,27 +37,30 @@ export const css = `
 .gc-title + .gc-sub { margin-top: -.2rem; }
 .gc-sub { font-size: .78rem; color: var(--muted); margin: 0 0 .4rem; }
 .gc-rows { display: grid; gap: 1px; margin-bottom: .8rem; }
-.gc-row { display: grid; grid-template-columns: 1.6rem minmax(0, 1fr) 2.2rem 3.2rem; align-items: center; gap: .4rem; padding: .1rem .4rem; border-radius: 5px; font-size: .82rem; border: 1px solid transparent; }
+.gc-row { display: grid; grid-template-columns: 1.6rem minmax(0, 1fr) 2.4rem 3.6rem; align-items: center; gap: .4rem; padding: .1rem .4rem; border-radius: 5px; font-size: .82rem; border: 1px solid transparent; }
 .gc-row span:first-child { color: var(--muted); font-size: .72rem; }
 .gc-row .num { font-family: var(--mono); font-size: .76rem; text-align: right; font-variant-numeric: tabular-nums; }
+.gc-row.head { font-size: .72rem; color: var(--muted); padding-bottom: 0; } .gc-row.head .num { font-family: inherit; font-size: inherit; } .gc-row.head :nth-child(3) { text-align: center; }
 .gc-row.done { color: var(--muted); }
 .gc-row.now { background: var(--hot-soft); border-color: var(--hot); }
-.gc-row .off { opacity: .55; }
+.gc-row .off { color: var(--muted); }
 .gc-code { font-family: var(--mono); font-size: .76rem; text-align: center; border-radius: 4px; background: var(--panel); }
 .gc-row.now .gc-code.on { outline: 1.5px solid var(--hot); background: var(--bg-raised); }
-.gc-boxes { display: grid; grid-template-columns: repeat(auto-fit, minmax(5.4rem, 1fr)); gap: 5px; margin-bottom: 1.1rem; }
-.gc-box { border: 1px solid var(--rule-strong); border-radius: 6px; padding: .22rem .45rem .28rem; min-height: 3.25rem; font-size: .8rem; line-height: 1.3; }
+.gc-boxes { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; margin-bottom: 1.1rem; }
+.gc-box { border: 1px solid var(--rule-strong); border-radius: 6px; padding: .22rem .45rem .28rem; min-height: 3.65rem; font-size: .8rem; line-height: 1.3; }
 .gc-box small { display: block; font-size: .7rem; color: var(--muted); }
 .gc-box.empty { border-style: dashed; color: var(--muted); }
 .gc-box.tried { border-color: var(--np); background: var(--np-soft); }
 .gc-box.hit { border-color: var(--hot); background: var(--hot-soft); }
-.gc-boxes.dict { grid-template-columns: repeat(auto-fit, minmax(8.6rem, 1fr)); }
+.gc-boxes.dict { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .gc-boxes.dict .gc-box { min-height: 0; }
 .gc-groups { width: 100%; font-size: .84rem; }
-.gc-groups th, .gc-groups td { padding: .26rem .6rem .26rem 0; }
+.gc-groups th, .gc-groups td { padding: .26rem .6rem .26rem .3rem; }
+.gc-groups td { height: 1.8rem; } .gc-groups th:first-child { width: 2.4rem; }
 .gc-groups tr.hit td { background: var(--hot-soft); }
 .gc-groups .num { text-align: right; font-variant-numeric: tabular-nums; }
-.gc-status { min-height: 4.6em; }
+.gc-status { min-height: 6em; }
+.gc-top .w-range output { min-width: 5rem; }
 .gc-count { width: 100%; margin-top: 1rem; font-size: .86rem; }
 .gc-count th, .gc-count td { padding: .34rem .8rem .34rem .5rem; }
 .gc-count th { white-space: normal; }
@@ -140,11 +145,11 @@ export default async function mount(el) {
   function tableRows(now) {
     return [0, 1].map((rg) => h("div", { class: `gc-half ${rg === Math.floor(Math.max(0, now) / GROUP_ROWS) ? "" : "other"}`.trim() },
       h("div", { class: "gc-title" }, `Row group ${rg + 1}`),
-      h("div", { class: "gc-rows" }, ROWS.slice(rg * GROUP_ROWS, (rg + 1) * GROUP_ROWS).map(([city, fare], k) => {
+      h("div", { class: "gc-rows" }, h("div", { class: "gc-row head" }, h("span", {}, "Row"), h("span", {}, "City"), h("span", {}, state.mode === "codes" ? "Code" : ""), h("span", { class: "num" }, "Fare")), ROWS.slice(rg * GROUP_ROWS, (rg + 1) * GROUP_ROWS).map(([city, fare], k) => {
         const i = rg * GROUP_ROWS + k, codes = state.mode === "codes";
         return h("div", { class: `gc-row ${i === now ? "now" : i < now ? "done" : ""}`.trim() },
           h("span", {}, i + 1), h("span", { class: codes ? "off" : "" }, city),
-          codes ? h("span", { class: "gc-code on", title: "code" }, DICTS[rg].indexOf(city)) : h("span", {}),
+          codes ? h("span", { class: "gc-code on" }, DICTS[rg].indexOf(city)) : h("span", {}),
           h("span", { class: "num" }, money(fare)));
       }))));
   }
@@ -170,7 +175,9 @@ export default async function mount(el) {
     return [h("div", { class: "gc-title" }, "Groups"),
       h("table", { class: "gc-groups" }, h("thead", {}, h("tr", {}, ["", "City"].map((t) => h("th", {}, t)), ["Trips", "Fares"].map((t) => h("th", { class: "num" }, t)))),
         h("tbody", {}, s.groups.length ? s.groups.map((g, i) => h("tr", { class: s.last?.group === i ? "hit" : "" },
-          h("td", {}, i + 1), h("td", {}, g.city), h("td", { class: "num" }, g.trips), h("td", { class: "num" }, money(g.fares)))) : h("tr", {}, h("td", { colspan: 4 }, "none yet"))))];
+          h("td", {}, i + 1), h("td", {}, g.city), h("td", { class: "num" }, g.trips), h("td", { class: "num" }, money(g.fares)))) : h("tr", {}, h("td", { colspan: 4 }, "none yet")),
+          // The place of the groups that are still to come, so that nothing below moves.
+          Array.from({ length: CITIES - Math.max(1, s.groups.length) }, () => h("tr", { class: "wait", "aria-hidden": "true" }, h("td", { colspan: 4 })))))];
   }
 
   function countTable(text, codes) {
@@ -188,6 +195,9 @@ export default async function mount(el) {
     counts.replaceChildren(state.mode === "text" ? countTable(s, other) : countTable(other, s));
     status.innerHTML = sentence(state.mode, s);
     slider.set(state.row);
+    // A button that is switched off would lose the keyboard focus, so the other one takes it.
+    if (state.row === ROWS.length && document.activeElement === next) back.focus();
+    if (state.row === 0 && document.activeElement === back) next.focus();
     next.disabled = state.row === ROWS.length;
     back.disabled = state.row === 0;
     if (state.row === ROWS.length) stop();
@@ -210,7 +220,7 @@ export default async function mount(el) {
   const slider = range({ label: "Rows", min: 0, max: ROWS.length, value: state.row, format: (n) => `${n} of ${ROWS.length}`, onInput: (n) => { stop(); go(n); } });
 
   el.append(
-    h("div", { class: "w-controls" },
+    h("div", { class: "w-controls gc-top" },
       seg([{ value: "text", label: "With text" }, { value: "codes", label: "With codes" }], state.mode, (v) => { state.mode = v; render(); }),
       slider, h("span", {}, back, " ", next, " ", play)),
     h("div", { class: "gc" }, left, h("div", {}, right, status, counts)));

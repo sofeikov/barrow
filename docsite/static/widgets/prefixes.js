@@ -40,18 +40,19 @@ button.px-row:focus-visible { outline-offset: -2px; }
 .px-code { color: var(--muted); }
 .px-n { justify-self: start; min-width: 1.9rem; text-align: center; border: 1px solid var(--rule-strong); border-radius: 4px; font-size: .74rem; line-height: 1.35rem; padding: 0 .25rem; }
 .px-text { white-space: pre; line-height: 1.5rem; }
-.px-same { color: var(--muted); opacity: .62; }
+.px-same { color: var(--muted); opacity: .85; }
 .px-rest { color: var(--ink); font-weight: 650; }
 .px-row.walk { box-shadow: inset 3px 0 0 var(--np); }
 .px-row.on { background: var(--hot-soft) !important; box-shadow: inset 3px 0 0 var(--hot); }
 .px-row.on .px-code { color: var(--ink); }
 .px-gives { background: var(--np-soft); box-shadow: 0 0 0 1px var(--np); border-radius: 3px; }
 .px-build { display: flex; flex-wrap: wrap; gap: .5rem .7rem; margin-top: 1rem; align-items: flex-start; }
-.px-part { display: grid; justify-items: start; }
-.px-part b { font-family: var(--mono); font-size: .84rem; font-weight: 650; white-space: pre; background: var(--np-soft); border: 1px solid var(--np); border-radius: 5px; padding: .1rem .35rem; }
+.px-part { display: grid; justify-items: start; min-width: 0; max-width: 100%; }
+.px-part b { font-family: var(--mono); font-size: .84rem; font-weight: 650; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--np-soft); border: 1px solid var(--np); border-radius: 5px; padding: .1rem .35rem; }
 .px-part.own b { background: var(--hot-soft); border-color: var(--hot); }
 .px-part span { font-size: .74rem; color: var(--muted); margin-top: .15rem; }
-.px-own { font-family: var(--mono); font-size: .82rem; width: 100%; min-height: 7.5rem; padding: .5rem .6rem; border: 1px solid var(--rule-strong); border-radius: 8px; background: var(--bg); color: var(--ink); margin-bottom: .9rem; resize: vertical; }
+.px-own { font-family: var(--mono); font-size: .82rem; width: 100%; min-height: 7.5rem; padding: .5rem .6rem; border: 1px solid var(--rule-strong); border-radius: 8px; background: var(--bg); color: var(--ink); resize: vertical; }
+.w p.px-limits { margin: .3rem 0 .9rem; font-size: .78rem; }
 @media (max-width: 40rem) { .px-code, .px-text { font-size: .69rem; } .px-row { grid-template-columns: 2.1rem 2.75rem minmax(max-content, 1fr); padding: .22rem .3rem .22rem .4rem; } }
 `;
 
@@ -105,10 +106,11 @@ export default async function mount(el) {
 
   const own = h("textarea", { class: "px-own", "aria-label": "Your own strings, one on each line", spellcheck: "false", oninput: () => { state.at = 0; draw(); } });
   own.value = OWN;
+  const limits = h("p", { class: "w-note px-limits" }, `One string on each line. The figure takes the first ${OWN_ENTRIES} lines, and ${OWN_LENGTH} letters of each. A string that comes twice is one entry.`);
   const stage = h("div", { class: "w-stage" });
   const build = h("div", { class: "px-build" });
   const words = h("p", { class: "w-note", "aria-live": "polite" });
-  const verdict = h("p", { class: "w-verdict" });
+  const verdict = h("p", { class: "w-verdict", "aria-live": "polite" });
   const before = stat("text of all entries"), after = stat("with front coding", "hot"), saved = stat("saved"), average = stat("shared with the entry before, on average");
   const readout = h("div", { class: "w-readout" }, before, after, saved, average);
 
@@ -127,7 +129,7 @@ export default async function mount(el) {
   }
 
   function draw() {
-    own.style.display = state.list === "own" ? "" : "none";
+    own.style.display = limits.style.display = state.list === "own" ? "" : "none";
     const all = entries(), n = all.length;
     if (!n) { stage.replaceChildren(h("p", { class: "w-note" }, "Write some strings above, one on each line.")); build.replaceChildren(); words.textContent = ""; readout.style.display = verdict.style.display = "none"; return; }
     readout.style.display = verdict.style.display = "";
@@ -135,6 +137,8 @@ export default async function mount(el) {
     const shared = all.map((b, i) => (i ? sharedBytes(all[i - 1], b) : 0));
     const { parts, first } = origins(shared, all, state.at);
     const file = state.view === "file";
+    const total = all.reduce((sum, b) => sum + b.length, 0), left = shared.reduce((sum, x) => sum + x, 0), stored = total - left + n, mean = left / n;
+    const yes = mean >= LEAST, real = yes && state.order === "sorted";       // otherwise barrow does not do this
 
     const rows = all.map((bytes, i) => {
       const text = h("span", { class: "px-text" });
@@ -157,24 +161,22 @@ export default async function mount(el) {
       }, h("span", { class: "px-code" }, i), h("span", { class: "px-n" }, shared[i]), text);
     });
     stage.replaceChildren(h("div", { class: "px-list" },
-      h("div", { class: "px-row px-head" }, h("span", {}, "code"), h("span", {}, "shared"), h("span", {}, file ? "the bytes that the file holds" : "entry (grey: the same as above)")), rows));
+      h("div", { class: "px-row px-head" }, h("span", {}, "code"), h("span", {}, "shared"), h("span", {}, file ? `the bytes that the file ${real ? "holds" : "would hold"}` : "entry (grey: the same as above)")), rows));
 
     const i = state.at, k = shared[i];
     build.replaceChildren(...parts.map((p) => h("div", { class: `px-part ${p.entry === i ? "own" : ""}`.trim() },
-      h("b", {}, show(all[p.entry], p.from, p.to)), h("span", {}, p.entry === i ? "its own bytes" : `from entry ${p.entry}`))));
+      h("b", {}, show(all[p.entry], p.from, p.to).replaceAll(" ", "␣")), h("span", {}, p.entry === i ? "its own bytes" : `from entry ${p.entry}`))));
     const others = parts.filter((p) => p.entry !== i).map((p) => p.entry);
     words.innerHTML = i === 0 ? "<b>Entry 0</b> is the first one. There is none before it, so the file holds all of it."
       : k === 0 ? `<b>Entry ${i}</b> shares nothing with entry ${i - 1}, so the file holds all of it.`
-        : `<b>Entry ${i}</b> is stored as the number ${k} and ${plural(all[i].length - k, "byte")} of its own. The number says: take the first ${plural(k, "byte")} from entry ${i - 1}. `
+        : `<b>Entry ${i}</b> ${real ? "is" : "would be"} stored as the number ${k} and ${plural(all[i].length - k, "byte")} of its own. The number says: take the first ${plural(k, "byte")} from entry ${i - 1}. `
           + `They come from entr${others.length > 1 ? "ies" : "y"} ${list(others)}. Who wants entry ${i} alone has to go back to entry ${first} and look at ${plural(i - first + 1, "entry").replace("entrys", "entries")}. `
           + `In one pass from top to bottom, the start is always there already, in the entry above.`;
 
-    const total = all.reduce((sum, b) => sum + b.length, 0), left = shared.reduce((sum, x) => sum + x, 0), stored = total - left + n, mean = left / n;
     before.set(plural(total, "byte"));
     after.set(plural(stored, "byte"));
     saved.set(`${Math.round((1 - stored / total) * 100)}%`.replace("-", "\u2212"));
     average.set(`${mean.toFixed(1)} bytes`);
-    const yes = mean >= LEAST;
     verdict.className = `w-verdict ${yes ? "good" : ""}`.trim();
     verdict.textContent = (yes ? `${mean.toFixed(1)} bytes are ${LEAST} or more: barrow leaves the shared parts out.` : `${mean.toFixed(1)} bytes are fewer than ${LEAST}: barrow stores these entries whole.`)
       + (state.order === "sorted" ? "" : " But it always sorts the entries first.");
@@ -187,7 +189,7 @@ export default async function mount(el) {
         (v) => { state.list = v; state.at = START[v]; draw(); })),
       control("Order", seg([{ value: "sorted", label: "Sorted" }, { value: "mixed", label: "Mixed up" }], state.order, (v) => { state.order = v; draw(); })),
       control("Show", seg([{ value: "whole", label: "Whole entries" }, { value: "file", label: "The file" }], state.view, (v) => { state.view = v; draw(); }))),
-    own, stage, build, words,
+    own, limits, stage, build, words,
     readout, verdict);
   draw();
 }

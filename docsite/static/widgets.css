@@ -61,7 +61,7 @@ figure.widget { font-family: var(--sans); }
 .w-stat.bad .w-stat-v { color: var(--bad); }
 
 /* Notes and verdicts are often paragraphs; `.prose p` would otherwise set their margins. */
-.w p { margin: 0; }
+.w p { margin: 0; max-width: none; }
 .w p.w-note, .w p.w-verdict { margin: .9rem 0 0; }
 .w-note { font-size: .84rem; color: var(--muted); margin: .9rem 0 0; line-height: 1.5; }
 .w-note b, .w-note strong { color: var(--ink); }
@@ -79,7 +79,7 @@ figure.widget { font-family: var(--sans); }
   font-family: var(--mono); font-size: .72rem; font-variant-numeric: tabular-nums; color: var(--ink);
   transition: background .18s, border-color .18s, color .18s, transform .18s, opacity .18s;
 }
-.cell.small { width: 1.35rem; height: 1.35rem; font-size: .6rem; border-radius: 4px; }
+.cell.small { width: 1.35rem; height: 1.35rem; font-size: .7rem; border-radius: 4px; }
 .cell.hot { background: var(--hot-soft); border-color: var(--hot); color: var(--hot); }
 .cell.np { background: var(--np-soft); border-color: var(--np); color: var(--np); }
 .cell.good { background: var(--good-soft); border-color: var(--good); color: var(--good); }
@@ -149,13 +149,14 @@ button.cell:hover { border-color: var(--hot); }
 .hb-head { grid-column: 1 / -1; font-size: .74rem; font-weight: 650; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); padding: .8rem 0 .25rem; }
 .w-tip { position: fixed; z-index: 90; pointer-events: none; max-width: 22rem; background: var(--ink); color: var(--bg); border-radius: 8px; padding: .55rem .75rem; font-family: var(--sans); font-size: .8rem; line-height: 1.45; box-shadow: var(--shadow); }
 .w-tip b { font-weight: 700; } .w-tip div { display: flex; gap: 1rem; justify-content: space-between; font-variant-numeric: tabular-nums; } .w-tip p { margin: 0 0 .3rem; opacity: .85; }
-.w-table { margin-top: .9rem; font-size: .84rem; } .w-table summary { cursor: pointer; color: var(--muted); font-size: .8rem; } .w-table .table-wrap { margin: .6rem 0 0; max-height: 24rem; overflow: auto; }
+.w-table { margin-top: .9rem; font-size: .84rem; } .w-table summary { cursor: pointer; color: var(--muted); font-size: .8rem; } .w-table .table-wrap { margin: .6rem 0 0; max-height: 24rem; overflow: auto; } .w-table td.short { white-space: nowrap; } .w-table th { white-space: normal; vertical-align: bottom; }
 .w-legend i.barrow { background: var(--c-barrow); } .w-legend i.duckdb { background: var(--c-duckdb); } .w-legend i.parquet { background: var(--c-parquet); } .w-legend i.other { background: var(--c-other); }
 @media (max-width: 40rem) {
   .hb { grid-template-columns: minmax(0, 1fr) max-content; }
   .hb-label { grid-column: 1 / -1; max-width: none; margin-top: .3rem; }
   .hb-label span { display: inline; margin-left: .4rem; }
   .hb-axis .hb-label { display: none; }
+  .hb-tick { top: 0; }                                             /* the label stands above the bars here, so the lines stay below it */
 }
 
 @media (max-width: 40rem) {

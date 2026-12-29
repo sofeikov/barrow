@@ -8,6 +8,10 @@
 // Data: data/blocks.json has the bounds (docsite/record.py), and data/filters.json has the constants, one for about each
 // percent of the rows, with the number of rows that pass (docsite/record_filters.py).
 //
+// The bars are the true smallest and largest values. The file has the same ones, but in a block of decimals it may keep a
+// few outliers apart, which barrow then compares one by one. So for `temperature` it looks into up to 17 of the 512 blocks
+// less than the figure says, and for `trip_distance` into one less at some constants.
+//
 // Attributes:
 //   data-column="taxi.pickup_datetime"   the column at the start
 
@@ -20,12 +24,18 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 const time = (ms) => { const t = day(ms); return `${Number(t.slice(8, 10))} ${MONTHS[Number(t.slice(5, 7)) - 1]}, ${t.slice(11, 16)}`; };
 const seconds = (ms) => `${time(ms)}:${day(ms).slice(17, 19)}`;
 const COLUMNS = {
-  "sensors.ts": { name: "ts", what: "sensors: the time, sorted", format: seconds },
-  "taxi.pickup_datetime": { name: "pickup_datetime", what: "taxi: the start of the trip, nearly sorted", format: time },
-  "sensors.temperature": { name: "temperature", what: "sensors: changes slowly", format: (v) => `${v.toFixed(1)} °C` },
-  "taxi.trip_distance": { name: "trip_distance", what: "taxi: miles, in no order", format: (v) => v.toFixed(1) },
-  "hits.EventTime": { name: "EventTime", what: "ClickBench: the time, in order only for each user", format: (v) => time(v * 1000) },
-  "sensors.noise": { name: "noise", what: "sensors: random numbers", format: (v) => v.toFixed(2), unbounded: true },
+  "sensors.ts": { name: "ts", what: "sensors: the time, sorted", format: seconds,
+    why: "The rows are sorted by this time. No two blocks overlap, so the line crosses one block at most." },
+  "taxi.pickup_datetime": { name: "pickup_datetime", what: "taxi: the start of the trip, nearly sorted", format: time,
+    why: "The trips are nearly in the order of this time, so most bars are short. Each one overlaps its neighbours, so the line crosses several." },
+  "sensors.temperature": { name: "temperature", what: "sensors: changes slowly", format: (v) => `${v.toFixed(1)} °C`,
+    why: "The temperature changes slowly. The values of one block are alike, so a bar covers only a part of the range." },
+  "taxi.trip_distance": { name: "trip_distance", what: "taxi: miles, in no order", format: (v) => `${v.toFixed(1)} miles`,
+    why: "The trips are in no order of distance, so nearly every block has short and long ones." },
+  "hits.EventTime": { name: "EventTime", what: "ClickBench: the time, in order only for each user", format: (v) => time(v * 1000),
+    why: "The file is in the order of the website and the user. So nearly every block has page views from the whole day." },
+  "sensors.noise": { name: "noise", what: "sensors: random numbers", format: (v) => (Math.round(v * 100) / 100 + 0).toFixed(2), unbounded: true,       // + 0: no "-0.00"
+    why: "Random numbers do not get smaller, so they are stored as they are, and such a column has no bounds of blocks. Only the footer can decide, for a whole row group. The bars show that bounds of blocks would not help." },
 };
 
 export const css = `
@@ -40,17 +50,18 @@ export const css = `
 .zm-line span { position: absolute; right: 0; bottom: 3px; background: var(--ink); color: var(--bg); font-size: .74rem; font-weight: 650; padding: .1rem .45rem; border-radius: 5px; white-space: nowrap; }
 .zm-line.low span { bottom: 3px; } .zm-line.high span { bottom: auto; top: 3px; }
 .zm-foot { margin-left: 4.6rem; font-size: .72rem; color: var(--muted); padding-top: .3rem; display: flex; justify-content: space-between; }
+.zm-note { min-height: 3em; }
 .zm-legend i.look { background: var(--hot); } .zm-legend i.every { background: var(--np); } .zm-legend i.none { background: var(--c-other); }
 .zm-others { margin-top: 1.1rem; border-top: 1px solid var(--rule); padding-top: .8rem; }
 .zm-others > p { font-size: .82rem; color: var(--muted); margin: 0 0 .4rem !important; }
 .zm-row { font: inherit; display: grid; grid-template-columns: 9rem 1fr 3.2rem; gap: .8rem; align-items: center; width: 100%; text-align: left; background: none; border: 0; border-radius: 6px; padding: .2rem .35rem; color: var(--ink); cursor: pointer; font-size: .82rem; }
 .zm-row:hover { background: var(--panel); } .zm-row.on { background: var(--panel); font-weight: 650; }
 .zm-row .track { height: .7rem; background: color-mix(in srgb, var(--rule) 55%, transparent); border-radius: 3px; position: relative; }
-.zm-row .fill { position: absolute; inset: 0 auto 0 0; background: var(--hot); border-radius: 3px; min-width: 2px; transition: width .2s; }
+.zm-row .fill { position: absolute; inset: 0 auto 0 0; background: var(--hot); border-radius: 3px; min-width: 2px; transition: width .2s; } .zm-row .fill.zero { display: none; }
 .zm-row .pct { text-align: right; font-variant-numeric: tabular-nums; }
 @media (max-width: 40rem) {
   .zm-head, .zm-plot, .zm-foot { margin-left: 3.4rem; } .zm-axis { width: 3.3rem; font-size: .69rem; } .zm-plot { height: 14rem; }
-  .zm-row { grid-template-columns: 7rem 1fr 2.7rem; gap: .5rem; } .zm-head { font-size: .69rem; }
+  .zm-row { grid-template-columns: 7rem 1fr 2.7rem; gap: .5rem; } .zm-head { font-size: .69rem; } .zm-head div { min-height: calc(6.5em + .5rem); } .zm-note { min-height: 7.5em; }
   .zm-wrap .w-range { flex-wrap: wrap; } .zm-wrap .w-range input[type="range"] { width: 100%; }
 }
 `;
@@ -103,9 +114,14 @@ export default async function mount(el) {
   const plot = h("div", { class: "zm-plot" }, axis, canvas, line);
   const head = h("div", { class: "zm-head" });
   const verdict = h("p", { class: "w-verdict", "aria-live": "polite" });
-  const note = h("p", { class: "w-note" });
+  const note = h("p", { class: "w-note zm-note" });
   const none = stat("blocks where no row passes"), every = stat("blocks where every row passes", "np"), look = stat("blocks to look into", "hot"), share = stat("of the values are compared");
-  const others = h("div");
+  const others = names.map((k) => {      // made once, so that the keyboard focus stays on a row that is chosen
+    const fill = h("span", { class: "fill" }), pct = h("span", { class: "pct" });
+    const row = h("button", { type: "button", class: "zm-row", onclick: () => { state.key = k; select.value = k; draw(); } },
+      h("span", {}, COLUMNS[k].name), h("span", { class: "track" }, fill), pct);
+    return { key: k, row, fill, pct };
+  });
 
   // The part of the values that the chart shows. A few blocks of a column may reach many times higher than the others.
   function view(key) {
@@ -164,17 +180,17 @@ export default async function mount(el) {
       ? `${column.unbounded ? "The footer decides no row group" : "The line crosses every block"}, so the bounds decide nothing and all values are compared.`
       : `The bounds decide ${fmtN(b.low.length - n.look)} of ${b.low.length} blocks, and ${pct(compared)} of the values are compared.`);
     const beyond = b.high.filter((v) => v > to * 1.0001).length;
-    note.replaceChildren(
-      column.unbounded ? h("span", {}, h("b", {}, "This column has no bounds of blocks in the file. "), "Random numbers do not get smaller, so they are stored as they are. Only the footer can decide, for a whole row group. The bars show that bounds of blocks would not help. ") : "",
-      beyond ? `The axis ends at ${column.format(to)}. ${fmtN(beyond)} blocks have larger values.` : "");
-    note.style.display = column.unbounded || beyond ? "" : "none";
+    note.textContent = column.why + (beyond ? ` The axis ends at ${column.format(to)}. ${fmtN(beyond)} blocks have larger values.` : "");
 
-    others.replaceChildren(...names.map((k) => {
-      const j = nearest(k, state.share), m = count(outcomes(blocks[k], steps[k].at[j], COLUMNS[k].unbounded));
-      const part = m.look / blocks[k].low.length;
-      return h("button", { type: "button", class: `zm-row ${k === key ? "on" : ""}`.trim(), "aria-pressed": String(k === key), onclick: () => { state.key = k; select.value = k; draw(); } },
-        h("span", {}, COLUMNS[k].name), h("span", { class: "track" }, h("span", { class: "fill", style: `width:${100 * part}%` })), h("span", { class: "pct" }, pct(part)));
-    }));
+    for (const o of others) {
+      const j = nearest(o.key, state.share), m = count(outcomes(blocks[o.key], steps[o.key].at[j], COLUMNS[o.key].unbounded));
+      const part = m.look / blocks[o.key].low.length;
+      o.row.classList.toggle("on", o.key === key);
+      o.row.setAttribute("aria-pressed", String(o.key === key));
+      o.fill.classList.toggle("zero", !part);
+      o.fill.style.width = `${100 * part}%`;
+      o.pct.textContent = pct(part);
+    }
   }
 
   // The bounds of the block below the pointer. The listener that writes the text comes before the one that shows it.
@@ -193,7 +209,7 @@ export default async function mount(el) {
     head, plot, h("div", { class: "zm-foot" }, h("span", {}, "first row"), h("span", {}, "512 blocks of 1,024 rows"), h("span", {}, "row 524,288")),
     h("div", { class: "w-legend zm-legend" }, h("span", {}, h("i", { class: "none" }), "below the line: no row passes"), h("span", {}, h("i", { class: "every" }), "above it: every row passes"), h("span", {}, h("i", { class: "look" }), "crossed: look inside")),
     verdict, h("div", { class: "w-readout" }, none, every, look, share), note,
-    h("div", { class: "zm-others" }, h("p", {}, "The same share of rows on each column, and how many of its blocks have to be looked into:"), others));
+    h("div", { class: "zm-others" }, h("p", {}, "The same share of rows on each column, and how many of its blocks have to be looked into:"), others.map((o) => o.row)));
   draw();
   onTheme(draw);
   new ResizeObserver(draw).observe(plot);

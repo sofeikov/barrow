@@ -1,6 +1,9 @@
 /* The documentation of barrow: layout, type and the furniture of a page. The design comes from the site of hotkernels.
    Shared pieces of the interactive figures are in widgets.css. */
 
+/* In Charter on macOS a no-break space is twice as wide as a space. This takes that one character from another font. */
+@font-face { font-family: "No-break space"; src: local("Georgia"), local("Times New Roman"); unicode-range: U+00A0; }
+
 :root {
   --bg: #faf7f1;
   --bg-raised: #ffffff;
@@ -28,7 +31,7 @@
   --c-parquet: #1f9a82;
   --c-other: #a59b89;
 
-  --serif: Charter, "Bitstream Charter", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+  --serif: "No-break space", Charter, "Bitstream Charter", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
   --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "Segoe UI", Inter, Arial, sans-serif;
   --mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
 
@@ -207,22 +210,28 @@ a:hover { color: var(--hot); }
 code, kbd { font-family: var(--mono); font-size: .84em; }
 :not(pre) > code { background: var(--code-bg); border: 1px solid var(--rule); border-radius: 5px; padding: .08em .32em; white-space: nowrap; }
 a > code { color: inherit; }
+@media (max-width: 60rem) { .prose :is(p, li) > code { white-space: normal; overflow-wrap: anywhere; } }   /* a long one would push the page sideways */
 
 pre.code {
   position: relative;
   background: var(--code-bg); border: 1px solid var(--rule); border-radius: 10px;
   padding: 1rem 1.15rem; overflow-x: auto; margin-top: 1.4rem; margin-bottom: 1.6rem;
-  font-size: .84rem; line-height: 1.6; tab-size: 4;
+  font-size: .81rem; line-height: 1.65; tab-size: 4;
 }
 pre.code code { font-size: inherit; }
 pre.code .copy {
   position: absolute; top: .5rem; right: .5rem;
   font-family: var(--sans); font-size: .72rem; padding: .2rem .55rem;
-  border: 1px solid var(--rule-strong); border-radius: 6px; background: var(--bg-raised); color: var(--muted); cursor: pointer; opacity: .75;
-  transition: opacity .15s, color .15s, border-color .15s;
+  border: 1px solid var(--rule-strong); border-radius: 6px; background: var(--bg-raised); color: var(--muted); cursor: pointer;
+  transition: color .15s, border-color .15s;
 }
-pre.code:hover .copy, pre.code .copy:focus-visible { opacity: 1; }
 pre.code .copy:hover { color: var(--ink); }
+/* A program with long lines may be wider than the text, as a table may. Not with its output below: the two have one width. */
+.prose > pre.code:not([data-lang="text"]):not(:has(+ pre.code[data-lang="text"])) { width: fit-content; min-width: min(100%, var(--measure)); max-width: min(100%, var(--wide)); }
+/* What a program prints hangs directly below the program, on a lighter ground. */
+pre.code:has(+ pre.code[data-lang="text"]) { margin-bottom: 0; border-radius: 10px 10px 0 0; }
+pre.code + pre.code[data-lang="text"] { margin-top: 0; border-top: 0; border-radius: 0 0 10px 10px; --under: var(--bg-raised); background-color: var(--bg-raised); }
+pre.code + pre.code[data-lang="text"] .copy { display: none; }
 
 /* Pygments token classes, mapped onto the site's own colours. */
 .code .k, .code .kn, .code .kd, .code .kr, .code .kc, .code .ow { color: var(--hot); }
@@ -240,7 +249,7 @@ table { border-collapse: collapse; width: 100%; font-family: var(--sans); font-s
 th, td { text-align: left; padding: .55rem .8rem .55rem 0; vertical-align: top; border-bottom: 1px solid var(--rule); }
 th { font-weight: 650; font-size: .76rem; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); border-bottom: 1.5px solid var(--rule-strong); white-space: nowrap; }
 td code { white-space: nowrap; }
-th code { text-transform: none; letter-spacing: 0; }
+th code { text-transform: none; letter-spacing: 0; font-size: .93em; }
 tbody tr:hover td { background: color-mix(in srgb, var(--panel) 60%, transparent); }
 td.num, th.num { text-align: right; }
 
@@ -280,6 +289,11 @@ figure.diagram figcaption { padding: 0 .5rem; }
 /* hand-drawn diagrams */
 svg.dg { display: block; width: 100%; height: auto; min-width: 30rem; font-family: var(--sans); font-size: 13px; }
 figure.diagram:has(svg.dg) { overflow-x: auto; }
+/* A drawing scrolls sideways before its smallest text, 11px, gets smaller. */
+svg.dg[viewBox^="0 0 900 "] { min-width: 900px !important; }
+svg.dg[viewBox^="0 0 720 "] { min-width: 720px !important; }
+svg.dg[viewBox^="0 0 640 "] { min-width: 640px !important; }
+svg.dg[viewBox^="0 0 620 "] { min-width: 620px !important; }
 .dg text { fill: var(--ink); }
 .dg .dg-label { fill: var(--muted); font-size: 11px; font-weight: 650; letter-spacing: .06em; text-transform: uppercase; }
 .dg .dg-box { fill: var(--panel); stroke: var(--rule-strong); }
@@ -297,7 +311,7 @@ figure.diagram:has(svg.dg) { overflow-x: auto; }
 /* footnotes */
 .footnotes { font-size: .92rem; color: var(--ink-soft); margin-top: 3rem; }
 .footnotes-sep { margin-bottom: 1.5rem; }
-.footnote-ref a { text-decoration: none; color: var(--hot); font-family: var(--sans); font-size: .78em; }
+.footnote-ref a { text-decoration: none; color: var(--hot); font-family: var(--sans); font-size: .86em; }
 
 /* pager */
 .pager { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-top: 4rem; font-family: var(--sans); }
@@ -369,7 +383,7 @@ figure.diagram:has(svg.dg) { overflow-x: auto; }
   background: var(--bg-raised); color: var(--ink-soft); cursor: pointer;
 }
 .copy-cmd:hover { color: var(--ink); border-color: var(--hot); }
-.hero-card pre.code { margin: 0; border: 0; border-radius: 0; box-shadow: none; background: var(--bg-raised); font-size: .88rem; }
+.hero-card pre.code { margin: 0; border: 0; border-radius: 0; box-shadow: none; background: var(--bg-raised); font-size: .87rem; }
 
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: 1px; background: var(--rule); border: 1px solid var(--rule); border-radius: 14px; overflow: hidden; margin-top: 0; margin-bottom: 3rem; }
 .stats div { background: var(--bg-raised); padding: 1.1rem 1.25rem; }
@@ -393,19 +407,35 @@ a.card:hover { border-color: var(--hot); color: inherit; box-shadow: var(--shado
 .card p { margin: 0; font-size: .98rem; line-height: 1.55; color: var(--ink-soft); }
 .card .more { display: inline-block; margin-top: .9rem; font-family: var(--sans); font-size: .86rem; font-weight: 650; color: var(--hot); }
 
+/* Long code in a line of text, such as a call with four options, must not make a page wider than the window. */
+@media (max-width: 72rem) { :not(pre) > code { white-space: normal; overflow-wrap: anywhere; } td code, th code { white-space: nowrap; } }
+
 @media (max-width: 40rem) {
   body { font-size: 1.04rem; }
   .topbar-inner { gap: .45rem .75rem; padding: .5rem .9rem; }
   .theme-toggle { margin-left: auto; }
-  .topnav { order: 3; flex-basis: 100%; margin-left: 0; gap: .25rem 1rem; font-size: .88rem; padding-top: .2rem; border-top: 1px solid var(--rule); }
+  .topnav { order: 3; flex-basis: 100%; margin-left: 0; gap: .25rem .6rem; font-size: .84rem; padding-top: .2rem; border-top: 1px solid var(--rule); }
   .wordmark { font-size: .92rem; }
   .standfirst { font-size: 1.15rem; }
   .pager { grid-template-columns: 1fr; }
   .pager-next { grid-column: 1; }
-  :not(pre) > code { white-space: normal; overflow-wrap: anywhere; }
-  td code { white-space: nowrap; }
   .topbar { position: static; }          /* two lines of navigation would cover too much of a small screen */
-  figure.diagram pre.mermaid svg { min-width: 34rem; }
+  .chapters ol { columns: 2; column-gap: 1rem; }
+  .chapters li { break-inside: avoid; }
+  th { white-space: normal; vertical-align: bottom; }
+  figure.diagram { padding-left: .6rem; padding-right: .6rem; }
+  /* A box that scrolls sideways has a shadow at the side where there is more. */
+  .table-wrap, .math.block, figure.diagram pre.mermaid, pre.code {
+    --under: var(--bg); --shade: color-mix(in srgb, var(--ink) 20%, transparent);
+    background:
+      linear-gradient(to right, var(--under) 40%, transparent) left / 2.5rem 100% no-repeat local,
+      linear-gradient(to left, var(--under) 40%, transparent) right / 2.5rem 100% no-repeat local,
+      linear-gradient(to right, var(--shade), transparent) left / .7rem 100% no-repeat,
+      linear-gradient(to left, var(--shade), transparent) right / .7rem 100% no-repeat,
+      var(--under);
+  }
+  .w .table-wrap, figure.diagram pre.mermaid { --under: var(--bg-raised); }
+  .prose pre.code { --under: var(--code-bg); }
   svg.dg { min-width: 38rem; }
   pre.code .copy { display: none; }      /* it would cover the code, and a phone can copy by touch */
 }

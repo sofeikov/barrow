@@ -73,7 +73,7 @@ None of the queries that barrow loses in memory were in the last test.
 
 | Query | Threads | barrow, new | DuckDB file | Reason |
 |---|---|---|---|---|
-| ClickBench Q29: 90 sums of one column (`adv1` in the scripts) | 1 | 43.6 | 8.3 | DuckDB probably rewrites 90 sums into one |
+| ClickBench Q29: 90 sums of one column (`adv1` in the scripts) | 1 | 43.6 | 8.3 | DuckDB rewrites the 90 sums into one sum and one count (`EXPLAIN` shows it) |
 | | 8 | 7.6 | 6.6 | |
 | cb38: group by URL for one site | 1 | 25.8 | 18.4 | Decompressing the URL dictionaries with zstd. With the present default it takes 17 ms, and barrow wins |
 | | 8 | 6.2 | 5.6 | |
@@ -100,7 +100,7 @@ Only the reasons for adv2, adv3 and cb38 were measured. The others are inference
 
 All rows were measured with `text="auto"` and without checksums. Those for x86-64 are also from an older version.
 
-- **So SQL makes barrow files useful, but not faster than DuckDB's own.** As a geometric mean, barrow's own `query` is 2 to 3 times as fast as the same query as SQL through DuckDB. Single queries go from 0.8 to 35 times.
+- **So SQL makes barrow files useful, but not faster than DuckDB's own.** As a geometric mean, barrow's own `query` is 2 to 3 times as fast as the same query as SQL through DuckDB. Single queries go from 0.8 to 35 times. The exception is Q29 on 1 thread, with 0.2 times: DuckDB rewrites its 90 sums into one sum and one count.
 - **Joins can be very slow.** DuckDB does not know how many rows a dataset has, and puts the large table into memory. A join of 15 million taxi rows with 265 zones takes 419 ms, and 78 on DuckDB's own file. On 8 threads it is 242 against 12 ms. A setting of DuckDB that keeps the order of the query helps: with it, a later test took 275 ms and not 433 on 1 thread, and 45 ms and not 251 on 8. See decision 67.
 - The worst ClickBench query is Q23, `SELECT *` with a `LIKE`: 375 ms, against 38 ms on DuckDB's own file and 254 ms on Parquet. DuckDB does not hand over the `LIKE`. As a condition of the dataset (`where`), it takes 144 ms.
 - On 19 other queries, on taxi, sensor and ClickBench data, the mean against DuckDB's own file is 0.77x on 1 thread and 0.52x on 8. Against zstd Parquet it is 2.0x and 1.3x.
@@ -320,7 +320,7 @@ One wrong result was found and fixed before the reviews. It appeared only with t
 2. Integer encodings and the sampling encoder.
 3. Filters on encoded data. This idea helps queries most.
 4. Strings and FSST.
-5. The engine. It is the largest part, about 3,800 lines.
+5. The engine. It has about 3,800 lines.
 
 As a product, I would not start one more general file format. Vortex has similar ideas, and it is an established project. Its files are only 1% to 6% larger here. The part worth keeping is narrower: **a small C library that filters, groups and fetches rows from encoded columns without decoding them.** Other tools could call it.
 

@@ -8,8 +8,10 @@
 //   - the owner does the first piece alone. If the rest would take it 0.1 ms or more, threads that find no whole row
 //     group may take pieces, from the row group that asked last. The owner goes on when the last piece is done.
 //
-// What it leaves out: that a search in texts inside of the filter is cut into pieces too, the time to wake a thread, the merge of what the threads found, and that cores share the memory.
-// The times are a model: all row groups together are 16 ms of work, and a quarter of each is the part of the owner.
+// What it leaves out: that a search in texts and the unpacking of zstd are shared too, that a row group with fewer rows
+// has fewer pieces, the time to wake a thread, the merge of what the threads found, and that cores share the memory.
+// The times are a model: all row groups together are 16 ms of work, and a quarter of each is the part of the owner. That
+// quarter is an assumption and not a measurement.
 // "Real" sizes are the bytes of the column URL of ClickBench in each row group: data/engine.json, by record_engine.py.
 //
 // Attributes:
@@ -36,6 +38,7 @@ export const css = `
 .sch-block.alone { background: var(--hot); border-color: var(--hot); }
 .sch-block.own { background: var(--hot-soft); border-color: var(--hot); }
 .sch-block.help { background: var(--np-soft); border-color: var(--np); }
+.sch-block.thin { border-width: 1px 0; border-radius: 0; }            /* with side lines, the narrow pieces would look solid */
 .sch-lanes.pick .sch-block:not(.same) { opacity: .28; }
 .sch-axis { display: grid; grid-template-columns: 4.4rem minmax(0, 1fr); font-size: .72rem; color: var(--muted); margin-top: .25rem; }
 .sch-axis div:last-child { position: relative; height: 1.1rem; }
@@ -45,10 +48,10 @@ export const css = `
 .sch-legend i.own { background: var(--hot-soft); box-shadow: inset 0 0 0 1px var(--hot); }
 .sch-legend i.help { background: var(--np-soft); box-shadow: inset 0 0 0 1px var(--np); }
 .sch-legend i.idle { background: repeating-linear-gradient(135deg, var(--rule-strong) 0 2px, var(--bg-raised) 2px 5px); box-shadow: inset 0 0 0 1px var(--rule-strong); }
-.sch-note { min-height: 4.4em; }
+.sch-note { min-height: 3em; }
 @media (max-width: 40rem) {
   .sch-lane, .sch-axis { grid-template-columns: 3.6rem minmax(0, 1fr); }
-  .sch .w-seg button { padding: .36rem .55rem; }
+  .sch .w-seg button { padding: .36rem .55rem; } .sch-note { min-height: 7.5em; }
 }
 `;
 
@@ -148,7 +151,7 @@ export default async function mount(el) {
       const track = h("div", { class: "sch-track after" }, h("div", { class: "sch-idle", style: `width:${left(run.end)}` }));
       for (const b of mine) {
         const width = ((b.end - b.start) / longest) * 100;
-        const block = h("div", { class: `sch-block ${b.kind}`, "data-rg": b.rg, style: `left:${left(b.start)};width:${width}%` }, b.kind !== "alone" && (width / 100) * pixels > 19 ? b.rg + 1 : "");
+        const block = h("div", { class: `sch-block ${b.kind} ${b.kind !== "alone" && (width / 100) * pixels < 5 ? "thin" : ""}`.trim(), "data-rg": b.rg, style: `left:${left(b.start)};width:${width}%` }, b.kind !== "alone" && (width / 100) * pixels > 19 ? b.rg + 1 : "");
         const what = b.kind === "alone" ? "opened and filtered by its owner" : `piece ${b.piece} of ${PIECES}, done by ${b.kind === "own" ? "its owner" : "a helper"}`;
         tooltip(block, `<p><b>Row group ${b.rg + 1}</b>, ${what}</p><div>this block <b>${(b.end - b.start).toFixed(2)} ms</b></div><div>the whole row group <b>${costs[b.rg].toFixed(2)} ms</b></div>`);
         block.addEventListener("pointerenter", () => pick(b.rg));
@@ -172,13 +175,14 @@ export default async function mount(el) {
     if (threads === 1) {
       words.innerHTML = `One thread does everything, one row group after the other. Nothing waits, and nothing is shared.`;
     } else if (!state.helpers) {
-      const stuck = costs.length > 1 && run.end - largest < 1e-9;
-      words.innerHTML = (stuck ? `<b>The largest row group decides.</b> Number ${big} alone is ${ms(largest)} of work, ${pct(largest / TOTAL_MS)} of all, and the query cannot be shorter than that.` : `<b>A thread works on whole row groups only.</b> When none is left, it waits for the others.`)
-        + (run.end - other > 0.05 * run.end ? ` With helpers, the same work takes ${ms(other)} and not ${ms(run.end)}.` : " Here that is a short time, so helpers would bring little.");
+      const stuck = run.end - largest < 1e-9 && largest - Math.min(...costs) > 1e-9;
+      words.innerHTML = (stuck ? `<b>The largest row group decides.</b> Number ${big} alone is ${ms(largest)} of work, ${pct(largest / TOTAL_MS)} of all, and the query cannot be shorter than that.` : waits < 0.02 ? "<b>The row groups fit the threads.</b> All threads end at about the same time, so hardly any of them waits."
+        : `<b>A thread works on whole row groups only.</b> When none is left, it waits for the others.`)
+        + (run.end - other > 0.05 * run.end ? ` With helpers, the same work takes ${ms(other)} and not ${ms(run.end)}.` : " Helpers would bring little here.");
     } else {
       words.innerHTML = other - run.end > 0.05 * run.end
         ? `<b>Threads without a row group take pieces of others.</b> The query takes ${ms(run.end)}, and ${ms(other)} without helpers. What stays is the solid part of each row group, which only its owner does.`
-        : `<b>Helpers bring little here.</b> The threads are busy with whole row groups nearly to the end: ${ms(run.end)}, and ${ms(other)} without helpers.`;
+        : `<b>Helpers bring little here.</b> ${waits > 0.1 ? "They make some row groups shorter, but others take as long as before" : "The threads are busy with whole row groups nearly to the end"}: ${ms(run.end)}, and ${ms(other)} without helpers.`;
     }
   }
 

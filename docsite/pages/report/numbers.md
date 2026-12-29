@@ -91,14 +91,14 @@ What does the idea cost? The offsets must be put together with shifts and an add
 ::: aside How the bits really lie
 The picture puts one field after another, and the highest bit first, as you would on paper. The file has the same fields with the same number of bits, in an order that suits a processor.
 
-Modern processors have **SIMD** instructions: one instruction does the same thing to several numbers that lie side by side, in **lanes**. So barrow deals the numbers out to the lanes like cards. For widths up to 8 there are 32 lanes: number 0 goes to lane 0, number 1 to lane 1, and number 32 to lane 0 again. Inside a lane, the fields are packed as in the picture, with the lowest bit first. Then one or two instructions work on 32 fields at once. The unit of this pattern is a **group** of 256 numbers, and with a width of 3 it takes 256 × 3 bits, or 96 bytes.
+Modern processors have **SIMD** instructions: one instruction does the same thing to several numbers that lie side by side, in **lanes**. So barrow deals the numbers out to the lanes like cards. For widths up to 8 there are 32 lanes: number 0 goes to lane 0, number 1 to lane 1, and number 32 to lane 0 again. Inside a lane, the fields are packed as in the picture, with the lowest bit first. Then each step of the work, such as a shift or a comparison, does 32 fields at once: with one instruction on x86-64 with AVX2, and with two on an Apple M1. The unit of this pattern is a **group** of 256 numbers, and with a width of 3 it takes 256 × 3 bits, or 96 bytes.
 
 For this chapter nothing changes. The place of each field still follows from its number and the width. The exact rule is in the [description of the format](/format/) and in [`_bp256.h`](repo:src/kernels/_bp256.h).
 :::
 
 ## A width for each block
 
-[% set order, mixed, clocks = data.numbers.widths %]
+[% set order, mixed, clocks = data.numbers.widths %][% set hid = col["hits.HID"].c.encoding.split("[")[1].split("]")[0] | int %]
 A table is cut into row groups of 131,072 rows. What if a whole row group had one minimum and one width? Then the width would have to fit the whole range of values, from the smallest to the largest. Neighbours are usually closer to each other than that. So barrow cuts each row group again, into 128 **blocks** of 1,024 values. Each block has a minimum and a width of its own.
 
 The figure shows a real column, the start times of taxi trips. As a whole, the first row group needs [[ order.one.clean.width ]] bits for each value. Most of its blocks need 12 to 14.
@@ -108,9 +108,9 @@ The figure shows a real column, the start times of taxi trips. As a whole, the f
 <figcaption>The width of each of the 128 blocks in one row group. Each bar is one block, and the dashed line is the width that all of them would need together. The bars are read from a barrow file. The two sizes with one width for all are computed. Switch to the shuffled rows: the values are from the same column, and the widths can no longer help. “Patches” are explained in the next section.</figcaption>
 </figure>
 
-Two things to notice. First, the order of the rows matters. The same trips in random order take [[ (mixed.bytes / order.bytes) | x ]] as much in this row group, because now each block has trips from both months. If you can choose, sort a table before you write it, by the column that you filter most. Second, blocks do not help everywhere. In the third column, nearly all of the saving comes from something else.
+Two things to notice. First, the order of the rows matters. With all trips of the file in random order, the first row group takes [[ (mixed.bytes / order.bytes) | x ]] as much, because now each block has trips from both months. If you can choose, sort a table before you write it, by the column that you filter most. Second, blocks do not help everywhere. In the third column, nearly all of the saving comes from something else.
 
-Why 1,024? A block needs a **header**, with its width, its smallest and its largest value. That is usually 3 to 5 bytes ([decision 10](/decisions/#n10)), so blocks must not be too small. They must not be too large either, or a single strange value spoils too many neighbours. And 1,024 unpacked numbers take 8 KB, which fits into the fastest memory of a processor. The blocks have a second use: with the smallest and the largest value of each, a filter can skip a block without looking inside. That is for [chapter 6](/report/filters/).
+Why 1,024? The number comes with the kernels, the packing loops that barrow took from [hotkernels](https://sofeikov.github.io/hotkernels/). Nobody has measured other sizes in barrow. But it is easy to see what pulls in each direction. A block needs a **header**, with its width, its smallest and its largest value. That is usually 3 to 5 bytes ([decision 10](/decisions/#n10)), so blocks must not be too small. They must not be too large either, or a single strange value spoils too many neighbours. And 1,024 unpacked numbers take 8 KB, which fits into the fastest memory of a processor. The blocks have a second use: with the smallest and the largest value of each, a filter can skip a block without looking inside. That is for [chapter 6](/report/filters/).
 
 ## Patches: when one number does not fit
 
@@ -127,18 +127,18 @@ The figure starts with such a block, and with the patches off. Switch them on.
 
 How does the writer find the best width? It could pack each block with all 65 widths and take the smallest result. It counts instead ([`_bitpacked.c`](repo:src/kernels/_bitpacked.c)):
 
-1. Take a value from the middle of the block. For every 8th value, note how many bits its distance from there has, upwards or downwards.
-2. Now it is easy to say, for each possible range, how many values would lie outside, and how many bytes the fields and the patches would take. Take the smallest.
+1. Take nine values from all over the block, and of these the one in the middle by size. For every 8th value of the block, note how many bits its distance from there has, upwards or downwards.
+2. From these counts it is easy to say, for each possible range, how many values would lie outside. That gives the bytes of the fields and the patches. Take the range with the fewest bytes.
 3. Go through all values once more, to get the exact minimum, width and patches for this range.
 
 The range is cut on both sides, because bad values can be small too. Think of a column of times in which a missing time was saved as 0. Then the minimum of the fields is not 0, but the smallest *good* time, and the zeros are patches.
 
 Patches have rules, because they also cost time. A filter compares the packed fields first, and then the patches one by one. So at most 1 value in 8 may be a patch, and patches must make the block at least 5% smaller. If not, the block stays without.
 
-What remains of the good properties? All of them, nearly. To read one value, barrow first searches the list of the block for the position. The list is sorted, so this takes a few steps. Then it reads the field.
+From here on, three questions come back for each encoding. What does a filter have to do? What does it cost to read one value? And which numbers are bad for it? For bit-packing with patches:
 
-- **A filter** compares fields without unpacking them, then the patches.
-- **One value** is a search in at most 128 patches, a few bits, and an addition.
+- **A filter** compares the packed fields, then the patches.
+- **One value** is a search in at most 128 patches, a few bits, and an addition. The list of patches is sorted, so the search takes a few steps.
 - **Bad for** numbers that use their whole range at random. Random 60-bit numbers still take 60 bits.
 
 ## Differences: numbers that rise
@@ -162,7 +162,7 @@ If all steps are equal, nothing is left to store, and the width is 0. The column
 
 DELTA has a price that FOR does not have. A field says nothing alone. To compare a value, or to read it, barrow must add up the fields before it. This is the reason for the blocks to be independent: each has its own first number, so barrow never adds up more than one block.
 
-The writer therefore takes DELTA only when it is worth it. In a block that never falls, it must save at least 2 bits for each value. In a block where some number is smaller than the one before, DELTA must make the block half as large. The first rule is milder because of what filters do with rising numbers. Each block then covers its own piece of the range. For "all measurements between 9 and 10 o'clock", the smallest and largest value decide nearly every block. Only the blocks at the two ends of the hour must be added up.
+The writer therefore takes DELTA only when it is worth it. In a block that never falls, it must save at least 2 bits for each value. In a block where some number is smaller than the one before, DELTA must make the block half as large. The first rule is milder, because a filter seldom looks inside a block of rising numbers. Each block covers its own piece of the range. For "all measurements between 9 and 10 o'clock", the smallest and the largest value decide nearly every block. Only the blocks at the two ends of the hour must be added up.
 
 - **A filter** looks at the bounds of the block first. If they do not decide, it adds up the block and compares the numbers.
 - **One value** needs the fields before it in the same block, at most 1,023. barrow adds them up in groups of 256.
@@ -232,7 +232,7 @@ With $s$ from 0 to 18 there are 55 different ways. Type a number and see which o
 <figcaption>One float, its 64 bits, and the 55 ways to store it as a whole number. Try 0.333333 and then 1/3: six typed digits are fine, and a third is not. Click a × to see which bits come back wrong. The arithmetic is that of the C code. Where several ways work, the figure takes the one with the smallest whole number. A real block does not choose a way for each number: all its values share one, and the numbers for which that one fails are exceptions.</figcaption>
 </figure>
 
-The writer cannot try 55 ways on 131,072 values. It takes 64 values, spread over a few blocks, and counts for each way how many of them come back. The best ones are measured on whole blocks, in bytes. Two ways are left for the row group, and each block uses the first one, or the second if that is smaller for it. All this is in [`_decimal.c`](repo:src/kernels/_decimal.c).
+The writer cannot try 55 ways on 131,072 values. It takes 60 values from six blocks, and counts for each way how many of them come back. The best four are measured on these six blocks, in bytes. Two ways are left for the row group. Each block uses the first one. Only if that fails for more than 1 value in 16, the block tries the second as well, and takes the smaller result. All this is in [`_decimal.c`](repo:src/kernels/_decimal.c).
 
 It is worth it for real columns. `trip_distance` has two decimals and takes [[ bits("taxi.trip_distance") ]] bits, `temperature` takes [[ bits("sensors.temperature") ]].
 
@@ -246,7 +246,7 @@ A few special values are always exceptions: `NaN`, the infinities, and −0.0, w
 
 - **A filter** translates its constant into a whole number. `price > 19.99` becomes "whole number 2000 or more". To be exact, barrow searches for the smallest whole number whose float passes the condition, with the same arithmetic that decodes it. Then it compares packed fields. The exceptions are compared as floats.
 - **One value** is a search in the exceptions of the block, a few bits, and a division or multiplication.
-- **Bad for** computed floats. And 32-bit floats never get this encoding: barrow keeps their 32 bits, and only a dictionary or repeated values can make them smaller.
+- **Bad for** computed floats. And 32-bit floats never get this encoding. barrow reads their 32 bits as a whole number, and gives that to the other encodings.
 
 ::: note Not the decimal type
 Some databases and Arrow have a type called decimal, for exact amounts of money. barrow has no such type and refuses these columns. The encoding in this section is only a way to store ordinary floats.
@@ -298,15 +298,15 @@ Some numbers are large, scattered, and few. Postal codes are like this: 90210, 1
 
 [Chapter 1](/report/columns/) had a **dictionary** for texts: each different value once, sorted, and for each row the place in this list, its **code**. **DICT** does the same for numbers. The entries are 10001, 60614 and 90210. The rows are 2, 0, 2, 1, 0, 0, and need 2 bits each. The codes are a kid. They are usually bit-packed, but they can also have runs.
 
-**Why sorted?** Because then the codes have the same order as the numbers. `zip >= 60000` is true for the entries from 60614 on, so it is the same as `code >= 1`. A comparison of numbers stays a comparison of codes, on packed fields. In a dictionary without order, the entries that pass could be anywhere, and each code would have to be looked up in a table. The order has a second use. Each packed block knows its smallest and largest code, and these now say something about the numbers in the block, so a filter can skip blocks here too.
+**Why sorted?** Because then the codes have the same order as the numbers. `zip >= 60000` is true for the entries from 60614 on, so it is the same as `code >= 1`. A comparison of numbers stays a comparison of codes, on packed fields. In a dictionary without order, the entries that pass could be anywhere, and each code would have to be looked up in a table. The order has a second use. Each packed block knows its smallest and largest code. Because the codes are in order, these stand for the smallest and largest number of the block. So a filter can skip blocks here too.
 
 For floats there is a small print. They are sorted by their bits. For positive numbers that is the same order, and negative ones come after them, in reverse. So barrow tests each entry of a dictionary of floats once. If the entries that pass are neighbours, it goes on with a range of codes, as before.
 
-A dictionary belongs to one row group, and has at most 65,536 entries. So a code never needs more than 16 bits. In the first row group of the taxi file, `fare_amount` has [[ col["taxi.fare_amount"].c.encoding.split("[")[1].split("]")[0] ]] different fares. It is a float with two decimals, but the writer found the dictionary to be better than DECIMAL. The column takes [[ bits("taxi.fare_amount") ]] bits per value.
+A dictionary belongs to one row group, and has at most 65,536 entries. So a code never needs more than 16 bits. In the first row group of the taxi file, `fare_amount` has [[ col["taxi.fare_amount"].c.encoding.split("[")[1].split("]")[0] ]] different fares. It is a float with two decimals, so DECIMAL would work too. But a few hundred fares need fewer bits as codes than as numbers of cents, and the writer takes the dictionary. The column takes [[ bits("taxi.fare_amount") ]] bits per value.
 
 - **A filter** looks up its constant in the sorted entries, once, and compares codes.
 - **One value** is a code, and then a look into the list of entries. The list is unpacked as a whole when the column of this row group is first used.
-- **Bad for** columns with many different values. The entries must be stored too. `HID` in the web data has more than 65,000 different values in its first row group. A dictionary is still used there, but in most of the other row groups the writer prefers bit-packing.
+- **Bad for** columns with many different values. The entries must be stored too. `HID` in the web data has [[ hid | n ]] different values in its first row group. That is just below the limit, and the writer still takes a dictionary. Most of the other row groups have more than 65,536, and are bit-packed.
 
 ## Nulls keep their place
 
@@ -330,7 +330,7 @@ The cost: in a column that is mostly null, the places still take space, though r
 
 ## The small lists beside the numbers
 
-Around the packed bits there are many short lists: the minimum of each block, the positions of the patches, the exceptions. They should be small too, but it is not worth packing them by the bit. barrow stores each of them as a **narrow array**. That is the first idea of this chapter once more, in whole bytes. Subtract the minimum, and use 0, 1, 2, 4 or 8 bytes for each number, whatever is enough. For example, 1000, 1003, 1001 become "1000, one byte each" and the bytes 0, 3, 1. If all are equal, there are 0 bytes for each.
+Around the packed bits there are many short lists: the smallest value of each block, the distance from there to the largest, the number of patches, the offsets of the patches. They should be small too, but it is not worth packing them by the bit. barrow stores each of these as a **narrow array**. That is the first idea of this chapter once more, in whole bytes. Subtract the minimum, and use 0, 1, 2, 4 or 8 bytes for each number, whatever is enough. For example, 1000, 1003, 1001 become "1000, one byte each" and the bytes 0, 3, 1. If all are equal, there are 0 bytes for each.
 
 The same form is also an encoding for whole columns, called **RAW**. It is used when nothing smaller is worth it. For floats that nothing helps, RAW is just their 64 bits.
 
@@ -347,7 +347,7 @@ Some of these are worth a look:
 
 - **Small numbers with a few huge ones** take [[ per(shape["Small numbers with a few huge ones"].bytes) ]] bits, as the small numbers alone do. Without patches, only a third of the blocks would keep their 7 bits. The others have at least one huge number, and would need up to 40.
 - **Times on full seconds** need [[ per(shape["Times on full seconds"].alone.bitpack.bytes) ]] bits as offsets, and [[ per(shape["Times on full seconds"].bytes) ]] with the divisor.
-- **Large ids** differ only in how many there are. A thousand different ones fit a dictionary, and take [[ per(shape["Large ids, few different"].bytes) ]] bits each. If all are different, they take [[ per(shape["Large ids, all different"].bytes) ]].
+- **Large ids** differ only in how many there are. A thousand different ones fit a dictionary, and take [[ per(shape["Large ids, few different"].bytes) ]] bits each: 10 for the code, and the rest for the entries. If all are different, they take [[ per(shape["Large ids, all different"].bytes) ]].
 
 You can do the same with your own columns. `sizes()` gives the bytes of each column, and `describe()` says how each row group is stored. Here `[0]` takes the first:
 
@@ -404,12 +404,12 @@ Here are all of them side by side:
 
 Two properties run through the table. For numbers, barrow uses only encodings that have them.
 
-**A filter runs on the packed form.** It translates its constant, and leaves the numbers as they are. DELTA is the exception: its blocks are added up first, unless their bounds have already decided.
+**A filter runs on the packed form.** It translates its constant, and leaves the numbers as they are. DELTA is the main exception: its blocks are added up first, unless their bounds have already decided. A list of constants (`IN`) can be another: DECIMAL is unpacked for it.
 
 **Any value can be found without decoding those before it.** This is what a general compressor cannot offer. But it is worth saying exactly how far it holds:
 
 - When a column of a row group is used for the first time, barrow reads all its bytes once, to compare a [checksum](/report/trust/). You can switch that off.
-- It then unpacks the small parts: the headers of the blocks, the positions of patches, the ends of runs, and the entries of a dictionary. The packed fields stay as they are.
+- It then unpacks the small parts: the headers of the blocks, the patches, the ends of runs, and the entries of a dictionary. The packed fields stay as they are.
 - After that, one value costs a little arithmetic, and sometimes a search in a short sorted list that belongs to its block. Only DELTA adds up values that come before, and never more than the 1,023 in the same block.
 
 So a lookup is cheap once the column is open, and the first one pays for the opening. [Chapter 9](/report/rows/) is about such lookups.

@@ -33,7 +33,7 @@ export default async function mount(el) {
   const data = await loadData("takes");
   const state = { set: SETS[el.dataset.set] ? el.dataset.set : "hits", rows: COUNTS.includes(el.dataset.rows) ? el.dataset.rows : "1" };
   const stage = h("div", { class: "w-stage tk" }), words = h("p", { class: "w-note", "aria-live": "polite" });
-  const numbers = [stat("barrow, open file", "hot"), stat("fastest other, open file"), stat("barrow, new handle", "hot"), stat("fastest other, new handle")];
+  const numbers = [stat("barrow, file stays open", "hot"), stat("fastest other, stays open"), stat("barrow, opened each time", "hot"), stat("fastest other, opened each time")];
 
   // One scale for all states, so that a dot moves only when the time changes.
   const times = Object.values(data).flatMap((engines) => Object.values(engines).flatMap((e) => Object.values(e)));
@@ -54,7 +54,7 @@ export default async function mount(el) {
         head: i ? null : titles[g], label: e[1], sub: e[2], values: [{ value: time(e), tone: e[3], text: fmtMs(time(e)) }],
         tip: `<p><b>${name(e)}</b></p>${COUNTS.map((n) => `<div>${count(n)} <b>${fmtMs(engines[e[0]][n])}</b></div>`).join("")}`,
       }))),
-      base: ticks[0], log: true, ticks, format: (t) => (t === high ? "" : t === 1 || t === 100 ? `${t} ms` : String(t)), label: `Median time to fetch ${count(state.rows)}`,
+      base: ticks[0], log: true, ticks, format: (t) => (t === high ? "" : `${t} ms`), label: `Median time to fetch ${count(state.rows)}`,
     }), h("div", { class: "tk-legend" }, legend([["barrow", "barrow"], ["duckdb", "DuckDB, own file"], ["parquet", "a Parquet file"], ["other", "Vortex and Lance"]])),
     table(["Dataset", "File", "Reader", ...COUNTS.map(count)], Object.entries(SETS).flatMap(([set, { label }]) => [["open", OPEN], ["new", NEW]]
       .flatMap(([kind, list]) => list.map((e) => [label, kind, name(e), ...COUNTS.map((n) => fmtMs(data[set][e[0]][n]))])))));
@@ -68,7 +68,7 @@ export default async function mount(el) {
       return `${where}, barrow and ${name(other)} take about the same time. `;
     };
     words.textContent = `${count(state.rows)[0].toUpperCase()}${count(state.rows).slice(1)} from ${SETS[state.set].label} (${SETS[state.set].words}). `
-      + say(OPEN[0], best[0], "With an open file") + say(NEW[0], best[1], "With a new handle for each call") + "Each step of the scale is ten times the one before.";
+      + say(OPEN[0], best[0], "With an open file") + say(NEW[0], best[1], "When each call opens the file") + "Each step of the scale is ten times the one before.";
   }
 
   const control = (label, key, options) => h("span", {}, h("span", { class: "w-label" }, label), " ", seg(options, state[key], (v) => { state[key] = v; draw(); }));

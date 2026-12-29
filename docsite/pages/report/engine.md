@@ -8,14 +8,11 @@ A filter ends with a **bitmap**: one bit for each row of a [row group](/report/f
 
 Some questions are answered by the bitmap alone. `count(*)` is the number of ones in it. A processor counts the ones of 64 rows with a few instructions.
 
-For all other questions, barrow needs values. It takes them in portions of up to 1,024 rows, one block of a column. How it reads them depends on how many rows are left:
-
-- **Many rows are left.** The reader unpacks each block that has at least one passing row, and picks the rows from it.
-- **Fewer than 1 row in 10 is left.** The reader makes a list of the row numbers and fetches these values one by one. It never unpacks the rest.
+For all other questions, barrow needs values. It takes them in portions of up to 1,024 rows, as many as a block has. [Chapter 6](/report/filters/#decode-late) showed how it reads them: whole blocks if many rows are left, and single values if fewer than 1 row in 10 is.
 
 Then the query updates its results: first the count for all rows of the portion, then the sum for all of them, then the next result. One kind of work at a time suits a processor better than many kinds for each row.
 
-A function that makes one value from many rows, such as `count`, `sum`, `avg`, `min` or `max`, is an **aggregate**. The average is not work of its own. It is a sum divided by a count. A query that asks for `sum(tip)` and `avg(tip)` adds the tips up once.
+A function that makes one value from many rows, such as `count`, `sum`, `avg`, `min` or `max`, is an **aggregate**. The average needs no work of its own, because it is a sum divided by a count. A query that asks for `sum(tip)` and `avg(tip)` adds the tips up once.
 
 ## Sums without unpacking
 
@@ -37,13 +34,13 @@ The same trick works for other forms:
 | smallest value and distances | smallest value × number of rows, plus the sum of the distances |
 | runs, such as 4 times 5, 3 times 0, 2 times 7 | value × length for each run: 5×4 + 0×3 + 7×2 = 34 |
 | one frequent value and a few others | frequent value × its rows, plus the others |
-| values with a common factor | factor × the sum of the small numbers |
+| values with a common divisor | divisor × the sum of the small numbers, plus the smallest value × number of rows |
 
-The [bounds in the footer](/report/file/) help here too. Before the sum begins, they say how large the values can be. Smallest and largest value times the number of rows show if the sum always fits into 64 bits. If it does, barrow adds with 64 bits. If not, it uses 128 bits, which are slower.
+The [bounds in the footer](/report/file/) help here too. Before the sum begins, they say how large the values can be. If no trip has more than 9 passengers, then 15 million trips have at most 135 million. Such a sum always fits into 64 bits, and barrow adds with 64 bits. If the bounds allow a sum that does not fit, it uses 128 bits, which are slower.
 
-**The smallest and largest value** are even cheaper. The footer has both for each row group. Q6 of the benchmark asks for the first and last date of [[ q.cb06.stats.rows_scanned | n ]] rows. barrow reads [[ q.cb06.stats.bytes_touched ]] bytes of column data for it. For texts with a [dictionary](/report/strings/), the smallest and largest code are enough, because the dictionary is sorted.
+**The smallest and largest value** are even cheaper. The footer has both for each row group. Here is an example from ClickBench, a public benchmark with 43 queries on the log of a website. This site calls them Q0 to Q42. Q6 asks for the first and last date of [[ q.cb06.stats.rows_scanned | n ]] rows. barrow reads [[ q.cb06.stats.bytes_touched ]] bytes of column data for it. For texts with a [dictionary](/report/strings/), the smallest and largest code are enough, because the dictionary is sorted.
 
-These short ways have limits. They need a row group in which **all** rows pass the filter, and a query without groups. If the filter leaves only some rows, the values must be read. If a column has empty places, its sum is made the long way. And columns of floats are always added number by number. [Chapter 8](/report/threads/#why-a-sum-of-floats-needs-an-order) shows why.
+These short ways have limits. They need a row group in which **all** rows pass the filter, and a query without groups and without a join. If the filter leaves only some rows, the values must be read. If a column has nulls, its sum is made the long way. And columns of floats are always added number by number. [Chapter 8](/report/threads/#why-a-sum-of-floats-needs-an-order) shows why.
 
 ## Groups, for someone who has never seen a hash table
 
@@ -63,7 +60,7 @@ print(trips)
 {'San Francisco': 2, 'Rio de Janeiro': 1}
 ```
 
-The question is how `trips[city]` finds its place. To compare the city with all cities seen so far would take very long when there are many. So Python and all databases use a **hash table**. It works in three steps:
+The question is how `trips[city]` finds its place. To compare the city with all cities seen so far would take very long when there are many. So Python and most databases use a **hash table**. It works in three steps:
 
 1. A **hash function** makes a number from the text, its **hash**. The same text always gives the same number. Different texts nearly always give different ones.
 2. The table is a row of numbered boxes. The hash says in which box to look. With 8 boxes, divide the hash by 8 and take the remainder.
@@ -90,7 +87,7 @@ There is one difficulty. Each row group has a dictionary of its own, with only i
 
 <figure class="widget">
 <div data-widget="groupcodes"></div>
-<figcaption>The same query done twice: with the text of each row, and with codes. Go through the rows one by one, and watch what is counted in the table. Row 9 begins a new row group: the codes change their meaning, and the array starts again. The hash here only adds up the letters, so that you can follow it, and the table has 8 boxes. The table of barrow begins with 1,024.</figcaption>
+<figcaption>The same query done twice: with the text of each row, and with codes. Go through the rows one by one, and watch what is counted in the table. Row 9 begins a new row group: the codes change their meaning, and the array starts again. The hash here only adds up the letters, so that you can follow it, and the table has 8 boxes. The table for texts in barrow begins with 2,048.</figcaption>
 </figure>
 
 The work with text is now done once for each entry of a dictionary, and no longer once for each row. A row group has up to 131,072 rows. The column `payment_type` of the taxi data has [[ data.engine.groups.taxi2.groups ]] different values. So in each row group barrow looks up at most [[ data.engine.groups.taxi2.groups ]] texts, and all other rows need only their codes.
@@ -105,25 +102,25 @@ ClickBench has a good example. Its rows lie sorted by a few columns, and the vis
 
 ### Two keys
 
-`GROUP BY engine, phrase` makes one group for each pair. barrow turns every key into a small number first. A number is stored as its distance to the smallest one, and a text gets the number that was found through its code. If both keys are numbers and fit into 16 bits together, the pair is a position in an array again. Otherwise the small numbers go into the hash table. No text is read there either: to hash two small numbers is much cheaper than to hash a text.
+`GROUP BY engine, phrase` makes one group for each pair. barrow turns every key into a small number first. A number is stored as its distance to the smallest one, and a text gets the number that was found through its code. If both keys are numbers and fit into 16 bits together, the pair is a position in an array again. Example: a weekday needs 3 bits and an hour needs 5, so together they are one of 256 places. Otherwise the small numbers go into the hash table. No text is read there either: to hash two small numbers is much cheaper than to hash a text.
 
 ## When nearly every row is its own group
 
-Sometimes there is nothing to group. Q32 of ClickBench groups by the number of a page view and the address of the visitor. That pair is different in nearly each row. The query makes [[ data.engine.groups.cb32.groups | n ]] groups from [[ data.engine.groups.cb32.rows | n ]] rows.
+Sometimes there is nothing to group. Q32 of ClickBench groups by the number of a page view and the address of the visitor. That pair is different in nearly every row. The query makes [[ data.engine.groups.cb32.groups | n ]] groups from [[ data.engine.groups.cb32.rows | n ]] rows.
 
-This is slow in every engine, and the reason is memory. A processor has a small and very fast memory beside each core, the **cache**. A value in the cache takes a few steps to read. A value outside of it takes a hundred steps or more. A hash table for 2,000,000 groups needs 32 MB just for its boxes. Each row jumps to a random place in it, and most of these places are not in the cache.
+Such a query is hard for every engine, and the usual reason is memory. The processor has a small and very fast memory of its own, the cache. [Chapter 1](/report/columns/#how-far-away-a-byte-is) has typical times: about 1 ns for a value in the cache, and about 100 ns for one in main memory. A hash table for 2,000,000 groups has 4,194,304 boxes of 8 bytes, which is 34 MB. Each row jumps to a random place in it, and most of these places are not in the cache.
 
 So barrow does not let a table grow that large, when it sees that the groups do not repeat:
 
-- A thread with 32,768 groups looks back. If the rows so far made fewer than four rows per group, the table brings little. The thread puts it aside and starts with an empty one. A table with 32,768 groups needs 0.5 MB for its boxes.
+- A thread, which is one of the workers that share a query, looks back when it has 32,768 groups. If a group has fewer than four rows on average, the table saves little work. The thread puts it aside and starts with an empty one. A table with 32,768 groups needs 0.5 MB for its boxes.
 - If there were hardly any repeated keys at all, the thread stops looking. It takes each further row of the row group as a group of its own.
-- What is put aside is sorted into 256 parts by the first bits of the hash. The same key always has the same hash, so it is always in the same part. At the end each part is put together alone, and a part is small enough for the cache.
+- Now one key can be in several of the tables that were put aside, and these groups must be joined at the end. So each table is sorted into 256 parts by the first bits of the hash. The same key always has the same hash, so it is always in the same part. At the end each part is put together alone. Of 2,000,000 groups, a part has about 8,000, and they fit into the cache.
 
-This makes such a query bearable, not fast. On one thread Q32 takes [[ q.cb32.t1.new | ms ]] in barrow and [[ q.cb32.t1.native | ms ]] in DuckDB from its own file. Q7, which has [[ data.engine.groups.cb07.groups ]] groups, takes [[ q.cb07.t1.new | ms ]] in barrow. (These files were written with `text="[[ data.run.text ]]"`, and barrow compares the checksum of all data that it reads.)
+This makes such a query bearable, not fast. On one thread Q32 takes [[ q.cb32.t1.new | ms ]] in barrow and [[ q.cb32.t1.native | ms ]] in DuckDB from its own file. Compare this with a query that has few groups. `taxi2` has [[ data.engine.groups.taxi2.rows | n ]] rows, seven times as many. It puts them into [[ data.engine.groups.taxi2.groups ]] groups, and takes only [[ q.taxi2.t1.new | ms ]] in barrow. (These files were written with `text="[[ data.run.text ]]"`, and barrow compares the checksum of all data that it reads.)
 
 ### The first ten
 
-Most of these queries end with `ORDER BY c DESC LIMIT 10`. Nobody reads two million groups. To sort all of them for ten would be waste. barrow keeps the ten best groups seen so far. It compares each new group with the worst of the ten. Nearly all groups lose this one comparison and are gone.
+Most of these queries end with `ORDER BY c DESC LIMIT 10`. Nobody reads two million groups. To sort all of them for ten would be a waste. The groups are put together in parts, as above. In each part, barrow keeps the ten best groups seen so far. It compares each new group with the worst of the ten. Nearly all groups lose this one comparison and are gone. At the end, the best ten of all parts are the result.
 
 A query of barrow can sort groups only by a result or a key, and it never sorts plain rows. Without `order_by` and `limit`, up to 16,384 groups come out sorted by their keys, and the order of more groups is not defined.
 
@@ -171,7 +168,7 @@ The trip from zone 12 is gone, because no zone has this number.
 
 This order is bad if the second table is large too. Suppose a filter leaves 5,000 trips, and the second table has 2,000,000 rows. Then barrow would build a table for all 2,000,000 rows, only to look up 5,000.
 
-So for a second table with at least 16,384 rows, and a filter on the first one, barrow changes the order. It runs the filter first. If few rows are left, it goes through them once, and marks the hash of each key in a bitmap. Then it reads the second table, and leaves out each row whose bit is not set.
+So for a second table with at least 16,384 rows, and a filter on the first one, barrow changes the order. It runs the filter first. If the rows that are left are at most a quarter as many as the second table has, it goes through them once, and marks the hash of each key in a bitmap. Then it reads the second table, and leaves out each row whose bit is not set.
 
 ```mermaid A join with a large second table. The bitmap is small, and it keeps nearly all rows of the second table out of memory.
 flowchart TB
@@ -256,12 +253,12 @@ Four ideas of this chapter and the last one can be switched off, one by one, in 
 
 <figure class="widget">
 <div data-widget="switches" data-idea="dict_group"></div>
-<figcaption>Each bar shows how many times longer a query takes when one idea is off, and all others stay on. Choose the idea at the top. The scale is the same for all four. Point at a bar to see the query in SQL. Measured on [[ data.run.machine.cpu ]] with one thread and a file that stays open.</figcaption>
+<figcaption>Each bar shows how many times longer a query takes when one idea is off, and all others stay on. Choose the idea at the top. The scale is the same for all four. Point at a bar to see the query in SQL. Measured on an [[ data.run.machine.cpu ]] with one thread, a file that stays open, and no comparison of checksums.</figcaption>
 </figure>
 
-Without groups on codes, [[ data.switches | selectattr('dict_group', 'gt', 1.1) | list | length ]] of [[ data.switches | length ]] queries take more than 10% longer. The others have no groups, or groups that need the hash table in any case, or they spend their time somewhere else. The other three ideas look alike: **no idea helps all queries. Each one helps some, and a few of them very much.**
+Without groups on codes, [[ data.switches | selectattr('dict_group', 'gt', 1.1) | list | length ]] of [[ data.switches | length ]] queries take more than 10% longer. There are four reasons why the others do not. Some have no groups. Some have large numbers as keys, and these go into the hash table in any case (Q30 to Q32). Some take their key from a joined table, where the row number is used with the switch off as well (taxi7). And in some, the filter leaves so few rows that there is little to group (Q7 and Q21). The other three ideas look alike: **no idea helps all queries. Each one helps some, and a few of them very much.**
 
-Two more things to know when you read the figure. The largest bar of zone maps belongs to Q6, which needs no data with them, so any reading is many times slower. And a switch does not remove all traces of an idea: without zone maps, the bounds of the blocks inside of a row group are still used ([decision 26](/decisions/#n26)).
+Two more things to know when you read the figure. **Zone maps** are the bounds in the footer. With them, Q6 reads no data at all, so any reading takes many times as long, and Q6 has the largest bar. And a switch does not remove all traces of an idea: without zone maps, the bounds of the blocks inside of a row group are still used ([decision 26](/decisions/#n26)).
 
 ::: takeaway What to remember
 - A sum can be made from the packed form: smallest value times rows, or value times length of a run.

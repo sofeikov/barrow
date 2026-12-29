@@ -185,9 +185,11 @@ export const css = `
 .or-dict span.on { background: var(--e-dict-soft); border-color: var(--e-dict); color: var(--ink); font-weight: 700; }
 .or-runs { position: relative; margin-top: .6rem; padding-bottom: 1.2rem; }
 .or-runs > div { display: flex; gap: 1px; }
-.or-runs i { display: grid; place-items: center; height: 1.7rem; background: var(--e-rle-soft); border: 1px solid var(--e-rle); border-radius: 2px; font-style: normal; font-size: .72rem; font-weight: 700; color: var(--ink); min-width: 0; overflow: hidden; }
-.or-runs i.asked { background: var(--bg-raised); } .or-runs i.on { background: var(--hot-soft); border-color: var(--hot); box-shadow: inset 0 0 0 1px var(--hot); }
-.or-runs em { position: absolute; bottom: 0; font-style: normal; font-size: .72rem; color: var(--ink); transform: translateX(-50%); white-space: nowrap; }
+.or-runs i { display: grid; place-items: center; height: 1.7rem; background: var(--e-rle-soft); border: 1px solid var(--e-rle); border-radius: 2px; font-style: normal; font-size: .72rem; font-weight: 700; color: var(--ink); min-width: 0; }
+.or-runs i.asked, .or-runs i.on { min-width: .95rem; }             /* room for its number */
+.or-runs i.asked { background: var(--bg-raised); } .or-runs i.on { position: relative; background: var(--hot-soft); border-color: var(--hot); box-shadow: inset 0 0 0 1px var(--hot); }
+.or-runs em { position: absolute; top: calc(100% + 3px); font-style: normal; font-size: .72rem; font-weight: 400; line-height: 1rem; color: var(--ink); white-space: nowrap; }
+.or-runs em.after { transform: translateX(-.36rem); } .or-runs em.before { transform: translateX(.36rem); }
 .or-codes { display: flex; flex-wrap: wrap; gap: 3px; margin-top: .55rem; }
 .or-codes span { display: grid; text-align: center; font-family: var(--mono); font-size: .76rem; border: 1px solid var(--e-text); background: var(--e-text-soft); border-radius: 4px; padding: .1rem .3rem; white-space: pre; }
 .or-codes small { font-size: .7rem; color: var(--muted); }
@@ -232,13 +234,13 @@ export default async function mount(el) {
   const files = seg([{ value: "open", label: "was used before" }, { value: "new", label: "was just opened" }], state, (v) => { state = v; draw(); });
 
   const ask = h("div", { class: "or-ask", "aria-live": "polite" }), steps = h("ol", { class: "or-steps" }), both = h("div", { class: "or-both" }), note = h("p", { class: "w-note", "aria-live": "polite" });
-  const mine = stat("barrow reads", "hot"), theirs = stat("Parquet: read"), plain = stat("Parquet: after decompression"), values = stat("Parquet: values in the page, one is kept");
+  const mine = stat("barrow reads", "hot"), theirs = stat("Parquet: read"), plain = stat("Parquet: after decompression"), values = stat("Parquet: values in the page");
 
   const b = (text) => h("b", {}, text);
 
   // The words and pictures between "which row group" and the value.
   function details(x) {
-    const block = [`Which block? Blocks have ${fmtN(BLOCK)} values: ${fmtN(x.rest)} = ${x.block} × ${fmtN(BLOCK)} + ${x.at}. So it is number ${fmtN(x.at)} in `, b(`block ${x.block}`), "."];
+    const block = [`Which block? Blocks have ${fmtN(BLOCK)} values: ${fmtN(x.rest)} = ${x.block} × ${fmtN(BLOCK)} + ${fmtN(x.at)}. So it is number ${fmtN(x.at)} in `, b(`block ${x.block}`), "."];
     const header = (more) => ` The header of this block says: ${x.w} bits for each ${more}.`;
     if (column === "price" || column === "city") {
       const f = x.field, i = x.at % GROUP;
@@ -273,8 +275,11 @@ export default async function mount(el) {
         [["Search there for the first run that ends behind this row. The numbers show the order in which barrow looks: ", b(`${x.probes.length} ${x.probes.length === 1 ? "look" : "looks"}`), "."],
           h("div", { class: "or-runs" }, h("div", {}, parts.map((p) => {
             const k = x.probes.indexOf(p.r);
-            return h("i", { style: `flex:${p.end - p.begin} 1 0`, class: p.r === x.run ? "on" : k >= 0 ? "asked" : "" }, k >= 0 ? k + 1 : "");
-          })), h("em", { style: `left:${Math.min(94, Math.max(6, (100 * (x.at + 0.5)) / BLOCK))}%` }, "▲ the row"))],
+            // The arrow stands at the row, inside of its run. Its words go to the side where there is room.
+            const place = (100 * (x.at + from + 0.5 - p.begin)) / (p.end - p.begin);
+            const arrow = p.r !== x.run ? null : x.at < BLOCK * 0.6 ? h("em", { class: "after", style: `left:${place}%` }, "▲ the row") : h("em", { class: "before", style: `right:${100 - place}%` }, "the row ▲");
+            return h("i", { style: `flex:${p.end - p.begin} 1 0`, class: p.r === x.run ? "on" : k >= 0 ? "asked" : "" }, k >= 0 ? k + 1 : "", arrow);
+          })))],
         [["Run ", b(fmtN(x.run)), ` has the rows ${fmtN(begin)} to ${fmtN(x.runs.end[x.run] - 1)} of the row group. Its value is stored once.`]]];
     }
     const length = x.to - x.from, packed = x.touched[0].bytes + (x.touched.length > 2 ? x.touched[1].bytes : 0);
@@ -324,7 +329,7 @@ export default async function mount(el) {
     const words = [];
     if (fresh) words.push(`barrow reads the whole chunk, because one checksum covers all of it. That is ${c.bytes > read.reduce((sum, p) => sum + p.bytes, 0) ? "more than the pages of the Parquet file, but it only runs the bytes through the checksum" : "less than the pages of the Parquet file"}. The next value from this chunk is as cheap as in the other state.`);
     else if (column === "user") words.push(`barrow reads ${touched + x.memory} bytes, all of them from memory: the ends and the values of the runs were unpacked when the chunk was opened.`);
-    else words.push(`barrow reads ${fmtN(touched)} bytes of the file${column === "note" ? ", nearly all of them for the frame" : ""}, and about ${x.memory} bytes that it keeps in memory for this block.`);
+    else words.push(`barrow reads ${fmtN(touched)} ${touched === 1 ? "byte" : "bytes"} of the file${column === "note" ? ", nearly all of them for the frame" : ""}, and about ${x.memory} bytes that it keeps in memory for this block.`);
     words.push(` A Parquet reader decompresses ${dictionary ? "the page with the row and the dictionary page" : "the page with the row"}, and throws away all values but one.`);
     note.textContent = words.join("");
   }

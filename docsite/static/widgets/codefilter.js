@@ -6,7 +6,8 @@
 // codes and gives one bit for each row. The words of the rows are never looked at.
 //
 // The model follows mask_dict() in src/node_str.c: the same binary search, >= as "not below", and codes that are not read
-// when no word or every word matches. It leaves out the bounds of blocks. In a file, "contains" is one search over the
+// when no word or every word matches. `compared` counts the comparisons of text: those of the searches, and for = one
+// more that tests whether the word at that place is the right one. It leaves out the bounds of blocks. In a file, "contains" is one search over the
 // joined text of many words, and more than 16 codes that match are looked up in a table.
 //
 // Attributes:
@@ -37,7 +38,8 @@ export const css = `
 .cf-word em { font-style: normal; font-size: .7rem; color: var(--muted); }
 .cf-word.hit { background: var(--hot-soft); border-color: var(--hot); font-weight: 650; }
 .cf-question { font-family: var(--mono); font-size: 1.05rem; font-weight: 650; padding: .55rem .8rem; border-radius: 8px; background: var(--hot-soft); border: 1px solid var(--hot); display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
-.cf-how { font-size: .82rem; color: var(--muted); margin: .5rem 0 0 !important; }
+.cf-how { font-size: .82rem; color: var(--muted); margin: .5rem 0 0 !important; min-height: 2.9em; }
+.cf-show { margin-top: .7rem; }
 .cf-rows { display: grid; grid-template-columns: repeat(16, minmax(0, 1fr)); gap: .5rem 3px; margin-top: .2rem; }
 .cf-row { display: grid; gap: 2px; text-align: center; font-family: var(--mono); font-size: .76rem; font-variant-numeric: tabular-nums; }
 .cf-row span { border: 1px solid var(--rule-strong); border-radius: 4px; padding: .12rem 0; transition: background .18s; }
@@ -48,7 +50,7 @@ export const css = `
 .cf-packed b { color: var(--hot); font-weight: 700; }
 .cf-words { font-size: .8rem; color: var(--muted); line-height: 1.6; margin: .7rem 0 0 !important; } .cf-words b { color: var(--ink); }
 .cf-title.cf-second { margin-top: 1.2rem !important; }
-@media (max-width: 40rem) { .cf-steps { grid-template-columns: minmax(0, 1fr); } .cf-rows { grid-template-columns: repeat(12, minmax(0, 1fr)); } .cf-dict { grid-template-columns: repeat(2, minmax(0, 1fr)); } .cf-word { grid-template-columns: 1.35rem minmax(0, 1fr) auto; gap: .3rem; padding-right: .3rem; } .cf-word em { font-size: .69rem; font-weight: 400; } }
+@media (max-width: 40rem) { .cf-steps { grid-template-columns: minmax(0, 1fr); } .cf-rows { grid-template-columns: repeat(12, minmax(0, 1fr)); } .cf-dict { grid-template-columns: repeat(2, minmax(0, 1fr)); } .cf-word { grid-template-columns: 1.35rem minmax(0, 1fr) auto; gap: .3rem; padding-right: .3rem; } .cf-word em { font-size: .69rem; font-weight: 400; } .cf-how { min-height: 5.8em; } }
 `;
 
 // dict_bound() of the C code: the first entry from `lo` on that is not below x, or with `after` the first above it. With
@@ -65,20 +67,26 @@ function bound(x, lo, after, prefix, seen) {
   return lo;
 }
 
-// The codes that match, the question that is left for the rows, and how it was found.
+// The codes that match, the words that were compared, how many comparisons that took, and how the codes were found.
 function translate(op, x) {
   const seen = [], range = (lo, hi) => WORDS.map((_, c) => c).filter((c) => c >= lo && c < hi);
-  if (x === "" && op !== "=" && op !== ">=") return { codes: range(0, 8), seen, how: "Every text contains and starts with nothing." };
+  if (x === "" && op !== "=") return { codes: range(0, 8), seen, compared: 0, how: op === ">=" ? "No text is below the empty one." : "Every text contains and starts with nothing." };
   if (op === "contains") {
-    return { codes: range(0, 8).filter((c) => WORDS[c].includes(x)), seen: range(0, 8), how: "The order of the words does not help here, so each word is tested once. Then the codes that match are collected." };
+    const codes = range(0, 8).filter((c) => WORDS[c].includes(x));
+    return { codes, seen: range(0, 8), compared: 8, how: "The order of the words does not help here, so each word is tested once. " + (codes.length ? "Then the codes that match are collected." : "None contains the text.") };
   }
   const lo = bound(x, 0, false, false, seen);
   if (op === "=") {
     const found = lo < WORDS.length && WORDS[lo] === x;
-    return { codes: found ? [lo] : [], seen, how: `A binary search finds the place of "${x}". ${found ? "The word is there, and its code is the answer." : "Another word is at that place, so no row can have it."}` };
+    const behind = lo === WORDS.length;
+    return { codes: found ? [lo] : [], seen, compared: seen.length + (behind ? 0 : 1), how: `A binary search finds the place of "${x}". ${found ? "The word is there, and its code is the answer." : `${behind ? "That is behind the last word" : "Another word is at that place"}, so no row can have it.`}` };
   }
-  if (op === ">=") return { codes: range(lo, 8), seen, how: "A binary search finds the first word that is not below the text. The dictionary is sorted, so all codes from there on match." };
-  return { codes: range(lo, bound(x, lo, true, true, seen)), seen, how: "Words with the same beginning are neighbours in a sorted list. Two binary searches find the first and the end." };
+  if (op === ">=") {
+    return { codes: range(lo, 8), seen, compared: seen.length, how: "A binary search finds the first word that is not below the text. "
+      + (lo === WORDS.length ? "There is none here: even the last word is below it." : lo === 0 ? "Here it is the first word, so all of them match." : "The dictionary is sorted, so all codes from there on match.") };
+  }
+  const codes = range(lo, bound(x, lo, true, true, seen));
+  return { codes, seen, compared: seen.length, how: "Words with the same beginning are neighbours in a sorted list. Two binary searches find the first and the end. " + (codes.length ? "" : "Here both end at the same place, so no word starts like this.") };
 }
 
 // Codes that are neighbours are tested as one range.
@@ -106,10 +114,12 @@ export default async function mount(el) {
   const tested = stat(`comparisons of text, not ${ROWS}`, "hot"), read = stat("bytes of codes read"), passed = stat("rows pass"), decoded = stat("rows turned into words", "good");
   const show = button("Show the words of the rows", () => { state.words = !state.words; draw(); });
 
+  // New buttons only for a new operator, or the keyboard would lose its place.
+  const offer = () => tries.replaceChildren(h("span", { class: "w-label" }, "Try"), ...OPS[state.op].try.map((t) => button(t, () => { state.text = input.value = t; draw(); })));
+
   function draw() {
-    const { op, text } = state, { codes, seen, how } = translate(op, text), hit = new Set(codes);
+    const { op, text } = state, { codes, seen, compared, how } = translate(op, text), hit = new Set(codes);
     const none = codes.length === 0, every = codes.length === WORDS.length, skip = none || every;
-    tries.replaceChildren(h("span", { class: "w-label" }, "Try"), ...OPS[op].try.map((t) => button(t, () => { state.text = input.value = t; draw(); })));
     dict.replaceChildren(...WORDS.map((w, c) => h("div", { class: `cf-word ${hit.has(c) ? "hit" : ""}`.trim() }, h("i", {}, c), h("span", {}, w), h("em", {}, seen.includes(c) ? "compared" : ""))));
     const asked = none ? "no row passes" : every ? "every row passes" : question(ranges(codes));
     ask.replaceChildren(h("div", { class: "cf-question" }, asked), h("p", { class: "cf-how" }, how, skip ? " The codes of the rows are not even read." : ""));
@@ -117,7 +127,7 @@ export default async function mount(el) {
     packed.replaceChildren("In the file, 3 bits each: ", ...rows.flatMap((c) => [h(hit.has(c) && !skip ? "b" : "span", {}, c.toString(2).padStart(BITS, "0")), " "]));
     plain.replaceChildren(...(state.words ? ["For you, not for barrow: ", ...rows.flatMap((c, i) => [i ? ", " : "", h(hit.has(c) ? "b" : "span", {}, WORDS[c])])] : []));
     show.textContent = state.words ? "Hide the words of the rows" : "Show the words of the rows";
-    const n = rows.filter((c) => hit.has(c)).length, compared = seen.length + (op === "=" && seen.length ? 1 : 0);
+    const n = rows.filter((c) => hit.has(c)).length;
     tested.set(String(compared)); read.set(skip ? "0" : String((ROWS * BITS) / 8)); passed.set(String(n)); decoded.set("0");
     verdict.textContent = `where place ${OPS[op].words} "${text}" ${skip ? `is answered by the dictionary alone: ${asked}` : `became ${asked}, and ${n} of ${ROWS} rows pass`}.`;
     third.textContent = skip ? "Nothing to compare: each bit is known" : `Compare the codes of the ${ROWS} rows. Below each: its bit in the answer`;
@@ -125,12 +135,12 @@ export default async function mount(el) {
 
   el.append(
     h("div", { class: "w-controls" }, h("span", { class: "w-label" }, "where place"),
-      seg(Object.entries(OPS).map(([value, o]) => ({ value, label: o.label })), state.op, (op) => { state.op = op; state.text = input.value = OPS[op].try[0]; draw(); }), input, tries),
+      seg(Object.entries(OPS).map(([value, o]) => ({ value, label: o.label })), state.op, (op) => { state.op = op; state.text = input.value = OPS[op].try[0]; offer(); draw(); }), input, tries),
     h("div", { class: "cf-steps" },
       h("div", {}, h("p", { class: "cf-title" }, h("span", {}, "1"), "Ask the dictionary, once"), dict),
       h("div", {}, h("p", { class: "cf-title" }, h("span", {}, "2"), "The question that is left"), ask,
-        h("p", { class: "cf-title cf-second" }, h("span", {}, "3"), third), cells, packed, plain)),
-    verdict, h("div", { class: "w-readout" }, tested, read, passed, decoded),
-    h("div", { class: "w-controls bottom" }, show));
+        h("p", { class: "cf-title cf-second" }, h("span", {}, "3"), third), cells, packed, h("div", { class: "cf-show" }, show), plain)),
+    verdict, h("div", { class: "w-readout" }, tested, read, passed, decoded));
+  offer();
   draw();
 }

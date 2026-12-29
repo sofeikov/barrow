@@ -100,6 +100,9 @@ async function drawDiagrams() {
     }
     mermaid.initialize(mermaidConfig());
     await mermaid.run({ nodes: blocks });
+    for (const svg of document.querySelectorAll("pre.mermaid svg")) {
+      svg.style.minWidth = `${Math.round(0.8 * svg.viewBox.baseVal.width)}px`;     // smaller, and the text is hard to read
+    }
   };
   await draw();
   document.addEventListener(THEME_EVENT, draw);

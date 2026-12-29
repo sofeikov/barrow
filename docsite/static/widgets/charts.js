@@ -59,10 +59,13 @@ export function hbars({ rows, base = 0, log = false, ticks, format = String, lab
 }
 
 // The numbers of a figure as a table that opens on a click. columns: ["Query", ...], rows: [[cell, ...], ...].
+// A short cell such as "93 MB" stays on one line: a narrow screen scrolls the table instead. A column of numbers is aligned at the right, but not the first one: it names the rows.
+const NUMBER = /^(–?|[<>]?\s?[-−+]?\d[\d.,]*\s?(x|%|ns|µs|ms|s|bytes?|kB|MB|GB)?)$/;
 export function table(columns, rows, title = "Show the numbers as a table") {
+  const num = columns.map((_, i) => i > 0 && rows.length > 0 && rows.every((r) => NUMBER.test(String(r[i]))) && "num");
   return h("details", { class: "w-table" }, h("summary", {}, title), h("div", { class: "table-wrap" }, h("table", {},
-    h("thead", {}, h("tr", {}, columns.map((c) => h("th", {}, c)))),
-    h("tbody", {}, rows.map((r) => h("tr", {}, r.map((c) => h("td", {}, c))))))));
+    h("thead", {}, h("tr", {}, columns.map((c, i) => h("th", { class: num[i] || null }, c)))),
+    h("tbody", {}, rows.map((r) => h("tr", {}, r.map((c, i) => h("td", { class: `${String(c).length < 15 ? "short" : ""} ${num[i] || ""}`.trim() || null }, c))))))));
 }
 
 // legend([["barrow", "barrow"], ["duckdb", "DuckDB, own file"]])

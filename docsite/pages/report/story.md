@@ -1,5 +1,6 @@
 [% set lines = data.code.files %]
 [% set parts = data.code.groups %]
+[% set worst = data.verify | selectattr("what", "equalto", "scan noise") | selectattr("data", "equalto", "memory") | selectattr("threads", "equalto", 1) | first %]
 [% set q29 = data.queries | selectattr("name", "equalto", "adv1") | first %]
 [% macro total(names) %][% set ns = namespace(sum=0) %][% for name in names %][% set ns.sum = ns.sum + lines[name] %][% endfor %][[ ns.sum | n ]][% endmacro %]
 <p class="lede">barrow was written in a few days in December 2026, by AI agents that followed a short plan. That is quick, and quick work deserves doubt. This chapter tells what the plan was, which claims along the way were wrong and how somebody noticed, and how you can use the code to learn from it.</p>
@@ -22,7 +23,7 @@ The history is public. It starts on 25 December 2026 with copied loops, one head
 | 4. The engine | Filter, group and join on encoded data, with threads | Works, with a small query language: one join, no `or`, no `having`. [Chapters 6](/report/filters/), [7](/report/engine/) and [8](/report/threads/) |
 | 5. Access | Rows by number, and results for other programs | Works with pyarrow, polars and DuckDB. [Chapters 9](/report/rows/) and [10](/report/sql/) |
 
-The core has [[ parts.core | n ]] lines of C, and the engine is the largest part of it, with [[ parts.engine | n ]]. The Python layer has [[ parts.python | n ]] lines. The tests have [[ (parts.tests_c + parts.tests_py) | n ]].
+The core has [[ parts.core | n ]] lines of C. The two largest parts are the encodings, with [[ total(["src/node.c", "src/node_num.c", "src/enc_num.c", "src/node_str.c", "src/fsst.c", "src/frames.c"]) ]], and the engine, with [[ parts.engine | n ]]. The Python layer has [[ parts.python | n ]] lines. The tests have [[ (parts.tests_c + parts.tests_py) | n ]].
 
 ### Loops that were already there
 
@@ -42,13 +43,13 @@ The copies are unchanged, [[ parts.kernels | n ]] lines in all. A mistake in one
 
 ## How decisions were written down
 
-There are [[ data.decisions | length ]] numbered decisions. Each one says what was chosen, what the other way was, and what the choice costs. The last part is the important one. "We chose X because it is fast" helps nobody later. "It costs 28 MB" does.
+There are [[ data.decisions | length ]] numbered decisions. Each one says what was chosen and why. Many also say what the other way was, and what the choice costs. The last part is the important one. "We chose X because it is fast" helps nobody later. "It costs 28 MB" does.
 
 A decision that turned out wrong is not deleted. Number 13 says that checksums are not checked by default, and then: "This changed: see 53". So you can follow how an opinion changed, and why.
 
 <figure class="widget">
 <div data-widget="decisionlist"></div>
-<figcaption>All [[ data.decisions | length ]] decisions. "Start here" has nine that explain much of the design, in a good order. Then try a search, for example <code>null</code>, <code>NaN</code> or <code>fork</code>. The same entries as one page: <a href="[[ root ]]decisions/">Decisions</a>.</figcaption>
+<figcaption>All [[ data.decisions | length ]] decisions. “Start here” has nine that explain much of the design, in a good order. Then try a search, for example <code>null</code>, <code>NaN</code> or <code>fork</code>. The same entries as one page: <a href="[[ root ]]decisions/">Decisions</a>.</figcaption>
 </figure>
 
 ## How the work was checked
@@ -66,7 +67,7 @@ flowchart TD
   class review hot
 ```
 
-Three agents reviewed the first version: one the files, one the engine, one the benchmarks. Two more compared the report with the raw numbers. They looked at about 290 figures and found five wrong values in the tables, most of them rounded twice. Four agents reviewed the use of zstd, and two of these looked only at the fixes of the first two. The reports are in [docs/reviews](repo:docs/reviews). There are none yet for checksums, SQL and shared row groups.
+Three agents reviewed the first version: one the files, one the engine, one the benchmarks. Two more checked the report. One of them compared about 290 figures with the raw numbers and found five wrong values in the tables. They looked as if they had been rounded twice. Four agents reviewed the use of zstd, and two of these looked only at the fixes of the first two. The reports are in [docs/reviews](repo:docs/reviews). There are none yet for checksums, SQL and shared row groups.
 
 [Chapter 11](/report/trust/#what-the-reviews-found) has the bugs that were found. The next section has the mistakes that were not in the code.
 
@@ -78,7 +79,7 @@ A bug gives a wrong number. A bad benchmark gives a right number that says the w
 
 The first table had 26 queries, and barrow won all 26. A reviewer found no trick in the times, and still called the claim misleading.
 
-The question was who had chosen the queries. The list had only what the engine could run. ClickBench has 43 queries, and barrow's own query language cannot express 17 of them. A note called two others trivial. One of these two was a loss by 7 times. Also, all files were in memory, and the rows lay in an order that suits barrow. With files that came from the disk, barrow won only 7 of 14 queries.
+The question was who had chosen the queries. The list had only what the engine could run. ClickBench has 43 queries, and barrow's own query language cannot express 17 of them. But some that it can express were missing too. A note called the missing ones trivial, or close to one in the list. One of them was number 29, and barrow lost it by a factor of 7. Also, all files were in memory, and the rows lay in an order that suits barrow. With files that came from the disk, barrow won only 7 of 14 queries.
 
 The disk was a real weakness, and one hint to the operating system fixed it ([decision 32](/decisions/#n32)). The list got queries that were written to hurt barrow, and those of ClickBench that were missing. [bench/queries.py](repo:bench/queries.py) now names each one that is left out, with the reason.
 
@@ -104,11 +105,11 @@ zstd seemed to pass. Later, the same test ran with the rows in random order, and
 
 One doubt was left. In the stored order, query 38 had been a tie with DuckDB without zstd, and a loss with it. A tie that becomes a loss does not break the rule.
 
-But the computer had been busy with other work during that run. When it was quiet, the tie was a win of 1.13x. A win that becomes a loss does break the rule. For a while, zstd stayed on for dictionaries all the same, with the reason written down. Then the owner decided to follow the rule. Now the default is `text="fast"`, which never uses zstd. The price is a ClickBench file of 231 MB and not 203 ([decision 79](/decisions/#n79)).
+But the computer had been busy with other work during that run. When it was quiet, the tie was a win of 1.13x. A win that becomes a loss does break the rule. For a while, zstd stayed on for dictionaries all the same, with the reason written down. Then the owner decided to follow the rule. Now the default is `text="fast"`, which never uses zstd. The price is a ClickBench file of [[ data.sizes.hits["barrow fast"].bytes | mb ]] and not [[ data.sizes.hits["barrow auto"].bytes | mb ]] ([decision 79](/decisions/#n79)).
 
 **What it teaches:** noise does not only move numbers. It can move a number across a line, and then it changes a decision. So near a line, measure again on a quiet computer before you decide.
 
-::: takeaway
+::: takeaway What to remember
 All four mistakes supported what somebody already wanted to be true. That is no accident. A surprising loss is examined at once, and a pleasant result is not. So look hardest at the numbers that you like.
 :::
 
@@ -118,8 +119,8 @@ The first version was complete on 26 December. Five additions followed. Each one
 
 | Addition | Why | What it cost |
 |---|---|---|
-| [zstd for long text](/report/strings/) | Four columns of web addresses and titles made files larger than Parquet | [[ parts.zstd | n ]] lines of code from another project |
-| [Checksums on every read](/report/trust/) | A flipped bit gave a wrong sum and no error | Up to 3.3 times the time, where a call needs few bytes of large chunks |
+| [zstd for long text](/report/strings/) | Columns of long web addresses made files larger than Parquet | [[ parts.zstd | n ]] lines of code from another project |
+| [Checksums on every read](/report/trust/) | A flipped bit gave a wrong sum and no error | Up to [[ (worst.on_ms / worst.off_ms) | x ]] the time on the M1 Pro, where a call needs few bytes of large chunks. More [on x86-64](/report/trust/#what-it-costs) |
 | [SQL through DuckDB](/report/sql/) | The small query language cannot express many questions | Some conditions still run on decoded data |
 | [Threads that share a row group](/report/threads/) | With 16 uneven row groups, some of the 8 threads had nothing to do | More places where threads meet, and those are the hardest to test |
 | [No zstd by default](/decisions/#n79) | The rule from above | Larger files |
@@ -165,9 +166,9 @@ group 1 column 0 from 131072 to 262143
 ...
 ```
 
-This is the file with the taxi trips from [chapter 11](/report/trust/#one-wrong-bit). Now add the names of the columns, compare the checksums, and decode a chunk that is stored as RAW.
+This is the file with the taxi trips from [chapter 11](/report/trust/#one-wrong-bit). Now add the names of the columns, and compare the checksums. XXH64 is not in Python's standard library, but you can follow [util.c](repo:src/util.c). Then decode a chunk that is stored as RAW, so without any packing. The trips have none. A column of random numbers does: `np.random.default_rng(1).random(1000)`.
 
-**2. A new encoding.** In that file, 131,072 trip numbers that rise by one take 848 bytes. A start and a step would take 48, with all headers. Add an encoding for this. Search for `BRW_ENC_SCALE` in the sources: it shows each place that an encoding needs, from the estimate of its size to the filter. Then let the tests with damaged bytes run over it.
+**2. A new encoding.** In that file, 131,072 trip numbers that rise by one take 848 bytes. A start and a step would take 48, with all headers. Add an encoding for this. Search for `BRW_ENC_SCALE` in the sources: it shows most places that an encoding needs, from the estimate of its size to the filter. Its name is also in two lists, in [node.c](repo:src/node.c) and in [_lib.py](repo:python/barrow/_lib.py). Then add it to the tests with damaged bytes.
 
 **3. Without block bounds.** In `ranges_on_block`, one line accepts a whole block when its smallest and largest value lie inside the range of the filter. Take this line out, build, and time a filter on a sorted column. The line above it rejects a whole block. Before you take out that one as well, find out why the result would be wrong for a DELTA block.
 
@@ -183,8 +184,10 @@ There is one more exercise, and it fits every step. Break a line on purpose, run
 
 The [report](repo:docs/REPORT.md) names three steps, in order of value:
 
-1. **Open dictionaries only as far as needed.** The first query on a new file unpacks whole dictionaries, also when it needs three entries. The aim is the difference between a new and an open file.
+1. **Open dictionaries only as far as needed.** The first query on a new file unpacks whole dictionaries, even when it needs only three entries. The aim is to close the gap between a new and an open file.
 2. **Measure a table that is larger than the memory.** Nobody has tried it.
-3. **Let helping threads use dictionary codes as groups.** With many different texts as keys, help costs more today than it brings.
+3. **Let helping threads use dictionary codes as groups.** Today a helper looks up every text again that the first thread knows already. With many different texts as keys, that costs more than the help brings.
 
 It also says what barrow should *not* become: one more general file format. [Vortex](https://vortex.dev) has similar ideas and an established project behind it, and its files are nearly as small. The part worth keeping is narrower. It is a small library in C that filters, groups and fetches rows from encoded columns, and that other tools could call.
+
+This was the last chapter. If you have not run anything yet, [Get started](/start/) takes a quarter of an hour, and at its end you try barrow on a file of your own.

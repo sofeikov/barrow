@@ -77,11 +77,11 @@ def read_struct(raw: bytes, at: int) -> tuple[dict, int]:
 
 def small() -> dict:
     """The first 8 bytes of the file, and all bytes from its footer to its end."""
-    import common
+    from record import first_rows
 
     import barrow as bw
     seen = json.loads((RECORDED / "anatomy.json").read_text())
-    table = common.dataset("taxi").select([c["name"] for c in seen["columns"]]).slice(0, seen["rows"])
+    table = first_rows("taxi", [c["name"] for c in seen["columns"]], seen["rows"])
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "trips.brw"
         bw.write_table(table, path)

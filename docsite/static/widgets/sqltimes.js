@@ -6,7 +6,8 @@
 // below the chart.
 //
 // Data: data/sql.json, made by sql() in docsite/data.py from bench/results/sql.json, and data/clickbench.json with the text of
-// the queries, made by docsite/record_clickbench.py. Attribute: data-query, the query that is chosen first (Q23).
+// the queries, made by docsite/record_clickbench.py. Where barrow's own query has a simpler form than the SQL, a line below
+// the bars says so: the forms are those of bench/queries.py. Attribute: data-query, the query that is chosen first (Q23).
 
 import { h, s, loadData, seg, stat, fmtX, fmtMs, scale } from "./util.js";
 import { hbars, legend, table, tooltip } from "./charts.js";
@@ -14,6 +15,7 @@ import { hbars, legend, table, tooltip } from "./charts.js";
 const TICKS = [0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20];
 const TIE = 1.1; // within 10% counts as a tie, as in the text
 const OTHER = { native: { tone: "duckdb", name: "DuckDB's own file" }, parquet: { tone: "parquet", name: "zstd Parquet" } };
+const SIMPLER = { Q35: "without the keys ClientIP - 1, - 2 and - 3", Q38: "without LIMIT and OFFSET", Q40: "without LIMIT and OFFSET", Q41: "without LIMIT and OFFSET" };
 const HEIGHT = 300, TOP = 24, BOTTOM = 30, LEFT = 40, RIGHT = 6;
 
 export const css = `
@@ -91,7 +93,7 @@ export default async function mount(el) {
     const wins = ratios.filter((v) => v > TIE).length, losses = ratios.filter((v) => v < 1 / TIE).length;
     won.set(`${wins} of ${ratios.length}`); lost.set(String(losses)); tied.set(String(ratios.length - wins - losses)); mean.set(fmtX(m));
     const name = OTHER[state.theirs].name;
-    words.textContent = `The same SQL and the same DuckDB, on ${state.threads === 1 ? "one thread" : `${state.threads} threads`}. Compared with ${name}, ${wins} of the ${ratios.length} queries ${wins === 1 ? "is" : "are"} faster on the barrow file and ${losses} ${losses === 1 ? "is" : "are"} slower. The dashed line is the geometric mean, ${fmtX(m)}.`;
+    words.textContent = `The same SQL and the same DuckDB, on ${state.threads === 1 ? "one thread" : `${state.threads} threads`}. Compared with ${name}, ${wins} of the ${ratios.length} queries ${wins === 1 ? "is" : "are"} faster on the barrow file, ${losses} ${losses === 1 ? "is" : "are"} slower, and ${ratios.length - wins - losses} ${ratios.length - wins - losses === 1 ? "is" : "are"} within 10%. The dashed line is the geometric mean, ${fmtX(m)}.`;
     key.replaceChildren(legend([["barrow", "faster on the barrow file"], [OTHER[state.theirs].tone, `faster on ${name}`]]));
     numbers.replaceChildren(table(["Query", "On barrow", "On DuckDB's file", "On Parquet", "Conditions barrow tests"],
       list.map((r) => [r.query, fmtMs(r.barrow), fmtMs(r.native), fmtMs(r.parquet), String(r.tests)])));
@@ -105,7 +107,8 @@ export default async function mount(el) {
     const unit = 10 ** Math.floor(Math.log10(top)), end = [1, 2, 5, 10].map((k) => k * unit).find((v) => v >= top);
     more.replaceChildren(
       h("p", { class: "st-sql" }, h("strong", {}, `${r.query}  `), sqlOf.get(r.query)),
-      hbars({ rows: bars.map(([label, ms, tone]) => ({ label, values: [{ value: ms, tone, text: fmtMs(ms) }] })), ticks: [0, end / 2, end], format: (t) => `${Number(t.toPrecision(3)).toLocaleString("en-US")} ms`, label: `Times of ${r.query}` }));
+      hbars({ rows: bars.map(([label, ms, tone]) => ({ label, values: [{ value: ms, tone, text: fmtMs(ms) }] })), ticks: [0, end / 2, end], format: (t) => `${Number(t.toPrecision(3)).toLocaleString("en-US")} ms`, label: `Times of ${r.query}` }),
+      r.call && SIMPLER[r.query] ? h("p", { class: "w-note" }, `barrow alone ran a simpler form of this query, ${SIMPLER[r.query]}.`) : "");
   }
 
   function choose(query) { state.query = query; chart(); detail(); }

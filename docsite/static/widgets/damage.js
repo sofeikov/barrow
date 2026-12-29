@@ -52,9 +52,11 @@ export const css = `
 .dmg-bits { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem 1rem; margin-top: .9rem; font-size: .84rem; }
 .dmg-bits .cells { gap: 3px; }
 .dmg-bit { display: grid; justify-items: center; font-size: .7rem; color: var(--muted); font-variant-numeric: tabular-nums; }
-.dmg-out { font-family: var(--mono); font-size: .78rem; line-height: 1.55; background: var(--code-bg); border: 1px solid var(--rule); border-radius: 8px; padding: .6rem .8rem; margin-top: .9rem; overflow-wrap: anywhere; white-space: pre-wrap; }
+.dmg-out { font-family: var(--mono); font-size: .78rem; line-height: 1.55; background: var(--code-bg); border: 1px solid var(--rule); border-radius: 8px; padding: .6rem .8rem; margin-top: .9rem; overflow-wrap: anywhere; white-space: pre-wrap; min-height: calc(4.65em + 1.2rem + 2px); }
+.dmg-verdict { display: grid; align-content: center; }              /* with the height above: the bytes stay below the pointer when a click changes the words */
+.dmg-title { font-size: .8rem; font-weight: 650; margin: 0 0 .5rem !important; } .dmg-title span { font-weight: 400; color: var(--muted); }
 .dmg-out .muted { color: var(--muted); }
-@media (max-width: 40rem) { .dmg-grid { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 40rem) { .dmg-grid { grid-template-columns: minmax(0, 1fr); } .dmg-out { min-height: calc(9.3em + 1.2rem + 2px); } .dmg-verdict { min-height: 6.6rem; } .dmg-wrap .w-spacer { display: none; } }
 `;
 
 // ---- XXH64: https://xxhash.com, the same as brw_xxh64 in src/util.c
@@ -100,21 +102,23 @@ function footerSum(zones, sums) {
   return xxh64([...zones, ...sums.flatMap((x) => Array.from({ length: 8 }, (_, i) => Number((x >> BigInt(8 * i)) & 255n)))]);
 }
 
-// The chunks that a program reads, in the order of one thread.
-export function chunksRead(program, zones) {
+// The chunks that a program reads, in the order of one thread. When no fare of a row group passes, its tips are not read.
+export function chunksRead(program, zones, chunks) {
   const all = Array.from({ length: GROUPS }, (_, g) => g);
   if (program === "fare") return all.map((g) => 2 * g);
   if (program === "tip") return all.map((g) => 2 * g + 1);
   if (program === "verify") return all.flatMap((g) => [2 * g, 2 * g + 1]);
   return all.flatMap((g) => {
     const low = zones[4 * g], high = zones[4 * g + 1];
-    return high <= LIMIT ? [] : low > LIMIT ? [2 * g + 1] : [2 * g, 2 * g + 1];
+    if (high <= LIMIT) return [];
+    if (low > LIMIT) return [2 * g + 1];
+    return chunks[2 * g].some((fare) => fare > LIMIT) ? [2 * g, 2 * g + 1] : [2 * g];
   });
 }
 
 function answer(program, chunks, zones) {
   const sum = (list) => list.reduce((a, b) => a + b, 0);
-  const read = chunksRead(program, zones);
+  const read = chunksRead(program, zones, chunks);
   if (program !== "where") return sum(read.flatMap((c) => chunks[c]));
   return sum(read.filter((c) => c % 2 === 1).flatMap((c) => (read.includes(c - 1) ? chunks[c].filter((_, i) => chunks[c - 1][i] > LIMIT) : chunks[c])));
 }
@@ -123,7 +127,7 @@ function answer(program, chunks, zones) {
 export function runProgram(file, program, verify) {
   const damaged = file.chunks.map((c, i) => i).filter((i) => xxh64(file.chunks[i]) !== file.sums[i]);
   if (footerSum(file.zones, file.sums) !== file.footerSum) return { kind: "open", read: [], damaged, message: "trips.brw: the footer does not match its checksum" };
-  const read = chunksRead(program, file.zones);
+  const read = chunksRead(program, file.zones, file.chunks);
   const checked = verify || program === "verify" ? read : [];
   const bad = checked.filter((c) => damaged.includes(c));
   if (bad.length) {
@@ -203,7 +207,7 @@ export default async function mount(el) {
     h("div", { class: "dmg-bytes" }, good.chunks.map((_, c) => h("div", { class: "dmg-pair" }, h("span", {}, `${COLUMNS[c % 2]} ${c >> 1}`), zoneCells[2 * c], zoneCells[2 * c + 1]))),
     h("div", { class: "dmg-sums" }, h("span", {}, "stored"), h("code", {}, hex(good.footerSum)), h("span", {}, "computed now"), footNow));
 
-  const bitWords = h("span");
+  const bitWords = h("span", { "aria-live": "polite" });
   const bits = Array.from({ length: 8 }, (_, i) => 7 - i).map((bit) => {
     const node = h("button", { type: "button", class: "cell small", onclick: () => { bytesOf()[state.byte] ^= 1 << bit; draw(); } });
     node.draw = () => {
@@ -217,7 +221,7 @@ export default async function mount(el) {
 
   const programs = PROGRAMS.map((p) => h("button", { type: "button", class: "w-btn", onclick: () => { state.program = p.id; draw(); } }, p.code));
   const out = h("div", { class: "dmg-out" });
-  const verdict = h("p", { class: "w-verdict", "aria-live": "polite" });
+  const verdict = h("p", { class: "w-verdict dmg-verdict", "aria-live": "polite" });
   const reads = stat("chunks that the program reads"), checks = stat("chunks compared with their checksum"), flips = stat("flipped bits in the file"), apart = stat("bits that differ in the checksum");
 
   function words(result, right) {
@@ -255,7 +259,7 @@ export default async function mount(el) {
     const said = result.kind === "value" ? `${program.name}: ${result.value}` : result.kind === "fine" ? "(no error)" : `BarrowError: ${result.message}`;
     out.replaceChildren(...(footBad ? [`>>> ${opened}\n`] : [`>>> ${opened}\n`, `>>> ${program.code}\n`]), h("b", {}, said));
     const [kind, text] = words(result, right);
-    verdict.className = `w-verdict ${kind}`.trim();
+    verdict.className = `w-verdict dmg-verdict ${kind}`.trim();
     verdict.textContent = text;
 
     const total = file.chunks.length;
@@ -274,6 +278,7 @@ export default async function mount(el) {
     file.zones = [...good.zones];
   }
   const open = seg([{ value: "yes", label: "as usual" }, { value: "no", label: "with verify=False" }], "yes", (v) => { state.verify = v === "yes"; draw(); });
+  el.classList.add("dmg-wrap");
   el.append(
     h("div", { class: "w-controls" },
       h("span", {}, h("span", { class: "w-label" }, "Open the file"), " ", open), h("span", { class: "w-spacer" }),
@@ -287,7 +292,7 @@ export default async function mount(el) {
       button("Repair the file", () => { repair(); draw(); })),
     h("div", { class: "w-controls" }, h("span", { class: "w-label" }, "Then run"), h("div", { class: "dmg-programs", role: "group", "aria-label": "The program" }, programs)),
     out, verdict,
-    h("div", { class: "w-stage", style: "margin-top:1rem" }, h("div", { class: "dmg-grid" }, cards), foot),
+    h("div", { class: "w-stage", style: "margin-top:1rem" }, h("p", { class: "dmg-title" }, "The file: eight chunks and the footer. ", h("span", {}, "Each box is one value in one byte, written in hexadecimal: 0c is 12.")), h("div", { class: "dmg-grid" }, cards), foot),
     h("div", { class: "dmg-bits" }, bitWords, h("div", { class: "cells nowrap" }, bits.map((b) => b.el))),
     h("div", { class: "w-readout" }, reads, checks, flips, apart));
   draw();

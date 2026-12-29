@@ -117,7 +117,7 @@ hex(fare.buffers()[1].address), hex(in_polars.ctypes.data)
 barrow has to decode the fares once, because its file has them packed ([chapter 3](/report/numbers/)). Even that step falls away when a column of numbers does not compress and is stored as it is. Then the buffer that DuckDB reads *is* the file, mapped into memory ([chapter 2](/report/file/)).
 
 ::: aside barrow reads through the same door
-The interface works in both directions. `bw.write_table` takes anything that can hand over Arrow data: a pyarrow table, a polars or pandas frame, the result of a DuckDB query. No line of barrow is written for one of these programs in particular.
+The interface works in both directions. `bw.write_table` takes anything that can hand over Arrow data: a pyarrow table, a polars or pandas frame, the result of a DuckDB query. Nothing in the writer is made for one of these programs in particular, apart from pyarrow, which it uses itself.
 :::
 
 ### A stream: ask for more until there is no more
@@ -132,7 +132,7 @@ A file may be larger than memory, so nobody wants the whole table in one struct.
 [131072, 131072, 131072, 131072, 131072, 131072, 131072, 82496]
 ```
 
-The reader takes a batch, works on it, calls `release`, and asks again. So the memory for a scan depends on the size of a few row groups and not on the size of the file. An object with a stream in it is all that `f.scan` returns, and that is why polars, DuckDB and pyarrow read it without a line of code for barrow.
+The reader takes a batch, works on it, calls `release`, and asks again. barrow works ahead a little, by at most two row groups for each thread. So the memory for a scan depends on the size of some row groups and not on the size of the file. An object with a stream in it is all that `f.scan` returns, and that is why polars, DuckDB and pyarrow read it without a line of code for barrow.
 
 ### Text: views and dictionaries
 
@@ -140,12 +140,12 @@ Text has no fixed length, so it needs one more idea. Arrow offers several layout
 
 | Layout | One row is | Good for |
 |---|---|---|
-| **String view** | 16 bytes: the length, and either the text itself (up to 12 bytes) or its first 4 bytes and where the rest is | Addresses, titles: mostly different texts |
+| **String view** | 16 bytes: the length, and either the text itself (up to 12 bytes) or its first 4 bytes and where the whole text is | Addresses, titles: mostly different texts |
 | **Dictionary** | A number, and beside the column a list of the different texts | Payment types, cities: few different texts |
 
 [Chapter 4](/report/strings/) explains both. They suit barrow, because a column that is a dictionary in the file can go out as one, and a view can point to text that is there already. For DuckDB, barrow takes the dictionary when a column needs at most 2 bytes for each row in every row group. It knows the sizes from the footer, so this costs nothing. In the trips, `payment` goes out as a dictionary and `address` as views.
 
-That is worth something, because DuckDB can group by the numbers and look at each text once. Grouping 15 million taxi trips by payment type took 129 ms with dictionaries, and 326 ms without ([decision 63](/decisions/#n63)).
+That is worth something, because DuckDB can group by the numbers and look at each text once. Grouping 15 million taxi trips by payment type took 129 ms on one thread with dictionaries, and 326 ms without ([decision 63](/decisions/#n63)).
 
 ## A scan that knows the question
 
@@ -169,7 +169,7 @@ This works with every program that reads Arrow. But if you write the condition i
 
 Here barrow tests `payment == "cash"` on the dictionary codes, and hands out the rows that pass. polars compares the two columns.
 
-**DuckDB** passes columns and filters only to a few classes that it knows, and one of them is the dataset of pyarrow. So `bw.dataset` *is* one, at least to DuckDB: it is a subclass with two things that work, a schema and a method `scanner(columns, filter)`. DuckDB finds the variable `trips` that you name in `FROM`, sees a class that it knows, and calls that method. A true extension of DuckDB in C++ would be the clean way, and far more work ([decision 58](/decisions/#n58)).
+**DuckDB** passes columns and filters only to a few classes that it knows, and one of them is the dataset of pyarrow. So `bw.dataset` *is* one, at least to DuckDB: a subclass in which only two things work, the schema and the method `scanner(columns, filter)`. DuckDB finds the variable `trips` that you name in `FROM`, sees a class that it knows, and calls that method. A true extension of DuckDB in C++ would be the clean way, and far more work ([decision 58](/decisions/#n58)).
 
 There is one strict rule in this deal. When DuckDB hands over a condition, it does **not** test it again. A row too many or too few would be a wrong answer, and nobody would notice. So barrow has to test every condition exactly as DuckDB means it, or say that it cannot.
 
@@ -190,11 +190,11 @@ The pattern behind it:
 
 | Condition | Who tests it |
 |---|---|
-| A column compared with a constant, `IN`, `IS NULL`, any of these joined by `AND` | barrow |
+| A column compared with a constant, `IN`, `NOT IN`, `IS NULL`, any of these joined by `AND` | barrow |
 | `x = 1 OR x = 2` | barrow, as `IN` |
-| Any other `OR`, and `NOT IN` with more than 100 constants | pyarrow |
-| `>`, `>=`, `<>` and `BETWEEN` on floats, and an integer compared with `2.5` | DuckDB |
-| `LIKE`, other functions of a column, two columns compared | DuckDB, unless it can rewrite them as a range |
+| Any other `OR` of such conditions, and `NOT IN` with more than 100 constants | pyarrow |
+| `>`, `>=`, `<>`, `NOT IN` and `BETWEEN` on floats, and an integer compared with `2.5` | DuckDB |
+| `LIKE '%a%'`, `LIKE 'a%'`, other functions of a column, two columns compared | DuckDB. Some functions it rewrites as a range, such as `year(pickup) = 2024`, and that goes to barrow |
 
 After each scan, `trips.last_scan` tells what happened. For the query at the top of this chapter:
 
@@ -227,9 +227,9 @@ end        equal
 end        and_kleene
 ```
 
-A `call` opens a bracket and an `end` closes it, so a short loop turns the list into a tree. (*Kleene* names the logic with three values, true, false and unknown, that SQL uses for nulls.) Even here is a trap. In Python, `schema.metadata` is a `dict`, and a `dict` drops keys that are there twice. Of these ten lines, it shows four. So barrow reads the pairs through the C data interface, the same struct as above, now in the other direction.
+A `call` opens a bracket and an `end` closes it, so a short loop turns the list into a tree. (*Kleene* names the logic with three values, true, false and unknown, that SQL uses for nulls.) Even here is a trap. In Python, `schema.metadata` is a `dict`, and a `dict` has each key only once. Of these ten lines, it keeps four. So barrow reads the pairs through the C data interface, from the struct with the name and the type, now in the other direction.
 
-pyarrow does not document this form, so the next version may change it. That is why every surprise ends in the same safe place: if barrow does not recognize a filter, it tests nothing, and pyarrow tests all of it. The answer stays right and only gets slower. The tests count the conditions that reach barrow, so a change like this would not go unnoticed ([decision 59](/decisions/#n59)).
+pyarrow does not document this form, so the next version may change it. That is why a surprise ends in a safe place: if barrow does not recognize the form of a filter, it tests nothing, and pyarrow tests all of it. The answer stays right and only gets slower. The tests count the conditions that reach barrow, so a change like this would not go unnoticed ([decision 59](/decisions/#n59)).
 
 ::: aside A filter that ended the process
 pyarrow works through an expression by recursion: a function that calls itself for each part. Every call needs a little of a fixed piece of memory, the stack. The threads of DuckDB have a small one on macOS, and 700 conditions joined by `OR` were enough to use it up. That does not raise an error, it ends the process. So barrow touches an expression only on the main thread, or on a thread with a stack of 16 MB ([decision 66](/decisions/#n66)).
@@ -248,22 +248,22 @@ duckdb.sql("select count(*) from s where x > 5")              # count: 2
 bw.scan_polars("x.brw").filter(pl.col("x") > 5).collect()     # 2 rows
 ```
 
-Nobody is wrong. barrow and pyarrow follow the standard for floats, IEEE 754, where NaN is not greater than anything. DuckDB and polars want to sort a column, so there NaN has a place: above all numbers. The rule for the bridge is that **the program you ask decides the meaning**. These are the four places where this took work:
+Nobody is wrong. barrow and pyarrow follow the standard for floats, IEEE 754, where NaN is not greater than anything. DuckDB and polars want to sort a column, so there NaN has a place: above all numbers. The rule here is that **the program you ask decides the meaning**: SQL means what DuckDB says it means. These are the four places where this took work:
 
 | What | The difference | What happens |
 |---|---|---|
-| NaN | In DuckDB and polars, `x > 5` is true for NaN | DuckDB hands over no `>`, `>=` or `<>` on floats. For polars, barrow looks at the largest value first. If that is NaN, polars tests `>` and `>=` itself |
+| NaN | In DuckDB and polars, `x > 5` is true for NaN | DuckDB keeps `>` and `>=` on floats to itself. For polars, barrow looks at the largest value first. If that is NaN, polars tests `>` and `>=` itself |
 | -0.0 | `x IN (0, 1)` finds -0.0 in DuckDB, but `isin` of pyarrow does not | DuckDB writes the zero as a comparison, `x = 0 OR ...`. barrow recognizes that form, and to it both zeros are equal |
 | Times | A `TIMESTAMP` in DuckDB counts microseconds, and many files have seconds or milliseconds | The dataset shows microseconds. barrow keeps the stored unit for its tests. A constant between two seconds stays between them |
 | Names | To DuckDB, `x` and `X` are one name | The second one is called `X_1` |
 
-The third row is there for speed as well. DuckDB does not hand over a comparison of a column in milliseconds with a `TIMESTAMP`, and that is what people write. With the change, one day out of 59 of the taxi file takes 3 ms, and it was 60. The price: pyarrow converts the times that go out, on one thread, so reading whole columns of times became slower ([decision 64](/decisions/#n64)).
+The third row is there for speed as well. DuckDB does not hand over a comparison of a column in milliseconds with a `TIMESTAMP`, and that is what people write. With microseconds, it does. A query for one day out of the 59 in the taxi file went from 60 to 3 ms. The price: pyarrow converts the times that go out, on one thread, so reading whole columns of times became slower ([decision 64](/decisions/#n64)).
 
 A list like this is never complete by thinking alone. So the tests make random tables and random filters, with NaN, both zeros, nulls and times of every unit in them, and compare each answer with the one that DuckDB gives for a table of its own.
 
 ## When DuckDB keeps the condition to itself
 
-`LIKE '%Bridge%'` is the painful case. barrow is good at it: it searches each different address once, and mostly does not have to look at the rows ([chapter 6](/report/filters/)). But DuckDB does not hand it over, so barrow decodes a million addresses only to have most of them thrown away.
+`LIKE '%Bridge%'` is the painful case. barrow is good at it: in each row group it searches every different address once, and for the rows it only looks at their codes ([chapter 6](/report/filters/)). But DuckDB does not hand it over, so barrow decodes a million addresses only to have most of them thrown away.
 
 barrow could look into the text of your SQL for a `LIKE`, but that needs a parser, and a wrong guess gives a wrong answer. Instead you can say it to barrow yourself, with a condition that belongs to the dataset:
 
@@ -294,9 +294,9 @@ ClickBench is a public list of 43 queries on the log of a web site. barrow's own
 
 The first number is the geometric mean of the ratios, and within 10% counts as a tie. The runs on the x86-64 desktop come from an older version of barrow, with `text="auto"` and without checksums.
 
-So: **mostly slower than DuckDB on its own file, and mostly faster than DuckDB on Parquet.** The first half is no surprise. DuckDB's format is made for DuckDB. Nothing has to be handed over, and its conditions reach the data without a border in between. The second half is what the bridge is for: a file in the size range of Parquet that answers faster ([results](/report/results/)).
+So: **mostly slower than DuckDB on its own file, and mostly faster than DuckDB on Parquet.** The first half is no surprise. DuckDB's format is made for DuckDB. Nothing has to be handed over, and its conditions reach the data without a border in between. The second half is the reason to do all this: a file in the size range of Parquet that answers faster ([results](/report/results/)).
 
-barrow alone, without SQL, is faster than both on many of the queries that it can express. When it runs a query itself, the filter, the groups and the sums all work on encoded data. Through DuckDB, only the filter does. The rest gets decoded columns, or dictionaries at best:
+barrow alone, without SQL, is faster than both on many of the queries that it can express. When it runs a query itself, the filter, the groups and the sums can all work on encoded data. Through DuckDB, only the filter does. The rest gets decoded columns, or dictionaries at best:
 
 | Query, 1 thread | `f.query` | SQL on the barrow file | SQL on DuckDB's file | SQL on Parquet |
 |---|---|---|---|---|
@@ -304,7 +304,7 @@ barrow alone, without SQL, is faster than both on many of the queries that it ca
 | [[ what ]] | [[ time(q, 1, "call") ]] | [[ time(q, 1, "barrow") ]] | [[ time(q, 1, "native") ]] | [[ time(q, 1, "parquet") ]] |
 [% endfor %]
 
-Very small queries pay a fixed price. Q0 is `SELECT count(*)`, without a filter: [[ time("Q0", 1, "barrow") ]] on the barrow file, and [[ time("Q0", 1, "native") ]] on DuckDB's own. DuckDB knows how many rows its own table has. A dataset it has to ask, and it can only ask for columns. So the file is opened, a stream starts, and the first column goes over the border to be counted.
+Very small queries pay a fixed price. Q0 is `SELECT count(*)`, without a filter: [[ time("Q0", 1, "barrow") ]] on the barrow file, and [[ time("Q0", 1, "native") ]] on DuckDB's own. DuckDB knows how many rows its own table has. Of a dataset it does not know that, and it only asks for columns. So the file is opened, a stream starts, and the first column goes over the border to be counted.
 
 ### The worst query: Q23
 
@@ -318,7 +318,7 @@ This query brings two problems together. The `LIKE` stays with DuckDB, so barrow
 
 The last line of the table above looks bad, and on 8 threads it is worse: [[ time("taxi7", 8, "barrow") ]] on the barrow file, against [[ time("taxi7", 8, "native") ]] on DuckDB's own. The query joins 15 million trips with a list of 265 zones.
 
-A join puts one of the two tables into a hash table in memory, and then looks up each row of the other ([chapter 7](/report/engine/)). Everybody wants the *small* table in memory. To choose, DuckDB has to know which one is small, and a dataset of pyarrow has no way to tell it. So DuckDB assumes one row, for both. You can see it in the plan of a query:
+A join puts one of the two tables into a hash table in memory, and then looks up each row of the other ([chapter 7](/report/engine/)). Everybody wants the *small* table in memory. To choose, DuckDB has to know which one is small, but it does not ask a dataset for its number of rows. It assumes one row, for both. You can see it in the plan of a query:
 
 ```python
 print(duckdb.sql("select pickup from trips where passengers >= 3").explain())
@@ -333,7 +333,7 @@ print(duckdb.sql("select pickup from trips where passengers >= 3").explain())
 ╰─────────────────────────────╯
 ```
 
-With two tables of "1 row", either may go into memory, and here it is the trips: millions of rows in a hash table, to be looked up by 265 zones. A copy of the small table inside DuckDB does not help. What helps is to take the choice away from DuckDB, and to write the large table first:
+With two tables of "1 row", either may go into memory, and here it is the trips: millions of rows in a hash table, to be looked up by 265 zones. A copy of the small table inside DuckDB does not help: then DuckDB knows that this one has 265 rows, and still believes in one row for the trips. What helps is to take the choice away from DuckDB, and to write the large table first:
 
 ```python
 con = duckdb.connect()
@@ -347,7 +347,7 @@ con.sql("""
 """)
 ```
 
-In a test with 2,000,000 rows and 1,999 names, that brought a join from 50 ms down to 5 ([decision 67](/decisions/#n67)). It is a setting for the whole connection, so other queries on it lose the choice as well. For one join on one key, `f.query` with `bw.Join` needs no setting, and is much faster.
+In a test with 2,000,000 rows and 1,999 names, that brought a join from 50 ms down to 5 ([decision 67](/decisions/#n67)). For the 15 million trips and 265 zones it helped less: from 433 to 275 ms on one thread, and from 251 to 45 ms on eight ([report](repo:docs/REPORT.md)). It is a setting for the whole connection, so other queries on it lose the choice as well. For one join on one key, `f.query` with `bw.Join` needs no setting, and is much faster.
 
 The table [Which one to use](/start/#which-one-to-use) says when SQL is the right way, and when it is not.
 
@@ -355,4 +355,4 @@ The table [Which one to use](/start/#which-one-to-use) says when SQL is the righ
 Arrow lets two programs share a table by handing over addresses instead of values. What crosses the border is cheap, and what has to be decoded for it is not. So the speed of SQL on a barrow file depends on how much of the `WHERE` barrow gets to see.
 :::
 
-All options are in the [reference](/api/#sql), and the bridge itself is one file of Python that you can read in an evening: [duckdb.py](repo:python/barrow/duckdb.py). The next chapter asks a different question: why you should believe any of these answers.
+All options are in the [reference](/api/#sql), and the whole connection to DuckDB is one file of Python that you can read in an evening: [duckdb.py](repo:python/barrow/duckdb.py). The next chapter asks a different question: why you should believe any of these answers.

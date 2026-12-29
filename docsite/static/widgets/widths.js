@@ -10,7 +10,7 @@ import { h, s, seg, stat, loadData, fmtBytes, fmtN } from "./util.js";
 import { table, tooltip } from "./charts.js";
 
 const BLOCK = 1024, TICK = 8;
-const W = 760, H = 210, LEFT = 30, TOP = 12, BOTTOM = 26;
+const W = 760, H = 222, LEFT = 30, TOP = 12, BOTTOM = 26;
 
 export const css = `
 .wdt-stage svg { width: 100%; min-width: 0; }
@@ -29,12 +29,12 @@ export default async function mount(el) {
 
   function draw(column) {
     const { widths, patches } = column, top = column.one.clean.width, most = Math.ceil(Math.max(top, ...widths) / TICK) * TICK;
-    const small = el.clientWidth < 560, height = small ? 390 : H, left = small ? 50 : LEFT, bottom = small ? 48 : BOTTOM, high = small ? 44 : TOP + 10;
+    const small = el.clientWidth < 560, height = small ? 424 : H, left = small ? 50 : LEFT, bottom = small ? 48 : BOTTOM, high = small ? 78 : TOP + 22;
     const y = (bits) => high + (1 - bits / most) * (height - high - bottom), step = (W - left) / widths.length;
     const svg = s("svg", { viewBox: `0 0 ${W} ${height}`, role: "img", "aria-label": `Bits for each value in ${widths.length} blocks, from ${Math.min(...widths)} to ${Math.max(...widths)}. One width for all would be ${top}.` });
     const grid = s("g", { class: "grid axis" });
     for (let t = 0; t <= most; t += TICK) grid.append(s("line", { x1: left, x2: W, y1: y(t), y2: y(t) }), s("text", { class: "wdt-t", x: left - 7, y: y(t) + (small ? 10 : 4), "text-anchor": "end" }, t));
-    grid.append(s("text", { class: "wdt-t", x: left, y: height - 6 }, "block 1"), s("text", { class: "wdt-t", x: W, y: height - 6, "text-anchor": "end" }, `block ${widths.length}`));
+    grid.append(s("text", { class: "wdt-t", x: 0, y: small ? 26 : 11 }, "bits for each value"), s("text", { class: "wdt-t", x: left, y: height - 6 }, "block 1"), s("text", { class: "wdt-t", x: W, y: height - 6, "text-anchor": "end" }, `block ${widths.length}`));
     svg.append(grid);
     widths.forEach((bits, b) => {
       svg.append(s("rect", { class: "wdt-bar", x: left + b * step + .6, width: step - 1.2, y: y(bits), height: y(0) - y(bits) }));
