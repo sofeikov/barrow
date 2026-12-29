@@ -323,6 +323,9 @@ def check(seed: int, large: bool) -> None:
     text = pick(rng, ["auto", "auto", "fast", "small", "small"])
     if text == "small" and rng.random() < 0.5:
         without = [e for e in without if e != "zstd"] + ["dict", "fsst"]      # most text is zstd then
+    if rng.random() < 0.3:         # each column has its own
+        strings = [f.name for f in table.schema if f.type in (pa.string(), pa.string_view(), pa.binary(), pa.binary_view())]
+        text = {"*": text} | {name: pick(rng, ["auto", "fast", "small"]) for name in strings if rng.random() < 0.7}
     bw.write_table(table, path / "fact.brw", rg_rows=rg_rows, disable=without, max_depth=pick(rng, [0, 1, 2, 2, 2, 3]), text=text)
     bw.write_table(table_of(dim, "d"), path / "dim.brw", rg_rows=pick(rng, [1024, 131072]), text="auto")
     with duckdb.connect() as con, bw.open(path / "fact.brw") as f, bw.open(path / "dim.brw") as d:

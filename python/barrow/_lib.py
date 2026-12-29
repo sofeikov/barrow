@@ -70,7 +70,10 @@ def release(struct) -> None:
 # ---- structs of barrow.h ----
 
 class WriteOpts(C.Structure):       # brw_write_opts
-    _fields_ = [("rg_rows", C.c_uint32), ("max_depth", C.c_int32), ("disable", C.c_uint32), ("nthreads", C.c_int32), ("text", C.c_int32)]
+    _fields_ = [
+        ("rg_rows", C.c_uint32), ("max_depth", C.c_int32), ("disable", C.c_uint32), ("nthreads", C.c_int32),
+        ("text", C.c_int32), ("col_text", C.POINTER(C.c_int32)),
+    ]
 
 
 class Bytes(C.Structure):           # brw_bytes
