@@ -181,6 +181,8 @@ DUCKDB = {
     "SELECT count(*) FROM trips t JOIN zones z ON t.k = z.k AND t.name = z.name": "a join on several columns",
     "SELECT count(*) FROM trips t, zones z": "a join without a column on each side",
     "SELECT count(*) FROM trips t JOIN zones z ON t.k > z.k": "a join",
+    "SELECT count(*) FROM trips t JOIN zones z ON t.f = z.w": "a join on floats",
+    "SELECT t.g, count(*) FROM trips t, zones z WHERE t.k = z.w GROUP BY t.g": "a join",
     "SELECT sum(t.y), max(z.w) FROM trips t JOIN zones z ON t.k = z.k": "columns of both tables",
     "SELECT count(*) FROM trips t JOIN trips v ON t.k = v.k JOIN zones z ON z.k = t.k": "a join of more than two files",
     "SELECT count(*) FROM trips WHERE k IN (SELECT k FROM zones)": "a join",

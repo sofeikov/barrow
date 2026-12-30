@@ -743,8 +743,13 @@ class _Translation:
         on = _column(_bind(c["left"], a.cols)), _column(_bind(c["right"], b.cols))
         if c["comparison"] != "COMPARE_EQUAL" or None in on:
             raise Unknown("a join on something other than equal columns")
-        r.on = on
+        r.on = self._keys(on)
         return r
+
+    def _keys(self, on):
+        if any(x.type in _FLOATS for x in on):
+            raise Unknown("a join on floats")
+        return on
 
     def logical_cross_product(self, n, left, right) -> Rows:
         """FROM a, b. A filter above it may say which columns are equal."""
@@ -770,7 +775,7 @@ class _Translation:
                     if len(r.tables) > 1 and not r.on and isinstance(e, Call) and e.op == "=":
                         on = _column(e.args[0]), _column(e.args[1])
                         if None not in on and on[0].side != on[1].side:
-                            r.on = on
+                            r.on = self._keys(on)
                             continue
                     side, c = _condition(e)
                     r.where[side] = r.where[side] & c if side in r.where else c
