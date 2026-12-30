@@ -72,6 +72,8 @@ class File:
     def describe(self, column: str, row_group: int | None = None) -> list[str] | str:
         """The encoding tree of a column, such as 'dict[23](bitpack, fsst)', in one row group or in each."""
         index, _ = self._column(column)
+        if row_group is not None and not 0 <= operator.index(row_group) < self.num_row_groups:
+            raise IndexError(f"row group {row_group}; the file has {self.num_row_groups}")
         found = [_lib.describe(self._handle(), rg, index) for rg in (range(self.num_row_groups) if row_group is None else [row_group])]
         return found if row_group is None else found[0]
 

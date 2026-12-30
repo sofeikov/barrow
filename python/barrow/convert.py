@@ -47,6 +47,8 @@ def parse_type(format: str) -> Type:
 
 @lru_cache(maxsize=None)
 def type_of(arrow: pa.DataType) -> Type:
+    if pa.types.is_dictionary(arrow):               # its format would be that of the codes
+        raise TypeError(f"barrow has no values of type {arrow}")
     schema = _lib.ArrowSchema()
     arrow._export_to_c(C.addressof(schema))
     try:
@@ -314,10 +316,24 @@ def constant(value):
     if isinstance(value, pa.Scalar):
         value = value.as_py()
     if isinstance(value, (bool, np.bool_, str, dt.date, dt.time, dt.timedelta, np.datetime64, np.timedelta64)):
-        if isinstance(value, np.datetime64) and (days := np.datetime_data(value.dtype)[0]) in ("Y", "M", "W", "h", "m"):       # pyarrow does not have these units
-            value = value.astype("M8[s]" if days in ("h", "m") else "M8[D]")
+        if isinstance(value, (np.datetime64, np.timedelta64)):
+            return _time_constant(value)
         return bool(value) if isinstance(value, np.bool_) else value
     return number(value)
+
+
+def _time_constant(value):
+    """A time of numpy in a unit that Arrow has too."""
+    if np.isnat(value):
+        raise ValueError("a constant is NaT")
+    unit, kind = np.datetime_data(value.dtype)[0], value.dtype.kind
+    if unit in ("s", "ms", "us", "ns"):
+        return value.astype(f"{kind}8[{unit}]")
+    if kind == "M" and unit in ("Y", "M", "W", "D") and isinstance(day := value.astype("M8[D]").item(), dt.date):
+        return day
+    if unit in ("W", "D", "h", "m") or kind == "M" and unit in ("Y", "M"):
+        return value.astype(f"{kind}8[s]")
+    raise TypeError(f"{value!r} has a unit that barrow does not know")
 
 
 def as_double(value) -> float:

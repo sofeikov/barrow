@@ -4,12 +4,17 @@ DuckDB binds and simplifies the query over empty tables with the columns of the 
 File.query, File.scan or File.top can do that plan, barrow does it. DuckDB may still do what is above the groups, such
 as HAVING. If not, DuckDB answers the query over bw.dataset.
 
+A key may have a function that barrow does not know, such as upper(city). Then barrow groups by city, and DuckDB calculates
+upper once for each group and makes larger groups of them: see Groups.larger. The aggregates are put together from those of
+the smaller groups, so avg(fare) needs the sums and the counts of these.
+
 What this module does not know raises Unknown, and the query goes to DuckDB. This holds for each function, type and
 field of the plan. The plan leaves out fields that have their default value, so a new field of a later DuckDB is noticed.
 """
 
 import ctypes
 import json
+import math
 import os
 import re
 from collections import Counter
@@ -516,6 +521,18 @@ def _sign_matters(e) -> bool:
     return bool(keys) and not compares or any(_sign_matters(a) for a in e.args if not (compares and _column(a) is not None))
 
 
+class _Interval(timedelta):
+    """A constant of type INTERVAL. DuckDB keeps days and time apart: a day may have 23 hours where the clocks change."""
+
+    def __new__(cls, days: int, micros: int):
+        new = super().__new__(cls, days, microseconds=micros)
+        new.parts = days, micros
+        return new
+
+    def __eq__(self, other): return self.parts == other.parts if isinstance(other, _Interval) else super().__eq__(other)
+    __hash__ = timedelta.__hash__
+
+
 _INTS = {f"{'U' * (not low)}{name}": (-low << bits - 1, (1 << bits - low) - 1)
          for name, bits in (("TINYINT", 8), ("SMALLINT", 16), ("INTEGER", 32), ("BIGINT", 64), ("HUGEINT", 128)) for low in (0, 1)}
 _FLOATS = {"FLOAT": 24, "DOUBLE": 53}       # the bits of the integers that they hold exactly
@@ -549,7 +566,7 @@ def _value(v, t: str):
         except OverflowError:
             raise Unknown("a time outside of the years 1 to 9999") from None
     if t == "INTERVAL" and isinstance(v, dict) and set(v) <= {"days", "micros"}:        # those with months are not all of one length
-        return timedelta(v.get("days", 0), microseconds=v.get("micros", 0))
+        return _Interval(v.get("days", 0), v.get("micros", 0))
     raise Unknown(f"a constant of type {t}")
 
 
@@ -666,6 +683,7 @@ _DAYS = {x for x in _ARROW if x not in _INTS}           # what a date part can b
 _PARTS = {"dayofmonth": "day", "weekofyear": "week", "isodow": "isoweekday",
           **{x: x for x in ("year", "quarter", "month", "week", "day", "dayofyear", "isoyear", "hour", "minute", "second")}}
 _LENGTHS = {"strlen": "byte_length", **dict.fromkeys(("length", "len", "char_length", "character_length"), "length")}
+_OTHER_UNITS = {"TIME": pa.time64("us"), "TIMESTAMP WITH TIME ZONE": pa.timestamp("us", "UTC")}
 _SECOND = {"TIMESTAMP_S": 1, "TIMESTAMP_MS": 10**3, "TIMESTAMP": 10**6, "TIMESTAMP_NS": 10**9}
 _BUCKETS = datetime(2000, 1, 3) - _EPOCH                # time_bucket counts from this Monday
 
@@ -682,11 +700,12 @@ def _calculated(e) -> Any:
     if op == "cast":
         return _cast(args[0], t)
     if op in ("CASE_EXPR", "OPERATOR_COALESCE"):
-        x = None
-        for c, value in zip(args[:-1:2], args[1:-1:2]) if op == "CASE_EXPR" else ((None, a) for a in args[:-1]):
-            c = _condition(c)[1] if c else _present(value)
-            x = x.when(c, _cast(value, t)) if x else when(c, _cast(value, t))
-        return x.otherwise(_cast(args[-1], t))
+        def value(e):               # the columns may have several units
+            x = _cast(e, t)
+            return x.cast(_OTHER_UNITS[t]) if t in _OTHER_UNITS and isinstance(x, Expr) else x
+
+        given = zip(args[:-1:2], args[1:-1:2]) if op == "CASE_EXPR" else ((None, a) for a in args[:-1])
+        return expr.When(tuple(case for c, x in given for case in when(_condition(c)[1] if c else _present(x), value(x)).cases)).otherwise(value(args[-1]))
     if t == "BOOLEAN":
         return as_value(_condition(e)[1])
     if op in ("+", "-", "*", "/", "//", "%"):
@@ -820,7 +839,7 @@ def _text(e) -> str:
         if e.value is None:
             return f"NULL::{e.type}"
         if e.type == "INTERVAL":
-            return f"INTERVAL '{e.value.days} days {e.value.seconds * 10**6 + e.value.microseconds} microseconds'"
+            return f"INTERVAL '{e.value.parts[0]} days {e.value.parts[1]} microseconds'"
         return f"({e.value})" if e.type == "INTEGER" else f"'{str(e.value).replace("'", "''")}'::{e.type}"
     op, args = e.op, [_text(a) for a in e.args]
     match op, args:
@@ -1027,7 +1046,7 @@ class _Translation:
         if isinstance(r, Groups):
             raise Unknown("groups of groups")
         _unsorted(r, "groups of")
-        keys, columns, parts = [], [k for k in given if isinstance(k, Ref)], []
+        keys, columns, parts, reason = [], [k for k in given if isinstance(k, Ref)], [], None
         for k in given:
             if isinstance(k, Hidden):
                 raise Unknown(k.why)
@@ -1037,8 +1056,10 @@ class _Translation:
                 try:
                     _calculated(k)
                 except Unknown as why:
-                    self._check_repeated(r, _refs(k), why)
+                    if not _refs(k):
+                        raise
                     parts += _refs(k)
+                    reason = reason or why
                     continue
             keys.append(k)
         if given and not keys and not parts:
@@ -1051,18 +1072,25 @@ class _Translation:
             return e if isinstance(e, Const) else Call(e.op, e.type, [later(a) for a in e.args])
 
         out = [later(k) for k in given]
-        if parts:
+        if reason:
+            self._check_repeated(r, keys, reason)
+            if any(_sign_matters(k) for k in out):
+                raise reason
             smaller: list[Call] = []
             larger = out, [_of_smaller(a, keys, smaller, later) for a in aggs]
             return Groups(r, keys, smaller, [Ref(x, i, e.type) for x, some in (("k", out), ("a", aggs)) for i, e in enumerate(some)], larger=larger)
         return Groups(r, keys, aggs, [*out, *(Ref("a", i, a.type) for i, a in enumerate(aggs))], computed=[k for k in out if isinstance(k, Call)])
 
-    def _check_repeated(self, r: Rows, parts: list[Ref], why: Unknown) -> None:
-        """Raise Unknown unless the values of these columns are repeated often: then it is faster to calculate something for each of them than for
-        each row. The dictionaries of the file tell this."""
+    def _check_repeated(self, r: Rows, keys: list, why: Unknown) -> None:
+        """Raise Unknown unless there are far fewer groups by these keys than rows: then it is faster to calculate something for each of them than
+        for each row. The encodings in the file tell how many there can be in a row group."""
         files = [self.query.tables[name].file for name in r.tables]
-        if not parts or any(x.type in _FLOATS for x in parts) \
-                or sum(_different(files[x.side], x.name) for x in dict.fromkeys(parts)) > 0.5 * max(f.num_rows for f in files):
+        main = max(files, key=lambda f: f.num_rows)
+        others = math.prod(_different(files[x.side], x.name) for x in keys if isinstance(x, Ref) and files[x.side] is not main)
+        columns = [x.name for x in keys if isinstance(x, Ref) and files[x.side] is main]
+        size, sample = main.num_rows / max(1, main.num_row_groups), _sample(main)
+        groups = sum(min(size, others * math.prod(_most_different(main, name, rg) for name in columns)) for rg in sample) / max(1, len(sample))
+        if groups > 0.5 * size:         # calculated keys are left out: most have few values, such as the year
             raise why
 
     def logical_order_by(self, n, child) -> Rows | Groups:
@@ -1102,12 +1130,23 @@ class _Translation:
         return r
 
 
+def _sample(file: File) -> range:
+    return range(0, file.num_row_groups, max(1, file.num_row_groups // 16))
+
+
+def _most_different(file: File, name: str, rg: int) -> float:
+    """How many different values a column can have in a row group, by its encoding. Rare values outside of a range may be missing."""
+    found = re.match(r"(const)|(?:dict|rle|sparse)\[(\d+)\]|raw(8|16)\b|(?:scale\[\d+\]\()?bitpack<for:([\d.]+)", file.describe(name, rg))
+    if not found:
+        return math.inf
+    const, count, bits, width = found.groups()
+    return 1 if const else int(count) + 1 if count else 2 ** float(bits or width)
+
+
 def _different(file: File, name: str) -> float:
-    """About how many different values a column has. Values that several row groups have count for each of them."""
-    sample = range(0, file.num_row_groups, max(1, file.num_row_groups // 16))
-    found = [re.match(r"const|(?:dict|rle)\[(\d+)\]", file.describe(name, rg)) for rg in sample]
-    size = file.num_rows / max(1, file.num_row_groups)
-    return sum(size if x is None else min(size, int(x[1] or 1)) for x in found) / max(1, len(sample)) * file.num_row_groups
+    """The same for the whole file. Values that several row groups have count for each of them."""
+    sample = _sample(file)
+    return min(file.num_rows, sum(_most_different(file, name, rg) for rg in sample) / max(1, len(sample)) * file.num_row_groups)
 
 
 def _of_smaller(a: Call, keys: list, smaller: list[Call], later) -> str:
@@ -1121,7 +1160,8 @@ def _of_smaller(a: Call, keys: list, smaller: list[Call], later) -> str:
     e = a.args[0] if a.args else None
     if e is None or isinstance(e, Const) and e.value is not None and a.op == "count":
         text = f"sum({of('count_star', 'BIGINT')})"
-    elif _refs(e) and all(x in keys for x in _refs(e)) and (a.op not in ("sum", "avg") or e.type in _INTS):        # it is the same for all rows of a smaller one
+    elif _refs(e) and all(x in keys for x in _refs(e)) and (a.op not in ("sum", "avg") or e.type in _INTS) and not _sign_matters(later(e)):
+        # it is the same for all rows of a smaller one
         x = _text(later(e))
         if a.op in ("min", "max"):
             text = f"{a.op}({x})"

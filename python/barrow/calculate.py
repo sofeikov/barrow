@@ -28,13 +28,14 @@ _INT, _FLOAT, _NULL = map(parse_type, "lgn")
 
 class _Node:
     """A step of an expression as it is written, and what is known about its value."""
-    __slots__ = ("args", "first", "inexact", "op", "type", "wanted", "x")
+    __slots__ = ("args", "first", "free", "inexact", "op", "type", "wanted", "x")
 
     def __init__(self, op, x, args, find):
         self.op, self.x, self.args = op, x, args
         self.inexact = False        # it is a part of something that is computed in float64
         self.wanted = None          # the type that a constant takes from its neighbour
         self.first = 0              # where its steps begin
+        self.free = op == _lib.X_CONST or op == _lib.X_IF and all(a.free or a.type.kind == "null" for a in args)     # constants, whose type may change
         self.type = self._type(find)
 
     def _type(self, find) -> Type:
@@ -55,7 +56,7 @@ class _Node:
                 return b.type if a.type.kind == "null" else a.type
             if a.type.kind in _NUMBERS and b.type.kind in _NUMBERS:
                 return a.type if a.type == b.type else _larger(types)
-            return b.type if a.op == _lib.X_CONST else a.type
+            return b.type if a.free else a.type
         return self.x if op == "cast" else types[0] if op == "trunc" else _INT
 
 
@@ -102,7 +103,7 @@ def _add(out: list[Step], node: _Node, find) -> None:
         out += _constant(node)
     elif op == _lib.X_IF:
         preds, n = make_preds(x, find)
-        out.append(Step(op, preds=preds, npreds=n))
+        out.append(Step(op, 1, preds=preds, npreds=n))           # 1: the value of the condition is the second one
     elif op in (_lib.X_IDIV, _lib.X_MOD):
         divisor, to_zero = x
         out.append(Step(op, to_zero, 0, divisor))
@@ -172,7 +173,7 @@ def _part(x: list[Step], t: Type, part: str) -> list[Step]:
     if part in ("bytes", "chars"):
         if t.kind not in ("str", "bytes"):
             raise TypeError(f"the length of a value of type {t.arrow}")
-        return [*x, Step(_lib.X_BYTES if part == "bytes" else _lib.X_CHARS)]
+        return [*x, Step(_lib.X_CHARS if part == "chars" and t.kind == "str" else _lib.X_BYTES)]
     _check_time(t, part, part in _CLOCK)
     if part in _CLOCK:
         unit, most = _CLOCK[part]

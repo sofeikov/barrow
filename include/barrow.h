@@ -272,7 +272,9 @@ enum {
      * MOD, all parts of a date are arithmetic: the year is 1970 plus the months divided by 12. */
     BRW_X_MONTHS = 10, BRW_X_MONTH_START = 11,
     BRW_X_BYTES = 12, BRW_X_CHARS = 13,         /* the length of the string before it, in bytes or code points */
-    BRW_X_IF = 14,        /* of the two values before it, the first where the conditions hold, or the second */
+    /* Of the two values before it, the first where the conditions hold, or else the second. With col = 1 it is the other way round.
+     * So a long CASE needs no more than two values at once: the last value, the one before it, IF, the one before that, IF. */
+    BRW_X_IF = 14,
     BRW_X_STR = 15,       /* the string constant `str` */
     /* The value before it as one of the type `type`, an Arrow format string. An integer can become any type that
      * is stored as one, but not a uint64. It is an error when it does not fit. A date or a time becomes the
@@ -282,7 +284,7 @@ enum {
 };
 typedef struct {
     int32_t op;
-    int32_t col;              /* of COL; the scale of DEC, 0 to 38; how IDIV and MOD round */
+    int32_t col;              /* of COL; the scale of DEC, 0 to 38; how IDIV and MOD round; which value IF takes */
     double value;             /* of CONST */
     int64_t i64;              /* of DEC, IDIV and MOD */
     brw_bytes str;            /* of STR */

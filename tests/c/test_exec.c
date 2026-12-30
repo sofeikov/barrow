@@ -413,6 +413,7 @@ static plan plan_of(const table *t, const brw_expr *e, int n, int32_t col)
             p.dec[i] = c->type.is_dec;
             p.scale[i] = c->type.scale;
             p.fmt[i] = c->format;
+            p.none[i] = strcmp(c->format, "n") == 0;
         }
         if (x->op == BRW_X_CONST) p.flt[i] = true;
         if (x->op == BRW_X_NULL) p.none[i] = true;
@@ -502,7 +503,7 @@ static part part_of(const plan *p, const table *t, int i, size_t row, bool want)
     case BRW_X_NULL: v.null = true; return v;
     case BRW_X_STR: v.s = brw_sv_make(x->str.p, x->str.len); return v;
     case BRW_X_IF:
-        v = part_of(p, t, passes(t, row, x->preds, x->npreds) ? p->a[i] : p->b[i], row, f);
+        v = part_of(p, t, passes(t, row, x->preds, x->npreds) != (x->col == 1) ? p->a[i] : p->b[i], row, f);
         if (!f && !v.null && !p->text[i]) raise_part(&v, p->scale[i]);
         return v;
     case BRW_X_TYPE:
@@ -751,7 +752,7 @@ static void describe_expr(const brw_query *q, const char *kind, int i, const brw
         if (e->op == BRW_X_DEC || e->op == BRW_X_IDIV || e->op == BRW_X_MOD) printf("(%lld, %d)", (long long)e->i64, e->col);
         if (e->op == BRW_X_TYPE) printf("(%s)", e->type);
         if (e->op == BRW_X_STR) printf("(%d bytes)", (int)e->str.len);
-        if (e->op == BRW_X_IF) printf("(%d conditions)", e->npreds);
+        if (e->op == BRW_X_IF) printf("(%d conditions%s)", e->npreds, e->col ? ", the second" : "");
     }
 }
 
@@ -777,7 +778,7 @@ static val *run_and_check(const brw_query *q, const answer *want, struct ArrowAr
     int bad = brw_query_run(q, out, &schema, &st);
     CHECK((bad != 0) == want->overflow, "%s", bad ? brw_last_error() : "no error");
     if (bad) {
-        CHECK((strstr(brw_last_error(), "fit into") || strstr(brw_last_error(), "digits")) && !out->release && !schema.release, "%s", brw_last_error());
+        CHECK((strstr(brw_last_error(), "fit into") || strstr(brw_last_error(), "digits") || strstr(brw_last_error(), "calendar")) && !out->release && !schema.release, "%s", brw_last_error());
         if (failures != before) describe(q);
         return NULL;
     }
@@ -961,7 +962,7 @@ static void random_if(const table *t, expression *x, int want, int depth)
     if (want != WANT_TIME && below(3)) random_part(t, x, want, depth);
     else put_step(x, (brw_expr){ .op = BRW_X_NULL });
     int n = random_preds(t, x->preds[k], x->consts[k], (int)below(4));
-    put_step(x, (brw_expr){ .op = BRW_X_IF, .preds = n ? x->preds[k] : ALWAYS, .npreds = n });
+    put_step(x, (brw_expr){ .op = BRW_X_IF, .col = (int32_t)below(2), .preds = n ? x->preds[k] : ALWAYS, .npreds = n });
 }
 
 static void random_leaf(const table *t, expression *x, int want)
@@ -1387,7 +1388,7 @@ static void test_errors(void)
         { { C(1), { .op = BRW_X_MONTHS } }, 2, "needs an integer" }, { { C(0), { .op = BRW_X_IDIV } }, 2, "positive constant" },
         { { C(0), { .op = BRW_X_MOD, .i64 = -3 } }, 2, "by -3" }, { { C(0), { .op = BRW_X_MOD, .i64 = 3, .col = 2 } }, 2, "unknown way 2" },
         { { C(0), { .op = BRW_X_BYTES } }, 2, "only a string" }, { { { .op = BRW_X_CHARS } }, 1, "too few operands" },
-        { { C(0), C(0), { .op = BRW_X_IF, .npreds = -1 } }, 3, "wrong number" }, { { C(0), C(0), { .op = BRW_X_IF, .npreds = 1 } }, 3, "wrong number" },
+        { { C(0), C(0), { .op = BRW_X_IF, .npreds = -1 } }, 3, "wrong number" }, { { C(0), C(0), { .op = BRW_X_IF, .npreds = 1 } }, 3, "wrong number" }, { { C(0), C(0), { .op = BRW_X_IF, .col = 2 } }, 3, "unknown way 2" },
         { { C(0), C(0), { .op = BRW_X_IF, .npreds = 1, .preds = &NINTH } }, 3, "column 9" }, { { C(1), C(0), { .op = BRW_X_IF } }, 3, "a string and a number" },
         { { C(2), C(0), { .op = BRW_X_IF } }, 3, "of type 'tdD' and one of type 'l'" }, { { C(1), C(5), { .op = BRW_X_IF } }, 3, "between text and binary" }, { { C(0), { .op = BRW_X_TYPE } }, 2, "without a type" },
         { { C(0), { .op = BRW_X_TYPE, .type = "L" } }, 2, "cannot become one of type 'L'" }, { { C(0), { .op = BRW_X_TYPE, .type = "u" } }, 2, "cannot become" },
@@ -1445,7 +1446,9 @@ static void test_calendar(void)
     snprintf(t.col[0].name, sizeof t.col[0].name, "day");
     random_column(&t.col[0], "l", t.n, KIND_SMALL, 0);
     for (size_t i = 0; i < DAYS; i++) t.col[0].num[i] = i - 100000;
-    for (size_t i = 0; i < FAR; i++) t.col[0].num[DAYS + i] = below(2) ? rnd() >> 24 : -(rnd() >> 24);
+    for (size_t i = 0; i < FAR; i++) t.col[0].num[DAYS + i] = (below(2) ? 1 : -1) * (rnd() >> (24 + below(40)));     /* of any size */
+    for (size_t i = 0; i < 64; i++) t.col[0].num[DAYS + i] = (i % 2 ? 1 : -1) * ((UINT64_C(1) << 24) + i / 4 - 8);        /* where the short way ends */
+    for (size_t i = 64; i < 128; i++) t.col[0].num[DAYS + i] = (i % 2 ? 1 : -1) * (uint64_t)(((UINT64_C(1) << 19) + i / 4 - 24) * 146097 / 4800);   /* and for the months */
     write_table(&t, FACTS, 0);
     brw_file *f = brw_open(FACTS, 0);
     NEED(f, "%s", brw_last_error());

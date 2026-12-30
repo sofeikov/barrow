@@ -203,16 +203,22 @@ int brw_x_agg_init(x_worker *w)
 /* Which rows of v have a value in column c, and how many. NULL when all have. */
 static const uint16_t *rows_that_count(x_worker *w, int c, const x_vec *v, uint16_t *out, size_t *n)
 {
-    uint16_t null[VEC];
-    if (!w->x->col[c].calc && !w->chunk[c]->root) { *n = 0; return out; }
-    size_t holes = brw_x_nulls(w, c, v, null), m = 0;
-    *n = v->n - holes;
-    if (holes == 0) return NULL;
-    for (size_t i = 0, h = 0; i < v->n; i++) {
-        if (h < holes && null[h] == i) h++;
-        else out[m++] = (uint16_t)i;
+    uint8_t room[VEC];
+    const uint8_t *hole = room;
+    if (w->x->col[c].calc) {
+        hole = w->flag[c];
+    } else {
+        uint16_t null[VEC];
+        if (!w->chunk[c]->root) { *n = 0; return out; }
+        size_t holes = brw_x_nulls(w, c, v, null);
+        if (holes == 0) hole = NULL;
+        else memset(room, 0, v->n);
+        for (size_t i = 0; i < holes; i++) room[null[i]] = 1;
     }
-    return out;
+    size_t m = 0;
+    for (size_t i = 0; hole && i < v->n; i++) { out[m] = (uint16_t)i; m += !hole[i]; }     /* no branch: the holes may be anywhere */
+    *n = hole ? m : v->n;
+    return *n == v->n ? NULL : out;
 }
 
 /* ---- a vector ---- */

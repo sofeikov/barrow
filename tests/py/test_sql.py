@@ -167,6 +167,10 @@ BARROW = [
     "SELECT k + 1 AS n, count(*) FROM (SELECT k + 1 AS k, y FROM trips) WHERE y > 1 GROUP BY n",
 ]
 BOTH = [
+    "SELECT CASE WHEN k > s THEN 1 END AS c, count(*) FROM trips GROUP BY 1",
+    "SELECT hour(tz), count(*) FROM trips GROUP BY 1",
+    "SELECT k % s, count(*) FROM trips GROUP BY 1",
+    "SELECT coalesce(CASE WHEN b THEN 1 END, 2), count(*) FROM trips GROUP BY 1",
     "SELECT g, count(*) AS n FROM trips GROUP BY g HAVING n > 100 AND min(k) = 0",
     "SELECT g, sum(k) / count(*), round(avg(y), 1), count(*) + 1, coalesce(sum(y), 0) FROM trips GROUP BY g ORDER BY 2 DESC LIMIT 2",
     "SELECT g, count(*) FROM trips GROUP BY g ORDER BY count(*) DESC NULLS FIRST, g DESC",
@@ -192,18 +196,14 @@ DUCKDB = {
     "SELECT count(DISTINCT t.g), count(DISTINCT z.name) FROM trips t JOIN zones z ON t.k = z.k": "columns of both tables",
     "SELECT sum(DISTINCT k) FROM trips": "sum(DISTINCT)",
     "SELECT DISTINCT g FROM trips LIMIT 10": "the first different values",
-    "SELECT CASE WHEN k > s THEN 1 END AS c, count(*) FROM trips GROUP BY 1": "> of two columns",
     "SELECT sum(length(upper(name))) FROM trips": "the function upper",
     "SELECT upper(g), count(DISTINCT k) FROM trips GROUP BY 1": "count(DISTINCT) by a key that DuckDB calculates",
     "SELECT upper(g), avg(d) FROM trips GROUP BY 1": "avg by a key that DuckDB calculates",
     "SELECT round(y), count(*) FROM trips GROUP BY 1": "the function round",         # -0.0 and 0.0 may give two results
-    "SELECT hour(tz), count(*) FROM trips GROUP BY 1": "the function hour",             # it depends on the time zone of the session
-    "SELECT k % s, count(*) FROM trips GROUP BY 1": "a division by something other than a positive constant",
     "SELECT max(u // 2 + 1) FROM trips": "arithmetic on UBIGINT",
     "SELECT ts + INTERVAL 1 MONTH, count(*) FROM trips GROUP BY 1": "a constant of type INTERVAL",
     "SELECT y::INT, count(*) FROM trips GROUP BY 1": "a cast of DOUBLE to INTEGER",
     "SELECT sum((d * 2)::DOUBLE) FROM trips": "a cast of DECIMAL",
-    "SELECT coalesce(CASE WHEN b THEN 1 END, 2), count(*) FROM trips GROUP BY 1": "coalesce of CASE",
     "SELECT t.k + z.k, count(*) FROM trips t JOIN zones z ON t.k = z.k GROUP BY 1": "columns of both tables",
     "SELECT x, 1 / x, count(*) FROM trips GROUP BY 1, 2": "a calculation on a key of floats",
     "SELECT f::VARCHAR, count(*) FROM trips GROUP BY f": "a calculation on a key of floats",       # x has both zeros, and either may be the first
@@ -773,6 +773,70 @@ def test_two_zeros(tmp_path):
     for text in ("SELECT 1 / x AS v, count(*) FROM trips GROUP BY x ORDER BY v", "SELECT count(*) FROM trips GROUP BY x HAVING 1 / x < 0", "SELECT x::VARCHAR AS v FROM (SELECT DISTINCT x FROM trips) ORDER BY v",
                  "SELECT count(*) FROM trips GROUP BY x ORDER BY 1 / x", "SELECT count(*) FROM trips GROUP BY x HAVING x >= 0 ORDER BY 1"):
         data.agree(text)
+
+
+def test_two_zeros_in_smaller_groups(tmp_path):
+    """The same when DuckDB makes larger groups of barrow's."""
+    n = 5000
+    data = Both(tmp_path, pa.table({"g": ["a", "b"] * n, "y": [0.0, 0.0, -0.0, -0.0, 1.0] * (2 * n // 5)}))
+    for text in ("SELECT upper(g) AS u, y, 1 / y AS v, count(*) FROM trips GROUP BY 1, 2, 3", "SELECT upper(g) AS u, y::VARCHAR AS v, count(*) FROM trips GROUP BY 1, 2",
+                 "SELECT upper(g) AS u, y::VARCHAR AS v, y, count(*) FROM trips GROUP BY 1, 2, 3"):
+        got, want = bw.sql(text, data.files), data.con.sql(text).to_arrow_table()
+        assert sorted(map(str, got.drop(["y"] if "y" in got.column_names else []).to_pylist())) == sorted(map(str, want.drop(["y"] if "y" in want.column_names else []).to_pylist())), bw.explain(text, data.files)
+    for text in ("SELECT upper(g) AS u, y + 0 AS z, min(1 / y), max(1 / y) FROM trips GROUP BY upper(g), y ORDER BY 1, 2", "SELECT upper(g) AS u, sum(CASE WHEN 1 / y > 0 THEN 1 ELSE 0 END) FROM trips GROUP BY upper(g), y ORDER BY 1, 2",
+                 "SELECT upper(g) AS u, min(y::VARCHAR), max(y::VARCHAR) FROM trips GROUP BY upper(g), y ORDER BY 1, 2"):
+        data.agree(text)
+    assert data.way("SELECT upper(g) AS u, y, count(*) FROM trips GROUP BY 1, 2") == "both"         # as they are, they do no harm
+
+
+def test_intervals(tmp_path):
+    """A day of an interval may have 23 hours, and 24 hours are not a day."""
+    begin = time(2024, 3, 29, 14, tzinfo=UTC)               # the clocks change in the night to the 31st
+    data = Both(tmp_path, pa.table({"tz": pa.array([begin + dt.timedelta(hours=h) for h in range(24)], pa.timestamp("us", "UTC")), "ts": pa.array([time(2024, 3, 30) + dt.timedelta(hours=h) for h in range(24)], pa.timestamp("us")), "k": [1, 2] * 12}))
+    for text in ("SELECT k, max(tz) + INTERVAL 24 HOUR AS a, max(tz) + INTERVAL 1 DAY AS b, max(tz) - INTERVAL '1 day -1 hours' AS c FROM trips GROUP BY k ORDER BY k",
+                 "SELECT k, (max(tz) - min(tz) + INTERVAL 25 HOUR)::VARCHAR AS v, (INTERVAL (-1) HOUR)::VARCHAR AS w FROM trips GROUP BY k ORDER BY k"):
+        assert data.way(text) == "both"
+        data.agree(text)
+    code = f"""if True:
+        import barrow as bw, duckdb, pyarrow as pa
+        text = "SELECT max(tz) + INTERVAL 24 HOUR AS a, max(tz) + INTERVAL 1 DAY AS b, (max(tz) + INTERVAL 1 DAY)::VARCHAR AS c FROM trips"
+        con = duckdb.connect()
+        con.register("trips", bw.open({str(tmp_path / "trips.brw")!r}).scan().to_arrow())
+        got, want = bw.sql(text, {{"trips": {str(tmp_path / "trips.brw")!r}}}, engine="barrow"), con.sql(text).to_arrow_table()
+        assert got.to_pylist() == want.to_pylist() and got["a"][0].value - got["b"][0].value == 3600 * 10**6, (got, want)"""
+    subprocess.run([sys.executable, "-c", code], env={**os.environ, "TZ": "Europe/London", "PYTHONPATH": os.pathsep.join(sys.path)}, check=True)
+    for text in ("SELECT max(ts + INTERVAL 25 HOUR), min(ts - INTERVAL '1 day -1 hours'), max(ts + INTERVAL '-1 hour') FROM trips", "SELECT time_bucket(INTERVAL 36 HOUR, ts) AS b, count(*) FROM trips GROUP BY 1 ORDER BY 1",
+                 "SELECT time_bucket(INTERVAL '1 day 12 hours', ts) AS b, count(*) FROM trips GROUP BY 1 ORDER BY 1"):
+        assert data.way(text) == "barrow"
+        data.agree(text)
+
+
+def test_values_of_several_units(tmp_path):
+    """DuckDB has one TIME and one TIMESTAMPTZ, and a file has columns with several units of them."""
+    n = 100
+    data = Both(tmp_path, pa.table({"i": pa.array(range(n)), "a": pa.array(range(n), pa.time32("s")), "b": pa.array([7 * i for i in range(n)], pa.time64("us")),
+                                    "c": pa.array(range(n), pa.timestamp("ms", "UTC")), "d": pa.array([None if i % 3 else i for i in range(n)], pa.timestamp("us", "UTC"))}))
+    for text in ("SELECT CASE WHEN i < 50 THEN a ELSE b END AS v, count(*) FROM trips GROUP BY 1 ORDER BY 1", "SELECT max(CASE WHEN i < 50 THEN b ELSE a END), min(coalesce(d, c)), max(coalesce(d, c)) FROM trips",
+                 "SELECT coalesce(d, c) AS v, count(*) FROM trips GROUP BY 1 ORDER BY 1"):
+        assert data.way(text) == "barrow"
+        data.agree(text)
+
+
+def test_a_long_case(both):
+    """Its time is linear, and the engine keeps no more than two values at once."""
+    for n in (70, 3000):
+        text = f"SELECT CASE {' '.join(f'WHEN i = {j} THEN {j % 7}' for j in range(n))} ELSE -1 END AS c, count(*) FROM trips GROUP BY 1 ORDER BY 1"
+        if n == 70:
+            assert both.way(text) == "barrow"
+        both.agree(text)
+
+
+def test_groups_that_are_nearly_rows(tmp_path):
+    """Smaller groups help only when they are few: a and b have few values, and the pairs of them are many."""
+    r = random.Random(3)
+    data = Both(tmp_path, pa.table({"a": [f"a{r.randrange(200)}" for _ in range(8192)], "b": [f"b{r.randrange(200)}" for _ in range(8192)], "c": ["x", "y"] * 4096}), rg_rows=8192)
+    assert data.way("SELECT upper(a) AS v, count(*) FROM trips GROUP BY 1") == data.way("SELECT upper(a) AS v, c, count(*) FROM trips GROUP BY 1, 2") == "both"
+    assert data.way("SELECT upper(a) AS v, b, count(*) FROM trips GROUP BY 1, 2") == data.way("SELECT a || b AS v, count(*) FROM trips GROUP BY 1") == "duckdb"
 
 
 def test_keys_that_nobody_sees(both):

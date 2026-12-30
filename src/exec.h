@@ -54,7 +54,7 @@ typedef struct {
     bool check;                 /* it may leave int64, or its type, as far as the zone maps tell */
     int table;                  /* of BYTES and CHARS: which of the worker's tables */
     double value;               /* of a constant, in float64 */
-    int64_t i64;                /* of DEC, IDIV and MOD */
+    int64_t i64;                /* of DEC, IDIV and MOD; of IF: 1 when the second value is for the rows that satisfy the conditions */
     /* These bring the two sides of an exact +, - or IF to one scale: 1.5 + 0.25 is 15 * 10 + 25 * 1, with two
      * digits behind the point. Elsewhere they are 1. */
     int64_t up_a, up_b;
@@ -68,7 +68,7 @@ typedef struct {
     x_step *step;
     int n;
     int64_t min, max;           /* X_I64: no value is outside */
-    const char *what;           /* the type that a value may leave, or NULL when only int64 */
+    const char *what;           /* the type that a value may leave, or NULL */
 } x_calc;
 
 /* A column of the fact table, or one that is calculated from these. */

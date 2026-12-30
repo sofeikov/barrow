@@ -92,7 +92,7 @@ class Expr:
         return self._then("trunc", unit)
 
     def length(self) -> "Expr":
-        """The number of characters of a text: of code points, as len gives it."""
+        """The number of characters of a text, as len gives it: of code points. Binary data has bytes."""
         return self._then("chars")
 
     def byte_length(self) -> "Expr":
@@ -104,7 +104,10 @@ class Expr:
 
         An integer that does not fit is an error. A number can become a float64, and arithmetic is then computed in it. A date or a
         time can become the integer that a file stores for it, or one in another unit. It is rounded down for that."""
-        return self._then("cast", type_of(pa.type_for_alias(type) if isinstance(type, str) else type))
+        to = pa.type_for_alias(type) if isinstance(type, str) else type
+        if not isinstance(to, pa.DataType):
+            raise TypeError(f"cast takes a type of pyarrow or its name, such as 'int32', not {type!r}")
+        return self._then("cast", type_of(to))
 
     def _refuse(self, other):
         raise TypeError("a condition compares a column with constants, not an expression")
@@ -119,6 +122,8 @@ def _divisor(n) -> int:
     n = operator.index(n)
     if n <= 0:
         raise ValueError(f"// and % take a positive constant, not {n}")
+    if n >= 1 << 63:
+        raise ValueError(f"// and % take a constant that fits into int64, not {n}")
     return n
 
 
@@ -192,13 +197,18 @@ def _joined(op: int, conditions: list[Condition]) -> Condition:
 class When(Expr):
     """A value that conditions choose, as CASE does in SQL: see `when`."""
 
-    __slots__ = ("cases",)
+    __slots__ = ("cases", "last")
 
     def __init__(self, cases: tuple, last=None):
-        self.cases = cases
-        parts = [*(x for _, x in cases), last]
-        steps = [step for x in parts for step in (x.steps if isinstance(x, Expr) else [(_lib.X_NULL, None) if x is None else (_lib.X_CONST, x)])]
-        super().__init__((*steps, *((_lib.X_IF, c) for c, _ in reversed(cases))))
+        self.cases, self.last, self.name = cases, last, None
+
+    @property
+    def steps(self) -> tuple:               # made when they are needed: there may be thousands of cases, and each one makes another When
+        steps = _steps(self.last)
+        for condition, x in reversed(self.cases):       # so there are never more than two values at once
+            steps += _steps(x)
+            steps.append((_lib.X_IF, condition))
+        return tuple(steps)
 
     def when(self, condition: Condition, value) -> "When":
         """The value for the other rows that satisfy this condition."""
@@ -207,6 +217,10 @@ class When(Expr):
     def otherwise(self, value) -> Expr:
         """The value for all other rows. Without this it is null."""
         return Expr(When(self.cases, _choice(value)).steps)
+
+
+def _steps(x) -> list:
+    return [*x.steps] if isinstance(x, Expr) else [(_lib.X_NULL, None) if x is None else (_lib.X_CONST, x)]
 
 
 def _choice(value):

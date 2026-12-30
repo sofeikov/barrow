@@ -62,6 +62,10 @@ A small and very fast memory inside the processor. It keeps the bytes that were 
 
 The piece in which the processor moves bytes between memory and cache: 64 bytes on most computers, 128 on the Apple M1 Pro. Who reads one byte pays for the whole line. [[ see(1) ]]
 
+### Calculated value
+
+A value that is not in the file, and that a query makes for each row from what is there. Example: the hour of a time. [[ see(7) ]]
+
 ### Cascade
 
 An encoding inside an encoding. Example: a dictionary turns texts into codes, bit-packing makes the codes small, and FSST makes the entries of the dictionary small. [[ see(4) ]]

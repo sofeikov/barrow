@@ -197,11 +197,77 @@ def test_joined(data, tmp_path):
     assert list(zip(*(c.to_pylist() for c in got.columns))) == want
 
 
+def test_length_of_binary_data(tmp_path):
+    """It has bytes and no code points."""
+    raw = ["é".encode(), b"\xff\xfe\x80", b"", None]
+    bw.write_table(pa.table({"i": range(4), "raw": pa.array(raw, pa.binary())}), tmp_path / "r.brw")
+    with bw.open(tmp_path / "r.brw") as f:
+        assert f.query([bw.max(col("raw").length()), bw.max(col("raw").byte_length())], group_by="i", order_by="i").columns[1].to_pylist() == [2, 3, 0, None]
+
+
+def test_times_of_numpy(data):
+    """In all units that numpy has, and as the constants of Python."""
+    _, _, table = data
+    i = table["i"].to_pylist()
+    day = dt.date(2021, 3, 1)
+    for x in (np.datetime64("2021-03"), np.datetime64("2021-03-01"), np.datetime64("2021-03-01", "ns"), np.datetime64("2021-03-01T00", "h"), day):
+        a, b = each(data, when(col("i") > 0, x).otherwise(col("day")), when(col("i") > 0, x).otherwise(col("us")))
+        assert a.type == pa.date32() and b.type == pa.timestamp("us")
+        for got, column in ((a, table["day"]), (b, table["us"])):
+            first = pa.scalar(day, got.type).value if got.type == pa.date32() else pa.scalar(dt.datetime(2021, 3, 1), got.type).value
+            whole = pa.int32() if got.type == pa.date32() else pa.int64()
+            assert got.cast(whole).to_pylist() == [first if v is not None and v > 0 else w for v, w in zip(i, column.cast(whole).to_pylist())]
+    v, = each(data, when(col("i") > 0, np.datetime64("2021-03")))
+    assert v.type == pa.date32() and set(v.to_pylist()) == {day, None}
+    for x in (np.timedelta64(3, "D"), np.timedelta64(72, "h"), np.timedelta64(3 * 1440, "m"), dt.timedelta(3)):
+        v, = each(data, when(col("i") > 0, x))
+        assert pa.types.is_duration(v.type) and set(v.to_pylist()) == {dt.timedelta(3), None}
+    for x in (np.datetime64("NaT", "us"), np.array(["NaT"], "m8[s]")[0], np.datetime64("NaT", "D")):
+        with pytest.raises(ValueError, match="a constant is NaT"):
+            when(col("i") > 0, x)
+
+
+def test_many_cases(data):
+    _, _, table = data
+    x = when(col("i") == -1000, 0)
+    for v in range(-999, 1000):
+        x = x.when(col("i") == v, v + 1000)
+    got, short = each(data, x.otherwise(-1), when(col("i") > 0, "a").otherwise(None))
+    assert got.to_pylist() == [-1 if v is None else v + 1000 for v in table["i"].to_pylist()]
+    assert short.type == pa.string()
+    inner = when(col("i") > 500, "large").otherwise(when(col("i") > 0, None).otherwise("small"))       # constants inside of constants
+    assert each(data, inner)[0].to_pylist() == ["small" if v is None or v <= 0 else "large" if v > 500 else None for v in table["i"].to_pylist()]
+
+
+def test_a_column_without_type(tmp_path):
+    """A column of nulls goes with any other value."""
+    bw.write_table(pa.table({"i": range(3), "none": pa.nulls(3), "text": ["a", "b", "c"]}), tmp_path / "n.brw")
+    with bw.open(tmp_path / "n.brw") as f:
+        for value, want in ((col("text"), ["a", "b"]), ("x", ["x", "x"]), (col("i"), [0, 1]), (dt.date(2020, 1, 1), [dt.date(2020, 1, 1)] * 2)):
+            assert f.query(bw.min(when(col("i") > 1, col("none")).otherwise(value)), group_by="i", order_by="i").column(1).to_pylist() == [*want, None]
+        assert [c.to_pylist() for c in f.query([bw.count(col("none").length()), bw.sum(col("none") + 1)]).columns] == [[0], [None]]
+        assert f.describe("i", 0) == f.describe("i")[0]
+        for wrong in (1, -1, 2**32):
+            with pytest.raises(IndexError, match="the file has 1"):
+                f.describe("i", wrong)
+
+
+def test_errors_name_their_cause(data):
+    """Only rows that need the value count, and the message says what is wrong with them."""
+    f, _, _ = data
+    big = col("big")
+    for why, value in (("does not fit into the type 'c'", big.cast("int8")), ("more than int64", big * 4), ("the calendar of a year that is more than 3 billion years away", big.cast("timestamp[s]").year()),
+                       ("does not fit into the type 'c'", (col("i") * 2).cast("int8")), ("more than int64", (big * 4).cast("int8"))):
+        with pytest.raises(bw.BarrowError, match=why):
+            f.query(bw.max(value))
+
+
 def test_wrong_expressions(data):
     f, _, _ = data
     i = col("i")
     for error, why, call in (
-            (ValueError, "a positive constant, not 0", lambda: i // 0), (ValueError, "not -2", lambda: i % -2), (TypeError, "integer", lambda: i // 2.5), (TypeError, "a constant on the right", lambda: i // i),
+            (ValueError, "a positive constant, not 0", lambda: i // 0), (ValueError, "fits into int64", lambda: i // 2**63), (ValueError, "fits into int64", lambda: i % 2**64),
+            (TypeError, "cast takes a type of pyarrow", lambda: i.cast(int)), (TypeError, "cast takes a type of pyarrow", lambda: i.cast(None)), (TypeError, "no values of type dictionary", lambda: i.cast(pa.dictionary(pa.int32(), pa.string()))), (ValueError, "not -2", lambda: i % -2), (TypeError, "integer", lambda: i // 2.5), (TypeError, "a constant on the right", lambda: i // i),
             (ValueError, "the unit is 'fortnight'; it can be year", lambda: col("us").trunc("fortnight")), (TypeError, "when takes a condition", lambda: when(True, 1)), (TypeError, "when takes a condition", lambda: when(i > 1, 1).when(i, 2)),
             (TypeError, "an expression has columns and numbers", lambda: when(i > 1, b"x")), (TypeError, "not an expression", lambda: when(i + 1 > 5, 1)), (TypeError, "the year of a value of type int32", lambda: f.query(bw.count(), group_by=i.year())),
             (TypeError, "the length of a value of type int32", lambda: f.query(bw.count(), group_by=i.length())), (TypeError, "the day of a value of type time64", lambda: f.query(bw.count(), group_by=col("time").trunc("day"))),

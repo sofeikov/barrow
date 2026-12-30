@@ -60,6 +60,7 @@ static int read_column(planner *p, int i, int32_t col)
     r->type = p->x->col[e->col].type;
     r->is_dec = r->type->is_dec;
     r->scale = r->type->scale;
+    r->none = r->type->is_null;
     e->form = r->type->cls == BRW_CLS_STR ? X_STR : brw_x_is_float(r->type) ? X_F64 : X_I64;
     return 0;
 }
@@ -187,7 +188,10 @@ static int plan_step(planner *p, int i, const brw_expr *given)
     case BRW_X_BYTES: case BRW_X_CHARS:
         if (p->step[r->a].form != X_STR && !p->is[r->a].none) return brw_fail("%s: only a string has a length", p->what);
         return 0;
-    case BRW_X_IF: return (e->col = add_conditions(p, given->preds, given->npreds)) < 0 ? -1 : plan_choice(p, i);
+    case BRW_X_IF:
+        if (given->col != 0 && given->col != 1) return brw_fail("%s: an IF that chooses in the unknown way %d", p->what, given->col);
+        e->i64 = given->col;
+        return (e->col = add_conditions(p, given->preds, given->npreds)) < 0 ? -1 : plan_choice(p, i);
     case BRW_X_TYPE: return plan_type(p, i, given->type);
     default:
         for (int side = r->a; ; side = r->b) {
@@ -429,7 +433,7 @@ static int add_column(planner *p, int last)
         if (p->is[i].same != i || (i < last && reads_length(p, i + 1))) continue;
         if (reads_length(p, i)) e.col = p->step[i - 1].col;
         if (e.op == BRW_X_COL || reads_length(p, i)) col.nullable |= x->col[e.col].nullable;
-        if (e.op == BRW_X_TYPE && e.check) c->what = p->is[i].type->format;
+        if (e.op == BRW_X_TYPE && e.check) c->what = c->what && strcmp(c->what, p->is[i].type->format) != 0 ? "of one of the steps" : p->is[i].type->format;
         col.nullable |= e.op == BRW_X_NULL || e.check;
         c->step[c->n++] = e;
     }
@@ -508,7 +512,9 @@ void brw_x_use_values(x_query *x, int c)
 /* ---- a worker ---- */
 
 #define NULL_ROW 1              /* flags of a value */
-#define BAD_ROW 2               /* it left int64, or its type */
+#define BAD_ROW 2               /* it left int64 */
+#define BAD_TYPE 4              /* it left the type that TYPE asks for */
+#define BAD_DATE 8              /* it is too far away for the calendar */
 
 int brw_x_calc_init(x_worker *w)
 {
@@ -801,7 +807,35 @@ static void divide(const x_step *e, const uint64_t *restrict v, size_t n, uint64
     if (magic && !rest) for (size_t i = 0; i < n; i++) out[i] = from + (high_half(v[i] - low, magic) >> shift);
     else if (magic) for (size_t i = 0; i < n; i++) out[i] = v[i] - low - (high_half(v[i] - low, magic) >> shift) * d;
     else if (e->col) for (size_t i = 0; i < n; i++) out[i] = (uint64_t)(rest ? (int64_t)v[i] % by : (int64_t)v[i] / by);
-    else for (size_t i = 0; i < n; i++) out[i] = (uint64_t)(rest ? (int64_t)v[i] - down((int64_t)v[i], by) * by : down((int64_t)v[i], by));
+    else for (size_t i = 0; i < n; i++) out[i] = (uint64_t)down((int64_t)v[i], by) * (rest ? ~d + 1 : 1) + (rest ? v[i] : 0);
+}
+
+/* The same as month_of and first_day, for years that are less than 40,000 away from 1970. Then 32 bits are enough, and the compiler
+ * makes vectors of it. All is moved by 115 times 400 years, so that nothing is negative. */
+#define NEAR_DAYS 24            /* bits: the days are in [-2^24, 2^24) */
+#define NEAR_MONTHS 19
+static void near_months(const uint64_t *restrict v, size_t n, uint64_t *restrict out)
+{
+    for (size_t i = 0; i < n; i++) {
+        uint32_t day = (uint32_t)v[i] + 719468 + 115 * 146097, century = (4 * day + 3) / 146097;
+        uint32_t left = 4 * (day - 146097 * century / 4) + 3, year = left / 1461;               /* 1461 days are 4 years */
+        uint32_t month = (5 * (left % 1461 / 4) + 2) / 153;                                    /* 0 is March */
+        out[i] = (uint64_t)((int64_t)((100 * century + year) * 12 + month + 2) - (115 * 400 + 1970) * 12);
+    }
+}
+static void near_first_days(const uint64_t *restrict v, size_t n, uint64_t *restrict out)
+{
+    for (size_t i = 0; i < n; i++) {
+        uint32_t m = (uint32_t)v[i] + (115 * 400 + 1970) * 12 - 2, year = m / 12, month = m % 12, century = year / 100;
+        out[i] = (uint64_t)((int64_t)(year * 365 + year / 4 - century + century / 4 + (153 * month + 2) / 5) - (719468 + 115 * 146097));
+    }
+}
+
+static bool are_near(const uint64_t *v, size_t n, int bits)
+{
+    uint64_t far = 0;
+    for (size_t i = 0; i < n; i++) far |= (v[i] + (UINT64_C(1) << bits)) >> (bits + 1);
+    return !far;
 }
 
 /* A step with one integer before it. */
@@ -812,16 +846,19 @@ static operand of_integer(const place *p, const x_step *e, const operand *a)
     const uint64_t *v = a->v ? a->v : &a->c;
     uint64_t *out = a->v ? room_for(p, a) : &r.c;
     if (e->check) {
-        uint8_t *flag = own_flags(p, a->flag);
+        uint8_t *flag = own_flags(p, a->flag), bad = e->op == BRW_X_TYPE ? BAD_TYPE : BAD_DATE;
         for (size_t i = 0; i < p->n; i++) {
             int64_t x = (int64_t)(a->v ? v[i] : a->c);
-            flag[i] |= (uint8_t)(x < e->min || x > e->max ? BAD_ROW : 0);
+            flag[i] |= x < e->min || x > e->max ? bad : 0;
         }
         r.flag = flag;
     }
     if (e->op == BRW_X_TYPE) { r.v = a->v; r.c = a->c; return r; }
     if (e->op == BRW_X_IDIV || e->op == BRW_X_MOD) {
         divide(e, v, n, out);
+    } else if (are_near(v, n, e->op == BRW_X_MONTHS ? NEAR_DAYS : NEAR_MONTHS)) {
+        if (e->op == BRW_X_MONTHS) near_months(v, n, out);
+        else near_first_days(v, n, out);
     } else {
         for (size_t i = 0; i < n; i++) {
             int64_t x = (int64_t)v[i];
@@ -936,41 +973,56 @@ static operand only_one(const place *p, const x_step *e, const operand *a, int64
     return r;
 }
 
+/* One of two values for each row, without a branch: the conditions may be true for any rows. */
+static void pick(const uint8_t *restrict first, const operand_i64 *a, uint64_t up_a, const operand_i64 *b, uint64_t up_b, uint64_t *restrict out, size_t n)
+{
+    const uint64_t *x = a->v, *y = b->v;
+    uint64_t c = a->c * up_a, d = b->c * up_b;
+#define PICK(A, B) for (size_t i = 0; i < n; i++) { uint64_t m = -(uint64_t)first[i], s = A, t = B; out[i] = (s & m) | (t & ~m); }
+    if (x && y) PICK(x[i] * up_a, y[i] * up_b)
+    else if (x) PICK(x[i] * up_a, d)
+    else if (y) PICK(c, y[i] * up_b)
+    else PICK(c, d)
+#undef PICK
+}
+
 static operand choose_values(const place *p, const x_step *e, const operand *a, const operand *b)
 {
     const x_choice *c = &p->w->choice[e->col];
     const x_vec *v = p->v;
     size_t n = p->n;
-    if (c->all) return only_one(p, e, a, e->up_a, false);
-    if (c->none) return only_one(p, e, b, e->up_b, true);
+    uint8_t other = e->i64 != 0;                    /* then b is for the rows that satisfy the conditions */
+    if (other ? c->none : c->all) return only_one(p, e, a, e->up_a, false);
+    if (other ? c->all : c->none) return only_one(p, e, b, e->up_b, true);
     uint8_t first[VEC];
-    if (v->idx) for (size_t i = 0; i < n; i++) first[i] = c->mask[v->idx[i] / 64] >> (v->idx[i] % 64) & 1;
-    else for (size_t i = 0; i < n; i++) first[i] = c->mask[(size_t)v->block * BRW_BLOCK_WORDS + i / 64] >> (i % 64) & 1;
+    if (v->idx) for (size_t i = 0; i < n; i++) first[i] = (c->mask[v->idx[i] / 64] >> (v->idx[i] % 64) & 1) ^ other;
+    else for (size_t i = 0; i < n; i++) first[i] = (c->mask[(size_t)v->block * BRW_BLOCK_WORDS + i / 64] >> (i % 64) & 1) ^ other;
     operand r = { 0 };
     if (a->flag || b->flag || (e->form == X_I64 && e->check)) {
-        for (size_t i = 0; i < n; i++) p->flag[i] = first[i] ? a->flag ? a->flag[i] : 0 : b->flag ? b->flag[i] : 0;
+        static const uint8_t NO_FLAG[VEC];
+        const uint8_t *f = a->flag ? a->flag : NO_FLAG, *g = b->flag ? b->flag : NO_FLAG;
+        for (size_t i = 0; i < n; i++) { uint8_t m = (uint8_t)-first[i]; p->flag[i] = (uint8_t)((f[i] & m) | (g[i] & ~m)); }
         r.flag = p->flag;
     }
     if (e->form == X_STR) {
         static const brw_sv EMPTY;
-        const brw_sv *x = a->v, *y = b->v, *cx = a->str ? a->str : &EMPTY, *cy = b->str ? b->str : &EMPTY;
+        const brw_sv *x = a->v ? a->v : a->str ? a->str : &EMPTY, *y = b->v ? b->v : b->str ? b->str : &EMPTY;
+        size_t dx = a->v ? 1 : 0, dy = b->v ? 1 : 0;
         brw_sv *out = p->out ? p->out : (brw_sv *)p->room;          /* `x` may be here too */
-        for (size_t i = 0; i < n; i++) out[i] = first[i] ? x ? x[i] : *cx : y ? y[i] : *cy;
+        for (size_t i = 0; i < n; i++) { const brw_sv *s = first[i] ? x + i * dx : y + i * dy; out[i] = *s; }
         r.v = out;
         return r;
     }
-    const uint64_t *x = a->v, *y = b->v;
-    uint64_t up_a = e->form == X_I64 ? (uint64_t)e->up_a : 1, up_b = e->form == X_I64 ? (uint64_t)e->up_b : 1, *restrict out = room_for(p, a);
-    if (e->form == X_I64 && e->check) {
+    bool exact = e->form == X_I64;
+    uint64_t *out = room_for(p, a);
+    if (exact && e->check) {
+        const uint64_t *x = a->v, *y = b->v;
         for (size_t i = 0; i < n; i++) {
             int64_t t = (int64_t)(first[i] ? x ? x[i] : a->c : y ? y[i] : b->c);
             p->flag[i] |= (uint8_t)(__builtin_mul_overflow(t, first[i] ? e->up_a : e->up_b, &t) ? BAD_ROW : 0);
         }
     }
-    if (x && y) for (size_t i = 0; i < n; i++) out[i] = first[i] ? x[i] * up_a : y[i] * up_b;
-    else if (x) for (size_t i = 0; i < n; i++) out[i] = first[i] ? x[i] * up_a : b->c * up_b;
-    else if (y) for (size_t i = 0; i < n; i++) out[i] = first[i] ? a->c * up_a : y[i] * up_b;
-    else for (size_t i = 0; i < n; i++) out[i] = first[i] ? a->c * up_a : b->c * up_b;
+    pick(first, &(operand_i64){ a->v, a->c }, exact ? (uint64_t)e->up_a : 1, &(operand_i64){ b->v, b->c }, exact ? (uint64_t)e->up_b : 1, out, n);
     r.v = out;
     return r;
 }
@@ -1005,10 +1057,11 @@ static void deliver(x_worker *w, int c, const operand *a, size_t n)
 static int check_flags(const x_calc *k, const uint8_t *flag, size_t n)
 {
     uint8_t bad = 0;
-    for (size_t i = 0; i < n; i++) bad |= flag[i] == BAD_ROW;
+    for (size_t i = 0; i < n; i++) bad |= flag[i] & NULL_ROW ? 0 : flag[i];
     if (!bad) return 0;
-    if (k->what) return brw_fail("a calculated value does not fit into the type '%s' in some row", k->what);
-    return brw_fail("a calculated value needs more than int64 in some row, which is 18 digits; " WAY_OUT);
+    if (bad & BAD_ROW) return brw_fail("a calculated value needs more than int64 in some row, which is 18 digits; " WAY_OUT);
+    if (bad & BAD_DATE) return brw_fail("a calculated value needs the calendar of a year that is more than 3 billion years away, in some row");
+    return brw_fail("a calculated value does not fit into the type '%s' in some row", k->what);
 }
 
 int brw_x_ready(x_worker *w, int c, const x_vec *v)
