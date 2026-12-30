@@ -2,7 +2,7 @@
 
 `{t}` stands for the table. ClickBench queries keep their official numbers, counted from 0. The taxi, sensor
 and "adv" queries are ours. The "adv" queries were chosen to be bad for barrow. A query that barrow could
-not express when the list was made is not in it. It still cannot express 9 of the 43 in ClickBench: see SKIPPED."""
+not express when the list was made is not in it. It still cannot express 5 of the 43 in ClickBench: see SKIPPED."""
 
 import datetime as dt
 from dataclasses import dataclass
@@ -133,9 +133,9 @@ LARGE = [
       select=[bw.count()], group_by=["URL"]),
 ]
 
-SKIPPED = """ClickBench has 43 queries, and 22 are in the list, Q29 as adv1. barrow cannot express 9:
-Q18 and Q42 need parts of a time, Q27 and Q28 length(), HAVING or regexp_replace, Q39 CASE, and Q23 to Q26 are
-ORDER BY without GROUP BY. Q4, Q5, Q8 to Q11, Q13 and Q22 need count(distinct), which barrow did not have when the list
-was made. sql.py measures them, and results/sql.json has their times. The other 4: Q0 counts all rows, Q17 is Q16 with
+SKIPPED = """ClickBench has 43 queries, and 22 are in the list, Q29 as adv1. barrow cannot express 5:
+Q18 and Q42 need parts of a time, Q27 and Q28 length(), HAVING or regexp_replace, and Q39 CASE. Q4, Q5, Q8 to Q11, Q13
+and Q22 need count(distinct), and Q23 to Q26 are ORDER BY without GROUP BY. barrow had neither when the list was made.
+sql.py measures them, and results/sql.json has their times. The other 4: Q0 counts all rows, Q17 is Q16 with
 a LIMIT but no order, Q19 finds no rows in these 2 of 100 files, and Q34 is Q33 with a constant. As SQL over bw.dataset
 all 43 run: see clickbench.py."""

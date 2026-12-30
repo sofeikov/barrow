@@ -180,6 +180,8 @@ def test_top(f, trips):
     assert f.top(3, where=col("zone") == 5)["id"].to_pylist() == want("id", "zone = 5", 3)
     assert f.top(2, "id", "kind", strings="dict").schema.field("kind").type == pa.dictionary(pa.uint32(), pa.string())
     assert f.top(10**30, "id", ["id"], offset=10**30).num_rows == 0
+    assert f.top(np.uint8(200), "id", ["id"], offset=100)["id"].to_pylist() == list(range(100, 300))
+    assert [repr(o) for o in (col("id"), col("id").asc(), col("id").desc(nulls="first"))] == ["col('id')", "col('id').asc()", "col('id').desc(nulls='first')"]
     for wrong, error in ((lambda: f.top(-1), "the limit is -1"), (lambda: f.top(1, offset=-1), "the offset is -1"), (lambda: col("id").desc(nulls="none"), "nulls is 'none'"),
                          (lambda: f.top(1, "none"), "no column 'none'"), (lambda: f.top(1, [5]), "5 is not the name of a column"), (lambda: f.top(1, col("id") + 1), "is not the name of a column")):
         with pytest.raises((ValueError, TypeError, bw.BarrowError), match=error):

@@ -238,7 +238,8 @@ typedef struct {
  * -0. Strings go by their bytes.
  *
  * Returns how many there are, n or fewer, or -1. `rows` has room for n numbers. Row groups and blocks whose
- * bounds show that they cannot be among the first n are not read. Memory grows with n and not with the file. */
+ * bounds show that they cannot be among the first n are not read. The rows that it keeps grow with n and not
+ * with the file. The chunks that it opens stay open until brw_drop_cache, as with brw_query. */
 int64_t brw_top(brw_file *f, const brw_pred *preds, int32_t npreds, const brw_order *order, int32_t norder,
                 int64_t n, int nthreads, int64_t *rows);
 

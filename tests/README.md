@@ -15,6 +15,7 @@ The Python tests check the engine against other programs:
 | `test_streams.py` | random scans with a loop in Python, and `take` with pyarrow |
 | `test_polars.py` | random polars filters on a file with the same on a DataFrame |
 | `test_duckdb.py` | random SQL filters over `bw.dataset` with the same on a table of DuckDB, how much of each filter barrow tests, and very long filters |
+| `test_top.py` | `File.top` on random tables, orders and conditions with DuckDB, with 1 and 8 threads |
 | `test_sql.py` | random `SELECT`s and one for each case in `bw.sql` with the same on tables of DuckDB: values, names, types and order. Also who answers, and plans with unknown fields |
 | `test_clickbench.py` | the 43 queries of ClickBench as SQL over a barrow file, with `bw.sql` and with DuckDB alone, with the same on the Parquet files |
 | `test_constants.py` | constants of other types with Python's own comparison |

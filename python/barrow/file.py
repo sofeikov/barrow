@@ -1,6 +1,7 @@
 """An open barrow file: scan, top, take and query."""
 
 import ctypes as C
+import operator
 import os
 from array import array
 from collections.abc import Iterable
@@ -336,6 +337,7 @@ def _mode(strings: str) -> int:
 
 
 def _limit(limit: int, name: str = "limit") -> int:
+    limit = operator.index(limit)       # an integer of numpy may be too small for a sum
     if limit < 0:
         raise ValueError(f"the {name} is {limit}")
     return min(limit, (1 << 63) - 1)

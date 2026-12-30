@@ -146,6 +146,9 @@ class Column(Expr):
         """For File.top: the largest value first, and nulls 'last' or 'first'."""
         return Order(self.name, True, nulls)
 
+    def __repr__(self):
+        return f"col({self.name!r})"
+
 
 @dataclass(frozen=True)
 class Order:
@@ -159,7 +162,8 @@ class Order:
             raise ValueError(f"nulls is {self.nulls!r}; it can be first, last")
 
     def __repr__(self):
-        return f"col({self.name!r})"
+        first = "nulls='first'" if self.nulls == "first" else ""
+        return f"col({self.name!r}).{'desc' if self.descending else 'asc'}({first})"
 
 
 @dataclass(frozen=True)

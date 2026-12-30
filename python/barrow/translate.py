@@ -1,8 +1,8 @@
 """SQL over barrow files. DuckDB reads the text, and barrow answers what it can.
 
 DuckDB binds and simplifies the query over empty tables with the columns of the files, and gives its plan as JSON. If
-File.query or File.scan can do that plan, barrow does it. DuckDB may still do what is above the groups, such as HAVING.
-If not, DuckDB answers the query over bw.dataset.
+File.query, File.scan or File.top can do that plan, barrow does it. DuckDB may still do what is above the groups, such
+as HAVING. If not, DuckDB answers the query over bw.dataset.
 
 What this module does not know raises Unknown, and the query goes to DuckDB. This holds for each function, type and
 field of the plan. The plan leaves out fields that have their default value, so a new field of a later DuckDB is noticed.
@@ -233,7 +233,7 @@ class _Query:
         name, = r.tables
         names = [c.name for c in r.cols]
         file, where = self.tables[name].file, r.where.get(0)
-        if r.limit is None:
+        if r.limit is None or not r.orders and not r.offset and r.limit >= file.num_rows:
             found = file.scan(dict.fromkeys(names), where, threads=self.threads).to_arrow()
         else:
             orders = [expr.Order(_column(e).name, down, nulls.lower()) for e, down, nulls in r.orders]

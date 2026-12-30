@@ -140,6 +140,8 @@ BARROW = [
     "SELECT ts FROM trips WHERE g = 'zz' ORDER BY k, ts LIMIT 5",
     "SELECT * FROM (SELECT g, k FROM trips ORDER BY ALL LIMIT 1000000)",
     "FROM zones LIMIT 100",
+    "SELECT k, name FROM trips LIMIT 700",                      # the first rows of the file, in both
+    "SELECT k, name FROM trips WHERE y > 1 LIMIT 900 OFFSET 20",
 ]
 BOTH = [
     "SELECT g, count(*) AS n FROM trips GROUP BY g HAVING n > 100 AND min(k) = 0",

@@ -785,8 +785,11 @@ static void check_top(brw_file *f, const table *t, const pred *p, size_t np, siz
 
 static void test_top(void)
 {
-    for (int round = 0; round < 60; round++) {
-        table t = random_table(round % 4 ? 1 + below(6) : NFORMATS, 1 + below(20000), 1024 * (1 + (uint32_t)below(6)));
+    for (int round = 0; round < 70; round++) {
+        /* Row groups of many blocks, where a few of them come first, and files of many row groups, where threads finish
+         * in any order. */
+        bool blocks = round % 7 == 5, groups = round % 7 == 6;
+        table t = random_table(round % 4 ? 1 + below(6) : NFORMATS, 1 + below(blocks || groups ? 100000 : 20000), blocks ? 32768 + 1024 * (uint32_t)below(64) : groups ? 1024 : 1024 * (1 + (uint32_t)below(6)));
         size_t *rows = mem(t.n * sizeof *rows);
         brw_file *f = open_file();
         for (int i = 0; i < 30; i++) {
@@ -799,6 +802,39 @@ static void test_top(void)
         free(rows);
         table_free(&t);
     }
+}
+
+/* Without an order, the first rows are those of the first row groups, whichever thread is done first. */
+static void test_top_race(void)
+{
+    enum { ROWS = 200000, WANT = 50000, THREADS = 8 };
+    int64_t *got = mem(WANT * sizeof *got);
+    size_t *rows = mem(ROWS * sizeof *rows), np, all = 0;
+    pred p[MOST_PREDS];
+    brw_pred preds[MOST_PREDS];
+    table t = { 0 };
+    for (int i = 0; all < ROWS / 10 || all > ROWS - ROWS / 10; i++) {      /* some rows satisfy the conditions, and others do not */
+        if (i % 5 == 0) {
+            if (i) table_free(&t);
+            t = random_table(1, ROWS, 1024);
+        }
+        np = random_conditions(p, &t, false);
+        all = expected_rows(&t, p, np, rows);
+    }
+    for (size_t i = 0; i < np; i++) preds[i] = p[i].p;
+    brw_file *f = open_file();
+    size_t want = brw_min(all / 2, WANT);
+    brw_help_ns = 0;
+    for (int i = 0, wrong = 0; i < 300 && !wrong; i++) {
+        int64_t n = brw_top(f, preds, (int32_t)np, NULL, 0, (int64_t)want, THREADS, got);
+        for (size_t k = 0; k < want; k++) wrong += n != (int64_t)want || (size_t)got[k] != rows[k];
+        CHECK(!wrong, "%d of %zu rows are wrong in call %d", wrong, want, i);
+    }
+    brw_help_ns = 100000;
+    free(got);
+    free(rows);
+    brw_close(f);
+    table_free(&t);
 }
 
 static double cpu_time(clockid_t clock)
@@ -1306,7 +1342,7 @@ int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } TESTS[] = {
         { "arrow_out", test_arrow_out }, { "huge", test_huge_strings }, { "scans", test_scans }, { "density", test_density },
-        { "lifetimes", test_lifetimes }, { "kept", test_kept }, { "takes", test_takes }, { "large_take", test_large_take }, { "top", test_top }, { "take_help", test_take_help },
+        { "lifetimes", test_lifetimes }, { "kept", test_kept }, { "takes", test_takes }, { "large_take", test_large_take }, { "top", test_top }, { "top_race", test_top_race }, { "take_help", test_take_help },
         { "requests", test_bad_requests }, { "damage", test_damage }, { "garbage", test_garbage }, { "frames", test_frames }, { "text_limit", test_text_limit }, { "damaged_frame", test_damaged_frame },
     };
     /* test_scan [name | all] [seed] */

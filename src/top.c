@@ -4,7 +4,9 @@
  * row that does not come before it cannot be in the result. The bound is a condition like any other, "x <= 17",
  * so blocks are skipped by their smallest and largest value, and the rest is compared while it is packed.
  * After each row group the threads put their rows together, and the next one starts with the best bound of
- * all. Row groups go by their zone maps, the most promising first. */
+ * all. Row groups go by their zone maps, the most promising first.
+ *
+ * Without an order there is nothing to compare: the result is the first rows that satisfy the filter. */
 #include "exec.h"
 
 #include <math.h>
@@ -17,6 +19,17 @@
 /* ---- rows with their keys ---- */
 
 enum { NULLS_BEFORE = 0, VALUE = 1, NULLS_AFTER = 2 };
+
+/* A row group or a block, and a number that is small when its best row comes early. */
+typedef struct { uint64_t head; uint32_t cls, at; } promise;
+
+static int by_promise(const void *a, const void *b)
+{
+    const promise *x = a, *y = b;
+    if (x->cls != y->cls) return x->cls < y->cls ? -1 : 1;
+    if (x->head != y->head) return x->head < y->head ? -1 : 1;
+    return (x->at > y->at) - (x->at < y->at);
+}
 
 /* The values of one column to sort by. */
 typedef struct {
@@ -47,12 +60,16 @@ typedef struct {
     uint64_t *near, *mask;      /* rows that may come before the bound, and those that also satisfy the filter */
     keys fresh;                 /* the first key of a vector */
     const brw_chunk **chunk;    /* of the columns to sort by */
+    promise *blocks;            /* of a row group */
     uint32_t rg;
     uint8_t **bound;            /* the text of the bound */
     size_t *bound_room;
     brw_heap heap;
     uint32_t idx[2 * VEC];
 } worker;
+
+/* Without an order: the rows of a row group that satisfy the filter, the first `want` at most. */
+typedef struct { int64_t *row; size_t n; bool done; } part;
 
 typedef struct {
     brw_file *f;
@@ -64,6 +81,11 @@ typedef struct {
     worker *work;
     pthread_mutex_t lock;
     best best;                  /* of all threads; under the lock */
+    part *part;                 /* of each row group; under the lock, as the next two */
+    uint32_t done;              /* the row groups before this one are done, */
+    size_t found;               /* and have so many rows */
+    atomic_bool enough;
+    atomic_bool few;            /* the filter leaves so few rows that a bound is not found quickly */
     atomic_bool failed;
     char error[512];            /* under the lock */
 } top;
@@ -186,7 +208,7 @@ static int best_init(const top *t, best *b, size_t room, brw_arena *a)
 {
     b->room = room;
     b->row = brw_alloc_raw(a, (room + 1) * sizeof *b->row);
-    b->key = brw_alloc(a, brw_max((size_t)t->nby, 1) * sizeof *b->key);
+    b->key = brw_alloc(a, (size_t)t->nby * sizeof *b->key);
     if (!b->row || !b->key) return -1;
     for (int k = 0; k < t->nby; k++) {
         keys *x = &b->key[k];
@@ -323,27 +345,24 @@ static int offer(const top *t, worker *w, const vec *v)
     best *b = &w->best;
     uint32_t idx[VEC];
     size_t m = 0, first = (size_t)w->rg * brw_rg_size(t->f), n = b->n;
-    vec some = *v;
-    if (t->nby > 0) {
-        const keys *x = &w->fresh;
-        load(t, w, 0, v, x->cls, x->head, x->text);
-        uint64_t worst = b->bounded ? b->key[0].head[b->room] : ~UINT64_C(0);
-        int cls = b->bounded && x->cls ? b->key[0].cls[b->room] : NULLS_AFTER;
-        keys *to = &b->key[0];
-        for (size_t i = 0; i < v->n; i++) {     /* without a branch: the outcome is hard to foresee */
-            to->head[n + m] = x->head[i];
-            idx[m] = (uint32_t)i;
-            m += x->cls ? x->cls[i] < cls || (x->cls[i] == cls && x->head[i] <= worst) : x->head[i] <= worst;
-        }
-        if (m == 0) return 0;
-        for (size_t i = 0; x->cls && i < m; i++) to->cls[n + i] = x->cls[idx[i]];
-        for (size_t i = 0; x->text && i < m; i++) to->text[n + i] = x->text[idx[i]];
-        for (size_t i = 0; i < m; i++) idx[i] = (uint32_t)row_of(v, idx[i]);
-        some = (vec){ .idx = idx, .n = m };
+    const keys *x = &w->fresh;
+    keys *to = &b->key[0];
+    load(t, w, 0, v, x->cls, x->head, x->text);
+    uint64_t worst = b->bounded ? to->head[b->room] : ~UINT64_C(0);
+    int cls = b->bounded && x->cls ? to->cls[b->room] : NULLS_AFTER;
+    for (size_t i = 0; i < v->n; i++) {         /* without a branch: the outcome is hard to foresee */
+        to->head[n + m] = x->head[i];
+        idx[m] = (uint32_t)i;
+        m += x->cls ? x->cls[i] < cls || (x->cls[i] == cls && x->head[i] <= worst) : x->head[i] <= worst;
     }
-    for (size_t i = 0; i < some.n; i++) b->row[n + i] = (int64_t)(first + row_of(&some, i));
-    for (int k = 1; k < t->nby; k++) load(t, w, k, &some, b->key[k].cls ? b->key[k].cls + n : NULL, b->key[k].head + n, b->key[k].text ? b->key[k].text + n : NULL);
-    for (size_t i = n; i < n + some.n; i++) {
+    if (m == 0) return 0;
+    for (size_t i = 0; x->cls && i < m; i++) to->cls[n + i] = x->cls[idx[i]];
+    for (size_t i = 0; x->text && i < m; i++) to->text[n + i] = x->text[idx[i]];
+    for (size_t i = 0; i < m; i++) idx[i] = (uint32_t)row_of(v, idx[i]);
+    for (size_t i = 0; i < m; i++) b->row[n + i] = (int64_t)(first + idx[i]);
+    for (int k = 1; k < t->nby; k++)
+        load(t, w, k, &(vec){ .idx = idx, .n = m }, b->key[k].cls ? b->key[k].cls + n : NULL, b->key[k].head + n, b->key[k].text ? b->key[k].text + n : NULL);
+    for (size_t i = n; i < n + m; i++) {
         if (b->bounded && !before(t, b, i, b, b->room)) continue;
         if (i != b->n) put(t, b, b->n, b, i);
         if (keep_text(t, b, b->n)) return -1;
@@ -364,7 +383,6 @@ static int walk(const top *t, worker *w, const uint64_t *mask)
             if (offer(t, w, &(vec){ .idx = w->idx, .n = n })) return -1;
             n = 0;
         }
-        if (t->nby == 0 && w->best.bounded) return 0;      /* the rows only get worse */
         if (k == len) {
             if (offer(t, w, &(vec){ .n = len, .block = b })) return -1;
             continue;
@@ -428,6 +446,7 @@ static int hand_in(top *t, const best *b)
     }
     /* A large result is not cut for every row, since that reads all of it. */
     if (!bad && all->n >= t->want + (all->bounded ? 1 + t->want / 8 : 0)) bad = cut(t, all);
+    if (bad) { all->n = 0; all->bounded = false; }      /* the text of some is gone, and other threads still come here */
     pthread_mutex_unlock(&t->lock);
     return bad;
 }
@@ -435,34 +454,119 @@ static int hand_in(top *t, const best *b)
 /* Whether a condition on this column can be tested while it is packed. */
 static bool quick(const brw_chunk *c) { return !c->root || c->root->cls != BRW_CLS_STR || c->root->enc == BRW_ENC_DICT || c->root->enc == BRW_ENC_CONST; }
 
+/* Offer the rows of `sel`, or all when it is NULL, that satisfy the filter. */
+static int offer_rows(top *t, worker *w, const uint64_t *sel)
+{
+    uint32_t rows = brw_rg_rows(t->f, w->rg), left;
+    if (!brw_filter_none(&t->filter)) {
+        if (brw_filter_rows(&t->filter, &w->filter, w->rg, true, test_rows, (void *[]){ t, w }, sel, w->mask, &left)) return -1;
+        if (left == 0) return 0;
+        sel = left == rows ? NULL : w->mask;
+    }
+    if (w->fresh.text && w->chunk[0]->root) brw_str_ahead(w->chunk[0]->root, 0, brw_blocks(rows), sel);
+    return walk(t, w, sel);
+}
+
+/* Put the blocks first that may have the best rows. The bounds of integers and codes tell. Without them, `some` blocks
+ * are taken from the first to the last: when the column rises or falls, one of these is good. */
+static void choose_blocks(const top *t, worker *w, size_t nb, size_t some)
+{
+    const order *o = &t->by[0];
+    const brw_node *nd = w->chunk[0]->root;
+    promise *p = w->blocks;
+    if (nd && nd->cls == BRW_CLS_STR) nd = nd->enc == BRW_ENC_DICT ? nd->kid[0] : NULL;     /* codes sort as the texts do */
+    else if (nd && (nd->cls != BRW_CLS_I64 || o->type->xform == BRW_XF_F32)) nd = NULL;
+    for (size_t i = 0; !nd && i < some; i++) p[i].at = (uint32_t)(i * (nb - 1) / (some - 1));
+    if (!nd) return;
+    for (size_t b = 0; b < nb; b++) {
+        int64_t lo, hi;
+        brw_num_bounds(nd, b, 1, &lo, &hi);
+        p[b] = (promise){ .head = (uint64_t)(o->desc ? hi : lo) ^ UINT64_C(1) << 63 ^ o->flip, .at = (uint32_t)b };
+    }
+    qsort(p, nb, sizeof *p, by_promise);
+}
+
+/* Without a bound, a row group would be read in full. So a few blocks come first, to find one. Afterwards w->near
+ * has the rows that are still to be read. Returns 1 when this would not pay. */
+static int look_ahead(top *t, worker *w)
+{
+    best *b = &w->best;
+    uint32_t rows = brw_rg_rows(t->f, w->rg);
+    size_t nb = brw_blocks(rows), some = brw_max(8, 4 * t->want / BRW_BLOCK);
+    if (nb < 4 * some || !quick(w->chunk[0]) || atomic_load_explicit(&t->few, memory_order_relaxed)) return 1;
+    choose_blocks(t, w, nb, some);
+    memset(w->near, 0, nb * BRW_BLOCK_WORDS * 8);
+    for (size_t i = 0; i < some; i++) {
+        size_t at = w->blocks[i].at, from = at * BRW_BLOCK;
+        brw_set_bits(w->near, from, from + brw_block_len(rows, at));
+    }
+    if (offer_rows(t, w, w->near) || cut(t, b)) return -1;
+    if (b->bounded) {
+        near bound = near_bound(t, b, w->rg);
+        near_rows(w->chunk[0], &bound, w->near);
+    } else {
+        brw_set_bits(w->near, 0, rows);
+        atomic_store_explicit(&t->few, true, memory_order_relaxed);
+    }
+    for (size_t i = 0; i < some; i++) memset(w->near + (size_t)w->blocks[i].at * BRW_BLOCK_WORDS, 0, BRW_BLOCK_WORDS * 8);
+    return 0;
+}
+
 static int group(top *t, worker *w)
 {
     best *b = &w->best;
-    const uint64_t *mask = NULL;
-    uint32_t rows = brw_rg_rows(t->f, w->rg), left;
+    const uint64_t *sel = NULL;
+    uint32_t rows = brw_rg_rows(t->f, w->rg);
     near bound = { .nulls = true };
     if (take_bound(t, w)) return -1;
-    if (b->bounded && t->nby == 0 && (int64_t)w->rg * brw_rg_size(t->f) > b->row[b->room]) return 0;
-    if (b->bounded && t->nby > 0) {
+    if (b->bounded) {
         bound = near_bound(t, b, w->rg);
         if (!zone_may(t, &bound, w->rg)) return 0;
     }
     if (!brw_filter_none(&t->filter) && brw_filter_zone(&t->filter, &w->filter, w->rg) == 0) return 0;
     for (int k = 0; k < t->nby; k++) if (!(w->chunk[k] = brw_file_chunk(t->f, w->rg, t->by[k].col))) return -1;
     bool every = !b->bounded || (bound.nulls && bound.value.p.kind == BRW_P_ALL && !bound.value.p.invert);
-    if (t->nby > 0 && !every && quick(w->chunk[0])) {
+    if (!every && quick(w->chunk[0])) {
         near_rows(w->chunk[0], &bound, w->near);
-        if (!bm_any(w->near, rows)) return 0;
-        mask = w->near;
+        sel = w->near;
+    } else if (!b->bounded) {
+        int r = look_ahead(t, w);
+        if (r < 0) return -1;
+        if (r == 0) sel = w->near;
     }
-    if (!brw_filter_none(&t->filter)) {
-        if (brw_filter_rows(&t->filter, &w->filter, w->rg, true, test_rows, (void *[]){ t, w }, mask, w->mask, &left)) return -1;
-        if (left == 0) return 0;
-        mask = left == rows ? NULL : w->mask;
-    }
-    if (t->nby > 0 && w->fresh.text && w->chunk[0]->root) brw_str_ahead(w->chunk[0]->root, 0, brw_blocks(rows), mask);
-    if (walk(t, w, mask)) return -1;
+    if ((!sel || bm_any(sel, rows)) && offer_rows(t, w, sel)) return -1;
     return b->n > t->want && cut(t, b) ? -1 : hand_in(t, b);
+}
+
+/* The same without an order. */
+static int first_rows(top *t, worker *w)
+{
+    uint32_t rows = brw_rg_rows(t->f, w->rg), left = 0;
+    part p = { .done = true };
+    if (atomic_load_explicit(&t->enough, memory_order_relaxed)) return 0;
+    if (brw_filter_zone(&t->filter, &w->filter, w->rg) != 0
+        && brw_filter_rows(&t->filter, &w->filter, w->rg, true, test_rows, (void *[]){ t, w }, NULL, w->mask, &left)) return -1;
+    if (left > 0) {
+        size_t most = brw_min(left, t->want), first = (size_t)w->rg * brw_rg_size(t->f);
+        int64_t block[BRW_BLOCK];
+        if (!(p.row = malloc(most * sizeof *p.row))) return brw_fail("out of memory");
+        for (size_t b = 0; p.n < most; b++) {
+            const uint64_t *mask = w->mask + b * BRW_BLOCK_WORDS;
+            size_t len = brw_block_len(rows, b), k = left == rows ? len : bm_count(mask, len), some = brw_min(k, most - p.n);
+            int64_t *to = some == k ? p.row + p.n : block;      /* bm_nonzero writes all of them */
+            if (left == rows) for (size_t i = 0; i < len; i++) to[i] = (int64_t)i;
+            else bm_nonzero(mask, to, len, k);
+            for (size_t i = 0; i < some; i++) to[i] += (int64_t)(first + b * BRW_BLOCK);
+            if (some < k) memcpy(p.row + p.n, block, some * sizeof *block);
+            p.n += some;
+        }
+    }
+    pthread_mutex_lock(&t->lock);
+    t->part[w->rg] = p;
+    while (t->done < brw_num_rgs(t->f) && t->part[t->done].done) t->found += t->part[t->done++].n;
+    if (t->found >= t->want) atomic_store_explicit(&t->enough, true, memory_order_relaxed);
+    pthread_mutex_unlock(&t->lock);
+    return 0;
 }
 
 static void one_group(top *t, size_t task, int worker_id)
@@ -470,7 +574,7 @@ static void one_group(top *t, size_t task, int worker_id)
     worker *w = &t->work[worker_id];
     if (atomic_load_explicit(&t->failed, memory_order_relaxed)) return;
     w->rg = t->rgs[task];
-    int bad = group(t, w);
+    int bad = t->nby > 0 ? group(t, w) : first_rows(t, w);
     for (int k = 0; k < t->nby; k++) {      /* damaged text may also have left out rows */
         if (!bad && w->chunk[k]) bad = brw_chunk_check(t->f, w->rg, t->by[k].col, w->chunk[k]);
         brw_chunk_done(w->chunk[k]);
@@ -520,17 +624,6 @@ static int choose_order(top *t, const brw_order *in, int32_t n, brw_arena *a)
     return 0;
 }
 
-/* A row group, and a number that is small when its best row comes early. */
-typedef struct { uint64_t head; uint32_t cls, rg; } promise;
-
-static int by_promise(const void *a, const void *b)
-{
-    const promise *x = a, *y = b;
-    if (x->cls != y->cls) return x->cls < y->cls ? -1 : 1;
-    if (x->head != y->head) return x->head < y->head ? -1 : 1;
-    return (x->rg > y->rg) - (x->rg < y->rg);
-}
-
 static int order_groups(top *t, brw_arena *a)
 {
     uint32_t n = brw_num_rgs(t->f);
@@ -538,7 +631,7 @@ static int order_groups(top *t, brw_arena *a)
     t->rgs = brw_alloc_raw(a, n * sizeof *t->rgs);
     if (!p || !t->rgs) return -1;
     for (uint32_t rg = 0; rg < n; rg++) {
-        p[rg] = (promise){ .cls = VALUE, .rg = rg };
+        p[rg] = (promise){ .cls = VALUE, .at = rg };
         if (t->nby == 0) continue;
         const order *o = &t->by[0];
         const brw_zone *z = brw_file_zone(t->f, rg, o->col);
@@ -549,42 +642,56 @@ static int order_groups(top *t, brw_arena *a)
         else p[rg].head = (real ? brw_x_order(v) : v) ^ (number ? UINT64_C(1) << 63 : 0) ^ o->flip;
     }
     if (t->nby > 0) qsort(p, n, sizeof *p, by_promise);
-    for (uint32_t i = 0; i < n; i++) t->rgs[i] = p[i].rg;
+    for (uint32_t i = 0; i < n; i++) t->rgs[i] = p[i].at;
     return 0;
 }
 
 static int worker_init(const top *t, worker *w, brw_arena *a)
 {
-    size_t words = brw_blocks(brw_rg_size(t->f)) * BRW_BLOCK_WORDS, nby = brw_max((size_t)t->nby, 1);
-    w->near = brw_alloc_raw(a, words * 8);
+    size_t words = brw_blocks(brw_rg_size(t->f)) * BRW_BLOCK_WORDS, nby = (size_t)t->nby;
     w->mask = brw_alloc_raw(a, words * 8);
+    if (!w->mask || brw_filter_work(&t->filter, &w->filter, a)) return -1;
+    if (nby == 0) return 0;
+    w->near = brw_alloc_raw(a, words * 8);
     w->chunk = brw_alloc(a, nby * sizeof *w->chunk);
+    w->blocks = brw_alloc_raw(a, brw_blocks(brw_rg_size(t->f)) * sizeof *w->blocks);
     w->bound = brw_alloc(a, nby * sizeof *w->bound);
     w->bound_room = brw_alloc(a, nby * sizeof *w->bound_room);
-    if (!w->near || !w->mask || !w->chunk || !w->bound || !w->bound_room || brw_filter_work(&t->filter, &w->filter, a)) return -1;
+    if (!w->near || !w->chunk || !w->blocks || !w->bound || !w->bound_room) return -1;
     if (best_init(t, &w->best, brw_min(2 * t->want, brw_rg_size(t->f)) + VEC, a)) return -1;
-    if (t->nby == 0) return 0;
     if (t->by[0].nulls && !(w->fresh.cls = brw_alloc_raw(a, VEC))) return -1;
     if (t->by[0].type->cls == BRW_CLS_STR && !(w->fresh.text = brw_alloc_raw(a, VEC * sizeof *w->fresh.text))) return -1;
     return (w->fresh.head = brw_alloc_raw(a, VEC * sizeof *w->fresh.head)) ? 0 : -1;
 }
 
-static int run(top *t, const brw_pred *preds, int32_t npreds, const brw_order *by, int32_t nby, int nthreads, brw_arena *a)
+static int64_t run(top *t, const brw_pred *preds, int32_t npreds, const brw_order *by, int32_t nby, int nthreads, int64_t *rows, brw_arena *a)
 {
     int nworkers = brw_workers(nthreads);
     if (npreds < 0) return brw_fail("%d predicates", npreds);
     if (brw_filter_compile(&t->filter, t->f, preds, npreds, a) || choose_order(t, by, nby, a)) return -1;
-    if (t->want == 0) return 0;
+    if (nby == 0 && brw_filter_none(&t->filter)) for (size_t i = 0; i < t->want; i++) rows[i] = (int64_t)i;
+    if (t->want == 0 || (nby == 0 && brw_filter_none(&t->filter))) return (int64_t)t->want;
     t->work = brw_alloc(a, (size_t)nworkers * sizeof *t->work);
-    if (!t->work || order_groups(t, a) || best_init(t, &t->best, brw_min(2 * t->want, brw_num_rows(t->f)), a)) return -1;
+    if (!t->work || order_groups(t, a)) return -1;
+    if (nby > 0 ? best_init(t, &t->best, brw_min(2 * t->want, brw_num_rows(t->f)), a) : !(t->part = brw_alloc(a, brw_num_rgs(t->f) * sizeof *t->part))) return -1;
     for (int i = 0; i < nworkers; i++) if (worker_init(t, &t->work[i], a)) return -1;
     brw_parallel(nthreads, 1, all_groups, t);
     for (int i = 0; i < nworkers; i++)
         for (int k = 0; k < t->nby; k++) free(t->work[i].bound[k]);
     if (atomic_load(&t->failed)) return brw_fail("%s", t->error);
+    if (nby == 0) {
+        size_t n = 0;
+        for (uint32_t rg = 0; rg < t->done && n < t->want; rg++) {
+            size_t k = brw_min(t->part[rg].n, t->want - n);
+            if (k) memcpy(rows + n, t->part[rg].row, k * sizeof *rows);
+            n += k;
+        }
+        return (int64_t)n;
+    }
     if (t->best.n > t->want && cut(t, &t->best)) return -1;
     sort(t, &t->best, 0, t->best.n);
-    return 0;
+    if (t->best.n) memcpy(rows, t->best.row, t->best.n * sizeof *rows);
+    return (int64_t)t->best.n;
 }
 
 int64_t brw_top(brw_file *f, const brw_pred *preds, int32_t npreds, const brw_order *by, int32_t nby, int64_t n, int nthreads, int64_t *rows)
@@ -593,9 +700,8 @@ int64_t brw_top(brw_file *f, const brw_pred *preds, int32_t npreds, const brw_or
     brw_arena a = { NULL };
     top t = { .f = f, .want = brw_min((size_t)n, brw_num_rows(f)) };
     pthread_mutex_init(&t.lock, NULL);
-    int bad = run(&t, preds, npreds, by, nby, nthreads, &a);
-    int64_t found = bad ? -1 : (int64_t)t.best.n;
-    if (found > 0) memcpy(rows, t.best.row, (size_t)found * sizeof *rows);
+    int64_t found = run(&t, preds, npreds, by, nby, nthreads, rows, &a);
+    for (uint32_t rg = 0; t.part && rg < brw_num_rgs(f); rg++) free(t.part[rg].row);
     if (t.best.text.cur) brw_heap_free(&t.best.text);
     pthread_mutex_destroy(&t.lock);
     brw_arena_free(&a);
