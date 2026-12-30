@@ -185,11 +185,13 @@ typedef struct {
  * in postfix order, and what is left at its end must all hold. Example: (a or b) and not c is a, b,
  * OR 2, c, NOT 1. AND and OR may be nested BRW_MAX_NESTED deep.
  *
- * A null value never satisfies a condition, except IS_NULL, and not the opposite of it either: in "not
- * (x > 5)", as in "x > 5", rows where x is null are left out, as SQL does it. The
- * constants are in the array of the column's class: i64 for integers, bool, date and time (uint64
- * as its bit pattern) and decimals (times 10^scale), f64 for float and double, str for strings. Floats compare as IEEE 754 does:
- * a NaN satisfies NE and nothing else. */
+ * A null value satisfies no comparison and not its opposite either: "not (x > 5)" leaves out the rows
+ * where x is null, as "x > 5" does. So it is in SQL. Only IS_NULL and NOT_NULL speak of nulls, and each
+ * is the opposite of the other. Floats compare as IEEE 754 does. Of the comparisons, a NaN satisfies only
+ * NE, and so it satisfies the opposite of all others: "not (x > 5)" is true for a NaN.
+ *
+ * The constants are in the array of the column's class: i64 for integers, bool, date and time (uint64 as
+ * its bit pattern) and decimals (times 10^scale), f64 for float and double, str for strings. */
 typedef struct {
     int32_t col;
     int32_t op;
