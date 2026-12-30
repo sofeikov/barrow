@@ -253,7 +253,15 @@ static val value_at(const column *c, size_t row)
     return v;
 }
 
-static double as_double(const val *v) { return v->kind == V_INT ? (double)v->i / brw_pow10[v->scale] : v->f; }
+/* The nearest double. The simple division rounds twice when the integer has more than 53 bits. */
+static double as_double(const val *v)
+{
+    if (v->kind != V_INT) return v->f;
+    if (v->scale == 0 || (v->i >> 53 == v->i >> 63 && v->scale <= 22)) return (double)v->i / brw_pow10[v->scale];
+    char text[48];
+    snprintf(text, sizeof text, "%llde-%d", (long long)v->i, v->scale);
+    return strtod(text, NULL);
+}
 
 /* The order of a result: NaN above all numbers, and nulls last. */
 static int compare(const val *a, const val *b)
@@ -309,7 +317,7 @@ static bool satisfies(const column *c, size_t row, const brw_pred *p)
 typedef struct {
     uint64_t count;
     brw_i128 sum;
-    double fsum, size;         /* `size`: the sum of the magnitudes, for the tolerance */
+    double fsum, lost, size;   /* `lost`: what rounding took from `fsum`. `size`: the sum of the magnitudes, for the tolerance */
     val min, max;
     val *seen;                 /* for COUNT_DISTINCT: every value */
     size_t nseen, cap;
@@ -471,7 +479,12 @@ static void add_row(evaluator *e, size_t row, size_t dim_row)
         if (compare(&v, &a->min) < 0) a->min = v;
         if (compare(&v, &a->max) > 0) a->max = v;
         if (v.kind == V_INT) a->sum += v.i;
-        if (v.kind == V_FLOAT) { a->fsum += v.f; a->size += fabs(v.f); }
+        if (v.kind == V_FLOAT) {        /* rows that are alike may all lose the same bits */
+            double next = a->fsum + v.f;
+            if (isfinite(next)) a->lost += fabs(a->fsum) >= fabs(v.f) ? a->fsum - next + v.f : v.f - next + a->fsum;
+            a->fsum = next;
+            a->size += fabs(v.f);
+        }
     }
 }
 
@@ -491,8 +504,8 @@ static val finish(const acc *a, int kind, bool *overflow)
     if (kind == BRW_AGG_MIN) return a->min;
     if (kind == BRW_AGG_MAX) return a->max;
     bool ints = a->min.kind == V_INT;
-    if (kind == BRW_AGG_AVG) return (val){ .kind = V_FLOAT, .f = ints ? (double)a->sum / ((double)a->count * brw_pow10[a->min.scale]) : a->fsum / (double)a->count };
-    if (!ints) return (val){ .kind = V_FLOAT, .f = a->fsum };
+    if (kind == BRW_AGG_AVG) return (val){ .kind = V_FLOAT, .f = ints ? (double)a->sum / ((double)a->count * brw_pow10[a->min.scale]) : (a->fsum + a->lost) / (double)a->count };
+    if (!ints) return (val){ .kind = V_FLOAT, .f = a->fsum + a->lost };
     *overflow |= !a->min.dec && !in_int64(a->sum);
     v.dec = a->min.dec;
     v.scale = a->min.scale;
@@ -624,6 +637,16 @@ static void describe(const brw_query *q)
     for (int i = 0; i < q->npreds; i++) printf(" pred(%s %s op %d, %d values)", brw_col_name(q->file, (uint32_t)q->preds[i].col), brw_col_format(q->file, (uint32_t)q->preds[i].col), q->preds[i].op, q->preds[i].nvals);
     for (int i = 0; i < q->nkeys; i++) printf(" key(%s%d %s)", q->keys[i].dim ? "dim " : "", q->keys[i].col, brw_col_format(q->keys[i].dim ? q->dim : q->file, (uint32_t)q->keys[i].col));
     for (int i = 0; i < q->naggs; i++) printf(" agg(%d of %d %s)", q->aggs[i].kind, q->aggs[i].col, q->aggs[i].col >= 0 ? brw_col_format(q->file, (uint32_t)q->aggs[i].col) : "");
+    for (int i = 0; i < q->naggs; i++) {
+        for (int k = 0; q->aggs[i].expr && k < q->aggs[i].nexpr; k++) {
+            const brw_expr *e = &q->aggs[i].expr[k];
+            if (k == 0) printf(" expr %d:", i);
+            if (e->op == BRW_X_COL) printf(" c%d:%s", e->col, brw_col_format(q->file, (uint32_t)e->col));
+            else if (e->op == BRW_X_CONST) printf(" %.17g", e->value);
+            else if (e->op == BRW_X_DEC) printf(" %llde-%d", (long long)e->i64, e->col);
+            else printf(" %c", "+-*/"[e->op - BRW_X_ADD]);
+        }
+    }
     if (q->dim) printf(" join %d = %d, %d preds", q->fact_col, q->dim_col, q->ndim_preds);
     printf("\n");
 }
