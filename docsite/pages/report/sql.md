@@ -357,7 +357,7 @@ How many different users are there? As many as there are groups by user. So barr
 
 ## What it is worth, and what it costs
 
-ClickBench is a public list of 43 queries on the log of a web site. All 43 run, and a test compares the rows with those from the Parquet files. In `bw.sql`, barrow answers 25 of them alone, makes the groups for 2 more, and leaves 16 to DuckDB. The figure compares the times on a barrow file with those of DuckDB on its own format, and on Parquet with zstd compression. The files were written with `text="[[ data.sql.run.text ]]"`[% if data.sql.run.text != "fast" %], an earlier default[% endif %][% if not data.sql.run.checksums %], and barrow did not compare checksums in this run[% endif %].
+ClickBench is a public list of 43 queries on the log of a web site. All 43 run, and a test compares the rows with those from the Parquet files. In `bw.sql`, barrow answers 31 of them alone, makes the groups for 2 more, and leaves 10 to DuckDB. The figure compares the times on a barrow file with those of DuckDB on its own format, and on Parquet with zstd compression. The files were written with `text="[[ data.sql.run.text ]]"`[% if data.sql.run.text != "fast" %], an earlier default[% endif %][% if not data.sql.run.checksums %], and barrow did not compare checksums in this run[% endif %].
 
 <figure class="widget">
 <div data-widget="sqltimes"></div>

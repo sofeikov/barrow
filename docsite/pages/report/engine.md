@@ -140,6 +140,8 @@ So beside its groups, barrow keeps a set of pairs. A pair is the number of a gro
 
 Three pairs are left. Two of them have group 0, so Lima had two different users, and Oslo had one. The set is a hash table of its own, and a pair has 16 bytes. A text is a number there too, as in a key.
 
+A hash table puts each pair at a place that is computed from its bits. That has a trap. The floats 1.0, 2.0 and 3.0 differ only in their first bits, and the last bits are all zero. A simple formula sends thousands of such numbers to the same few places, and then each search is long. It took 100 times longer in the first version. Now the formula multiplies to 128 bits and folds the two halves together, so that every bit of the value changes the place.
+
 ```python
 import barrow as bw
 import pyarrow as pa
