@@ -30,7 +30,32 @@ def dataset(source, where: Condition | None = None, *, threads: int = 0):
     return dataset(source, where, threads=threads)
 
 
+def sql(text: str, tables: dict | None = None, *, threads: int = 0, engine: str = "auto", **more):
+    """The result of a SELECT over barrow files, as a pyarrow Table.
+
+        bw.sql("select city, count(*) from trips group by city", trips="trips.brw")
+        bw.sql("select city, count(*) from 'trips.brw' group by city")
+
+    DuckDB reads the text. If barrow's own engine can answer the query, it does. If not, DuckDB answers it over
+    bw.dataset. Values, names and types are those of DuckDB in both cases, and `explain` tells who answers.
+
+    tables     by their names in the query, as a dict or as keywords: paths, open Files, or bw.dataset. Tables of
+               pyarrow, polars or pandas work too, and then DuckDB answers. A name that ends in .brw is a path itself
+    threads    of the two engines; 0 takes all performance cores in barrow and all cores in DuckDB
+    engine     "barrow" raises an error in place of a query by DuckDB, and "duckdb" never asks barrow's engine
+    """
+    from .translate import sql                # DuckDB is needed only here
+    return sql(text, tables, threads=threads, engine=engine, **more)
+
+
+def explain(text: str, tables: dict | None = None, **more) -> str:
+    """Who answers a query of `sql`, and what keeps barrow from it. Nothing runs. Only a sum of integers that needs more
+    than 64 bits can still change the answer."""
+    from .translate import explain
+    return explain(text, tables, **more)
+
+
 __all__ = [
     "Agg", "BarrowError", "Column", "Condition", "Expr", "File", "Join", "Scan", "Stats", "avg", "col", "count", "dataset", "dim",
-    "max", "min", "open", "scan_polars", "sum", "write_table",
+    "explain", "max", "min", "open", "scan_polars", "sql", "sum", "write_table",
 ]

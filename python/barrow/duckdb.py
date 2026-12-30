@@ -42,6 +42,7 @@ class Dataset(pyarrow.dataset.Dataset):
     def __init__(self, source, where: Condition | None = None, *, threads: int = 0):
         self.file = source if isinstance(source, File) else open(source)
         self.last_scan: ScanInfo | None = None
+        self.where = where
         self._where = self.file._preds(where)
         self._threads = threads
         self._index = {name: i for i, name in enumerate(_names(self.file.column_names))}
