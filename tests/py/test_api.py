@@ -373,6 +373,18 @@ def test_quick_parts_first(tmp_path):
         assert touched(~quick | slow) == touched(slow | ~quick) == all_rows
 
 
+def test_long_lists(tmp_path):
+    """Lists of numbers are searched in another way when they are longer than 24, and again above 32,768."""
+    x = np.random.default_rng(1).integers(-300_000, 300_000, 200_000)
+    bw.write_table(pa.table({"i": x, "f": x / 4}), tmp_path / "t.brw")
+    f = bw.open(tmp_path / "t.brw")
+    for n in (23, 24, 25, 1000, 32_768, 32_769):
+        members = np.random.default_rng(n).choice(np.arange(-150_000, 150_000), n, replace=False) * 2       # no two are neighbours
+        found = int(np.isin(x, members).sum())
+        for where in (col("i").isin(members.tolist()), col("f").isin((members / 4).tolist())):
+            assert [f.query(bw.count(), where=w).to_pylist() for w in (where, ~where)] == [[{"count": found}], [{"count": len(x) - found}]], n
+
+
 def test_join_key_types(tmp_path):
     """Keys of two integer types are equal when the numbers are, not when their bits are."""
     values = sorted({s * 2**p + d for p in (0, 7, 8, 15, 16, 31, 32, 63, 64) for s in (-1, 1) for d in (-1, 0, 1)})

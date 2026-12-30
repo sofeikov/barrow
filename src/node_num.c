@@ -912,8 +912,8 @@ static void prepare_set(tester *t, const brw_cpred *p, size_t n)
     t->p = p;
     if (p->dom == BRW_DOM_I64 && n < p->nset / 4) return;
     /* With many free slots almost every search ends at its first slot, and the processor guesses that well.
-     * Up to 512 members, such a table still fits into the fastest cache. */
-    size_t slots = (size_t)p->nset * (p->nset <= 512 ? 8 : 2) + 4;
+     * A table for more members would have more than 4 MB, for each thread. */
+    size_t slots = (size_t)p->nset * (p->nset <= 32768 ? 8 : 2) + 4;
     unsigned bits = 6;
     while ((size_t)1 << bits < slots) bits++;
     if (!(t->table = calloc((size_t)1 << bits, 8))) return;      /* then the set itself is searched */

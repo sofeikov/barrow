@@ -247,7 +247,7 @@ Seven queries, each with a count and one sum, on the taxi file and the ClickBenc
 - **SQL gains where DuckDB hands over the filter.** That is so for four of the seven. With the version before, the two lists took 235 / 277 ms, and `SearchPhrase <> '' OR AdvEngineID <> 0` took 32 / 34 ms, because pyarrow tested them.
 - **For the other three, SQL stays as slow as before.** DuckDB 2.0 hands over no `>` on floats and no `LIKE`, and one such part keeps the whole OR. `where` of `bw.dataset` is the way around it.
 - **An OR costs about as much as its parts, or less.** The second condition looks only at rows that did not pass the first. On one thread, the two lists take 9.11 ms together, and 6.78 and 4.26 ms alone. Over the six filters with an OR, the time is between 18% less and 4% more than the sum of the parts.
-- **Long lists of numbers became quicker, also without OR and NOT.** On 2 million random numbers, `NOT IN` with 90 constants takes 7 ms in SQL on one thread, and took 28 ms before. Lists of 17 to 512 numbers gain.
+- **Long lists of numbers became quicker, also without OR and NOT.** On 2 million random numbers, `NOT IN` with 90 constants takes 7 ms in SQL on one thread, and took 28 ms before. Lists of 17 to 32,768 numbers gain.
 - **Queries without OR and NOT take about as long as before.** Over the benchmark queries on one thread, the CPU time was 0.4% to 1.6% higher on average, in three runs. Queries of a millisecond or more were at most 4% slower. Some very short ones lose 0.01 ms, which is 5% of sens2.
 - **This opens none of the 17 ClickBench queries that `query` cannot express.** They need `count(distinct)`, `having` or computed keys as well.
 

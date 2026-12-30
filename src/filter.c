@@ -136,7 +136,7 @@ static guess guess_test(const brw_zone *z, uint32_t rows, const brw_fpred *fp)
     }
     if (p->invert) g.share = 1 - g.share;
     if (p->kind == BRW_P_ALL) g.cost = 0.1;
-    else if (p->dom == BRW_DOM_STR && p->kind == BRW_P_STR && p->op1 == BRW_OP_CONTAINS) g.cost = 50;
+    else if (p->dom == BRW_DOM_STR && p->kind == BRW_P_STR && p->op1 != BRW_OP_EQ && p->op1 != BRW_OP_NE) g.cost = 50;
     else if (p->dom == BRW_DOM_I64 && p->kind == BRW_P_RANGE) g.cost = 1;
     else if (p->dom != BRW_DOM_STR && p->kind == BRW_P_SET) g.cost = fmin(p->nset, 20);     /* one comparison for each, or a hash table */
     return g;
