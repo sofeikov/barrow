@@ -477,7 +477,7 @@ int brw_x_update(x_worker *w, const x_vec *v, const uint32_t *gid)
         if (w->need[i] == NEED_COUNT) continue;
         if (in->form == X_STR ? update_strings(w, in, v, g, some, n) : update_numbers(w, in, v, g, some, n)) return -1;
     }
-    return 0;
+    return x->ndistinct ? brw_x_distinct(w, v, gid) : 0;
 }
 
 /* Open what the slots that are not done read. */
@@ -584,6 +584,7 @@ static int give_state(x_worker *w)
 static int begin_scalar(x_worker *w)
 {
     brw_x_state_init(w->x, w->g.state, 0, 1);
+    if (w->x->ndistinct && (brw_x_open_keys(w) || brw_x_distinct_begin(w))) return -1;
     return w->x->join_col >= 0 ? brw_x_join_begin(w) : 0;
 }
 
@@ -606,5 +607,5 @@ int brw_x_scalar(x_worker *w)
     memset(w->done, 0, (size_t)w->x->nslots);
     if (begin_scalar(w) || (!join && shortcuts(w)) || brw_x_agg_open(w, &any)) return -1;
     if (give_state(w)) return -1;       /* what is settled without a walk */
-    return any || join ? brw_x_walk(w, begin_scalar, add_rows) : 0;
+    return any || join || w->x->ndistinct ? brw_x_walk(w, begin_scalar, add_rows) : 0;
 }

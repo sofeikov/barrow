@@ -191,6 +191,14 @@ def count(x=None) -> Agg:
     return Agg(_lib.AGG_COUNT_STAR, None, "count") if x is None else _agg(_lib.AGG_COUNT, "count", x)
 
 
+def count_distinct(x) -> Agg:
+    """The number of different values of the column `x`, without null. 0.0 and -0.0 are one value, and all NaNs are one."""
+    agg = _agg(_lib.AGG_COUNT_DISTINCT, "count_distinct", x)
+    if not isinstance(agg.expr, Column):
+        raise TypeError("count_distinct takes a column, not an expression")
+    return agg
+
+
 def sum(x) -> Agg: return _agg(_lib.AGG_SUM, "sum", x)
 def min(x) -> Agg: return _agg(_lib.AGG_MIN, "min", x)
 def max(x) -> Agg: return _agg(_lib.AGG_MAX, "max", x)

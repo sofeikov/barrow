@@ -226,7 +226,10 @@ int brw_take(brw_file *f, const int32_t *cols, int32_t ncols, const int64_t *row
 
 /* ---- queries ---- */
 
-enum { BRW_AGG_COUNT_STAR = 0, BRW_AGG_COUNT = 1, BRW_AGG_SUM = 2, BRW_AGG_MIN = 3, BRW_AGG_MAX = 4, BRW_AGG_AVG = 5 };
+enum {
+    BRW_AGG_COUNT_STAR = 0, BRW_AGG_COUNT = 1, BRW_AGG_SUM = 2, BRW_AGG_MIN = 3, BRW_AGG_MAX = 4, BRW_AGG_AVG = 5,
+    BRW_AGG_COUNT_DISTINCT = 6    /* how many different values a column has, without null. 0 and -0 are one, and all NaNs are one */
+};
 
 /* An aggregate reads one column, or an expression over numeric columns in postfix order. Example:
  * price * (1 - discount) is COL price, DEC 1, COL discount, SUB, MUL. A row where any column of the
@@ -303,7 +306,7 @@ typedef struct {
 } brw_query_stats;
 
 /* The result as one struct array: keys k0, k1, ... in their column's type, then aggregates a0,
- * a1, ...: COUNT int64; SUM int64 for integers (an overflow is an error), decimal(38, scale) for
+ * a1, ...: COUNT and COUNT_DISTINCT int64; SUM int64 for integers (an overflow is an error), decimal(38, scale) for
  * decimals, and float64 for floats; MIN and MAX the column's type; AVG float64. An expression counts as
  * a decimal(38, scale) when it is computed exactly, and as float64 otherwise. `stats` may be NULL. */
 int brw_query_run(const brw_query *q, struct ArrowArray *out, struct ArrowSchema *out_schema, brw_query_stats *stats);

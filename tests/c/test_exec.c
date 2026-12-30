@@ -311,6 +311,8 @@ typedef struct {
     brw_i128 sum;
     double fsum, size;         /* `size`: the sum of the magnitudes, for the tolerance */
     val min, max;
+    val *seen;                 /* for COUNT_DISTINCT: every value */
+    size_t nseen, cap;
 } acc;
 
 typedef struct {
@@ -455,6 +457,16 @@ static void add_row(evaluator *e, size_t row, size_t dim_row)
         val v = evaluate(e->facts, &q->aggs[i], row, &over);
         e->overflow |= over && q->aggs[i].kind != BRW_AGG_COUNT;       /* that needs no values */
         if (v.kind == V_NULL) continue;
+        if (q->aggs[i].kind == BRW_AGG_COUNT_DISTINCT) {
+            if (a->nseen == a->cap) {
+                val *more = mem((a->cap = 2 * a->cap + 8) * sizeof *more);
+                if (a->nseen) memcpy(more, a->seen, a->nseen * sizeof *more);
+                free(a->seen);
+                a->seen = more;
+            }
+            a->seen[a->nseen++] = v;
+            continue;
+        }
         if (a->count++ == 0) a->min = a->max = v;
         if (compare(&v, &a->min) < 0) a->min = v;
         if (compare(&v, &a->max) > 0) a->max = v;
@@ -463,9 +475,17 @@ static void add_row(evaluator *e, size_t row, size_t dim_row)
     }
 }
 
+static int value_order(const void *a, const void *b) { return compare(a, b); }
+
 static val finish(const acc *a, int kind, bool *overflow)
 {
     val v = { .kind = V_INT, .i = a->count };
+    if (kind == BRW_AGG_COUNT_DISTINCT) {
+        if (a->nseen) qsort(a->seen, a->nseen, sizeof *a->seen, value_order);
+        for (size_t i = 0; i < a->nseen; i++) v.i += i == 0 || compare(&a->seen[i], &a->seen[i - 1]) != 0;
+        free(a->seen);
+        return v;
+    }
     if (kind == BRW_AGG_COUNT_STAR || kind == BRW_AGG_COUNT) return v;
     if (a->count == 0) return (val){ .kind = V_NULL };
     if (kind == BRW_AGG_MIN) return a->min;
@@ -821,12 +841,12 @@ static void random_query(const table *facts, const table *dim, brw_file *f, brw_
     }
     q.naggs = (int)below(5) + (q.nkeys == 0);
     for (int i = 0; i < q.naggs; i++) {
-        int kind = (int)below(6), n = 0;
+        int kind = (int)below(7), n = 0;
         size_t col = below(facts->ncols);
         bool exact = facts->col[col].exact || !(is_f64(&facts->col[col]) || is_f32(&facts->col[col]));
         if ((kind == BRW_AGG_SUM || kind == BRW_AGG_AVG) && !is_number(&facts->col[col])) kind = BRW_AGG_MIN;
         if (kind == BRW_AGG_SUM && facts->col[col].type.width == 8 && !facts->col[col].exact && below(8)) kind = BRW_AGG_AVG;      /* or most would overflow */
-        if (kind != BRW_AGG_COUNT_STAR && below(4) == 0) n = random_expr(facts, exprs[i], &exact);
+        if (kind != BRW_AGG_COUNT_STAR && kind != BRW_AGG_COUNT_DISTINCT && below(4) == 0) n = random_expr(facts, exprs[i], &exact);
         aggs[i] = (brw_agg){ .kind = kind, .col = kind == BRW_AGG_COUNT_STAR || n ? -1 : (int32_t)col, .expr = n ? exprs[i] : NULL, .nexpr = n };
         sortable[q.nkeys + i] = exact || (kind != BRW_AGG_SUM && kind != BRW_AGG_AVG);
     }
@@ -923,12 +943,19 @@ static void test_failures(void)
         brw_fail("an earlier error");
         CHECK(fails(&q, "fit into int64"), "%s", brw_last_error());
     }
-    q.aggs = &count;
+    const brw_agg two[] = { { .kind = BRW_AGG_COUNT_DISTINCT, .col = 0 }, { .kind = BRW_AGG_COUNT_DISTINCT, .col = 1 } };
     share_all(true);
-    for (int k = 1; k <= 200; k++) {
-        atomic_store(&until_none, k);
-        bool failed = fails(&q, "out of memory"), none = atomic_exchange(&until_none, 0) <= 0;
-        CHECK(failed == none, "call %d without memory: %s", k, failed ? "an error without cause" : "no error, or another one");
+    for (int way = 0; way < 4; way++) {             /* one aggregate; two that count values, with and without keys, and by few groups */
+        const brw_key other = { 0, 1 };
+        q.aggs = way ? two : &count;
+        q.naggs = way ? 2 : 1;
+        q.nkeys = way != 2;
+        q.keys = way == 3 ? &other : &key;
+        for (int k = 1; k <= (way ? 300 : 200); k++) {
+            atomic_store(&until_none, k);
+            bool failed = fails(&q, "out of memory"), none = atomic_exchange(&until_none, 0) <= 0;
+            CHECK(failed == none, "way %d, call %d without memory: %s", way, k, failed ? "an error without cause" : "no error, or another one");
+        }
     }
     share_all(false);
     brw_close(f);
@@ -969,6 +996,13 @@ static void test_many_groups(void)
             if (i % 2) { q.order_by = NKEYS[i]; q.descending = 1; q.limit = 1000; }
             check_query(&q, &t, NULL, N);
         }
+    }
+    const brw_agg values[] = { { .kind = BRW_AGG_COUNT_DISTINCT, .col = 1 }, { .kind = BRW_AGG_COUNT_DISTINCT, .col = 0 }, { .kind = BRW_AGG_SUM, .col = 2 },
+                               { .kind = BRW_AGG_COUNT_DISTINCT, .col = 4 }, { .kind = BRW_AGG_SUM, .col = 3 }, { .kind = BRW_AGG_COUNT_DISTINCT, .col = 2 } };
+    for (int i = 0; i < 10; i++) {      /* different values of several columns; the last time without keys */
+        brw_query q = { .file = f, .preds = &few, .npreds = i % 3 == 1, .keys = KEYS[i % 9], .nkeys = i < 9 ? NKEYS[i] : 0, .aggs = values + i % 2, .naggs = i % 4 + 2, .order_by = -1, .limit = -1 };
+        if (i % 2) { q.order_by = q.nkeys; q.descending = 1; q.limit = 1000; }
+        check_query(&q, &t, NULL, N);
     }
     for (int i = 0; i < 10; i++) {      /* one group: the sum of doubles goes row group by row group */
         const brw_pred above = { .col = 3, .op = BRW_OP_GT, .nvals = 1, .f64 = (double[]){ 1000 * i - 9000 } };
@@ -1033,10 +1067,12 @@ static void test_errors(void)
     FAILS((q.dim = f, q.fact_col = 3, q.dim_col = 3), "do not go together");
     FAILS((q.dim = f, q.fact_col = 0, q.dim_col = 2), "do not go together");
     FAILS((q.dim = f, q.fact_col = 0, q.dim_col = 5), "column 5");
+    static const brw_expr COLUMN = { .op = BRW_X_COL };
     static const struct { brw_agg a; const char *why; } AGG[] = {
-        { { .kind = 6, .col = 0 }, "unknown kind" }, { { .kind = -1, .col = 0 }, "unknown kind" }, { { .kind = BRW_AGG_SUM, .col = 1 }, "not a number" },
+        { { .kind = 7, .col = 0 }, "unknown kind" }, { { .kind = -1, .col = 0 }, "unknown kind" }, { { .kind = BRW_AGG_SUM, .col = 1 }, "not a number" },
         { { .kind = BRW_AGG_AVG, .col = 2 }, "not a number" }, { { .kind = BRW_AGG_MIN, .col = 5 }, "column 5" }, { { .kind = BRW_AGG_SUM, .col = -1 }, "column -1" },
-        { { .kind = BRW_AGG_SUM, .col = 0 }, "fit into int64" },
+        { { .kind = BRW_AGG_SUM, .col = 0 }, "fit into int64" }, { { .kind = BRW_AGG_COUNT_DISTINCT, .col = 5 }, "column 5" },
+        { { .kind = BRW_AGG_COUNT_DISTINCT, .col = -1, .expr = &COLUMN, .nexpr = 1 }, "not those of an expression" },
     };
     for (size_t i = 0; i < sizeof AGG / sizeof *AGG; i++) FAILS(q.aggs = &AGG[i].a, AGG[i].why);
     static const brw_expr LONELY[] = { { .op = BRW_X_COL }, { .op = BRW_X_ADD } }, TWO[] = { { .op = BRW_X_COL }, { .op = BRW_X_COL, .col = 3 } },

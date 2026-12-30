@@ -11,7 +11,7 @@ from clickbench import QUERIES
 import barrow as bw
 
 # Who answers in bw.sql. DuckDB has the rest.
-BARROW = {0, 1, 2, 3, 4, 5, 6, 7, 12, 14, 15, 16, 17, 19, 20, 21, 30, 31, 32, 33, 36, 37, 38, 40, 41}
+BARROW = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 30, 31, 32, 33, 36, 37, 38, 40, 41}
 BOTH = {34, 35}
 PARTS = re.compile(r"(SELECT .*?)( FROM hits(?: WHERE (.*?))?(?: GROUP BY .*?)?)(?: ORDER BY (.*?))?(?: LIMIT (\d+))?(?: OFFSET (\d+))?")
 
