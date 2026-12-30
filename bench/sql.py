@@ -96,6 +96,8 @@ def summary(rows: list[dict]) -> None:
         for one, other in [("sql", x) for x in ENGINES[1:]] + [("barrow", x) for x in ENGINES[2:]]:
             for what in ("", "_cpu"):
                 ratio = {r["query"]: r[other + what] / r[one + what] for r in some if other in r}
+                if not ratio:
+                    continue
                 lost = {q: x for q, x in ratio.items() if x < 1 / 1.1}
                 won = {q: x for q, x in ratio.items() if x > 1.1}
                 mean = math.exp(sum(map(math.log, ratio.values())) / len(ratio))

@@ -361,7 +361,7 @@ ClickBench is a public list of 43 queries on the log of a web site. All 43 run, 
 
 <figure class="widget">
 <div data-widget="sqltimes"></div>
-<figcaption>All 43 ClickBench queries as SQL. Each column is one query. Above 1x it is faster on the barrow file, below 1x on the other. Switch between <code>bw.sql</code> and DuckDB alone to see what barrow's engine adds. Click a column, or use the arrow keys, to read the query and to see who answers it. An [[ data.run.machine.cpu ]], fastest of four rounds, files in memory.</figcaption>
+<figcaption>All 43 ClickBench queries as SQL. Each column is one query. Above 1x it is faster on the barrow file, below 1x on the other. Switch between <code>bw.sql</code> and DuckDB alone to see what barrow's engine adds. Click a column, or use the arrow keys, to read the query and to see who answers it. An [[ data.run.machine.cpu ]], fastest of five runs with four rounds each, files in memory.</figcaption>
 </figure>
 
 | 43 ClickBench queries, on a barrow file | 1 thread | 8 threads |

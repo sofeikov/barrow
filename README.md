@@ -29,7 +29,7 @@ Most systems that read a columnar file first decompress it, then rebuild the val
 2. **The query is translated, not the data.** `city = 'Leeds'` becomes a comparison of small codes that are still packed. Only the rows that pass are turned back into values.
 3. **The ideas are measured.** Most can be switched off one at a time, so there is a number for what they are worth. The losses are in the tables too.
 
-It is a proof of concept, and a system to learn from: about 13,000 lines of C, with a [documentation site](https://sofeikov.github.io/barrow/) that explains all of it from the ground up, with figures that you can play with.
+It is a proof of concept, and a system to learn from: about 14,000 lines of C, with a [documentation site](https://sofeikov.github.io/barrow/) that explains all of it from the ground up, with figures that you can play with.
 
 ## Build & quickstart
 

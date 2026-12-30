@@ -165,7 +165,7 @@ for row in result.to_pylist():
 
 Could the counts of two threads be added at the end? No. If one thread saw ann in Lima and another one did too, 1 + 1 would be wrong. So the threads must bring their pairs together, and not their counts. There can be millions of pairs, and the same trick as above keeps them in the cache. A thread puts a large set aside, sorted into 256 parts by a hash of the city and the user. The same pair is in the same part for every thread. So each part is put together alone, and each pair that is left adds one to its group.
 
-The groups themselves do not know about any of this. The other results of the query, such as a sum of floats, are the same with and without the count. And a query may count several columns, each with a set of its own ([decision 105](/decisions/#n105)).
+The pairs lie beside the groups, and not in them. The other results of the query, such as a sum of floats, are the same with and without the count. And a query may count several columns, each with a set of its own ([decision 105](/decisions/#n105)).
 
 ## A join in small steps
 

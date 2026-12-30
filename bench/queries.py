@@ -136,6 +136,6 @@ LARGE = [
 SKIPPED = """ClickBench has 43 queries, and 22 are in the list, Q29 as adv1. barrow cannot express 9:
 Q18 and Q42 need parts of a time, Q27 and Q28 length(), HAVING or regexp_replace, Q39 CASE, and Q23 to Q26 are
 ORDER BY without GROUP BY. Q4, Q5, Q8 to Q11, Q13 and Q22 need count(distinct), which barrow did not have when the list
-was made. clickbench.py has their times. The other 4: Q0 counts all rows, Q17 is Q16 with
+was made. sql.py measures them, and results/sql.json has their times. The other 4: Q0 counts all rows, Q17 is Q16 with
 a LIMIT but no order, Q19 finds no rows in these 2 of 100 files, and Q34 is Q33 with a constant. As SQL over bw.dataset
 all 43 run: see clickbench.py."""
