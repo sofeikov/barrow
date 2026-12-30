@@ -15,23 +15,19 @@ import pyarrow.compute as pc
 import pyarrow.dataset
 
 from . import _lib
-from .convert import _NS, Type, in_128_bits, make_pred, parse_type
-from .expr import Condition
+from .convert import _NS, Type, in_128_bits, make_preds, parse_type
+from .expr import Condition, all_of, any_of
 from .file import File, Scan, _type_at, open
 
 _COMPARE = {
     "greater": _lib.OP_GT, "greater_equal": _lib.OP_GE, "less": _lib.OP_LT, "less_equal": _lib.OP_LE,
     "equal": _lib.OP_EQ, "not_equal": _lib.OP_NE,
 }
-MOST_NOT_IN = 100       # x NOT IN (...) needs a test for each constant. For 256 integers pyarrow is as fast
-
-Test = tuple[str, int, list]    # column, operation, constants as they are stored
-
 
 class ScanInfo(NamedTuple):
     """What DuckDB asked for in a scan, and who tests its filter."""
     columns: list[str]
-    tests: int                      # conditions on one column that barrow tests
+    tests: int                      # those of single columns in the condition that barrow tests
     rest: pc.Expression | None      # the filter, if pyarrow tests it on the rows that are left
 
 
@@ -65,68 +61,66 @@ class Dataset(pyarrow.dataset.Dataset):
         return self._scanner(columns, None) if filter is None else _on_deep_stack(lambda: self._scanner(columns, filter))
 
     def _scanner(self, columns: list[str], filter: pc.Expression | None) -> Scanner:
-        tests, whole, used = [], True, []
+        where, whole, used = None, True, []
         if filter is not None:
             self._filter = filter       # so that DuckDB does not drop the last reference: that takes a deep stack too
             try:
                 tree, used = _parse(filter)
-                tests, whole = self._tests(tree)
+                where, whole = self._condition(tree)
             except (LookupError, ValueError, RecursionError):       # an expression of a form that is not known here
-                tests, whole, used = [], False, list(self._index)
-        self.last_scan = ScanInfo(columns, len(tests), None if whole else filter)
+                where, whole, used = None, False, list(self._index)
+        tests = 0 if where is None else sum(name is not None for name, _, _ in where.steps)
+        self.last_scan = ScanInfo(columns, tests, None if whole else filter)
         if whole:
-            scan = self._scan(columns, tests)
+            scan = self._scan(columns, where)
             return Scanner(lambda: _reader(scan, columns, columns))
         read = list(dict.fromkeys(columns + used)) or list(self._index)[:1]
-        scan = self._scan(read, tests)
+        scan = self._scan(read, where)
         return Scanner(lambda: _reader(scan, read, columns, filter, used))
 
     def _type(self, column: str) -> Type:
         return self._types[self._index[column]]
 
-    def _scan(self, columns: list[str], tests: list[Test]) -> Scan:
+    def _scan(self, columns: list[str], where: Condition | None) -> Scan:
         """As File.scan, but names are those of `schema`, and constants need no conversion."""
         indexes = [self._index[x] for x in columns]
-        preds = [*(self._where[0] or ()), *(make_pred(self._index[x], _stored(self._type(x)), x, op, tuple(values)) for x, op, values in tests)]
+        preds, n = make_preds(where, lambda x: (self._index[x], _stored(self._type(x))))
+        preds = [*(self._where[0] or ()), *(preds or ())]
         return Scan(self.file, ((C.c_int32 * len(indexes))(*indexes), len(indexes)), ((_lib.Pred * len(preds))(*preds), len(preds)), "auto", self._threads)
 
-    def _tests(self, e) -> tuple[list[Test], bool]:
-        """What barrow can test of a parsed filter. All of it must hold. And whether that is the whole filter."""
+    def _condition(self, e, depth: int = 0, valid: str | None = None) -> tuple[Condition | None, bool]:
+        """A condition that all rows of a parsed filter satisfy, or None, and whether it is the whole filter: true, false and null
+        for the same rows. Column `valid` has no nulls."""
         match e:
-            case ["and_kleene", *parts]:
-                parts = [self._tests(part) for part in parts]
-                return [test for tests, _ in parts for test in tests], all(whole for _, whole in parts)
-            case ["or_kleene", *parts]:
-                column, values = None, []
-                for part in parts:
-                    match self._tests(part):
-                        case [(x, _lib.OP_EQ | _lib.OP_IN, some)], True if column in (None, x):
-                            column, values = x, values + some
-                        case _:
-                            return [], False
-                return [(column, _lib.OP_IN, values)], True
+            case ["and_kleene" | "or_kleene" as op, *parts] if depth < _lib.MAX_NESTED:
+                parts = [self._condition(part, depth + 1, valid) for part in parts]
+                known, whole = [c for c, _ in parts if c is not None], all(whole for _, whole in parts)
+                if op == "and_kleene":
+                    return all_of(known) if known else None, whole
+                return (any_of(known), whole) if len(known) == len(parts) else (None, False)
+            case ["invert", inner] if depth < _lib.MAX_NESTED:
+                inner, whole = self._condition(inner, depth + 1, valid)
+                if whole:
+                    return ~inner, True
             case ["is_valid", str(x)]:
-                return [(x, _lib.OP_NOT_NULL, [])], True
+                return _test(x, _lib.OP_NOT_NULL), True
             case ["is_null", str(x), options] if not options[0]["nan_is_null"].as_py():
-                return [(x, _lib.OP_IS_NULL, [])], True
+                return _test(x, _lib.OP_IS_NULL), True
             case ["is_in", str(x), options]:
                 values = _values(options.field("value_set").flatten(), self._type(x))
                 if values is not None and all(v == v for v in values):      # pyarrow finds a NaN in a list, and barrow does not
-                    return [(x, _lib.OP_IN, values)], True
+                    found = _test(x, _lib.OP_IN, values)
+                    return found if x == valid else found & _test(x, _lib.OP_NOT_NULL), True       # false for a null
             case ["if_else", ["is_valid", str(x)], inner, pa.Array() as other] if other.null_count:
                 # x IN (...), written so that a null gives null. A zero is not in the list, but before it: x = 0 OR ...
-                match self._tests(inner):
-                    case [(y, _lib.OP_EQ | _lib.OP_IN, values)], True if x == y:
-                        return [(x, _lib.OP_IN, values)], True
-            case ["invert", ["if_else", *_] as inner]:
-                match self._tests(inner):
-                    case [(x, _lib.OP_IN, values)], True if 0 < len(values) <= MOST_NOT_IN:
-                        return [(x, _lib.OP_NE, [v]) for v in values], True
+                match self._condition(inner, depth + 1, x):
+                    case Condition(steps=((y, _lib.OP_EQ | _lib.OP_IN, _),)) as found, True if x == y:
+                        return found, True
             case [op, str(x), pa.Array() as constant] if op in _COMPARE:
                 values = _values(constant, self._type(x))
                 if values is not None:
-                    return [(x, _COMPARE[op], values)], True
-        return [], False
+                    return _test(x, _COMPARE[op], values), True
+        return None, False
 
     def _refuse(self, *args, **options):
         raise NotImplementedError("only DuckDB can read this table; its `file` gives the barrow file, which has scan and query")
@@ -188,6 +182,11 @@ def _values(constants: pa.Array, t: Type) -> list | None:
 
 
 # ---- expressions of pyarrow ----
+
+def _test(column: str, op: int, values: list = ()) -> Condition:
+    """`values` as the column stores them."""
+    return Condition(((column, op, tuple(values)),))
+
 
 def _parse(filter: pc.Expression) -> tuple[list, list[str]]:
     """A filter as nested lists [function, argument, ...], and the columns in it. A column is a str. A constant and the

@@ -1,6 +1,7 @@
 """The interface of docs/PYTHON_API.md: what it accepts, what it refuses, and how long things live."""
 
 import datetime as dt
+import functools
 import gc
 import threading
 from pathlib import Path
@@ -202,7 +203,9 @@ def test_wrong_requests(f, zones):
         (bw.BarrowError, "no column 'nope'", lambda: f.scan(where=col("nope") > 1)), (bw.BarrowError, "not a number", lambda: f.query(bw.sum("kind"))),
         (bw.BarrowError, "without output", lambda: f.query()), (bw.BarrowError, "do not go together", lambda: f.query(bw.count(), join=bw.Join(zones, ("kind", "zone_id")))),
         (TypeError, "neither true nor false", lambda: 1 < c < 5), (TypeError, "neither true nor false", lambda: (c > 1) and (c < 5)),
-        (TypeError, r"unsupported operand", lambda: (c > 1) | (c < 5)), (TypeError, "constants only", lambda: c == col("id")),
+        (TypeError, r"unsupported operand", lambda: (c > 1) | True), (TypeError, r"unsupported operand", lambda: 1 & (c < 5)), (TypeError, "neither true nor false", lambda: (c > 1) or (c < 5)),
+        (TypeError, "neither true nor false", lambda: not (c > 1)), (bw.BarrowError, "no column 'nope'", lambda: f.scan(where=~((c > 1) | (col("nope") > 1)))),
+        (bw.BarrowError, "nested more than 100 deep", lambda: f.query(bw.count(), functools.reduce(lambda a, i: (a & (c != i)) | (c == i), range(51), c > 1))), (TypeError, "constants only", lambda: c == col("id")),
         (TypeError, "not an expression", lambda: c + 1 > 5), (TypeError, "not an expression", lambda: c + 1 == 5), (TypeError, "nothing equals None", lambda: c == None),  # noqa: E711
         (TypeError, "nothing equals None", lambda: c.isin([1, None])), (TypeError, "list of values", lambda: col("kind").isin("cash")),
         (TypeError, "only text", lambda: f.scan(where=c.contains(1))), (TypeError, "made with col", lambda: f.scan(where=True)),

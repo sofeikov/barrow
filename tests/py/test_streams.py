@@ -54,11 +54,9 @@ def check_scan(case, strings, threads):
     cols, picked, tests, rg_rows = case
     table = table_of(cols, "c")
     bw.write_table(table, PATH, rg_rows=rg_rows)
-    values = {t.column: stored_table(table.select([t.column]))[0].to_pylist() for t in tests}
-    keep = np.ones(table.num_rows, bool)
-    for t in tests:
-        keep &= np.array([t.holds(v) for v in values[t.column]], bool)
-    want = table.take(np.flatnonzero(keep)).select(picked or table.column_names)
+    values = stored_table(table).to_pylist() if tests else []
+    keep = [i for i in range(table.num_rows) if all(t.truth(values[i].get) for t in tests)]
+    want = table.take(pa.array(keep, pa.int64())).select(picked or table.column_names)
     with bw.open(PATH) as f:
         assert f.schema.equals(table.schema)
         scan = f.scan(picked, join(tests), strings=strings, threads=threads)

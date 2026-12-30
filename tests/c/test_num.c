@@ -183,8 +183,8 @@ static bool matches(const brw_cpred *p, uint64_t v)
     switch (p->kind) {
     case BRW_P_ALL: in = true; break;
     case BRW_P_RANGE: in = p->lo <= (int64_t)v && (int64_t)v <= p->hi; break;
-    case BRW_P_CMP: return compare(p->op1, x, p->c1);
-    case BRW_P_CMP2: return compare(p->op1, x, p->c1) && compare(p->op2, x, p->c2);
+    case BRW_P_CMP: in = compare(p->op1, x, p->c1); break;
+    case BRW_P_CMP2: in = compare(p->op1, x, p->c1) && compare(p->op2, x, p->c2); break;
     default:
         for (uint32_t i = 0; i < p->nset && !in; i++)
             in = p->dom == BRW_DOM_I64 ? p->set[i] == v : brw_bits_f64(p->set[i]) == x;

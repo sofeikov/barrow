@@ -82,8 +82,10 @@ def numbers(draw):
 def test_numbers(tmp_path_factory, case):
     t, values, op, constants = case
     column = pa.array([bool(v) if v is not None else None for v in values] if t == pa.bool_() else values, t)
-    got = passing(tmp_path_factory.getbasetemp(), column, t, condition("x", op, constants))
+    where = condition("x", op, constants)
+    got, others = (passing(tmp_path_factory.getbasetemp(), column, t, c) for c in (where, ~where))
     assert got == expected(column.to_pylist(), op, constants)
+    assert sorted(got + others) == [i for i, v in enumerate(values) if v is not None]
 
 
 @settings(max_examples=300, deadline=None)

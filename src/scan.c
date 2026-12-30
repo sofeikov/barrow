@@ -563,7 +563,7 @@ typedef struct {
     uint32_t rg;
     int bad;                   /* the filter failed */
     picked rows;
-    uint64_t *mask, *more;     /* these three are one piece of memory, kept from one window to the next */
+    uint64_t *mask;            /* these two are one piece of memory, kept from one window to the next */
     uint32_t *idx;
     brw_own **owns;            /* one for each worker */
     struct ArrowArray *kids;   /* released where the column failed */
@@ -574,8 +574,9 @@ typedef struct {
     brw_arena arena;
     uint32_t *cols;
     uint8_t *strings;          /* the layout of each column */
-    int32_t ncols, npreds;
-    brw_fpred *preds;
+    int32_t ncols;
+    brw_filter filter;
+    brw_fwork *work;           /* one for each worker */
     int nthreads, workers;
     memory *memory;            /* one for each worker */
     /* The window: row groups that are filtered together. slots[at .. ready) are decoded as well. */
@@ -592,36 +593,38 @@ static int slot_memory(const scan *s, slot *t)
 {
     size_t rows = brw_rg_size(s->f), words = rows / 64;
     if (t->mask) return 0;
-    t->mask = malloc(2 * words * sizeof *t->mask + rows * sizeof *t->idx);
+    t->mask = malloc(words * sizeof *t->mask + rows * sizeof *t->idx);
     if (!t->mask) return brw_fail("out of memory");
-    t->more = t->mask + words;
-    t->idx = (uint32_t *)(t->more + words);
+    t->idx = (uint32_t *)(t->mask + words);
     return 0;
 }
 
-/* Find the rows that satisfy every predicate. */
-static int filter(const scan *s, slot *t)
+typedef struct { const scan *s; uint32_t rg; } group_rows;
+
+static int test_rows(void *ctx, int test, const uint64_t *sel, uint64_t *out)
 {
-    size_t n = brw_rg_rows(s->f, t->rg), nb = brw_blocks(n), words = nb * BRW_BLOCK_WORDS;
+    const group_rows *g = ctx;
+    brw_file *f = g->s->f;
+    const brw_fpred *p = &g->s->filter.test[test];
+    const brw_chunk *ch = brw_file_chunk(f, g->rg, (uint32_t)p->col);
+    if (!ch) return -1;
+    brw_chunk_mask(ch, p, 0, brw_blocks(brw_rg_rows(f, g->rg)), sel, out);
+    int bad = brw_chunk_check(f, g->rg, (uint32_t)p->col, ch);
+    brw_chunk_done(ch);
+    return bad;
+}
+
+/* Find the rows that satisfy the predicates. */
+static int filter(const scan *s, slot *t, int worker)
+{
+    size_t n = brw_rg_rows(s->f, t->rg), nb = brw_blocks(n);
+    uint32_t left;
     t->rows = (picked){ .n = n, .m = n };
-    if (s->npreds && slot_memory(s, t)) return -1;
-    for (int32_t i = 0; i < s->npreds; i++) {
-        const brw_fpred *p = &s->preds[i];
-        if (brw_zone_test(s->f, t->rg, p) == 2) continue;
-        const brw_chunk *ch = brw_file_chunk(s->f, t->rg, (uint32_t)p->col);
-        if (!ch) return -1;
-        uint64_t *to = t->rows.mask ? t->more : t->mask;
-        memset(to + brw_words(n), 0, (words - brw_words(n)) * 8);
-        brw_chunk_mask(ch, p, 0, nb, t->rows.mask, to);
-        int bad = brw_chunk_check(s->f, t->rg, (uint32_t)p->col, ch);
-        brw_chunk_done(ch);
-        if (bad) return -1;
-        if (t->rows.mask) for (size_t w = 0; w < words; w++) t->mask[w] &= t->more[w];
-        t->rows.mask = t->mask;
-        t->rows.m = bm_count(t->mask, n);
-        if (t->rows.m == 0) return 0;
-    }
-    if (t->rows.m == n) { t->rows.mask = NULL; return 0; }
+    if (brw_filter_none(&s->filter)) return 0;
+    if (slot_memory(s, t) || brw_filter_rows(&s->filter, &s->work[worker], t->rg, true, test_rows, &(group_rows){ s, t->rg }, t->mask, &left)) return -1;
+    t->rows.m = left;
+    if (left == 0 || left == n) return 0;
+    t->rows.mask = t->mask;
     for (size_t b = 0; b < nb; b++) t->rows.live += !brw_block_empty(t->mask + b * BRW_BLOCK_WORDS);
     if (t->rows.m > t->rows.live * few_in_block(BRW_ENC_RAW)) return 0;
     list_rows(t->mask, n, t->idx);
@@ -632,7 +635,7 @@ static int filter(const scan *s, slot *t)
 static void filter_task(void *ctx, size_t task, int worker)
 {
     scan *s = ctx;
-    s->slots[task].bad = filter(s, &s->slots[task]);
+    s->slots[task].bad = filter(s, &s->slots[task], worker);
 }
 
 static int scan_column(scan *s, slot *t, size_t i, int worker)
@@ -653,9 +656,7 @@ static void fill_window(scan *s)
 {
     s->at = s->ready = s->filled = 0;
     for (; s->next < brw_num_rgs(s->f) && s->filled < s->nslots; s->next++) {
-        bool none = false;
-        for (int32_t i = 0; i < s->npreds && !none; i++) none = brw_zone_test(s->f, s->next, &s->preds[i]) == 0;
-        if (none) continue;
+        if (brw_filter_zone(&s->filter, &s->work[0], s->next) == 0) continue;
         slot *t = &s->slots[s->filled++];
         t->rg = s->next;
         for (int32_t i = 0; i < s->ncols; i++) t->kids[i].release = NULL;
@@ -678,7 +679,7 @@ static void drop_slot(const scan *s, slot *t)
 /* The batch of a slot. What failed in a worker is done again, for the message in this thread. */
 static int finish_slot(scan *s, slot *t, struct ArrowArray *out)
 {
-    if (t->bad && (t->bad = filter(s, t))) return -1;
+    if (t->bad && (t->bad = filter(s, t, 0))) return -1;
     if (t->rows.m == 0) return 0;
     for (int32_t i = 0; i < s->ncols; i++) if (!t->kids[i].release && scan_column(s, t, (size_t)i, 0)) return -1;
     return join_columns(t->owns, s->workers, t->kids, s->ncols, t->rows.m, out);
@@ -741,28 +742,6 @@ static void stream_release(struct ArrowArrayStream *st)
     st->release = NULL;
 }
 
-/* What a predicate costs: strings more than numbers, and a search most. */
-static int cost(const brw_fpred *p)
-{
-    if (p->op == BRW_OP_IS_NULL || p->op == BRW_OP_NOT_NULL) return 0;
-    return p->p.dom != BRW_DOM_STR ? 1 : p->p.kind == BRW_P_STR && p->p.op1 == BRW_OP_CONTAINS ? 3 : 2;
-}
-
-static int copy_preds(scan *s, const brw_pred *preds, int32_t n)
-{
-    s->npreds = n;
-    s->preds = brw_alloc_raw(&s->arena, (size_t)n * sizeof *s->preds);
-    if (!s->preds) return -1;
-    for (int32_t i = 0; i < n; i++) {
-        brw_fpred p;
-        if (brw_pred_compile(s->f, &preds[i], &p, &s->arena)) return -1;
-        int32_t at = i;
-        for (; at > 0 && cost(&s->preds[at - 1]) > cost(&p); at--) s->preds[at] = s->preds[at - 1];
-        s->preds[at] = p;
-    }
-    return 0;
-}
-
 /* Decode so many rows in one go that each thread has 16 columns to do, but no more: memory that the
  * caller gives back is used again, and fresh pages are slow. A filter may leave few rows, so with
  * one the window is larger. */
@@ -771,19 +750,22 @@ static void size_window(scan *s)
     size_t threads = (size_t)s->workers, most = threads == 1 ? 1 : 2 * threads;
     size_t groups = brw_min(16 * threads / brw_max((size_t)s->ncols, 1) + 1, most);
     s->enough = groups * brw_rg_size(s->f);
-    s->nslots = brw_min(s->npreds ? most : groups, brw_max(brw_num_rgs(s->f), 1));
+    s->nslots = brw_min(brw_filter_none(&s->filter) ? groups : most, brw_max(brw_num_rgs(s->f), 1));
 }
 
 static int scan_memory(scan *s)
 {
     s->memory = brw_alloc(&s->arena, (size_t)s->workers * sizeof *s->memory);
     s->slots = brw_alloc(&s->arena, s->nslots * sizeof *s->slots);
-    for (size_t i = 0; s->slots && i < s->nslots; i++) {
+    s->work = brw_alloc(&s->arena, (size_t)s->workers * sizeof *s->work);
+    if (!s->memory || !s->slots || !s->work) return -1;
+    for (int i = 0; i < s->workers; i++) if (brw_filter_work(&s->filter, &s->work[i], &s->arena)) return -1;
+    for (size_t i = 0; i < s->nslots; i++) {
         s->slots[i].kids = brw_alloc(&s->arena, (size_t)s->ncols * sizeof *s->slots[i].kids);
         s->slots[i].owns = brw_alloc(&s->arena, (size_t)s->workers * sizeof *s->slots[i].owns);
         if (!s->slots[i].kids || !s->slots[i].owns) return -1;
     }
-    return s->memory && s->slots ? 0 : -1;
+    return 0;
 }
 
 int brw_scan(brw_file *f, const int32_t *cols, int32_t ncols, const brw_pred *preds, int32_t npreds,
@@ -797,7 +779,7 @@ int brw_scan(brw_file *f, const int32_t *cols, int32_t ncols, const brw_pred *pr
     s->nthreads = nthreads;
     s->workers = brw_workers(nthreads);
     s->cols = choose_columns(f, cols, ncols, strings, &s->arena, &s->ncols, &s->strings);
-    if (!s->cols || copy_preds(s, preds, npreds)) { scan_free(s); return -1; }
+    if (!s->cols || brw_filter_compile(&s->filter, f, preds, npreds, &s->arena)) { scan_free(s); return -1; }
     size_window(s);
     if (scan_memory(s)) { scan_free(s); return -1; }
     *out = (struct ArrowArrayStream){

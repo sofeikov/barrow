@@ -821,6 +821,7 @@ typedef struct {
     double f64[6];
     brw_bytes str[6];
     uint8_t bytes[6][64];
+    bool not;                   /* the opposite is asked */
 } question;
 
 static bool cmp_ok(int op, int order) /* order: <0, 0, >0 */
@@ -852,12 +853,9 @@ static bool compare(const column *c, size_t i, const question *q, int op, int k)
     return cmp_ok(op, (x > y) - (x < y));
 }
 
-static bool satisfies(const column *c, size_t i, const question *q)
+static bool holds(const column *c, size_t i, const question *q)
 {
     int op = q->p.op;
-    if (op == BRW_OP_IS_NULL) return !is_valid(c, i);
-    if (!is_valid(c, i)) return false;
-    if (op == BRW_OP_NOT_NULL) return true;
     if (op == BRW_OP_BETWEEN) return compare(c, i, q, BRW_OP_GE, 0) && compare(c, i, q, BRW_OP_LE, 1);
     if (op == BRW_OP_IN) {
         for (int k = 0; k < q->p.nvals; k++) if (compare(c, i, q, BRW_OP_EQ, k)) return true;
@@ -872,6 +870,13 @@ static bool satisfies(const column *c, size_t i, const question *q)
     return found == (op == BRW_OP_CONTAINS);
 }
 
+static bool satisfies(const column *c, size_t i, const question *q)
+{
+    if (q->p.op == BRW_OP_IS_NULL) return is_valid(c, i) == q->not;
+    if (q->p.op == BRW_OP_NOT_NULL) return is_valid(c, i) != q->not;
+    return is_valid(c, i) && holds(c, i, q) != q->not;
+}
+
 /* Constants near the values of the column, so that bounds are often met exactly. */
 static void random_question(const column *c, int32_t col, question *q)
 {
@@ -882,6 +887,7 @@ static void random_question(const column *c, int32_t col, question *q)
     if (op > BRW_OP_NOT_NULL) { op = BRW_OP_EQ; n = 1; }
     memset(q, 0, sizeof *q);
     q->p = (brw_pred){ .col = col, .op = op, .nvals = n };
+    q->not = below(2);
     for (int k = 0; k < n; k++) {
         size_t i = below(c->n);
         if (is_str(c)) {
@@ -928,7 +934,7 @@ static void check_mask(const column *c, size_t from, size_t n, const brw_chunk *
         bool got = words[i / 64] >> (i % 64) & 1;
         if (i >= rows) { CHECK(!got, "'%s' %s: op %d: bit %zu, above the last row", c->format, tree, q->p.op, i); continue; }
         if (with_sel && !(sel[i / 64] >> (i % 64) & 1)) continue;
-        CHECK(got == satisfies(c, from + b0 * 1024 + i, q), "'%s' %s: op %d, row %zu of %zu", c->format, tree, q->p.op, b0 * 1024 + i, n);
+        CHECK(got == satisfies(c, from + b0 * 1024 + i, q), "'%s' %s: op %d, not %d, row %zu of %zu", c->format, tree, q->p.op, q->not, b0 * 1024 + i, n);
     }
     free(words);
     free(sel);
@@ -939,13 +945,15 @@ static size_t zone_answers[3];
 static void check_question(brw_file *f, uint32_t rg, const column *c, size_t from, size_t n, const question *q)
 {
     brw_arena arena = { 0 };
-    brw_fpred fp;
-    NEED(brw_pred_compile(f, &q->p, &fp, &arena) == 0, "%s", brw_last_error());
+    brw_filter flt;
+    const brw_pred steps[2] = { q->p, { .op = BRW_OP_NOT, .nvals = 1 } };
+    NEED(brw_filter_compile(&flt, f, steps, 1 + q->not, &arena) == 0 && flt.ntests == 1, "%s", brw_last_error());
+    const brw_fpred fp = flt.test[0];
     size_t hits = 0;
     for (size_t i = 0; i < n; i++) hits += satisfies(c, from + i, q);
     int z = brw_zone_test(f, rg, &fp);
     zone_answers[z]++;
-    CHECK(z == 1 || (z == 0 ? hits == 0 : hits == n), "%s '%s': op %d: zone says %d, %zu of %zu rows", c->name, c->format, q->p.op, z, hits, n);
+    CHECK(z == 1 || (z == 0 ? hits == 0 : hits == n), "%s '%s': op %d, not %d: zone says %d, %zu of %zu rows", c->name, c->format, q->p.op, q->not, z, hits, n);
     const brw_chunk *ch = brw_file_chunk(f, rg, (uint32_t)q->p.col);
     NEED(ch, "%s", brw_last_error());
     check_mask(c, from, n, ch, &fp, q);
@@ -1015,7 +1023,7 @@ static void test_compile(void)
     REFUSED("'i'", .col = 0, .op = BRW_OP_EQ, .nvals = 0, .i64 = i);
     REFUSED("'i'", .col = 0, .op = BRW_OP_BETWEEN, .nvals = 1, .i64 = i);
     REFUSED("'i'", .col = 0, .op = BRW_OP_IN, .nvals = -1, .i64 = i);
-    REFUSED("unknown", .col = 0, .op = 13, .nvals = 1, .i64 = i);
+    REFUSED("unknown", .col = 0, .op = 16, .nvals = 1, .i64 = i);
     REFUSED("bytes", .col = 4, .op = BRW_OP_EQ, .nvals = 1, .str = &broken);
     brw_arena_free(&a);
     brw_close(f);

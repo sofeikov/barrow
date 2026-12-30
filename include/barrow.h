@@ -167,7 +167,11 @@ enum {
     BRW_OP_CONTAINS = 9,     /* strings: v[0] is somewhere in x */
     BRW_OP_NOT_CONTAINS = 10,
     BRW_OP_IS_NULL = 11,
-    BRW_OP_NOT_NULL = 12
+    BRW_OP_NOT_NULL = 12,
+    /* These join conditions, and use only `op` and `nvals`. */
+    BRW_OP_AND = 13,         /* the `nvals` conditions before it all hold */
+    BRW_OP_OR = 14,          /* one or more of them hold */
+    BRW_OP_NOT = 15          /* the one before it does not hold; `nvals` is 1 */
 };
 
 typedef struct {
@@ -175,7 +179,14 @@ typedef struct {
     uint64_t len;
 } brw_bytes;
 
-/* One condition on one column. A null value never satisfies a condition, except IS_NULL. The
+#define BRW_MAX_NESTED 100
+
+/* One condition on one column, or an operation that joins the conditions before it. An array of them is
+ * in postfix order, and what is left at its end must all hold. Example: (a or b) and not c is a, b,
+ * OR 2, c, NOT 1. AND and OR may be nested BRW_MAX_NESTED deep.
+ *
+ * A null value never satisfies a condition, except IS_NULL, and not the opposite of it either: in "not
+ * (x > 5)", as in "x > 5", rows where x is null are left out, as SQL does it. The
  * constants are in the array of the column's class: i64 for integers, bool, date and time (uint64
  * as its bit pattern) and decimals (times 10^scale), f64 for float and double, str for strings. Floats compare as IEEE 754 does:
  * a NaN satisfies NE and nothing else. */

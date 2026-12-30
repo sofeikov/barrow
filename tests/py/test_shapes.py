@@ -3,6 +3,7 @@ encoding, dictionaries of any size, filters that leave a chosen share of the row
 
 A seed decides everything. To see the queries of one: pytest -s "tests/py/test_shapes.py::test_large[3]" """
 
+import functools
 import tempfile
 from dataclasses import replace
 from pathlib import Path
@@ -15,7 +16,7 @@ import pyarrow.compute as pc
 import pytest
 from helper import share_all
 from oracle import SWITCHES, Aggregate, Case, Key
-from tables import DECIMALS, FLOATS, INTS, TEXTS, TIMES, Column, Test, as_python, condition, decimal, int_range, join, stored, stored_table, table_of
+from tables import DECIMALS, FLOATS, INTS, TEXTS, TIMES, Column, Test, as_python, condition, decimal, int_range, join, join_some, stored, stored_table, table_of
 from test_streams import same
 
 import barrow as bw
@@ -133,7 +134,7 @@ def a_test(rng, name: str, c: Column) -> Test:
         a = 0 if op == "startswith" else rng.integers(0, len(given[0]) + 1)
         given = [given[0][a:a + rng.integers(0, 12)]]
     pairs = [as_python(c.type, v) for v in given]
-    return Test(name, op, [p[1] for p in pairs], condition(name, op, [p[0] for p in pairs]))
+    return Test(name, op, [p[1] for p in pairs], condition(name, op, [p[0] for p in pairs]), c.type in FLOATS)
 
 
 def some_tests(rng, fact: list[Column]) -> list[Test]:
@@ -147,9 +148,9 @@ def some_tests(rng, fact: list[Column]) -> list[Test]:
         a = int(rng.integers(n))
         b = min(n, a + max(1, int(share * n))) - 1
         tests.append(Test(f"c{len(fact) - 1}", "between", [a, b], col(f"c{len(fact) - 1}").between(a, b)))
-    for i in rng.integers(0, len(fact), pick(rng, [0, 0, 1, 2])):
+    for i in rng.integers(0, len(fact), pick(rng, [0, 0, 1, 2, 3])):
         tests.append(a_test(rng, f"c{i}", fact[i]))
-    return tests
+    return join_some(tests, functools.partial(pick, rng))
 
 
 def expression(rng, numeric: list[str], depth: int = 2):
@@ -208,7 +209,8 @@ def second_table(rng, fact: list[Column], large: bool):
 def a_case(rng, fact, dim, on) -> Case:
     dim = dim if rng.random() < 0.6 else None
     tests = some_tests(rng, fact)
-    dim_tests = [a_test(rng, f"d{i}", dim[i]) for i in rng.integers(0, len(dim), pick(rng, [0, 0, 1]))] if dim else []
+    dim_tests = [a_test(rng, f"d{i}", dim[i]) for i in rng.integers(0, len(dim), pick(rng, [0, 0, 1, 2]))] if dim else []
+    dim_tests = join_some(dim_tests, functools.partial(pick, rng))
     keys = [Key(f"c{i}", False, c.type) for i, c in enumerate(fact)] + [Key(f"d{i}", True, c.type) for i, c in enumerate(dim or [])]
     keys = [keys[i] for i in rng.permutation(len(keys))[:pick(rng, [0, 1, 1, 1, 2, 2, 3])]]
     aggs = [an_aggregate(rng, fact) for _ in range(rng.integers(0 if keys else 1, 5))]
@@ -294,7 +296,7 @@ def check_threads(rng, case: Case, f, d, what: str) -> None:
 
 def check_scan(rng, table: pa.Table, fact: list[Column], f: bw.File, con) -> None:
     tests, params = some_tests(rng, fact), {}
-    where = " AND ".join(f"({t.sql(fact[int(t.column[1:])].type in FLOATS, params)})" for t in tests)
+    where = " AND ".join(f"({t.sql(params)})" for t in tests)
     number = f"c{len(fact) - 1}"
     sql = f"SELECT {number} FROM fact" + (f" WHERE {where}" if where else "") + f" ORDER BY {number}"
     rows = con.sql(sql, params=params).to_arrow_table()[0]

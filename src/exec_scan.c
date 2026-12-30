@@ -1,8 +1,6 @@
 /* Which rows of a row group satisfy the predicates, and the values of the rows that are left. */
 #include "exec.h"
 
-#include <math.h>
-
 /* With fewer than one row in so many left, rows are read one by one and not by the block. Measured:
  * the two cost the same at 3% of the rows for SPARSE nodes and at 10% to 15% for the others. */
 #define SPARSE_SHARE 10
@@ -14,16 +12,13 @@ int brw_x_scan_init(x_worker *w)
     const x_query *x = w->x;
     size_t rows = brw_blocks(brw_rg_size(x->f)) * BRW_BLOCK, nc = brw_max((size_t)x->ncols, 1);
     w->mask = brw_alloc_raw(&w->arena, rows / 8);
-    w->mask2 = brw_alloc_raw(&w->arena, rows / 8);
     w->idx = brw_alloc_raw(&w->arena, (rows / SPARSE_SHARE + 2 * VEC) * sizeof *w->idx);
     w->chunk = brw_alloc(&w->arena, nc * sizeof *w->chunk);
     w->num = brw_alloc(&w->arena, nc * sizeof *w->num);
     w->str = brw_alloc(&w->arena, nc * sizeof *w->str);
     w->seen = brw_alloc(&w->arena, nc * sizeof *w->seen);
-    w->rank = brw_alloc_raw(&w->arena, (size_t)x->npreds * sizeof *w->rank);
-    w->order = brw_alloc_raw(&w->arena, (size_t)x->npreds * sizeof *w->order);
     w->block_num = brw_alloc_raw(&w->arena, VEC * sizeof *w->block_num);
-    if (!w->mask || !w->mask2 || !w->idx || !w->chunk || !w->num || !w->str || !w->seen || !w->rank || !w->order || !w->block_num) return -1;
+    if (!w->mask || !w->idx || !w->chunk || !w->num || !w->str || !w->seen || !w->block_num || brw_filter_work(&x->filter, &w->filter, &w->arena)) return -1;
     for (int c = 0; c < x->ncols; c++) {
         if (!x->col[c].values && !x->col[c].codes) continue;
         bool str = x->col[c].type->cls == BRW_CLS_STR;
@@ -31,7 +26,7 @@ int brw_x_scan_init(x_worker *w)
         if (!room) return -1;
         if (str) w->str[c] = room; else w->num[c] = room;
     }
-    if (!(x->q->flags & BRW_Q_NO_LATE) || x->npreds == 0) return 0;
+    if (!(x->q->flags & BRW_Q_NO_LATE) || brw_filter_none(&x->filter)) return 0;
     w->full = brw_alloc(&w->arena, nc * sizeof *w->full);
     if (!w->full) return -1;
     for (int c = 0; c < x->ncols; c++) {
@@ -93,29 +88,6 @@ bool brw_x_str_fades(const x_worker *w, int c) { return w->chunk[c]->root->enc =
 
 /* ---- filter ---- */
 
-/* A guess of the share of rows that satisfy p. */
-static double share_of(const brw_zone *z, uint32_t rows, const brw_fpred *fp)
-{
-    const brw_cpred *p = &fp->p;
-    if (fp->op == BRW_OP_IS_NULL) return (double)z->nulls / rows;
-    if (fp->op == BRW_OP_NOT_NULL) return 1 - (double)z->nulls / rows;
-    double share = p->kind == BRW_P_SET || (p->kind != BRW_P_RANGE && p->op1 == BRW_OP_EQ) ? 0.1 : 0.4;
-    if (p->kind == BRW_P_RANGE && (z->flags & BRW_ZONE_VALID)) {
-        double mn = (double)(int64_t)z->min, mx = (double)(int64_t)z->max;
-        share = (fmin((double)p->hi, mx) - fmax((double)p->lo, mn) + 1) / (mx - mn + 1);
-    }
-    return p->invert ? 1 - share : share;
-}
-
-/* About how long a comparison takes, in units of the quickest one. */
-static double cost_of(const brw_fpred *fp)
-{
-    const brw_cpred *p = &fp->p;
-    if (p->kind == BRW_P_ALL) return 0.1;
-    if (p->dom == BRW_DOM_STR) return p->kind == BRW_P_STR && p->op1 == BRW_OP_CONTAINS ? 50 : 3;
-    return p->dom == BRW_DOM_I64 && p->kind == BRW_P_RANGE ? 1 : 3;
-}
-
 /* NO_PUSHDOWN: decode the blocks that are still wanted, and compare plain values. */
 static int mask_decoded(x_worker *w, const brw_chunk *c, const brw_fpred *p, const uint64_t *sel, uint64_t *out)
 {
@@ -140,24 +112,16 @@ static int mask_decoded(x_worker *w, const brw_chunk *c, const brw_fpred *p, con
     return 0;
 }
 
-/* The predicates that decide anything in this row group, the most promising first. */
-static int order_preds(x_worker *w)
+static int test_rows(void *ctx, int test, const uint64_t *sel, uint64_t *out)
 {
+    x_worker *w = ctx;
     const x_query *x = w->x;
-    double *rank = w->rank;
-    int *order = w->order;
-    int n = 0;
-    for (int i = 0; i < x->npreds; i++) {
-        const brw_fpred *p = &x->pred[i];
-        if (!(x->q->flags & BRW_Q_NO_ZONEMAP) && brw_zone_test(x->f, w->rg, p) == 2) continue;
-        const brw_zone *z = brw_file_zone(x->f, w->rg, (uint32_t)p->col);
-        double r = cost_of(p) / (1.05 - share_of(z, w->rows, p));
-        int at = n++;
-        for (; at > 0 && rank[at - 1] > r; at--) { rank[at] = rank[at - 1]; order[at] = order[at - 1]; }
-        rank[at] = r;
-        order[at] = i;
-    }
-    return n;
+    const brw_fpred *p = &x->filter.test[test];
+    const brw_chunk *c = brw_x_chunk(w, x->test_col[test]);
+    if (!c) return -1;
+    if (x->q->flags & BRW_Q_NO_PUSHDOWN) return mask_decoded(w, c, p, sel, out);
+    brw_chunk_mask(c, p, 0, w->blocks, sel, out);
+    return 0;
 }
 
 /* NO_LATE: every column that is read after the filter, decoded before it. */
@@ -201,27 +165,11 @@ int brw_x_filter(x_worker *w)
     memset(w->chunk, 0, (size_t)x->ncols * sizeof *w->chunk);       /* those of the row group before are given back */
     w->rows = brw_rg_rows(x->f, w->rg);
     w->blocks = (uint32_t)brw_blocks(w->rows);
-    w->left = w->rows;
-    w->all = true;
     if (x->pre) return known_rows(w);
-    int n = order_preds(w);
     w->is_full = w->full != NULL;
     if (heap_reset(w) || (w->is_full && decode_all(w))) return -1;
-    size_t nw = brw_words(w->rows), whole = (size_t)w->blocks * BRW_BLOCK_WORDS;
-    for (int i = 0; i < n && w->left > 0; i++) {
-        const brw_fpred *p = &x->pred[w->order[i]];
-        const brw_chunk *c = brw_x_chunk(w, x->pred_col[w->order[i]]);
-        if (!c) return -1;
-        const uint64_t *sel = w->all ? NULL : w->mask;
-        uint64_t *out = w->all ? w->mask : w->mask2;
-        if (!(x->q->flags & BRW_Q_NO_PUSHDOWN)) brw_chunk_mask(c, p, 0, w->blocks, sel, out);
-        else if (mask_decoded(w, c, p, sel, out)) return -1;
-        if (sel) for (size_t k = 0; k < nw; k++) w->mask[k] &= out[k];
-        else memset(out + nw, 0, (whole - nw) * 8);
-        w->left = (uint32_t)bm_count(w->mask, w->rows);
-        w->all = false;
-    }
-    if (w->left == w->rows) w->all = true;
+    if (brw_filter_rows(&x->filter, &w->filter, w->rg, !(x->q->flags & BRW_Q_NO_ZONEMAP), test_rows, w, w->mask, &w->left)) return -1;
+    w->all = w->left == w->rows;
     w->passed += w->left;
     return 0;
 }

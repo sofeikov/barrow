@@ -130,9 +130,9 @@ typedef struct {
 
     x_col *col;
     int ncols;
-    brw_fpred *pred;
-    int *pred_col;              /* index of an x_col for each */
-    int npreds;
+    brw_filter filter;
+    int *test_col;              /* index of an x_col for each of its tests */
+    brw_filter dim_filter;      /* of the dimension table */
     x_input *input;
     int ninputs, depth;         /* most values an expression keeps at once */
     x_slot *slot;
@@ -268,9 +268,8 @@ struct x_worker {
     const brw_chunk **chunk;    /* of each x_col, once it is used */
     bool all;                   /* every row passes, and `mask` is not set */
     uint32_t left;              /* rows that pass */
-    uint64_t *mask, *mask2;
-    double *rank;               /* of the predicates that matter, and which they are */
-    int *order;
+    uint64_t *mask;
+    brw_fwork filter;
 
     size_t at, end;             /* where brw_x_next is, and where it stops: blocks, or places in `list` */
     bool sparse;

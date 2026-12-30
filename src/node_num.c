@@ -841,7 +841,7 @@ static void prepare_f32(tester *t, const brw_cpred *p)
     key_range a[2], b[2] = { { -F32_END, F32_END } };
     bool two = p->kind == BRW_P_CMP2, ne = !two && p->op1 == BRW_OP_NE;     /* one NE is EQ, flipped */
     int na = f32_keys(ne ? BRW_OP_EQ : p->op1, p->c1, a), nb = two ? f32_keys(p->op2, p->c2, b) : 1;
-    if (ne) t->inv = ONES;
+    if (ne) t->inv = ~t->inv;
     for (int i = 0; i < na; i++) {
         for (int j = 0; j < nb; j++) {
             int64_t lo = a[i].lo > b[j].lo ? a[i].lo : b[j].lo, hi = a[i].hi < b[j].hi ? a[i].hi : b[j].hi;
@@ -929,8 +929,7 @@ static void prepare(tester *t, const brw_cpred *p, size_t n)
     t->table = NULL;
     t->has_zero = false;
     t->p = p;
-    /* A comparison of floats says NE by its operation. `invert` is for the other kinds. */
-    t->inv = p->invert && p->kind != BRW_P_CMP && p->kind != BRW_P_CMP2 ? ONES : 0;
+    t->inv = p->invert ? ONES : 0;
     switch (p->kind) {
     case BRW_P_RANGE: t->kind = T_RANGES; add_range(t, p->lo, p->hi); return;
     case BRW_P_SET: prepare_set(t, p, n); return;
@@ -1236,6 +1235,8 @@ static void mask_decimal(const brw_node *nd, const tester *t, size_t b0, size_t 
         const brw_cpred *p = t->p;
         if (p->kind == BRW_P_CMP) dec_cmp_bitmask_f64(&v, p->op1, p->c1, words);
         else dec_cmp_range_f64(&v, p->op1, p->c1, p->op2, p->c2, BM_OP_AND, words);
+        if (t->inv) for (size_t i = 0; i < brw_words(rows); i++) words[i] = ~words[i];
+        if (t->inv) clear_tail(words, rows);
         return;
     }
     mask_decoded(nd, t, b0, nb, words);

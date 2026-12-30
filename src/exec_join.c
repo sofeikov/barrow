@@ -32,12 +32,12 @@ typedef struct {
 
 typedef struct {
     x_query *x;
-    const brw_fpred *pred;
     const brw_col *fact, *dim;
     int64_t min, max;           /* of the join keys of the facts, when `bounded` */
     bool bounded;
     uint64_t *seen, mask;       /* a bit for each hash of a join key that facts have; NULL: not known */
     piece *piece;
+    brw_fwork *work;            /* one for each worker */
 } loader;
 
 /* Open a chunk, and count its bytes at the first use of column `use` of x->dim_use. */
@@ -50,31 +50,36 @@ static const brw_chunk *dim_chunk(x_query *x, uint32_t rg, int use)
     return c;
 }
 
-/* The rows that satisfy the predicates and have a key: 0, or -1 on error. */
-static int passing(const loader *l, uint32_t rg, uint64_t *mask, uint64_t *more)
+typedef struct { x_query *x; uint32_t rg; } dim_rows;
+
+static int test_rows(void *ctx, int test, const uint64_t *sel, uint64_t *out)
+{
+    const dim_rows *d = ctx;
+    const brw_file *f = d->x->q->dim;
+    const brw_chunk *c = dim_chunk(d->x, d->rg, test);
+    if (!c) return -1;
+    brw_chunk_mask(c, &d->x->dim_filter.test[test], 0, brw_blocks(brw_rg_rows(f, d->rg)), sel, out);
+    int bad = brw_chunk_check(f, d->rg, d->x->dim_use[test], c);
+    brw_chunk_done(c);
+    return bad;
+}
+
+/* The rows that satisfy the predicates: 0, or -1 on error. */
+static int passing(const loader *l, uint32_t rg, int worker, uint64_t *mask)
 {
     x_query *x = l->x;
     const brw_query *q = x->q;
     brw_file *f = q->dim;
     bool zones = !(q->flags & BRW_Q_NO_ZONEMAP);
-    size_t count = brw_rg_rows(f, rg), nb = brw_blocks(count), words = nb * BRW_BLOCK_WORDS;
-    memset(mask, 0, words * 8);
+    size_t count = brw_rg_rows(f, rg);
+    uint32_t left;
+    memset(mask, 0, brw_blocks(count) * BRW_BLOCK / 8);
     const brw_zone *z = brw_file_zone(f, rg, (uint32_t)q->dim_col);
     if (z->nulls == count) return 0;
     if (zones && l->bounded && (z->flags & BRW_ZONE_VALID) && l->fact->xform == l->dim->xform
         && ((int64_t)z->max < l->min || (int64_t)z->min > l->max)) return 0;
-    for (int i = 0; zones && i < q->ndim_preds; i++) if (brw_zone_test(f, rg, &l->pred[i]) == 0) return 0;
-    brw_set_bits(mask, 0, count);
-    for (int i = 0; i < q->ndim_preds; i++) {
-        if (zones && brw_zone_test(f, rg, &l->pred[i]) == 2) continue;
-        const brw_chunk *c = dim_chunk(x, rg, i);
-        if (!c) return -1;
-        brw_chunk_mask(c, &l->pred[i], 0, nb, mask, more);
-        int bad = brw_chunk_check(f, rg, x->dim_use[i], c);
-        brw_chunk_done(c);
-        if (bad) return -1;
-        bm_binop(mask, more, mask, count, BM_OP_AND);
-    }
+    if (brw_filter_rows(&x->dim_filter, &l->work[worker], rg, zones, test_rows, &(dim_rows){ x, rg }, mask, &left)) return -1;
+    if (left == count) brw_set_bits(mask, 0, count);
     return 0;
 }
 
@@ -152,16 +157,16 @@ static int dim_done(x_query *x, uint32_t rg, int use, const brw_chunk *c, brw_sv
     return bad;
 }
 
-static int find_rows(const loader *l, uint32_t rg)
+static int find_rows(const loader *l, uint32_t rg, int worker)
 {
     x_query *x = l->x;
     piece *p = &l->piece[rg];
     size_t count = brw_rg_rows(x->q->dim, rg), full = brw_blocks(count) * BRW_BLOCK;
-    uint64_t *mask = brw_alloc_raw(&p->arena, full / 8), *more = brw_alloc_raw(&p->arena, full / 8);
-    if (!mask || !more || passing(l, rg, mask, more)) return -1;
+    uint64_t *mask = brw_alloc_raw(&p->arena, full / 8);
+    if (!mask || passing(l, rg, worker, mask)) return -1;
     size_t n = bm_count(mask, count);
     if (n == 0) return 0;
-    int use = x->q->ndim_preds;
+    int use = x->dim_filter.ntests;
     const brw_chunk *c = dim_chunk(x, rg, use);
     if (!c) return -1;
     if (!c->root) return dim_done(x, rg, use, c, NULL, 0);
@@ -184,7 +189,7 @@ static void find_task(void *ctx, size_t rg, int worker)
 {
     const loader *l = ctx;
     if (atomic_load_explicit(&l->x->failed, memory_order_relaxed)) return;
-    if (find_rows(l, (uint32_t)rg)) brw_x_fail(l->x);
+    if (find_rows(l, (uint32_t)rg, worker)) brw_x_fail(l->x);
 }
 
 /* The group keys of the rows of a row group. */
@@ -199,7 +204,7 @@ static int read_keys(const loader *l, uint32_t rg)
     brw_sv *str = NULL;
     for (int k = 0; k < x->nkeys && p->n > 0; k++) {
         if (!x->q->keys[k].dim) continue;
-        int use = x->q->ndim_preds + 1 + k;
+        int use = x->dim_filter.ntests + 1 + k;
         const brw_chunk *c = dim_chunk(x, rg, use);
         if (!c) return -1;
         if (d->null[k]) for (uint32_t i = 0; i < p->n; i++) d->null[k][p->at + i] = !c->root || (c->valid && !(c->valid[p->row[i] / 64] >> (p->row[i] % 64) & 1));
@@ -475,7 +480,7 @@ static void mark_task(void *ctx, size_t task, int worker)
 static int look_at_facts(loader *l)
 {
     x_query *x = l->x;
-    if (x->npreds == 0 || brw_num_rows(x->q->dim) < LARGE_DIM || (x->q->flags & (BRW_Q_NO_LATE | BRW_Q_NO_PUSHDOWN))) return 0;
+    if (brw_filter_none(&x->filter) || brw_num_rows(x->q->dim) < LARGE_DIM || (x->q->flags & (BRW_Q_NO_LATE | BRW_Q_NO_PUSHDOWN))) return 0;
     size_t words = brw_blocks(brw_rg_size(x->f)) * BRW_BLOCK_WORDS, left = 0;
     int nw = brw_workers(x->q->nthreads);
     scouts s = { .l = l };
@@ -528,18 +533,17 @@ static int load(loader *l)
     d->nheaps = brw_num_rgs(q->dim);
     d->heap = brw_alloc(&x->arena, d->nheaps * sizeof *d->heap);
     l->piece = brw_alloc(&x->arena, d->nheaps * sizeof *l->piece);
-    brw_fpred *pred = brw_alloc(&x->arena, (size_t)q->ndim_preds * sizeof *pred);
-    x->ndim_uses = q->ndim_preds + 1 + x->nkeys;
+    if (brw_filter_compile(&x->dim_filter, q->dim, q->dim_preds, q->ndim_preds, &x->arena)) return -1;
+    int ntests = x->dim_filter.ntests, nw = brw_workers(q->nthreads);
+    l->work = brw_alloc(&x->arena, (size_t)nw * sizeof *l->work);
+    x->ndim_uses = ntests + 1 + x->nkeys;
     x->dim_use = brw_alloc(&x->arena, (size_t)x->ndim_uses * sizeof *x->dim_use);
     x->dim_used = brw_alloc(&x->arena, d->nheaps * (size_t)x->ndim_uses);
-    if (!d->heap || !l->piece || !pred || !x->dim_use || !x->dim_used) return -1;
-    for (int i = 0; i < q->ndim_preds; i++) {
-        if (brw_pred_compile(q->dim, &q->dim_preds[i], &pred[i], &x->arena)) return -1;
-        x->dim_use[i] = (uint32_t)pred[i].col;
-    }
-    x->dim_use[q->ndim_preds] = (uint32_t)q->dim_col;
-    for (int k = 0; k < x->nkeys; k++) if (q->keys[k].dim) x->dim_use[q->ndim_preds + 1 + k] = (uint32_t)q->keys[k].col;
-    l->pred = pred;
+    if (!d->heap || !l->piece || !l->work || !x->dim_use || !x->dim_used) return -1;
+    for (int i = 0; i < nw; i++) if (brw_filter_work(&x->dim_filter, &l->work[i], &x->arena)) return -1;
+    for (int i = 0; i < ntests; i++) x->dim_use[i] = (uint32_t)x->dim_filter.test[i].col;
+    x->dim_use[ntests] = (uint32_t)q->dim_col;
+    for (int k = 0; k < x->nkeys; k++) if (q->keys[k].dim) x->dim_use[ntests + 1 + k] = (uint32_t)q->keys[k].col;
     if (x->nrgs == 0) return 0;         /* no fact is left that could have a match */
     if (look_at_facts(l)) return -1;
 

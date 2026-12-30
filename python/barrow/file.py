@@ -11,8 +11,8 @@ import numpy as np
 import pyarrow as pa
 
 from . import _lib
-from ._lib import ArrowArray, ArrowArrayStream, ArrowSchema, BarrowError, Pred, lib
-from .convert import Type, as_decimal, as_double, make_pred, parse_type
+from ._lib import ArrowArray, ArrowArrayStream, ArrowSchema, BarrowError, lib
+from .convert import Type, as_decimal, as_double, make_preds, parse_type
 from .expr import Agg, Column, Condition, Dim, Expr, Join
 
 _STRINGS = {"view": _lib.STR_VIEW, "utf8": _lib.STR_UTF8, "dict": _lib.STR_DICT, "auto": _lib.STR_AUTO}
@@ -173,12 +173,9 @@ class File:
         return (C.c_int32 * len(indexes))(*indexes), len(indexes)
 
     def _preds(self, where: Condition | None):
-        if where is None:
-            return None, 0
-        if not isinstance(where, Condition):
+        if where is not None and not isinstance(where, Condition):
             raise TypeError(f"a condition is made with col, such as col('x') > 5, not {where!r}")
-        preds = [make_pred(*self._column(name), name, op, constants) for name, op, constants in where.tests]
-        return (Pred * len(preds))(*preds), len(preds)
+        return make_preds(where, self._column)
 
     def _add_join(self, q: _lib.Query, join: Join) -> None:
         if not isinstance(join, Join) or not isinstance(join.file, File):

@@ -30,6 +30,7 @@ static uint64_t rnd(void)
     return rng_state * UINT64_C(0x2545F4914F6CDD1D);
 }
 static size_t below(size_t n) { return (size_t)((rnd() >> 16) % n); }
+#include "conditions.h"
 static void *mem(size_t n) { void *p = calloc(n ? n : 1, 1); NEED(p, "memory"); return p; }
 
 /* ---- data ---- */
@@ -415,13 +416,21 @@ static request random_request(const table *t)
     return q;
 }
 
+#define MOST_PREDS 16
+
 /* All rows that a scan should deliver. */
 static size_t expected_rows(const table *t, const pred *p, size_t np, size_t *rows)
 {
     size_t m = 0;
     for (size_t i = 0; i < t->n; i++) {
         bool ok = true;
-        for (size_t k = 0; ok && k < np; k++) ok = satisfies(t->cols, i, &p[k]);
+        int value[MOST_PREDS], depth = 0;
+        for (size_t k = 0; k < np; k++) {
+            if (p[k].p.op >= BRW_OP_AND) { depth = join_values(&p[k].p, value, depth); continue; }
+            bool unknown = !is_valid(&t->cols[p[k].p.col], i) && p[k].p.op != BRW_OP_IS_NULL && p[k].p.op != BRW_OP_NOT_NULL;
+            value[depth++] = unknown ? 1 : 2 * satisfies(t->cols, i, &p[k]);
+        }
+        for (int k = 0; k < depth; k++) ok &= value[k] == 2;
         if (ok) rows[m++] = i;
     }
     return m;
@@ -513,9 +522,16 @@ static void test_scans(void)
         table t = random_table(round % 4 ? 1 + below(12) : NFORMATS, SIZES[round % 8], rg_rows);
         size_t *rows = mem(t.n * sizeof *rows);
         for (int i = 0; i < 24; i++) {
-            pred p[3];
-            size_t np = below(4);
-            for (size_t k = 0; k < np; k++) random_pred(&p[k], t.cols, t.ncols);
+            pred p[MOST_PREDS];
+            size_t np = 0, tests = below(4);
+            for (int depth = 0; tests > 0; tests--) {
+                random_pred(&p[np++], t.cols, t.ncols);
+                depth++;
+                while (i % 2 && below(2) && np < MOST_PREDS - 3) {
+                    p[np] = (pred){ .p = random_join(depth) };
+                    depth -= p[np++].p.nvals - 1;
+                }
+            }
             request q = random_request(&t);
             check_scan(&t, &q, p, np, rows);
         }
