@@ -106,7 +106,8 @@ Some of them in ms, on one thread. The full table is on the [results page](https
 What you should know about these numbers:
 
 - They come from an Apple M1 Pro, with the files in memory, a new file handle for each query, and checksums compared. DuckDB's times include the planning of its SQL. Without that, the means would be about 0.2x and 0.4x lower.
-- `barrow`'s own functions cannot express 5 of the 43 ClickBench queries. **As SQL, with `bw.sql`, all 43 run.** barrow answers 35 of them alone and makes the groups for 2 more, and DuckDB answers 6 over the barrow file. The means are 1.20x on one thread and 1.00x on eight against DuckDB's own file, and 2.72x and 2.17x against zstd Parquet.
+- **As SQL, with `bw.sql`, all 43 ClickBench queries run.** barrow answers 39 of them alone, and makes the groups for the other 4. The means are 1.36x on one thread and 1.16x on eight against DuckDB's own file, and 3.05x and 2.51x against zstd Parquet. `barrow`'s own functions cannot express some of these queries, because they have no `having` and no regular expressions.
+- Q29 is a loss from before `barrow` could calculate less. Now it needs one sum as well, and takes 2.5 ms and not 43.8.
 - On 9 more queries that were written to hurt it, `barrow` loses 3 on one thread and 1 on eight.
 - On an x86-64 desktop the means are 1.8x and 1.5x, and `barrow` loses most of the 9 hard queries. That was measured with an older version.
 - The files for these runs were written with `text="auto"`, an earlier default. With the present one, `"fast"`, the first query on long text is faster: in a test of its own, without checksums, Q38 went from 0.75x to 1.13x.
@@ -161,7 +162,7 @@ What the engine does not have: sorted rows without a limit, `having`, conditions
 | **Same results without the tricks** | Each query also runs with each idea switched off, and with 1 and 8 threads. |
 | **Damage is found** | Each chunk and the footer have a checksum. The tests change one byte in every region of a file, and each way to read it gives an error or the right result. |
 | **Memory-safe by test** | The C tests read damaged bytes under AddressSanitizer and UndefinedBehaviorSanitizer. |
-| **Decisions are written down** | [115 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
+| **Decisions are written down** | [128 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
 
 And why not to: AI agents wrote this code and these documents, and no person has reviewed all of it. Do not keep your only copy of any data in a `barrow` file.
 

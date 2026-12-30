@@ -61,7 +61,7 @@ In each pair of times, the first is barrow's and the second is DuckDB's, on its 
 
 The reasons for Q38, adv2 and adv3 were measured, and DuckDB's `EXPLAIN` shows the one sum of Q29. The others are inferences.
 
-Q29 deserves a second look, because it shows a difference of kind. DuckDB has an **optimizer**: it changes a query into another one with the same answer and less work, before it reads any data. No encoding makes up for that. barrow had nothing like it when these times were taken. Since then, it has learned this one rule: `sum(x + 1)` is `sum(x)` plus the number of rows, so 90 such sums need one ([chapter 7](/report/engine/#values-that-are-not-in-the-file)). As SQL, Q29 now takes [[ time("Q29", 1, "sql") ]] on a barrow file, and [[ time("Q29", 1, "native") ]] on DuckDB's own.
+Q29 deserves a second look, because it shows a difference of kind. DuckDB has an **optimizer**: it changes a query into another one with the same answer and less work, before it reads any data. No encoding makes up for that. barrow had nothing like it when these times were taken. Since then, it has learned this one rule: `sum(x + 1)` is `sum(x)` plus the number of rows, so 90 such sums need one ([chapter 7](/report/engine/#values-that-are-not-in-the-file)). Q29 now takes 2.5 ms as a call, and [[ time("Q29", 1, "sql") ]] as SQL, because two programs read a text with 90 sums. On DuckDB's own file it is [[ time("Q29", 1, "native") ]].
 
 ## What the comparison leaves out
 

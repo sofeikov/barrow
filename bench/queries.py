@@ -108,7 +108,7 @@ QUERIES = [
 
     # Chosen to be bad for barrow. When they were added, it lost adv1 to adv3 to DuckDB's own file, adv4 and adv5 on
     # 8 threads, and adv6 on 1 thread. adv7 to adv10 were tried for the same reason, and it won them. Then joins,
-    # expressions and large results became faster. It still loses adv1 and adv2, and adv3 and adv6 on 1 thread.
+    # expressions and large results became faster. It still loses adv2, and adv3 and adv6 on 1 thread. adv1 needs one sum since decision 120.
     q("adv1", "hits", "SELECT " + ", ".join(f"sum(ResolutionWidth + {k})" for k in range(90)) + " FROM {t}", "ClickBench Q29: DuckDB makes one sum of 90",
       select=[bw.sum(col("ResolutionWidth") + k) for k in range(90)]),
     q("adv2", "hits", "SELECT d.SearchEngineID, count(*) FROM {t} t JOIN {t} d ON t.WatchID = d.WatchID WHERE t.AdvEngineID <> 0 GROUP BY d.SearchEngineID", "few rows join a table of 2,000,000",

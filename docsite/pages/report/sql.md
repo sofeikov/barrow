@@ -386,7 +386,7 @@ ClickBench is a public list of 43 queries on the log of a web site. All 43 run, 
 
 The first number is the geometric mean of the ratios, and within 10% counts as a tie. An older version of barrow ran on an x86-64 desktop as well, with DuckDB alone: [[ data.x86.sql.clickbench_t1.native.mean | x(2) ]] and [[ data.x86.sql.clickbench_t8.native.mean | x(2) ]] against DuckDB's own file, [[ data.x86.sql.clickbench_t1.parquet.mean | x(2) ]] and [[ data.x86.sql.clickbench_t8.parquet.mean | x(2) ]] against Parquet.
 
-So: **much faster than DuckDB on Parquet. On one thread, a little faster than DuckDB on its own file, and on eight as fast.** DuckDB's format is made for DuckDB. Nothing has to be handed over, and its conditions reach the data without a border in between. A tie with it is a good result. The first sentence is the reason to do all this: a file in the size range of Parquet that answers faster ([results](/report/results/)).
+So: **much faster than DuckDB on Parquet, and also faster than DuckDB on its own file, though less so on eight threads.** DuckDB's format is made for DuckDB. Nothing has to be handed over, and its conditions reach the data without a border in between. Even a tie with it would be a good result. The first sentence is the reason to do all this: a file in the size range of Parquet that answers faster ([results](/report/results/)).
 
 Another 19 queries are on taxi trips, sensors and page views. barrow answers all of them alone. There `bw.sql` is [[ data.sql.other_t1_own.native.mean | x(1) ]] and [[ data.sql.other_t8_own.native.mean | x(1) ]] as fast as DuckDB on its own file, on one and on eight threads.
 

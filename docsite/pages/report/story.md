@@ -89,7 +89,7 @@ The disk was a real weakness, and one hint to the operating system fixed it ([de
 
 The next draft of the report had 32 "regular" queries and a separate list of hard ones. One of the hard ones asks for 90 sums at once, and barrow lost it clearly. The draft did not say that this is number 29 of ClickBench, so an official query.
 
-The agent that compared the report with the code found it. Now Q29 counts like every other query. It takes [[ q29.t1.new | ms ]] on one thread, and DuckDB needs [[ q29.t1.native | ms ]]. So the summary of [chapter 12](/report/results/) contains a clear loss.
+The agent that compared the report with the code found it. Now Q29 counts like every other query. It took [[ q29.t1.new | ms ]] on one thread in the run of the report, and DuckDB needed [[ q29.t1.native | ms ]]. So the summary of [chapter 12](/report/results/) contains a clear loss.
 
 **What it teaches:** each query was in the report, and the mean was still too good. A mean depends on what you leave out. So the list of what is left out belongs beside it.
 
@@ -129,6 +129,7 @@ The first version was complete on 26 December. More additions followed. Each one
 | [SQL on barrow's own engine](/report/sql/#answering-a-query-that-barrow-cannot-read) | Through DuckDB, groups and sums work on decoded data | Each query pays 1 to 2 ms for its plan |
 | [`count(distinct x)` by groups](/report/engine/#how-many-different-ones) | Six ClickBench queries went to DuckDB for it | Memory for each different pair of group and value, in each thread that meets it |
 | [The first rows in an order](/report/engine/#the-first-rows-in-an-order) | `ORDER BY … LIMIT 10` on plain rows went to DuckDB, and `SELECT *` was slow with it | The last sort runs on one thread, so large results are left to DuckDB |
+| [Values that are not in the file](/report/engine/#values-that-are-not-in-the-file) | A group by the hour, a `case` or the length of a text went to DuckDB | A small calculator inside of the engine, and a new rule: arithmetic on integers is exact, and too large a result is an error |
 
 ## The code as a course
 
