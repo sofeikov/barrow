@@ -102,7 +102,7 @@ class Dataset(pyarrow.dataset.Dataset):
                 inner, whole = self._condition(inner, depth + 1, valid)
                 if whole:
                     return ~inner, True
-            case pa.BooleanArray() as constant if not constant.null_count:      # an AND of nothing is true, and an OR of nothing false
+            case pa.BooleanArray() as constant if not constant.null_count and depth < _lib.MAX_NESTED:     # an AND of nothing is true, and an OR of nothing false
                 return Condition(((None, _lib.OP_AND if constant[0].as_py() else _lib.OP_OR, 0),)), True
             case ["is_valid", str(x)]:
                 return _test(x, _lib.OP_NOT_NULL), True

@@ -183,7 +183,7 @@ def sample(tmp_path_factory):
         "i = 1", "i <> 1", "1 < i", "i + 1 = 2", "i::BIGINT = 1", "i IN (1, 5)", "i = 1 OR i = 3", "i IN (1, 2) OR i = 3", "i IS NULL", "i IS NOT NULL", "NOT (i = 1)",
         "x = 1", "x < 2", "x <= 2", "x IN (1, 7)", "x IN (0, 1)", "x IN (0.0)", "x = 1 OR x = 0", "g = 0.1", "g IN (0.1, 1)", "s = 'a'", "s <> ''", "s > 'a'", "s IN ('a', 'b')", "s IS NULL", "b = 'a'::BLOB", "b >= '\\x00'::BLOB",
         "o = true", "d = DATE '2020-01-01'", "us > TIMESTAMP '2019-01-01'", "ms = TIMESTAMP '2020-01-01'", "ms > TIMESTAMP '2019-12-31 23:59:59.9995'", "ms < '2020-01-02'", "ms > TIMESTAMP_MS '2019-01-01'",
-        "sec >= DATE '2020-01-01'", "sec <> TIMESTAMP '2020-01-01 00:00:00.5'", "sec IN (TIMESTAMP '2020-01-01', TIMESTAMP '2020-01-01 00:00:00.5')", "z = TIMESTAMPTZ '2020-01-01 00:00:00+00'", "h > TIME '04:00:00'")],
+        "sec >= DATE '2020-01-01'", "sec <> TIMESTAMP '2020-01-01 00:00:00.5'", "sec IN (TIMESTAMP '2020-01-01', TIMESTAMP '2020-01-01 00:00:00.5')", "z = TIMESTAMPTZ '2020-01-01 00:00:00+00'", "z <> TIMESTAMPTZ '2020-01-01 00:00:00.0005+00'", "NOT (z = TIMESTAMPTZ '2020-01-01 00:00:00.0005+00')", "h > TIME '04:00:00'")],
     *[(1, w) for w in ("i NOT IN (1, 5)", f"i NOT IN {tuple(range(3, 200))}", "NOT (i IN (1, 2, 3))", "s NOT IN ('a', 'b')", "sec NOT IN (TIMESTAMP '2020-01-01', TIMESTAMP '2020-01-01 00:00:00.5')")],
     *[(2, w) for w in ("i >= 1 AND i < 3", "i BETWEEN 1 AND 2", "year(d) = 2020", "date_trunc('day', us) = TIMESTAMP '2020-01-01'", "i = 1 AND s = 'a'", "i = 1 OR s = 'b'", "x IN (0, 1) OR i = 2", "i IS NULL OR i = 3",
                        "g IN (0, 2) OR s IS NULL", "i NOT BETWEEN 1 AND 2", "i NOT IN (1, 5) OR x = 2", "NOT (i IN (1, 2) AND s = 'b')")],
@@ -249,11 +249,12 @@ def test_expressions(tmp_path):
 
 
 def test_nesting(tmp_path):
-    """barrow leaves to pyarrow what is nested too deep for it. A list is an AND of two tests here, and needs one level more."""
+    """barrow leaves to pyarrow what is nested too deep for it. A list is an AND of two tests here, and a constant one of none.
+    Both need one level more than a test."""
     table = pa.table({"i": pa.array([1, 2, None, 4, 5], pa.int32())})
     bw.write_table(table, tmp_path / "t.brw")
     data, i = bw.dataset(tmp_path / "t.brw"), pc.field("i")
-    for innermost in (i == pa.scalar(1, pa.int32()), i.isin(pa.array([1, 4], pa.int32()))):
+    for innermost in (i == pa.scalar(1, pa.int32()), i.isin(pa.array([1, 4], pa.int32())), pc.scalar(True), pc.scalar(False)):
         for start in (0, 1):
             e, whole = innermost, []
             for depth in range(1, 105):
