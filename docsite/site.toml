@@ -23,7 +23,7 @@ layout = "home"
 path = "start"
 source = "start.md"
 title = "Get started"
-summary = "Build the library, write a file, and ask it questions: from Python, from SQL through DuckDB, and from polars."
+summary = "Build the library, write a file, and ask it questions: in Python, in SQL, and from polars."
 layout = "doc"
 
 [[page]]
@@ -109,9 +109,9 @@ layout = "report"
 [[page]]
 path = "report/sql"
 source = "report/sql.md"
-title = "SQL through DuckDB, and other friends"
+title = "SQL, with a little help from DuckDB"
 label = "SQL and Arrow"
-summary = "barrow has no SQL of its own. It lends its files to DuckDB and polars through Arrow, takes over the conditions that it can test on encoded data, and leaves the rest to them."
+summary = "barrow cannot read SQL, but it can read the plan that DuckDB makes of it, and answer many queries itself. For the others it lends its rows to DuckDB and polars through Arrow, and tests what it can on encoded data."
 layout = "report"
 
 [[page]]

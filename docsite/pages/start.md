@@ -268,13 +268,21 @@ It decodes only these rows, or a little around them ([chapter 9](/report/rows/))
 
 ## The same in SQL and polars
 
-`f.query` is small on purpose. It has no `having` and no `count(distinct)`. DuckDB has all of that, and can work on the file:
+If you know SQL, you need none of the functions above. `bw.sql` takes any `select`, with the name of the file as a table:
 
 ```python
-import duckdb
+bw.sql("""
+    select payment, count(*) as trips, avg(fare) as avg_fare
+    from 'trips.brw'
+    where distance > 10
+    group by payment
+""")
+```
 
-trips = bw.dataset("trips.brw")
-duckdb.sql("""
+DuckDB reads the text, and barrow's engine answers the query when it can. This one it can. It has no `median`, and no `count(distinct)` by groups, so DuckDB answers a query with one of those, over the same file:
+
+```python
+query = """
     select payment, count(distinct address) as addresses,
            median(fare) as median_fare
     from trips
@@ -282,24 +290,39 @@ duckdb.sql("""
     group by payment
     having count(*) > 5000
     order by payment
-""")
+"""
+pl.DataFrame(bw.sql(query, trips="trips.brw"))
 ```
 
 ```text
+shape: (2, 3)
 ┌─────────┬───────────┬─────────────┐
-│ payment │ addresses │ median_fare │
-│ varchar │   int64   │   double    │
-├─────────┼───────────┼─────────────┤
-│ card    │     17919 │        4.75 │
-│ cash    │     16366 │        4.75 │
+│ payment ┆ addresses ┆ median_fare │
+│ ---     ┆ ---       ┆ ---         │
+│ str     ┆ i64       ┆ f64         │
+╞═════════╪═══════════╪═════════════╡
+│ card    ┆ 17919     ┆ 4.75        │
+│ cash    ┆ 16366     ┆ 4.75        │
 └─────────┴───────────┴─────────────┘
 ```
 
-DuckDB finds the Python variable `trips` by itself. It asks barrow only for the columns that the query needs, and lets barrow test a part of the `where`. But it never hands over a search in text, such as `address like '%Bridge%'`. Put the search into the dataset, and barrow does it:
+The result is the same, whoever answers. `bw.explain` tells who it is, and what kept barrow from it:
 
 ```python
-bridge = bw.dataset("trips.brw", col("address").contains("Bridge"))
-duckdb.sql("select median(fare) from bridge")
+bw.explain(query, trips="trips.brw")
+```
+
+```text
+DuckDB answers it. barrow does not do this: count(DISTINCT) by groups.
+```
+
+If you work with DuckDB anyway, a file can be a table on your own connection, next to the others there. DuckDB finds the Python variable `trips` by itself:
+
+```python
+import duckdb
+
+trips = bw.dataset("trips.brw")
+duckdb.sql("select payment, count(*) from trips group by payment")
 ```
 
 polars gets a *lazy frame*: a query that runs only when you call `collect`. Its simple filters go to barrow, too:
@@ -312,16 +335,16 @@ polars gets a *lazy frame*: a query that runs only when you call `collect`. Its 
    .collect())
 ```
 
-[Chapter 10](/report/sql/) shows who does what. The slow cases are joins and searches in text.
+[Chapter 10](/report/sql/) shows who does what.
 
 ## Which one to use
 
 | If you want to ... | use ... |
 |---|---|
-| count, add up or average, by group, with simple conditions | `f.query`. It is mostly the fastest way, often two to three times as fast as the same in SQL |
-| use `having`, `count(distinct)`, windows, or any other SQL | `bw.dataset` and DuckDB |
-| search in text and then use SQL | `bw.dataset(path, col("url").contains("..."))` |
-| join two files on one key | `f.query` with `bw.Join`. Through DuckDB it can be [very slow](/report/sql/#joins-or-what-happens-when-nobody-knows-the-size) |
+| count, add up or average, by group, with simple conditions | `f.query`. It is the fastest way |
+| ask the same in SQL, or use `having`, `count(distinct)`, windows, or any other SQL | `bw.sql`. It takes about a millisecond more than `f.query` where barrow answers, because DuckDB reads the text first |
+| join two files on one key | `bw.sql`, or `f.query` with `bw.Join` |
+| use a file next to other tables in DuckDB | `bw.dataset` on your connection. Joins can be [very slow](/report/sql/#joins-or-what-happens-when-nobody-knows-the-size) there |
 | work with polars expressions | `bw.scan_polars` |
 | hand many rows to another program | `f.scan(columns, where=...)` |
 | get a few rows by their number | `f.take(rows, columns)` |
@@ -354,20 +377,19 @@ from timeit import repeat
 
 mine, copy = "trips.parquet", "copy.brw"
 bw.write_table(pq.read_table(mine), copy)
-data = bw.dataset(copy)
 
-for path, table in {mine: f"'{mine}'", copy: "data"}.items():
-    sql = f"select payment, avg(fare) from {table} group by payment"
-    best = min(repeat(lambda: duckdb.sql(sql).fetchall(), number=1, repeat=9))
+for path, sql in {mine: duckdb.sql, copy: bw.sql}.items():
+    query = f"select payment, avg(fare) from '{path}' group by payment"
+    best = min(repeat(lambda: pa.table(sql(query)), number=1, repeat=9))
     print(f"{path}: {os.path.getsize(path) / 1e6:.1f} MB, {best * 1000:.1f} ms")
 ```
 
 ```text
 trips.parquet: 7.0 MB, 9.2 ms
-copy.brw: 6.2 MB, 2.1 ms
+copy.brw: 6.2 MB, 1.2 ms
 ```
 
-DuckDB runs the same SQL on both files. The times change a little from run to run. Do not expect the same gap from your data. This table is small, regular and in memory. Over the 43 queries of ClickBench, a public benchmark on the log of a web site, SQL on the barrow file was [[ data.sql.clickbench_t1.parquet.mean | x ]] as fast as on Parquet, as a mean on one thread[% if not data.sql.run.checksums %] and without checksums[% endif %]. Not every query was faster. Long text can make the file larger than Parquet, and then `text="small"` is worth a try. [Results](/report/results/) has the whole picture.
+The same SQL runs on both files, in DuckDB on the first and in barrow on the second. The times change a little from run to run. Do not expect the same gap from your data. This table is small, regular and in memory. Over the 43 queries of ClickBench, a public benchmark on the log of a web site, SQL on the barrow file was [[ data.sql.clickbench_t1_own.parquet.mean | x ]] as fast as DuckDB on Parquet, as a mean on one thread. Not every query was faster. Long text can make the file larger than Parquet, and then `text="small"` is worth a try. [Results](/report/results/) has the whole picture.
 
 ## Good to know
 

@@ -168,8 +168,8 @@ flowchart TD
 ```
 
 - **The benchmark queries.** They run on the real data with barrow and with DuckDB, and the results must agree. A fast wrong answer would otherwise look like a win. One of the 42 queries is not in this test, because its result has nearly 700,000 rows of text. It was compared once by hand.
-- **All of ClickBench.** Its 43 queries run as SQL over a barrow file ([chapter 10](/report/sql/)), and once more over the original Parquet files.
-- **Random tables and queries.** Real data has few of the cases that break a program: an empty table, NaN, a column of nulls only, a number at the edge of what 64 bits can hold. So a program invents tables that are unpleasant on purpose, and queries for them. In [tests/py/test_shapes.py](repo:tests/py/test_shapes.py) each seed makes a few tables and 8 or 20 queries.
+- **All of ClickBench.** Its 43 queries run as SQL over a barrow file ([chapter 10](/report/sql/)), once by DuckDB alone and once through `bw.sql`, and the rows are compared with those of the original Parquet files.
+- **Random tables and queries.** Real data has few of the cases that break a program: an empty table, NaN, a column of nulls only, a number at the edge of what 64 bits can hold. So a program invents tables that are unpleasant on purpose, and queries for them. In [tests/py/test_shapes.py](repo:tests/py/test_shapes.py) each seed makes a few tables and 8 or 20 queries. [tests/py/test_sql.py](repo:tests/py/test_sql.py) does the same with SQL as text.
 
 "The same" needs care. When several rows tie for the last place of a `LIMIT 10`, both answers are right, and only the counts are compared. Sums of floating-point numbers depend on the order of the additions. So against DuckDB, such sums may differ in the ninth digit or later.
 

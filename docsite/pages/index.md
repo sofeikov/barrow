@@ -57,11 +57,11 @@ Each bar is one query, in barrow and in DuckDB, a fast database for such questio
 
 - **Compared with DuckDB, query by query.** The tests run the benchmark queries and more than 1,200 random ones in both systems, and compare the results. They also compare one thread with eight, and four of the ideas switched on with the same ideas switched off.
 - **A damaged file gives an error, not a wrong answer.** Each piece of a file has a checksum, a number computed from its bytes. barrow computes it again and compares before it uses the piece. See [what that costs and what it does not catch]([[ root ]]report/trust/).
-- **The losses are in the tables.** On one thread, Q29 of ClickBench, which asks for 90 sums, takes barrow [[ (q29.t1.new / q29.t1.native) | x ]] as long as DuckDB. ClickBench files are larger than zstd Parquet with the default settings. barrow's own query function cannot express 17 of the 43 ClickBench queries at all. See [what the numbers do not say]([[ root ]]report/results/).
+- **The losses are in the tables.** On one thread, Q29 of ClickBench, which asks for 90 sums, takes barrow [[ (q29.t1.new / q29.t1.native) | x ]] as long as DuckDB. ClickBench files are larger than zstd Parquet with the default settings. barrow's engine cannot answer 18 of the 43 ClickBench queries. As SQL they run in DuckDB, over the barrow file. See [what the numbers do not say]([[ root ]]report/results/).
 - **The choices are written down.** The [decision log]([[ root ]]decisions/) has [[ data.decisions | length ]] entries. They give the reason, and often a measurement and the price. Choices that were later taken back are still there.
 
 ::: warning What it is not
-barrow is a proof of concept, written by AI agents in a few days to find out what these ideas are worth. Do not keep your only copy of any data in it. It has no SQL of its own, one join in a query, and no list or struct columns.
+barrow is a proof of concept, written by AI agents in a few days to find out what these ideas are worth. Do not keep your only copy of any data in it. It needs DuckDB for SQL, has one join in a query, and no list or struct columns.
 :::
 
 ## Read it from the ground up
@@ -75,7 +75,7 @@ The report explains the whole system in order: what a file is, how numbers and t
 <a class="card" href="[[ root ]]report/filters/"><h3>Filtering without decoding</h3><p>The idea that helps most. A condition is translated into the language of the encoding.</p><span class="more">Chapter 6 →</span></a>
 <a class="card" href="[[ root ]]report/engine/"><h3>Groups, joins and threads</h3><p>Codes as array positions, sums over whole runs, and eight cores that give the same answer as one.</p><span class="more">Chapters 7 and 8 →</span></a>
 <a class="card" href="[[ root ]]report/rows/"><h3>One row out of millions</h3><p>Why columnar files are bad at single rows, and what changes when the place of a value can be computed.</p><span class="more">Chapter 9 →</span></a>
-<a class="card" href="[[ root ]]report/sql/"><h3>SQL through DuckDB</h3><p>Any SQL over a barrow file, with the filters handed over to the encoded data. Where it is fast and where it is not.</p><span class="more">Chapter 10 →</span></a>
+<a class="card" href="[[ root ]]report/sql/"><h3>SQL without a parser</h3><p>How barrow answers a query that it cannot read, and how it lends its rows to DuckDB for the others.</p><span class="more">Chapter 10 →</span></a>
 <a class="card" href="[[ root ]]report/trust/"><h3>Why believe any of this</h3><p>Checksums, a second system that checks the answers, files damaged on purpose, and the bugs that reviews found.</p><span class="more">Chapter 11 →</span></a>
 <a class="card" href="[[ root ]]report/story/"><h3>How it was built</h3><p>The plan, the claims that turned out wrong, and the code as a course for you.</p><span class="more">Chapter 13 →</span></a>
 </div>

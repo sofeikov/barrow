@@ -231,8 +231,8 @@ def test_digits_behind_the_point(tmp_path):
 def test_nearest_float(tmp_path):
     """In float64, a decimal is the nearest float, also when it has more digits than a float can hold."""
     rng = np.random.default_rng(3)
-    for scale in (0, 1, 2, 6, 10, 17, 18):
-        whole = [-(1 << 63), (1 << 63) - 1, *[s * ((1 << 53) + i) for s in (1, -1) for i in range(-3, 4)]] + [int(v) for digits in (15, 16, 17, 19) for v in rng.integers(-min(10**digits, 1 << 63), min(10**digits, (1 << 63) - 1), 700)]
+    for scale in (0, 1, 2, 6, 10, 17, 18, 19, 20, 22, 23, 27, 28, 33, 38):
+        whole = [*range(-20, 20), *rng.integers(-10**6, 10**6, 100).tolist(), -(1 << 63), (1 << 63) - 1, *[s * ((1 << 53) + i) for s in (1, -1) for i in range(-3, 4)]] + [int(v) for digits in (15, 16, 17, 19) for v in rng.integers(-min(10**digits, 1 << 63), min(10**digits, (1 << 63) - 1), 700)]
         values = [D(v).scaleb(-scale) for v in whole]
         f = write(tmp_path / "t.brw", x=pa.array(values, pa.decimal128(38, scale)), k=np.arange(len(values)))
         assert f.query(bw.min(col("x") * 1.0), group_by="k")["min_expr"].to_pylist() == [float(v) for v in values]

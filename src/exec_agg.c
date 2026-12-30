@@ -189,24 +189,34 @@ int brw_x_agg_init(x_worker *w)
     return w->stack && w->as_double && w->as_double_seen && w->done && w->need ? 0 : -1;
 }
 
-/* Each decimal becomes the nearest double. Up to 2^53, a number has an exact one, so that only the division rounds.
- * Beyond that, integers are divided, and the lowest bit says whether something is left over. */
+/* Each decimal becomes the nearest double. Up to 2^53 and 10^22, both numbers have an exact one, so that only the division
+ * rounds. Beyond that, integers are divided, and the lowest bit says whether something is left over. 10^n is 5^n * 2^n,
+ * and a double takes the power of two exactly. */
 void brw_x_decimals(const uint64_t *v, size_t n, int scale, double *restrict out)
 {
     const double divisor = brw_pow10[scale];
-    uint64_t large = 0;
+    uint64_t large = scale > 22;
     for (size_t i = 0; i < n; i++) {
         out[i] = (double)(int64_t)v[i] / divisor;
         large |= (v[i] + (UINT64_C(1) << 53)) >> 54;
     }
-    if (!large || scale > 18) return;
-    const uint64_t unit = (uint64_t)divisor;
-    const int up = 65 - __builtin_clzll(unit);         /* so that the quotient has 55 bits or more */
+    if (!large) return;
+    unsigned __int128 unit = 1;                             /* at most 5^38, which has 89 bits */
+    for (int i = 0; i < scale; i++) unit *= 5;
+    const int more = scale > 27 ? 38 : 0;                   /* 5^27 has 63 bits. With 64 + more, the quotient has 55 bits or more */
+    const double two = (double)((unsigned __int128)1 << 64) * (double)(UINT64_C(1) << more) * (double)(UINT64_C(1) << scale);
     for (size_t i = 0; i < n; i++) {
-        if (!((v[i] + (UINT64_C(1) << 53)) >> 54)) continue;
+        if (scale <= 22 && !((v[i] + (UINT64_C(1) << 53)) >> 54)) continue;
         bool minus = (int64_t)v[i] < 0;
-        unsigned __int128 x = (unsigned __int128)(minus ? -v[i] : v[i]) << up, q = x / unit;
-        double d = (double)(q | (q * unit != x)) / (double)(UINT64_C(1) << up);
+        uint64_t size = minus ? -v[i] : v[i];
+        int up = size ? __builtin_clzll(size) : 0;          /* so that the first bit of x is set */
+        unsigned __int128 x = (unsigned __int128)(size << up) << 64, q = x / unit, left = x % unit;
+        if (more) {
+            left <<= more;
+            q = q << more | left / unit;
+            left %= unit;
+        }
+        double d = (double)(q | (left != 0)) / two / (double)(UINT64_C(1) << up);
         out[i] = minus ? -d : d;
     }
 }

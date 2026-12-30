@@ -307,7 +307,7 @@ Each chapter answers one question that this one left open.
 | And groups, sums and joins? | [7. Grouping, adding up and joining](/report/engine/) |
 | What do eight cores do with one file? | [8. Eight cores, one answer](/report/threads/) |
 | What about the question that rows are better at? | [9. One row out of millions](/report/rows/) |
-| Can I use SQL? | [10. SQL through DuckDB, and other friends](/report/sql/) |
+| Can I use SQL? | [10. SQL, with a little help from DuckDB](/report/sql/) |
 | Why should I believe the answers? | [11. Why believe any of this](/report/trust/) |
 | Is it fast? | [12. Results, and what they do not say](/report/results/) |
 | Who built this, and what went wrong on the way? | [13. How it was built](/report/story/) |

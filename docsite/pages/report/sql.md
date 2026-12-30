@@ -1,12 +1,23 @@
 [% macro time(query, threads, what) %][[ (data.sql.rows | selectattr("query", "equalto", query) | selectattr("threads", "equalto", threads) | first)[what] | ms ]][% endmacro %]
 [% macro score(s) %][[ s.mean | x(2) ]]: [[ s.won ]] faster, [[ s.tied ]] tied, [[ s.lost ]] slower[% endmacro %]
-<p class="lede">You have a barrow file, and a question with <code>count(distinct zone)</code> and a <code>median</code> in it. barrow's own queries can do neither. Good SQL engines exist already. So barrow does not try to be one. It lends its rows to a program that knows SQL, and keeps the part of the work that it does well. This chapter shows how two programs share a table without copying it, how a <code>WHERE</code> is divided between them, and what that costs.</p>
+<p class="lede">You have a barrow file, and a question in SQL. barrow's engine is fast, but it cannot read SQL, and it knows no <code>median</code> and no windows. DuckDB can do all of that. So barrow does not try to be one more database. It lends its rows to DuckDB where DuckDB has to do the work, and it borrows DuckDB's understanding of SQL where it can do the work itself. This chapter shows how two programs share a table without copying it, how a <code>WHERE</code> is divided between them, and how barrow answers a query that it cannot read.</p>
 
-This is the goal. The file has a million made-up taxi trips, the ones from [Get started](/start/#write-a-file):
+There is one function for all of it. The file has a million made-up taxi trips, the ones from [Get started](/start/#write-a-file):
+
+```python
+import barrow as bw
+
+bw.sql("select payment, count(*) from 'trips.brw' where fare > 5 group by payment")
+```
+
+It has two ways to an answer. Either DuckDB does the work and barrow lends it the rows, or barrow's own engine does it. The first way came first, it works for every query, and the second one builds on it. So this chapter begins there.
+
+## Lending the rows
+
+You can also use the first way without `bw.sql`, on a connection of DuckDB of your own:
 
 ```python
 import duckdb
-import barrow as bw
 
 trips = bw.dataset("trips.brw")
 duckdb.sql("""
@@ -29,7 +40,7 @@ duckdb.sql("""
 └─────────┴───────┴────────┘
 ```
 
-DuckDB knows nothing about barrow files, and barrow knows nothing about SQL. For this to work, they have to agree on two things: what a column looks like in memory, and who tests which part of the `WHERE`.
+DuckDB knows nothing about barrow files, and barrow's engine takes no part in this query. For this to work, they have to agree on two things: what a column looks like in memory, and who tests which part of the `WHERE`.
 
 ## A table that two programs can read
 
@@ -268,7 +279,7 @@ A list like this is never complete by thinking alone. So the tests make random t
 
 `LIKE '%Bridge%'` is the painful case. barrow is good at it: in each row group it searches every different address once, and for the rows it only looks at their codes ([chapter 6](/report/filters/)). But DuckDB does not hand it over, so barrow decodes a million addresses only to have most of them thrown away.
 
-barrow could look into the text of your SQL for a `LIKE`, but that needs a parser, and a wrong guess gives a wrong answer. Instead you can say it to barrow yourself, with a condition that belongs to the dataset:
+You can say it to barrow yourself, with a condition that belongs to the dataset:
 
 ```python
 from barrow import col
@@ -277,37 +288,106 @@ bridge = bw.dataset("trips.brw", col("address").contains("Bridge"))
 duckdb.sql("select payment, count(*) from bridge group by all")
 ```
 
-This is safe without any knowledge of the query. To DuckDB, `bridge` is simply a table with fewer rows. The condition has barrow's meaning, so `col("x") > 5` does not find NaN here. When this was built, ClickBench Q23, which you will meet below, went from 433 to 167 ms, and `SELECT *` of the taxi trips above 100 dollars from 225 to 34 ms ([decision 65](/decisions/#n65)).
+This is safe without any knowledge of the query. To DuckDB, `bridge` is simply a table with fewer rows. The condition has barrow's meaning, so `col("x") > 5` does not find NaN here. When this was built, ClickBench Q23, which you will meet below, went from 433 to 167 ms, and `SELECT *` of the taxi trips above 100 dollars from 225 to 34 ms ([decision 65](/decisions/#n65)). `bw.sql` does this for you. How it knows the condition is the next question.
+
+## Answering a query that barrow cannot read
+
+The rows that DuckDB gets are decoded. So the best parts of barrow's engine stay unused: groups on dictionary codes, sums on packed numbers, joins that know the sizes of both tables ([chapter 7](/report/engine/)). `f.query` has all of them, but no SQL.
+
+What is missing is not a parser. To cut a text into words is the easy part of SQL. The hard part is the *meaning* of the words. Is `fare` a column of the trips or of the zones? What is `2` in `order by 2`? Is `passengers > 2.5` a comparison of integers or of floats, and where does `null` go? A program with its own answers to a thousand such questions would give other results than DuckDB in some of them, and nobody would notice.
+
+But DuckDB answers these questions for every query, before it reads a single row, and it can show the result. `bw.sql` makes an *empty* table with the columns of the file, and asks DuckDB for the plan of the query on it, as JSON. Take a question for each kind of payment: how many trips cost more than 5?
+
+```sql
+select payment, count(*) as trips from 'trips.brw'
+where fare > 5 group by payment order by trips desc
+```
+
+Most of the JSON left out, the plan is this:
+
+```text
+ORDER_BY       column 1, descending, nulls last
+└─ PROJECTION        column 0 and column 1
+   └─ AGGREGATE      groups: column 1    aggregates: count_star()
+      └─ FILTER      column 0 > 5.0 (DOUBLE)
+         └─ GET      trips.brw: fare, payment
+```
+
+Names are gone, and each number points to a column of the step below. `5` has become a float, because `fare` has floats. barrow walks through this tree from the bottom to the top, and each step adds something to a call of its own query function. At the end stands this:
+
+```python
+f.query(bw.count(), where=~(col("fare") <= 5),
+        group_by=["payment"], order_by=0, descending=True)
+```
+
+Look at the `where`. It does not say `fare > 5`, because barrow and DuckDB do not mean the same by that when a fare is NaN. This is the first row of [the table above](#the-same-word-with-another-meaning), and now barrow has to build DuckDB's meaning from its own parts: "not at most 5" is true for NaN.
+
+### Three ways, and one rule
+
+Not every plan ends in a call of `f.query`. There are three cases, and `bw.explain` tells which one a query is:
+
+| Case | Example | How it runs |
+|---|---|---|
+| barrow answers the query | the one above, or a join with the zones | One call of `f.query` or `f.scan` |
+| barrow makes the groups | `... having count(*) > 5000`, or `sum(fare) / count(*)` | barrow makes a small table with one row for each group, and DuckDB does the last step on it |
+| DuckDB answers the query | `median(fare)`, a `count(distinct zone)` for each payment, a window | DuckDB reads the file as in the first half of this chapter |
+
+```python
+bw.explain("select payment, median(fare) from 'trips.brw' where address like '%Bridge%' group by payment")
+```
+
+```text
+DuckDB answers it. barrow does not do this: the aggregate median.
+But barrow tests the WHERE of trips.brw.
+```
+
+The last line is the condition of the dataset from above. The plan has the `LIKE` in it, so barrow can take it from there.
+
+One rule keeps this safe: **what barrow does not know, it does not guess.** Every step, every function, and every field in the JSON is either on a list of known things, or the translation stops and DuckDB answers. This works for things that do not exist yet, too. DuckDB leaves out each field that has its normal value. So if a later version adds a new option to a step, a query that uses it has a field that nobody here has seen, and it goes to DuckDB. The worst that can happen is that a query is slower.
+
+### Making it look the same
+
+An answer must not depend on who gave it, in its types and names as well. `count(*)` without a name is called `count_star()` in DuckDB. A sum of integers has 128 bits there, and 64 in barrow. To learn the names and types, `bw.sql` runs the query on the empty tables. That takes a fraction of a millisecond, and gives a result with no rows and the right columns. barrow's result is then converted to these.
+
+The tests run thousands of random queries through `bw.sql`, and compare values, names, types and the order of the rows with those that DuckDB gives for tables of its own. They found, for example, that a column of type `date64` may have a time of the day in it, which DuckDB cuts off. barrow would make a group for each time. Such a column is now on the list of things that DuckDB does.
+
+::: aside What did not pay
+How many different users are there? As many as there are groups by user. So barrow answers `count(distinct user)` with its groups, and that takes DuckDB 1.3 to 7 times as long. A `count(distinct user)` *for each region* is also a group by region and user, followed by a count of the rows of each region. This was tried, and on eight threads it was slower than DuckDB for the queries of ClickBench, so it is not in there. So was a way to compute groups by `minute(time)` from groups by `time` ([decision 102](/decisions/#n102)).
+:::
 
 ## What it is worth, and what it costs
 
-ClickBench is a public list of 43 queries on the log of a web site. barrow's own `query` cannot express 17 of them. Through DuckDB all 43 run, and a test compares the rows with those from the Parquet files. The figure compares the times. The engine is DuckDB each time, and only the file differs: a barrow file, DuckDB's own format, or Parquet with zstd compression, which DuckDB reads itself. The files were written with `text="[[ data.sql.run.text ]]"`[% if data.sql.run.text != "fast" %], an earlier default[% endif %][% if not data.sql.run.checksums %], and barrow did not compare checksums in this run[% endif %].
+ClickBench is a public list of 43 queries on the log of a web site. All 43 run, and a test compares the rows with those from the Parquet files. In `bw.sql`, barrow answers 25 of them alone, makes the groups for 2 more, and leaves 16 to DuckDB. The figure compares the times on a barrow file with those of DuckDB on its own format, and on Parquet with zstd compression. The files were written with `text="[[ data.sql.run.text ]]"`[% if data.sql.run.text != "fast" %], an earlier default[% endif %][% if not data.sql.run.checksums %], and barrow did not compare checksums in this run[% endif %].
 
 <figure class="widget">
 <div data-widget="sqltimes"></div>
-<figcaption>All 43 ClickBench queries as SQL. Each column is one query. Above 1x it is faster on the barrow file, below 1x on the other. Compare with DuckDB's own file first, and then with Parquet. Click a column, or use the arrow keys, to read the query. An [[ data.run.machine.cpu ]], fastest of three rounds, files in memory.</figcaption>
+<figcaption>All 43 ClickBench queries as SQL. Each column is one query. Above 1x it is faster on the barrow file, below 1x on the other. Switch between <code>bw.sql</code> and DuckDB alone to see what barrow's engine adds. Click a column, or use the arrow keys, to read the query and to see who answers it. An [[ data.run.machine.cpu ]], fastest of four rounds, files in memory.</figcaption>
 </figure>
 
 | 43 ClickBench queries, on a barrow file | 1 thread | 8 threads |
 |---|---|---|
-| Against DuckDB's own file, M1 Pro | [[ score(data.sql.clickbench_t1.native) ]] | [[ score(data.sql.clickbench_t8.native) ]] |
-| Against zstd Parquet, M1 Pro | [[ score(data.sql.clickbench_t1.parquet) ]] | [[ score(data.sql.clickbench_t8.parquet) ]] |
-| Against DuckDB's own file, x86-64 | [[ score(data.x86.sql.clickbench_t1.native) ]] | [[ score(data.x86.sql.clickbench_t8.native) ]] |
-| Against zstd Parquet, x86-64 | [[ score(data.x86.sql.clickbench_t1.parquet) ]] | [[ score(data.x86.sql.clickbench_t8.parquet) ]] |
+| **`bw.sql`**, against DuckDB's own file | [[ score(data.sql.clickbench_t1_own.native) ]] | [[ score(data.sql.clickbench_t8_own.native) ]] |
+| against zstd Parquet | [[ score(data.sql.clickbench_t1_own.parquet) ]] | [[ score(data.sql.clickbench_t8_own.parquet) ]] |
+| **DuckDB alone**, against DuckDB's own file | [[ score(data.sql.clickbench_t1.native) ]] | [[ score(data.sql.clickbench_t8.native) ]] |
+| against zstd Parquet | [[ score(data.sql.clickbench_t1.parquet) ]] | [[ score(data.sql.clickbench_t8.parquet) ]] |
 
-The first number is the geometric mean of the ratios, and within 10% counts as a tie. The runs on the x86-64 desktop come from an older version of barrow, with `text="auto"` and without checksums.
+The first number is the geometric mean of the ratios, and within 10% counts as a tie. An older version of barrow ran on an x86-64 desktop as well, with DuckDB alone: [[ data.x86.sql.clickbench_t1.native.mean | x(2) ]] and [[ data.x86.sql.clickbench_t8.native.mean | x(2) ]] against DuckDB's own file, [[ data.x86.sql.clickbench_t1.parquet.mean | x(2) ]] and [[ data.x86.sql.clickbench_t8.parquet.mean | x(2) ]] against Parquet.
 
-So: **mostly slower than DuckDB on its own file, and mostly faster than DuckDB on Parquet.** The first half is no surprise. DuckDB's format is made for DuckDB. Nothing has to be handed over, and its conditions reach the data without a border in between. The second half is the reason to do all this: a file in the size range of Parquet that answers faster ([results](/report/results/)).
+So: **much faster than DuckDB on Parquet. On one thread, as fast as DuckDB on its own file, and on eight a little slower.** DuckDB's format is made for DuckDB. Nothing has to be handed over, and its conditions reach the data without a border in between. A tie with it is a good result. The first sentence is the reason to do all this: a file in the size range of Parquet that answers faster ([results](/report/results/)).
 
-barrow alone, without SQL, is faster than both on many of the queries that it can express. When it runs a query itself, the filter, the groups and the sums can all work on encoded data. Through DuckDB, only the filter does. The rest gets decoded columns, or dictionaries at best:
+ClickBench has many questions that barrow leaves to DuckDB. Another 19 queries, most of them on taxi trips and sensors, are of the kind that barrow answers alone. There `bw.sql` is [[ data.sql.other_t1_own.native.mean | x(1) ]] and [[ data.sql.other_t8_own.native.mean | x(1) ]] as fast as DuckDB on its own file, on one and on eight threads.
 
-| Query, 1 thread | `f.query` | SQL on the barrow file | SQL on DuckDB's file | SQL on Parquet |
-|---|---|---|---|---|
+The reason is where the work happens. When barrow runs a query itself, the filter, the groups and the sums can all work on encoded data. Through DuckDB, only the filter does. The rest gets decoded columns, or dictionaries at best:
+
+| Query, 1 thread | `f.query` | `bw.sql` | DuckDB alone, barrow file | DuckDB's own file | Parquet |
+|---|---|---|---|---|---|
 [% for q, what in [("Q12", "ClickBench Q12: the ten most frequent search phrases"), ("Q20", "ClickBench Q20: count the addresses with a word in them"), ("taxi1", "Taxi: two filters and a sum"), ("taxi2", "Taxi: group by payment type"), ("taxi7", "Taxi: join with the list of zones")] %]
-| [[ what ]] | [[ time(q, 1, "call") ]] | [[ time(q, 1, "barrow") ]] | [[ time(q, 1, "native") ]] | [[ time(q, 1, "parquet") ]] |
+| [[ what ]] | [[ time(q, 1, "call") ]] | [[ time(q, 1, "sql") ]] | [[ time(q, 1, "barrow") ]] | [[ time(q, 1, "native") ]] | [[ time(q, 1, "parquet") ]] |
 [% endfor %]
 
-Very small queries pay a fixed price. Q0 is `SELECT count(*)`, without a filter: [[ time("Q0", 1, "barrow") ]] on the barrow file, and [[ time("Q0", 1, "native") ]] on DuckDB's own. DuckDB knows how many rows its own table has. Of a dataset it does not know that, and it only asks for columns. So the file is opened, a stream starts, and the first column goes over the border to be counted.
+Two things cost something. The first is the plan. DuckDB binds the text, writes the plan as JSON, and runs the query on the empty tables for the names and types. That is 1 to 2 ms when the file was just opened, and you see it in the smallest queries. Q0 is `SELECT count(*)`, without a filter: [[ time("Q0", 1, "sql") ]] with `bw.sql`, and [[ time("Q0", 1, "native") ]] on DuckDB's own file.
+
+The second is the query that DuckDB answers after all. barrow has read its plan for nothing then, and DuckDB plans it again. This takes 2 to 3 ms, and more for a long text. The worst case is Q29 with its 90 sums, `sum(width), sum(width + 1), sum(width + 2)` and so on: [[ time("Q29", 1, "sql") ]], against [[ time("Q29", 1, "barrow") ]] with DuckDB alone. If you know that DuckDB has to do the work, `bw.sql(..., engine="duckdb")` skips the first plan.
 
 ### The worst query: Q23
 
@@ -315,11 +395,13 @@ Very small queries pay a fixed price. Q0 is `SELECT count(*)`, without a filter:
 SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10
 ```
 
-This query brings two problems together. The `LIKE` stays with DuckDB, so barrow does not know that only 232 of 2 million rows matter. And `*` means all 105 columns. barrow decodes all of them for all rows: [[ time("Q23", 1, "barrow") ]], against [[ time("Q23", 1, "native") ]] on DuckDB's own file and [[ time("Q23", 1, "parquet") ]] on Parquet. The `where` of the dataset is the cure here, too.
+This query brings two problems together. DuckDB keeps the `LIKE` to itself, so barrow does not know that only 232 of 2 million rows matter. And `*` means all 105 columns. With DuckDB alone, barrow decodes all of them for all rows: [[ time("Q23", 1, "barrow") ]], against [[ time("Q23", 1, "native") ]] on DuckDB's own file and [[ time("Q23", 1, "parquet") ]] on Parquet.
+
+barrow has no sorted rows, so in `bw.sql` DuckDB answers it as well. But now barrow has seen the plan, and tests the `LIKE` itself: [[ time("Q23", 1, "sql") ]]. DuckDB's own file is still ahead. DuckDB reads only `URL` and `EventTime` at first, finds the ten rows, and gets the other columns for these ten. barrow decodes 105 columns for all 232.
 
 ### Joins, or what happens when nobody knows the size
 
-The last line of the table above looks bad, and on 8 threads it is worse: [[ time("taxi7", 8, "barrow") ]] on the barrow file, against [[ time("taxi7", 8, "native") ]] on DuckDB's own. The query joins 15 million trips with a list of 265 zones.
+In the last line of the table above, DuckDB alone looks bad, and on 8 threads it is worse: [[ time("taxi7", 8, "barrow") ]] on the barrow file, against [[ time("taxi7", 8, "native") ]] on DuckDB's own. The query joins 15 million trips with a list of 265 zones.
 
 A join puts one of the two tables into a hash table in memory, and then looks up each row of the other ([chapter 7](/report/engine/)). Everybody wants the *small* table in memory. To choose, DuckDB has to know which one is small, but it does not ask a dataset for its number of rows. It assumes one row, for both. You can see it in the plan of a query:
 
@@ -350,12 +432,14 @@ con.sql("""
 """)
 ```
 
-In a test with 2,000,000 rows and 1,999 names, that brought a join from 50 ms down to 5 ([decision 67](/decisions/#n67)). For the 15 million trips and 265 zones it helped less: from 433 to 275 ms on one thread, and from 251 to 45 ms on eight ([report](repo:docs/REPORT.md)). It is a setting for the whole connection, so other queries on it lose the choice as well. For one join on one key, `f.query` with `bw.Join` needs no setting, and is much faster.
+In a test with 2,000,000 rows and 1,999 names, that brought a join from 50 ms down to 5 ([decision 67](/decisions/#n67)). For the 15 million trips and 265 zones it helped less: from 433 to 275 ms on one thread, and from 251 to 45 ms on eight ([report](repo:docs/REPORT.md)). It is a setting for the whole connection, so other queries on it lose the choice as well.
+
+barrow knows the number of rows of its files. So a join on one key, with aggregates of one of the tables, needs no setting in `bw.sql`: [[ time("taxi7", 1, "sql") ]] and [[ time("taxi7", 8, "sql") ]] for the trips and the zones.
 
 The table [Which one to use](/start/#which-one-to-use) says when SQL is the right way, and when it is not.
 
 ::: takeaway To remember
-Arrow lets two programs share a table by handing over addresses instead of values. What crosses the border is cheap, and what has to be decoded for it is not. So the speed of SQL on a barrow file depends on how much of the `WHERE` barrow gets to see.
+Arrow lets two programs share a table by handing over addresses instead of values. What crosses the border is cheap, and what has to be decoded for it is not. So the speed of SQL on a barrow file depends on how much of the query barrow gets to see: the `WHERE`, or better, the whole plan.
 :::
 
-All options are in the [reference](/api/#sql), and the whole connection to DuckDB is one file of Python that you can read in an evening: [duckdb.py](repo:python/barrow/duckdb.py). The next chapter asks a different question: why you should believe any of these answers.
+All options are in the [reference](/api/#sql), and the whole connection to DuckDB is two files of Python that you can read in an evening: [duckdb.py](repo:python/barrow/duckdb.py) lends the rows, and [translate.py](repo:python/barrow/translate.py) reads the plan. The next chapter asks a different question: why you should believe any of these answers.
