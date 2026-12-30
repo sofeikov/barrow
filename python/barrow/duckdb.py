@@ -74,7 +74,7 @@ class Dataset(pyarrow.dataset.Dataset):
         if whole:
             scan = self._scan(columns, where)
             return Scanner(lambda: _reader(scan, columns, columns))
-        read = list(dict.fromkeys(columns + used)) or list(self._index)[:1]
+        read = [*columns, *(x for x in used if x not in columns)] or list(self._index)[:1]
         scan = self._scan(read, where)
         return Scanner(lambda: _reader(scan, read, columns, filter, used))
 
@@ -108,11 +108,14 @@ class Dataset(pyarrow.dataset.Dataset):
                 return _test(x, _lib.OP_NOT_NULL), True
             case ["is_null", str(x), options] if not options[0]["nan_is_null"].as_py():
                 return _test(x, _lib.OP_IS_NULL), True
-            case ["is_in", str(x), options]:
+            case ["is_in", str(x), options] if depth < _lib.MAX_NESTED:
                 values = _values(options.field("value_set").flatten(), self._type(x))
                 if values is not None and all(v == v for v in values):      # pyarrow finds a NaN in a list, and barrow does not
                     found = _test(x, _lib.OP_IN, values)
                     return found if x == valid else found & _test(x, _lib.OP_NOT_NULL), True       # false for a null
+            case ["if_else", ["is_valid", str(x)], pa.BooleanArray() as constant, pa.Array() as other] if other.null_count and not constant.null_count:
+                never = _test(x, _lib.OP_IN)        # a value is in no empty list, and a null gives null
+                return ~never if constant[0].as_py() else never, True
             case ["if_else", ["is_valid", str(x)], inner, pa.Array() as other] if other.null_count:
                 # x IN (...), written so that a null gives null. A zero is not in the list, but before it: x = 0 OR ... Without others, x = 0 OR false.
                 match self._condition(inner, depth + 1, x):

@@ -226,25 +226,41 @@ def test_expressions(tmp_path):
     bw.write_table(table, tmp_path / "t.brw")
     data, i, x, s = bw.dataset(tmp_path / "t.brw"), pc.field("i"), pc.field("x"), pc.field("s")
     int32 = lambda v: pa.scalar(v, pa.int32())
-    big, listed = i > int32(1), i.isin(pa.array([1, 7], pa.int32()))
+    big, listed, none = i > int32(1), i.isin(pa.array([1, 7], pa.int32())), pc.scalar(pa.scalar(None, pa.bool_()))
     whole = [
         (1, x > 5.0), (1, x != 1.0), (1, x == np.nan), (1, big), (1, pc.field("t") == pa.scalar(START, pa.timestamp("ms"))), (1, ~big), (1, ~(x > 5.0)), (1, ~~(x <= 5.0)), (1, ~(x == np.nan)), (1, ~(x != np.nan)),
         (1, i.is_valid()), (1, ~i.is_valid()), (1, ~i.is_null()), (2, big | (x < 5.0)), (2, ~(big | (x < 5.0))), (2, ~(big & (x < 5.0))), (3, ~(big & ~((x < 5.0) | (s == "a")))),
         (0, pc.scalar(True)), (0, pc.scalar(False)), (1, big | pc.scalar(False)), (1, big | pc.scalar(True)), (1, ~(big & pc.scalar(True))), (0, ~(pc.scalar(False) | pc.scalar(False))),
         # Not null but false when i is null, so ~ of it is true.
+        (1, pc.if_else(i.is_valid(), pc.scalar(False), none)), (1, ~pc.if_else(i.is_valid(), pc.scalar(False), none)), (1, pc.if_else(i.is_valid(), pc.scalar(True), none)), (2, pc.if_else(i.is_valid(), pc.scalar(False), none) | (x < 5.0)),
         (2, listed), (2, ~listed), (3, ~listed & (x < 5.0)), (4, ~(listed | (x < 5.0) | s.is_null())), (3, ~(listed & big)),
     ]
     part = [
         (0, x.isin([1.0, np.nan])), (0, x.is_null(nan_is_null=True)), (0, i > 1), (0, pc.less(pc.scalar(int32(1)), i)), (0, ~i.isin([1])), (0, i.isin([1, None])), (0, i + 1 > 2), (0, i > x), (0, pc.starts_with(s, "a")),
         (1, big & (i > x)), (0, big | (i > x)), (0, ~(big & (i > x))), (0, ~(big | (i > x))), (2, (big & (i > x)) | (s == "b")), (1, ~big & ~(i > x)),
-        (0, i == pa.scalar(None, pa.int32())), (0, i.cast(pa.string()) == "1"), (0, pc.scalar(pa.scalar(None, pa.bool_()))), (1, big & pc.scalar(pa.scalar(None, pa.bool_()))),
+        (0, i == pa.scalar(None, pa.int32())), (0, i.cast(pa.string()) == "1"), (0, none), (1, big & none), (0, pc.if_else(i.is_valid(), none, none)),
     ]
     for all_of_it, cases in ((True, whole), (False, part)):
         for tests, e in cases:
-            got = data.scanner(["x", "s"], e).to_reader().read_all()
-            want = table.filter(e).select(["x", "s"])
-            assert str(got.cast(want.schema).to_pylist()) == str(want.to_pylist()), e       # as text, NaN is equal to itself
+            got = data.scanner(["x", "s", "x"], e).to_reader().read_all()
+            want = table.filter(e).select(["x", "s", "x"])
+            assert str([c.to_pylist() for c in got.cast(want.schema).columns]) == str([c.to_pylist() for c in want.columns]), e       # as text, NaN is equal to itself
             assert data.last_scan.tests == tests and (data.last_scan.rest is None) == all_of_it, e
+
+
+def test_nesting(tmp_path):
+    """barrow leaves to pyarrow what is nested too deep for it. A list is an AND of two tests here, and needs one level more."""
+    table = pa.table({"i": pa.array([1, 2, None, 4, 5], pa.int32())})
+    bw.write_table(table, tmp_path / "t.brw")
+    data, i = bw.dataset(tmp_path / "t.brw"), pc.field("i")
+    for innermost in (i == pa.scalar(1, pa.int32()), i.isin(pa.array([1, 4], pa.int32()))):
+        for start in (0, 1):
+            e, whole = innermost, []
+            for depth in range(1, 105):
+                e = e & (i != pa.scalar(5, pa.int32())) if (start + depth) % 2 else e | (i == pa.scalar(2, pa.int32()))
+                assert data.scanner(["i"], e).to_reader().read_all().equals(table.filter(e))
+                whole.append(data.last_scan.rest is None)
+            assert whole == [depth <= sum(whole) for depth in range(1, 105)] and sum(whole) in (99, 100)
 
 
 def test_unknown_pickles(sample, monkeypatch):

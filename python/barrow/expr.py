@@ -73,15 +73,20 @@ def all_of(conditions: list[Condition]) -> Condition:
 
 
 def any_of(conditions: list[Condition]) -> Condition:
-    """One or more conditions joined with |. x == 1 | x == 2 becomes x.isin([1, 2]): there may be thousands of them."""
+    """One or more conditions joined with |. x == 1 | x == 2 becomes x.isin([1, 2]): there may be thousands of them.
+    The lists are the last parts of the result, so that the next | finds them there."""
     lists, others = {}, []
     for c in conditions:
-        (name, op, constants), *more = c.steps
-        if not more and op in (_lib.OP_EQ, _lib.OP_IN):
+        *steps, (_, last, n) = c.steps
+        if last != _lib.OP_OR:
+            steps, n = [*c.steps], 1
+        while n and steps[-1][1] in (_lib.OP_EQ, _lib.OP_IN):       # a test at the end of a part is all of it
+            name, _, constants = steps.pop()
             lists.setdefault(name, []).extend(constants)
-        else:
-            others.append(c)
-    return _joined(_lib.OP_OR, [*(Condition(((name, _lib.OP_IN, tuple(some)),)) for name, some in lists.items()), *others])
+            n -= 1
+        if n:
+            others.append(Condition((*steps, (None, _lib.OP_OR, n))))
+    return _joined(_lib.OP_OR, [*others, *(Condition(((name, _lib.OP_IN, tuple(some)),)) for name, some in lists.items())])
 
 
 def _joined(op: int, conditions: list[Condition]) -> Condition:

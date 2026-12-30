@@ -3,6 +3,7 @@
 import datetime as dt
 import functools
 import gc
+import operator
 import threading
 from pathlib import Path
 
@@ -13,7 +14,7 @@ import pyarrow as pa
 import pytest
 
 import barrow as bw
-from barrow import col
+from barrow import _lib, col
 
 
 @pytest.fixture(scope="module")
@@ -112,6 +113,16 @@ def test_scan(f, trips):
     assert duckdb.sql("select max(fare), count(tip) from s").fetchall() == duckdb.sql("select max(fare), count(tip) from want").fetchall()
     assert f.scan("fare").to_arrow().equals(trips.select(["fare"]))
     assert f.scan([], where).to_arrow().num_rows == want.num_rows
+
+
+def test_or_makes_lists():
+    """x == 1 | x == 2 is one list, whatever stands before and between them."""
+    x, s, either = col("x"), col("s"), functools.partial(functools.reduce, operator.or_)
+    ids, names, both = [x == i for i in range(100)], [s == str(i) for i in range(100)], (x > 1) & (s == "a")
+    for steps, parts in ((1, ids), (3, [s == "a", *ids]), (3, [c for pair in zip(ids, names) for c in pair]), (5, [both, *ids]), (5, [*ids, both]), (6, [*ids, both, *names]),
+                         (3, [s.contains("a"), *ids]), (4, [~(x == 1), *ids]), (1, [x.isin([1, 2]), *ids]), (1, [x.isin([]), *ids]), (3, [either(ids + names), either(names + ids)])):
+        assert len(either(parts).steps) == steps, either(parts).steps
+    assert (both | (x == 2) | (s == "b") | (x == 3)).steps == (*both.steps, ("s", _lib.OP_IN, ("b",)), ("x", _lib.OP_IN, (2, 3)), (None, _lib.OP_OR, 3))
 
 
 def test_libraries_agree(f, trips):
