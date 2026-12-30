@@ -785,7 +785,7 @@ static void check_top(brw_file *f, const table *t, const pred *p, size_t np, siz
 
 static void test_top(void)
 {
-    for (int round = 0; round < 70; round++) {
+    for (int round = 0; round < 98; round++) {
         /* Row groups of many blocks, where a few of them come first, and files of many row groups, where threads finish
          * in any order. */
         bool blocks = round % 7 == 5, groups = round % 7 == 6;

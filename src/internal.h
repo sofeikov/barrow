@@ -356,6 +356,9 @@ void brw_num_test(const brw_cpred *p, const uint64_t *v, size_t n, uint64_t *wor
 brw_i128 brw_num_sum(const brw_node *nd, size_t b0, size_t nb);
 /* Smallest and largest int64 of these blocks, from stored bounds where possible. I64 only. */
 void brw_num_bounds(const brw_node *nd, size_t b0, size_t nb, int64_t *min, int64_t *max);
+/* The bits of up to four values of block b, for a guess at the smallest and the largest one: both are among them, but
+ * for a dictionary, runs or a sparse node of doubles with both signs. Returns how many, or 0 for raw doubles. */
+int brw_num_ends(const brw_node *nd, size_t b, uint64_t end[4]);
 
 /* Codes of a dictionary (the I64 node nd->kid[0]) as uint16. */
 void brw_codes_decode(const brw_node *codes, size_t b0, size_t nb, uint16_t *out);

@@ -33,4 +33,4 @@ DYLD_INSERT_LIBRARIES=$(cc -print-file-name=libclang_rt.asan_osx_dynamic.dylib) 
     BARROW_LIB=build/asan/libbarrow.dylib .venv/bin/python -m pytest -q tests/py
 ```
 
-On Linux, use `LD_PRELOAD=$(cc -print-file-name=libasan.so)` and `ASAN_OPTIONS=detect_leaks=0`.
+On Linux, use `LD_PRELOAD="$(cc -print-file-name=libasan.so) $(cc -print-file-name=libstdc++.so)"` and `ASAN_OPTIONS=detect_leaks=0`. Without `libstdc++`, the sanitizer ends the process at the first C++ exception inside DuckDB, and pytest shows no message.

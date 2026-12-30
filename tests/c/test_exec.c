@@ -4,6 +4,7 @@
  * its ideas switched off in several ways, and must give what the evaluator gives. */
 #include "frames.h"
 
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
@@ -175,9 +176,9 @@ static void put_num(uint8_t *to, size_t w, uint64_t x)
 
 static void fill_array(const column *c, size_t from, size_t n, struct ArrowArray *a)
 {
+    if (c->type.is_null) { *a = (struct ArrowArray){ .length = (int64_t)n, .null_count = (int64_t)n }; return; }
     uint8_t *bits = c->valid ? mem((n + 7) / 8) : NULL;
     size_t w = c->type.width;
-    if (c->type.is_null) { *a = (struct ArrowArray){ .length = (int64_t)n, .null_count = (int64_t)n }; return; }
     *a = (struct ArrowArray){ .length = (int64_t)n, .null_count = c->valid ? -1 : 0, .n_buffers = is_str(c) ? 3 : 2, .buffers = mem(24) };
     for (size_t i = 0; bits && i < n; i++) put_bit(bits, i, c->valid[from + i]);
     a->buffers[0] = bits;
@@ -928,7 +929,15 @@ static bool fails(const brw_query *q, const char *why)
 }
 
 static atomic_int until_none;       /* so many calls from now, there is no memory */
-static bool none_left(void) { return atomic_load(&until_none) > 0 && atomic_fetch_sub(&until_none, 1) == 1; }
+static atomic_bool for_good;        /* also for all calls after that one */
+static bool none_left(void)
+{
+    if (atomic_load(&until_none) <= 0) return false;
+    int left = atomic_fetch_sub(&until_none, 1);
+    if (left > 1) return false;
+    if (atomic_load(&for_good)) atomic_store(&until_none, 1);
+    return left == 1 || atomic_load(&for_good);
+}
 
 /* The library calls these, as it is linked into the test. */
 void *calloc(size_t n, size_t size)
@@ -942,6 +951,14 @@ void *realloc(void *p, size_t n)
     if (q && p) memcpy(q, p, brw_min(n, size_of_block(p)));
     if (q) free(p);
     return q;
+}
+
+static atomic_bool arenas;          /* whether these fail as well */
+int posix_memalign(void **p, size_t align, size_t n)
+{
+    void *q = atomic_load(&arenas) && none_left() ? NULL : aligned_alloc(align, (n + align - 1) / align * align);
+    if (q) *p = q;
+    return q ? 0 : ENOMEM;
 }
 
 /* The caller gets the error of a thread of the pool, also when it had another one before. */
@@ -982,31 +999,43 @@ static void test_failures(void)
             CHECK(failed == none, "way %d, call %d without memory: %s", way, k, failed ? "an error without cause" : "no error, or another one");
         }
     }
-    /* The first rows: by text, by numbers, and without an order. The memory for copies of text is not part of this,
-     * because it comes from malloc, and the functions that read text end the process without it. */
+    /* The first rows, by numbers and without an order. When a thread has no memory, one thread tries again. Text is not
+     * part of this, because the functions that read it end the process without memory. */
     brw_close(f);
     write_table(&t, FACTS, 2048);
     f = brw_open(FACTS, 0);
     NEED(f, "%s", brw_last_error());
-    int64_t *rows = mem(5000 * sizeof *rows), *want = mem(5000 * sizeof *want);
-    for (int way = 0; way < 4; way++) {
-        const brw_order by[] = { { way == 1 ? 1 : 2, way == 3 ? BRW_ORDER_DESC : 0 }, { 0, 0 } };
-        const int norder = way == 2 ? 0 : 2;
-        const int64_t n = way == 3 ? 300 : 5000;
-        CHECK(brw_top(f, NULL, 0, by, norder, n, 1, want) == n, "way %d: %s", way, brw_last_error());
+    enum { MOST = 5000 };
+    int64_t *rows = mem(MOST * sizeof *rows), *want = mem(MOST * sizeof *want);
+    const int64_t least = 1;
+    const brw_pred ones = { .col = 1, .op = BRW_OP_EQ, .i64 = &least, .nvals = 1 };
+    atomic_store(&arenas, true);
+    for (int way = 0; way < 3; way++) {
+        const brw_order by[] = { { 1, 0 }, { 0, BRW_ORDER_DESC } };
+        const int norder = way == 2 ? 0 : 2 - way;
+        int64_t n = brw_top(f, &ones, 1, by, norder, MOST, 1, want);
+        CHECK(n == MOST, "way %d: %s", way, brw_last_error());
+        brw_drop_cache(f);
         atomic_store(&until_none, INT_MAX);
-        CHECK(brw_top(f, NULL, 0, by, norder, n, 8, rows) == n, "way %d: %s", way, brw_last_error());
+        CHECK(brw_top(f, &ones, 1, by, norder, MOST, 8, rows) == n, "way %d: %s", way, brw_last_error());
         const int calls = INT_MAX - atomic_exchange(&until_none, 0);
-        for (int i = 0; i < 100; i++) {
-            const int k = calls <= 100 ? i + 1 : 1 + (int)((int64_t)i * calls / 100);
+        int errors = 0;
+        for (int i = 0; i < 200; i++) {
+            const int k = 1 + (int)((int64_t)(i / 2) * calls / 100);
+            brw_drop_cache(f);
             brw_fail("an earlier error");
+            atomic_store(&for_good, i % 2);
             atomic_store(&until_none, k);
-            int64_t got = brw_top(f, NULL, 0, by, norder, n, 8, rows);
-            bool none = atomic_exchange(&until_none, 0) <= 0;
-            if (none) CHECK(got == -1 && strstr(brw_last_error(), "out of memory"), "the first rows, way %d, call %d without memory: %lld, %s", way, k, (long long)got, brw_last_error());
-            else CHECK(got == n && !memcmp(rows, want, (size_t)n * sizeof *rows), "the first rows, way %d, call %d: other rows, or an error without cause", way, k);
+            int64_t got = brw_top(f, &ones, 1, by, norder, MOST, 8, rows);
+            atomic_store(&until_none, 0);
+            errors += got < 0;
+            if (got < 0) CHECK(i % 2 && strstr(brw_last_error(), "out of memory"), "way %d, call %d without memory: %s", way, k, brw_last_error());
+            else CHECK(got == n && !memcmp(rows, want, (size_t)n * sizeof *rows), "way %d, call %d without memory: other rows", way, k);
         }
+        CHECK(errors > 20, "way %d: %d errors, %d calls", way, errors, calls);
     }
+    atomic_store(&for_good, false);
+    atomic_store(&arenas, false);
     free(rows);
     free(want);
     share_all(false);

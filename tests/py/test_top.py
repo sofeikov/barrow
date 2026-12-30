@@ -45,7 +45,7 @@ def cases(draw, rows=ROWS):
     order = st.tuples(st.sampled_from(range(len(cols))), st.booleans(), st.sampled_from(["last", "last", "first"]))
     return Case(cols, draw(all_tests(cols, "c")), draw(st.lists(order, max_size=3)), draw(st.sampled_from([0, 1, 3, 10, 100, 1500, n, n + 1])),
                 draw(st.sampled_from([0, 0, 0, 1, 10, 1000, n])), draw(RG_ROWS), draw(st.sampled_from(["fast", "auto", "small"])),
-                draw(st.sampled_from([1, 4])), draw(st.booleans()))
+                draw(st.sampled_from([1, 8])), draw(st.booleans()))
 
 
 def check(case: Case) -> None:

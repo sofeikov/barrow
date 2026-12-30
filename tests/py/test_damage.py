@@ -184,6 +184,24 @@ def test_stream(good, tmp_path, threads):
         assert g.query(bw.sum("x"), where=col("id") < GROUP) == f.query(bw.sum("x"), where=col("id") < GROUP)
 
 
+def test_top_and_later_damage(tmp_path):
+    """The first rows come out when the damage is in a part that they do not need, on any number of threads. Threads read ahead."""
+    n = 8 * 36 * 1024
+    table = pa.table({"id": np.arange(n), "text": [f"https://example.com/{i * 7919 % n}/{i % 13}" for i in range(n)]})
+    bw.write_table(table, tmp_path / "good.brw", rg_rows=n // 8)
+    at, size = layout((tmp_path / "good.brw").read_bytes())[2][2 * 7 + 1]
+    bad = changed(tmp_path / "good.brw", tmp_path / "bad.brw", at + size // 2)
+    want = [i for i, text in enumerate(table["text"].to_pylist()) if "7" in text][:40_000]
+    for threads in (1, 8):
+        for _ in range(5):
+            with bw.open(bad) as f:
+                got = f.top(40_000, columns=["id"], where=col("text").contains("7"), threads=threads)["id"].to_pylist()
+                assert got == want
+                assert f.top(3, "id", ["id"], col("text").contains("7"), threads=threads)["id"].to_pylist() == got[:3]
+                with pytest.raises(bw.BarrowError, match="column 1 'text', row group 7: .*checksum"):
+                    f.top(n, columns=["id"], where=col("text").contains("7"), threads=threads)
+
+
 @pytest.mark.parametrize("first", ["query", "scan", "take", "verify"])
 def test_checked_once(good, right, tmp_path, first):
     """A chunk that matched its checksum is not compared again before drop_cache(). A scan does not do it either."""
