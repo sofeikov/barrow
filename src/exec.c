@@ -459,6 +459,8 @@ static int check_sums(const x_query *x, const x_part *p)
 
 /* ---- the order of the result ---- */
 
+#define MOST_BEST 16384         /* with a larger limit, the tasks share no bound */
+
 /* A group, with what mostly decides its place: numbers that sort like `order_by` and like the
  * first key, each with nulls last. */
 typedef struct {
@@ -479,6 +481,13 @@ typedef struct {
     bool sorted;
     bool rounded;               /* the keys of `order_by` are only 64 bits of a longer value */
     size_t ntasks, n;
+    /* The best `limit` places by key[0] of all groups that the tasks found so far, with the last one on top. When there are so many,
+     * no group whose place is behind `bound` can be in the result. Many groups may have the same count, and this saves most
+     * comparisons of their keys. */
+    uint64_t *best;
+    size_t nbest;
+    _Atomic uint64_t bound;
+    pthread_mutex_t lock;
     found *task;
     ref *order;                 /* the rows of the result */
     uint64_t **num, **valid;    /* its columns. Numbers of 128 bits take two places each */
@@ -586,27 +595,61 @@ static void sift(const result *r, ref *v, size_t n, size_t i, bool last_on_top)
 #undef ABOVE
 }
 
-/* The first `want` of the n groups of a task, in any order. */
-static void select_first(const result *r, size_t task, size_t n, size_t want, ref *out)
+static uint64_t place(const ref *e) { return e->null[0] ? UINT64_MAX : e->key[0]; }
+
+/* The first `want` of the n groups of a task, in any order, without those behind the bound. Returns how many there are. */
+static size_t select_first(const result *r, size_t task, size_t n, size_t want, ref *out)
 {
     ref some[256];
-    if (want == 0) return;
-    make_refs(r, task, 0, want, out);
-    if (r->sorted) add_second(r, task, out, want);
-    if (want == n) return;
-    for (size_t i = want / 2; i-- > 0;) sift(r, out, want, i, true);
-    for (size_t from = want, m; from < n; from += m) {
+    uint64_t bound = atomic_load(&r->bound);
+    size_t have = 0;
+    if (want == n && bound == UINT64_MAX) {
+        make_refs(r, task, 0, n, out);
+        if (r->sorted && n) add_second(r, task, out, n);
+        return n;
+    }
+    for (size_t from = 0, m; want > 0 && from < n; from += m) {
         m = brw_min(256, n - from);
         make_refs(r, task, from, m, some);
         for (size_t g = 0; g < m; g++) {
             ref *e = &some[g];
-            if (e->null[0] > out->null[0] || (e->null[0] == out->null[0] && e->key[0] > out->key[0])) continue;
+            if (place(e) > bound || (have == want && place(e) > place(out))) continue;
             add_second(r, task, e, 1);              /* of few, as it may read a string */
-            if (!before(r, e, out)) continue;
-            out[0] = *e;
-            sift(r, out, want, 0, true);
+            if (have < want) {
+                out[have++] = *e;
+                if (have == want) for (size_t i = want / 2; i-- > 0;) sift(r, out, want, i, true);
+            } else if (before(r, e, out)) {
+                out[0] = *e;
+                sift(r, out, want, 0, true);
+            }
         }
     }
+    return have;
+}
+
+/* Take the places of the groups that a task keeps, in order, into account for the bound. */
+static void tighten(result *r, const ref *e, size_t n)
+{
+    size_t want = (size_t)r->x->q->limit;
+    uint64_t *v = r->best;
+    pthread_mutex_lock(&r->lock);
+    for (size_t k = 0; k < n; k++) {
+        uint64_t at = place(&e[k]);
+        size_t i = 0;
+        if (r->nbest < want) {                      /* up from the end */
+            for (i = r->nbest++; i > 0 && v[(i - 1) / 2] < at; i = (i - 1) / 2) v[i] = v[(i - 1) / 2];
+        } else {                                    /* down from the top, whose place is free now */
+            if (at >= v[0]) break;
+            for (size_t c; (c = 2 * i + 1) < want; i = c) {
+                if (c + 1 < want && v[c + 1] > v[c]) c++;
+                if (v[c] <= at) break;
+                v[i] = v[c];
+            }
+        }
+        v[i] = at;
+    }
+    if (r->nbest == want) atomic_store(&r->bound, v[0]);
+    pthread_mutex_unlock(&r->lock);
 }
 
 static void merge_sort(const result *r, ref *v, ref *tmp, size_t n)
@@ -657,8 +700,9 @@ static int keep_groups(x_query *x, size_t task, const x_part *p, void *ctx)
     if (!(f->ref = brw_alloc_raw(&f->arena, want * sizeof *f->ref))) return -1;
     if (r->sorted && !(tmp = brw_alloc_raw(&f->arena, want * sizeof *tmp))) return -1;
     f->p = *p;
-    select_first(r, task, p->n, want, f->ref);
+    want = select_first(r, task, p->n, want, f->ref);
     if (r->sorted) merge_sort(r, f->ref, tmp, want);
+    if (r->best) tighten(r, f->ref, want);
     return copy_groups(x, p, want, f);
 }
 
@@ -668,6 +712,8 @@ static int begin_result(x_query *x, size_t ntasks, void *ctx)
     r->ntasks = ntasks;
     r->sorted = x->q->order_by >= 0 || x->q->limit >= 0;
     r->task = brw_alloc(&x->arena, ntasks * sizeof *r->task);
+    int64_t limit = x->q->limit;
+    if (ntasks > 1 && x->q->order_by >= 0 && limit > 0 && limit <= MOST_BEST && !(r->best = brw_alloc_raw(&x->arena, (size_t)limit * sizeof *r->best))) return -1;
     return r->task ? 0 : -1;
 }
 
@@ -937,7 +983,7 @@ static void run_task(void *ctx, size_t task, int worker)
 static int run(x_query *x, struct ArrowArray *out, struct ArrowSchema *schema)
 {
     int o = x->q->order_by;
-    result r = { .x = x, .rounded = o >= 0 && (output_type(x, o)->cls == BRW_CLS_STR || is_wide(x, o)) };
+    result r = { .x = x, .bound = UINT64_MAX, .lock = PTHREAD_MUTEX_INITIALIZER, .rounded = o >= 0 && (output_type(x, o)->cls == BRW_CLS_STR || is_wide(x, o)) };
     x->nthreads = x->q->nthreads;
     x->nworkers = brw_workers(x->nthreads);
     x->worker = brw_alloc(&x->arena, (size_t)x->nworkers * sizeof *x->worker);

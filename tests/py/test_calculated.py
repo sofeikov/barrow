@@ -1,0 +1,218 @@
+"""Values that are calculated for each row, as group keys and in aggregates: through the API, against DuckDB and Python."""
+
+import datetime as dt
+import math
+from decimal import Decimal as D
+
+import duckdb
+import numpy as np
+import pyarrow as pa
+import pytest
+
+import barrow as bw
+from barrow import col, when
+
+N = 20_000
+UNITS = ["year", "quarter", "month", "week", "day", "hour", "minute", "second"]
+PARTS = {"year": "year", "quarter": "quarter", "month": "month", "day": "day", "dayofyear": "dayofyear", "isoweekday": "isodow", "week": "week", "isoyear": "isoyear",
+         "hour": "hour", "minute": "minute", "second": "second"}
+
+
+@pytest.fixture(scope="module")
+def data(tmp_path_factory):
+    """One row for each `id`. The times are all over the years that Python knows, and close to 1970 and to the ends of years."""
+    rng = np.random.default_rng(3)
+    first, last = (int(np.datetime64(d, "s").astype(np.int64)) for d in ("0001-01-01", "9999-12-31T23:59:59"))
+    seconds = np.concatenate([rng.integers(first, last, N // 4), rng.integers(-10**6, 10**6, N // 4), rng.integers(0, 2 * 10**9, N // 4),
+                              (rng.integers(1900, 2100, N // 4) - 1970).astype("M8[Y]").astype("M8[s]").astype(np.int64) + rng.integers(-5 * 86400, 5 * 86400, N // 4)])
+    mask = rng.random(N) < 0.1
+    micros = seconds * 10**6 + rng.integers(0, 10**6, N)
+    near = np.clip(seconds, -9 * 10**9, 9 * 10**9) * 10**9 + rng.integers(0, 10**9, N)         # nanoseconds end in 2262
+    letters = np.array(["a", "é", "€", "𝄞", ""])
+    table = pa.table({
+        "id": np.arange(N), "s": pa.array(seconds, pa.timestamp("s"), mask=mask), "ms": pa.array(micros // 1000, pa.timestamp("ms"), mask=mask), "us": pa.array(micros, pa.timestamp("us"), mask=mask),
+        "ns": pa.array(near, pa.timestamp("ns"), mask=mask), "day": pa.array((seconds // 86400).astype(np.int32), pa.date32(), mask=mask), "utc": pa.array(micros, pa.timestamp("us", "UTC"), mask=mask),
+        "time": pa.array(rng.integers(0, 86400 * 10**6, N), pa.time64("us"), mask=mask), "i": pa.array(rng.integers(-1000, 1000, N), pa.int32(), mask=mask), "big": rng.integers(-2**62, 2**62, N), "x": np.round(rng.normal(0, 100, N), 2),
+        "dec": pa.array([D(int(v)).scaleb(-2) for v in rng.integers(-10**6, 10**6, N)], pa.decimal128(10, 2)), "text": pa.array(["".join(rng.choice(letters, k)) for k in rng.integers(0, 6, N)], mask=mask),
+        "b": pa.array(rng.random(N) < 0.5, mask=mask), "raw": pa.array([b"x"] * N, pa.binary())})
+    path = tmp_path_factory.mktemp("calculated") / "t.brw"
+    bw.write_table(table, path, rg_rows=4096)
+    con = duckdb.connect()
+    con.execute("SET TimeZone = 'UTC'")
+    con.register("source", table)
+    con.execute("CREATE TABLE t AS FROM source")
+    with bw.open(path) as f:
+        yield f, con, table
+
+
+def each(data, *values, **options) -> list:
+    """The values for each row: as the smallest of a group that has one row, and as keys."""
+    f, _, _ = data
+    out = f.query([bw.min(v) for v in values], group_by="id", order_by="id", **options)
+    keys = f.query(bw.count(), group_by=["id", *values], order_by="id", **options)
+    assert [c.to_pylist() for c in keys.columns[1:-1]] == [c.to_pylist() for c in out.columns[1:]]
+    return out.columns[1:]
+
+
+def test_parts_of_times(data):
+    _, con, _ = data
+    for x in ("s", "ms", "us", "ns", "day", "utc"):
+        got = each(data, *(getattr(col(x), p)() for p in PARTS))
+        given = f"{x}::TIMESTAMP" if x != "day" else x
+        want = con.sql(f"SELECT {', '.join(f'{sql}({given}) AS {p}' for p, sql in PARTS.items())} FROM t ORDER BY id").to_arrow_table()
+        for p, a, b in zip(PARTS, got, want.columns):
+            assert a.type == pa.int64() and a.to_pylist() == b.to_pylist(), (x, p)
+    got, want = each(data, *(getattr(col("time"), p)() for p in ("hour", "minute", "second"))), con.sql("SELECT hour(time), minute(time), second(time)::BIGINT FROM t ORDER BY id").to_arrow_table()
+    assert [c.to_pylist() for c in got] == [c.to_pylist() for c in want.columns]
+
+
+def test_trunc(data):
+    _, con, table = data
+    for x in ("s", "ms", "us", "ns", "day", "utc"):
+        got = each(data, *(col(x).trunc(u) for u in UNITS))
+        want = con.sql(f"SELECT {', '.join(f"date_trunc('{u}', {x}::TIMESTAMP)" for u in UNITS)} FROM t ORDER BY id").to_arrow_table()
+        for u, a, b in zip(UNITS, got, want.columns):
+            assert a.type == table[x].type and a.cast(pa.timestamp("us")).to_pylist() == b.to_pylist(), (x, u)
+    out = each(data, col("time").trunc("hour"))[0]
+    assert out.type == pa.time64("us") and out.to_pylist() == [v and v.replace(minute=0, second=0, microsecond=0) for v in table["time"].to_pylist()]
+
+
+def test_cast(data):
+    _, _, table = data
+    times = {"s": ("timestamp[s]", 1), "ms": ("timestamp[ms]", 10**3), "us": ("timestamp[us]", 10**6), "day": ("date32", 0)}
+    for x, (_, a) in times.items():
+        got = each(data, *(col(x).cast(t) for t, _ in times.values()))
+        given = [v if v is None else v * (1 if a else 86400) for v in table[x].cast(pa.int64() if a else pa.int32()).to_pylist()]
+        for (t, b), c in zip(times.values(), got):
+            assert c.type == pa.type_for_alias(t)
+            assert c.cast(pa.int64() if b else pa.int32()).to_pylist() == [v if v is None else v * b // max(a, 1) if b else v // max(a, 1) // 86400 for v in given], (x, t)       # rounded down
+    i, us = col("i"), col("us")
+    got = each(data, us.cast("int64"), us.cast(pa.int64()).cast(pa.timestamp("us")), i.cast("int16"), i.cast("float64"), col("dec").cast("float64"), col("b").cast("int8"), (i // 2000).cast("int8"), i.cast(pa.duration("s")))
+    assert [c.type for c in got] == [pa.int64(), pa.timestamp("us"), pa.int16(), pa.float64(), pa.float64(), pa.int8(), pa.int8(), pa.duration("s")]
+    for a, b in zip(got, [table["us"].cast(pa.int64()), table["us"], table["i"], table["i"], pa.array([float(v) for v in table["dec"].to_pylist()]), table["b"].cast(pa.int8())]):
+        assert a.to_pylist() == b.to_pylist()
+    f = data[0]
+    for x, error, why in ((i.cast("int8"), bw.BarrowError, "does not fit into the type 'c'"), (i.cast("uint32"), bw.BarrowError, "does not fit"), (col("us").cast("timestamp[ns]"), bw.BarrowError, "does not fit|more than int64"),
+                          (col("x").cast("int64"), TypeError, "cannot become"), (col("dec").cast("int64"), TypeError, "cannot become"), (col("us").cast(pa.timestamp("us", "UTC")), TypeError, "cannot become"),
+                          (col("text").cast("int64"), TypeError, "cannot become"), (i.cast("string"), TypeError, "cannot become"), (i.cast("uint64"), bw.BarrowError, "cannot become one of type 'L'"), (col("time").cast("date32"), TypeError, "cannot become")):
+        with pytest.raises(error, match=why):
+            f.query(bw.count(), group_by=x)
+
+
+def test_whole_numbers(data):
+    """// and % round down as in Python, also for the smallest and the largest numbers."""
+    _, _, table = data
+    i, big = table["i"].to_pylist(), table["big"].to_pylist()
+    for n in (1, 2, 3, 7, 60, 1000, 10**9 + 7, 2**62, 2**63 - 1):
+        a, b, c, d = each(data, col("i") // n, col("i") % n, col("big") // n, col("big") % n)
+        assert a.to_pylist() == [v if v is None else v // n for v in i] and b.to_pylist() == [v if v is None else v % n for v in i]
+        assert c.to_pylist() == [v // n for v in big] and d.to_pylist() == [v % n for v in big]
+    a, b, c = each(data, col("i") * 3 - col("i") * col("i"), 5 - col("i"), -col("big"))
+    assert a.to_pylist() == [v if v is None else v * 3 - v * v for v in i] and b.to_pylist() == [v if v is None else 5 - v for v in i] and c.to_pylist() == [-v for v in big]
+    assert a.type == b.type == c.type == pa.int64()
+    assert data[0].query(bw.sum(col("i") * 1.5)).column(0)[0].as_py() == sum(v for v in i if v is not None) * 1.5
+
+
+def test_text(data):
+    _, _, table = data
+    text = table["text"].to_pylist()
+    a, b, c, e = each(data, col("text").length(), col("text").byte_length(), when(col("b") == True, col("text")).otherwise("ü").length(),  # noqa: E712
+                      when(col("i") > 0, "yes").when(col("i") < 0, col("text")).otherwise("nothing at all"))
+    assert a.to_pylist() == [v if v is None else len(v) for v in text] and b.to_pylist() == [v if v is None else len(v.encode()) for v in text]
+    assert c.to_pylist() == [(v if v is None else len(v)) if x else 1 for v, x in zip(text, table["b"].to_pylist())]
+    assert e.type == pa.string() and e.to_pylist() == ["nothing at all" if x is None or x == 0 else "yes" if x > 0 else v for v, x in zip(text, table["i"].to_pylist())]
+
+
+def test_when(data):
+    """Constants take the type of their neighbours, and without `otherwise` the rest is null."""
+    _, _, table = data
+    c, chosen = col("i") > 0, [v is not None and v > 0 for v in table["i"].to_pylist()]
+    day, moment = dt.date(2000, 2, 29), dt.datetime(1999, 12, 31, 23, 59, 59)
+    cases = [(col("day"), day, day), (col("us"), moment, moment), (col("ms"), day, dt.datetime(2000, 2, 29)), (col("s"), np.datetime64("2000-02-29T01"), dt.datetime(2000, 2, 29, 1)), (col("time"), dt.time(1, 2), dt.time(1, 2)),
+             (col("i"), 7, 7), (col("x"), 7, 7.0), (col("dec"), D("1.5"), D("1.50")), (col("i"), 0.5, 0.5), (col("b"), True, True), (col("text"), "é", "é"), (col("day"), None, None)]
+    for x, given, value in cases:
+        a, b, d = each(data, when(c, x).otherwise(given), when(c, given).otherwise(x), when(c, x))
+        column = table[x.name].to_pylist()
+        assert a.to_pylist() == [v if y else value for v, y in zip(column, chosen)], x
+        assert b.to_pylist() == [value if y else v for v, y in zip(column, chosen)], x
+        assert d.type == table[x.name].type and d.to_pylist() == [v if y else None for v, y in zip(column, chosen)], x
+    a, b, d, e = each(data, when(c, day), when(c, 1).when(~c, 2), when(c, when(col("b") == True, 1).otherwise(2)).otherwise(3), when(c, True).otherwise(False))  # noqa: E712
+    assert (a.type, b.type, d.type, e.type) == (pa.date32(), pa.int64(), pa.int64(), pa.bool_()) and e.to_pylist() == chosen
+    assert d.to_pylist() == [(1 if x else 2) if y else 3 for x, y in zip(table["b"].to_pylist(), chosen)]
+    # An error counts only for the rows that choose it.
+    assert data[0].query(bw.sum(when(col("big").between(-10, 10), col("big") * col("big")).otherwise(1))).column(0)[0].as_py() >= N
+    f = data[0]
+    for x, error, why in ((when(c, col("text")).otherwise(1), bw.BarrowError, "between a string and a number"), (when(c, col("day")).otherwise(col("us")), bw.BarrowError, "between a value of type"),
+                          (when(c, col("s")).otherwise(dt.datetime(2000, 1, 1, 0, 0, 0, 5)), ValueError, "is not a value of type"), (when(c, col("us")).otherwise(dt.datetime(2000, 1, 1, tzinfo=dt.timezone.utc)), ValueError, "time zone"),
+                          (when(c, col("day")).otherwise(5), bw.BarrowError, "between a value of type"),
+                          (when(c, col("raw")).otherwise("a"), bw.BarrowError, "between text and binary"), (when(c, col("raw")).otherwise(col("text")), bw.BarrowError, "between text and binary")):
+        with pytest.raises(error, match=why):
+            f.query(bw.count(), group_by=x)
+
+
+def test_conditions_as_keys(data):
+    """True, false, or null as in SQL."""
+    f, con, _ = data
+    for c, sql in ((col("i") > 5, "i > 5"), (~(col("i") > 5), "NOT i > 5"), ((col("i") > 5) | (col("x") > 0), "i > 5 OR x > 0"), (col("text").contains("é"), "contains(text, 'é')"), (col("i").is_null(), "i IS NULL")):
+        got = f.query([bw.count(), bw.sum("x")], group_by=[c])
+        assert got.schema.names == ["expr", "count", "sum_x"] and got.schema.types[0] == pa.bool_()
+        want = con.sql(f"SELECT {sql} AS k, count(*), sum(x) FROM t GROUP BY 1 ORDER BY 1 NULLS LAST").fetchall()
+        assert [(k, n, pytest.approx(s)) for k, n, s in want] == list(zip(*(c.to_pylist() for c in got.columns)))
+
+
+def test_groups(data):
+    """With conditions, threads, an order and a limit, and without each idea of the engine."""
+    f, con, _ = data
+    keys = [col("us").trunc("day").alias("day"), when(col("i") > 0, col("text")).otherwise("").alias("t")]
+    for threads in (1, 2, 8):
+        for off in ({}, {"zonemap": False}, {"pushdown": False}, {"late": False}, {"dict_group": False}):
+            for where, sql in ((None, "true"), (col("x") > 50, "x > 50"), (col("id") < 10, "id < 10")):
+                got = f.query([bw.count(), bw.sum(col("i") + 1), bw.max(col("text").length()), bw.count_distinct(col("i") % 10)], where, keys, order_by=1, descending=True, limit=300, threads=threads, **off)
+                assert got.schema.names == ["day", "t", "count", "sum_expr", "max_expr", "count_distinct_expr"]
+                want = con.sql(f"""SELECT date_trunc('day', us) AS day, CASE WHEN i > 0 THEN text ELSE '' END AS t, count(*), sum(i + 1)::BIGINT AS s, max(length(text)), count(DISTINCT i % 10 + 10 * (i % 10 < 0)::INT)
+                                   FROM t WHERE {sql} GROUP BY 1, 2 ORDER BY s DESC NULLS LAST, 1 NULLS LAST, 2 NULLS LAST LIMIT 300""").to_arrow_table()
+                assert [c.to_pylist() for c in got.columns] == [c.to_pylist() for c in want.columns], (threads, off, sql)
+    # Groups of what only few row groups have
+    assert f.query(bw.count(), col("id").between(5, 9), col("id") // 2).to_pydict() == {"expr": [2, 3, 4], "count": [1, 2, 2]}
+
+
+def test_names(data):
+    f, _, _ = data
+    out = f.query([bw.sum(col("i").alias("n")), bw.sum(col("i") + 1), bw.min((col("i") + 1).alias("m")), bw.count()], group_by=[col("b").alias("i"), col("b"), "b", col("i") // 500, (col("i") % 2).alias("odd")])
+    assert out.schema.names == ["i", "b", "b_2", "expr", "odd", "sum_n", "sum_expr", "min_m", "count"]
+    assert f.query(bw.count(), group_by=(col("i") % 2).alias("odd"), order_by="odd").schema.names == ["odd", "count"]
+
+
+def test_joined(data, tmp_path):
+    f, con, _ = data
+    zones = pa.table({"k": np.arange(-1000, 1000, 3), "zone": [f"z{i % 5}" for i in range(667)]})
+    bw.write_table(zones, tmp_path / "z.brw")
+    con.register("z", zones)
+    with bw.open(tmp_path / "z.brw") as z:
+        got = f.query([bw.count(), bw.sum(col("i") * 2)], group_by=[bw.dim("zone"), col("us").isoweekday().alias("w")], join=bw.Join(z, ("i", "k"), col("zone") != "z1"))
+    want = con.sql("SELECT zone, isodow(us), count(*), sum(i * 2)::BIGINT FROM t JOIN z ON i = k WHERE zone <> 'z1' GROUP BY 1, 2 ORDER BY 1, 2 NULLS LAST").fetchall()
+    assert list(zip(*(c.to_pylist() for c in got.columns))) == want
+
+
+def test_wrong_expressions(data):
+    f, _, _ = data
+    i = col("i")
+    for error, why, call in (
+            (ValueError, "a positive constant, not 0", lambda: i // 0), (ValueError, "not -2", lambda: i % -2), (TypeError, "integer", lambda: i // 2.5), (TypeError, "a constant on the right", lambda: i // i),
+            (ValueError, "the unit is 'fortnight'; it can be year", lambda: col("us").trunc("fortnight")), (TypeError, "when takes a condition", lambda: when(True, 1)), (TypeError, "when takes a condition", lambda: when(i > 1, 1).when(i, 2)),
+            (TypeError, "an expression has columns and numbers", lambda: when(i > 1, b"x")), (TypeError, "not an expression", lambda: when(i + 1 > 5, 1)), (TypeError, "the year of a value of type int32", lambda: f.query(bw.count(), group_by=i.year())),
+            (TypeError, "the length of a value of type int32", lambda: f.query(bw.count(), group_by=i.length())), (TypeError, "the day of a value of type time64", lambda: f.query(bw.count(), group_by=col("time").trunc("day"))),
+            (bw.BarrowError, "needs an integer", lambda: f.query(bw.count(), group_by=col("x") // 2)), (bw.BarrowError, "not a number", lambda: f.query(bw.sum(col("us") + 1))), (bw.BarrowError, "no column 'nope'", lambda: f.query(bw.count(), group_by=col("nope") // 2)),
+            (bw.BarrowError, "more than int64 in some row", lambda: f.query(bw.sum(col("big") * 3))), (ValueError, "too long", lambda: f.query(bw.count(), group_by=weeks(20)))):
+        with pytest.raises(error, match=why):
+            call()
+    assert f.query(bw.sum(col("big") * 3 * 1.0)).column(0)[0].as_py() is not None          # a float is the way out
+    assert math.isfinite(f.query(bw.avg(col("big").cast("float64") * 3)).column(0)[0].as_py())
+
+
+def weeks(n: int):
+    """Each part of it needs the one inside several times."""
+    x = col("us")
+    for _ in range(n):
+        x = x.week().cast("timestamp[us]")
+    return x

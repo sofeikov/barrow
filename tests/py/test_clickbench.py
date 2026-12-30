@@ -10,9 +10,9 @@ from clickbench import QUERIES
 
 import barrow as bw
 
-# Who answers in bw.sql. DuckDB has the rest.
-BARROW = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 30, 31, 32, 33, 36, 37, 38, 40, 41}
-BOTH = {34, 35}
+# Who answers in bw.sql.
+BOTH = {27, 28, 34, 35}
+BARROW = {*range(43)} - BOTH
 PARTS = re.compile(r"(SELECT .*?)( FROM hits(?: WHERE (.*?))?(?: GROUP BY .*?)?)(?: ORDER BY (.*?))?(?: LIMIT (\d+))?(?: OFFSET (\d+))?")
 
 
@@ -49,7 +49,7 @@ def test_own_sql(con, number):
     con.execute("CREATE OR REPLACE TEMP TABLE got AS FROM own")
     con.unregister("own")
     way = bw.explain(QUERIES[number], hits=data.file)
-    assert way.startswith("barrow answers it" if number in BARROW else "barrow makes the groups" if number in BOTH else "DuckDB answers it"), way
+    assert way.startswith("barrow answers it" if number in BARROW else "barrow makes the groups"), way
     check(con, number)
 
 

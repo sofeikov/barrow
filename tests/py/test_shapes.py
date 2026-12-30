@@ -172,7 +172,7 @@ def an_aggregate(rng, fact: list[Column]) -> Aggregate:
     if rng.random() < 0.2:
         e, sql = expression(rng, [f"c{i}" for i, c in enumerate(fact) if c.type in INTS + FLOATS])
         if isinstance(e, bw.Expr) and not isinstance(e, bw.Column):
-            return Aggregate(kind, sql, getattr(bw, kind)(e), kind in ("sum", "avg"))
+            return Aggregate(kind, f"({sql} * 1::DOUBLE)", getattr(bw, kind)(e * 1.0), kind in ("sum", "avg"))       # the float makes it float64
     i = rng.integers(len(fact))
     t = fact[i].type
     if kind in ("sum", "avg") and t in TEXTS + TIMES:

@@ -1,22 +1,35 @@
 """What queries are written in: columns, conditions, arithmetic and aggregates. None of it knows a file."""
 
+import operator
 from dataclasses import dataclass
 from typing import Any
 
+import pyarrow as pa
+
 from . import _lib
-from .convert import number
+from .convert import constant, number, type_of
+
+
+UNITS = ("year", "quarter", "month", "week", "day", "hour", "minute", "second")
 
 
 class Expr:
-    """A number for each row: a column, a constant, or arithmetic on them.
+    """A value for each row: a column, a constant, or what is calculated from them.
 
-    With a column of decimals it is computed exactly, as long as there is no float in it and no division.
-    Everything else is computed in float64."""
+    Arithmetic on integers and decimals is exact. What a float takes part in, or a division with /, is computed in float64.
+    A value is null when one that it needs is null."""
 
-    __slots__ = ("steps",)
+    __slots__ = ("name", "steps")
 
-    def __init__(self, steps: tuple):
-        self.steps = steps          # (operation, column or constant) in postfix order
+    def __init__(self, steps: tuple, name: str | None = None):
+        # In postfix order: an operation, and the column, the constant or what else it needs. Those with a str for a name depend on
+        # the type of the value, so File makes them steps of the library.
+        self.steps = steps
+        self.name = name
+
+    def alias(self, name: str) -> "Expr":
+        """The same with a name in the result."""
+        return Expr(self.steps, name)
 
     def __add__(self, other): return _binary(_lib.X_ADD, self, other)
     def __radd__(self, other): return _binary(_lib.X_ADD, other, self)
@@ -28,11 +41,85 @@ class Expr:
     def __rtruediv__(self, other): return _binary(_lib.X_DIV, other, self)
     def __neg__(self): return _binary(_lib.X_MUL, -1, self)
 
+    def __floordiv__(self, n):
+        """Of integers, by a positive constant, and rounded down as in Python: -7 // 2 is -4."""
+        return self._then(_lib.X_IDIV, (_divisor(n), 0))
+
+    def __mod__(self, n):
+        """What // leaves: -7 % 2 is 1."""
+        return self._then(_lib.X_MOD, (_divisor(n), 0))
+
+    def _then(self, op: int | str, x=None) -> "Expr": return Expr((*self.steps, (op, x)))
+
+    def year(self) -> "Expr": return self._then("year")
+
+    def quarter(self) -> "Expr":
+        """1 to 4"""
+        return self._then("quarter")
+
+    def month(self) -> "Expr":
+        """1 to 12"""
+        return self._then("month")
+
+    def day(self) -> "Expr":
+        """The day of the month, from 1."""
+        return self._then("day")
+
+    def dayofyear(self) -> "Expr":
+        """1 to 366"""
+        return self._then("dayofyear")
+
+    def isoweekday(self) -> "Expr":
+        """1 for Monday to 7 for Sunday, as in Python."""
+        return self._then("isoweekday")
+
+    def week(self) -> "Expr":
+        """The ISO week, 1 to 53. The first one has the first Thursday of the year, so it may begin in December."""
+        return self._then("week")
+
+    def isoyear(self) -> "Expr":
+        """The year that the ISO week belongs to."""
+        return self._then("isoyear")
+
+    def hour(self) -> "Expr": return self._then("hour")
+    def minute(self) -> "Expr": return self._then("minute")
+    def second(self) -> "Expr": return self._then("second")
+
+    def trunc(self, unit: str) -> "Expr":
+        """The begin of the year, quarter, month, week, day, hour, minute or second. A week begins on Monday."""
+        if unit not in UNITS:
+            raise ValueError(f"the unit is {unit!r}; it can be {', '.join(UNITS)}")
+        return self._then("trunc", unit)
+
+    def length(self) -> "Expr":
+        """The number of characters of a text: of code points, as len gives it."""
+        return self._then("chars")
+
+    def byte_length(self) -> "Expr":
+        """The number of bytes of a text."""
+        return self._then("bytes")
+
+    def cast(self, type) -> "Expr":
+        """The value in another type, given as pyarrow has it, or by a name such as "int32" or "timestamp[ms]".
+
+        An integer that does not fit is an error. A number can become a float64, and arithmetic is then computed in it. A date or a
+        time can become the integer that a file stores for it, or one in another unit. It is rounded down for that."""
+        return self._then("cast", type_of(pa.type_for_alias(type) if isinstance(type, str) else type))
+
     def _refuse(self, other):
         raise TypeError("a condition compares a column with constants, not an expression")
 
     __lt__ = __le__ = __gt__ = __ge__ = __eq__ = __ne__ = _refuse
     __hash__ = None
+
+
+def _divisor(n) -> int:
+    if isinstance(n, Expr):
+        raise TypeError("// and % take a constant on the right side")
+    n = operator.index(n)
+    if n <= 0:
+        raise ValueError(f"// and % take a positive constant, not {n}")
+    return n
 
 
 def _binary(op: int, a, b) -> Expr:
@@ -98,14 +185,53 @@ def _joined(op: int, conditions: list[Condition]) -> Condition:
     return Condition(tuple(steps) if n == 1 else (*steps, (None, op, n)))
 
 
+class When(Expr):
+    """A value that conditions choose, as CASE does in SQL: see `when`."""
+
+    __slots__ = ("cases",)
+
+    def __init__(self, cases: tuple, last=None):
+        self.cases = cases
+        parts = [*(x for _, x in cases), last]
+        steps = [step for x in parts for step in (x.steps if isinstance(x, Expr) else [(_lib.X_NULL, None) if x is None else (_lib.X_CONST, x)])]
+        super().__init__((*steps, *((_lib.X_IF, c) for c, _ in reversed(cases))))
+
+    def when(self, condition: Condition, value) -> "When":
+        """The value for the other rows that satisfy this condition."""
+        return When((*self.cases, *when(condition, value).cases))
+
+    def otherwise(self, value) -> Expr:
+        """The value for all other rows. Without this it is null."""
+        return Expr(When(self.cases, _choice(value)).steps)
+
+
+def _choice(value):
+    return as_value(value) if isinstance(value, Condition) else value if value is None or isinstance(value, Expr) else constant(value)
+
+
+def when(condition: Condition, value) -> When:
+    """`value` for the rows that satisfy the condition, and null for the others.
+
+        bw.when(col("x") > 100, "large").when(col("x") > 10, "medium").otherwise("small")
+
+    A value is an expression or a constant. The first condition that holds decides."""
+    if not isinstance(condition, Condition):
+        raise TypeError(f"when takes a condition such as col('x') > 5, not {condition!r}")
+    return When(((condition, _choice(value)),))
+
+
+def as_value(condition: Condition) -> Expr:
+    """True, False or null for each row."""
+    return when(condition, True).when(~condition, False)
+
+
 class Column(Expr):
     __slots__ = ("name",)
 
     def __init__(self, name: str):
         if not isinstance(name, str):
             raise TypeError(f"a column is named by a str, not by {name!r}")
-        super().__init__(((_lib.X_COL, name),))
-        self.name = name
+        super().__init__(((_lib.X_COL, name),), name)
 
     def _test(self, op: int, *constants) -> Condition:
         for c in constants:
@@ -207,7 +333,7 @@ def _agg(kind: int, name: str, x) -> Agg:
     x = col(x) if isinstance(x, str) else x
     if not isinstance(x, Expr):
         raise TypeError(f"{name} takes the name of a column or an expression, not {x!r}")
-    return Agg(kind, x, f"{name}_{x.name if isinstance(x, Column) else 'expr'}")
+    return Agg(kind, x, f"{name}_{x.name or 'expr'}")
 
 
 def count(x=None) -> Agg:
@@ -216,10 +342,7 @@ def count(x=None) -> Agg:
 
 
 def count_distinct(x) -> Agg:
-    """The number of different values of the column `x`, without null. 0.0 and -0.0 are one value, and all NaNs are one."""
-    x = col(x) if isinstance(x, str) else x
-    if not isinstance(x, Column):
-        raise TypeError(f"count_distinct takes a column or its name, not {'an expression' if isinstance(x, Expr) else repr(x)}")
+    """The number of different values of `x`, without null. 0.0 and -0.0 are one value, and all NaNs are one."""
     return _agg(_lib.AGG_COUNT_DISTINCT, "count_distinct", x)
 
 

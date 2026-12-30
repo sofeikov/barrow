@@ -122,9 +122,9 @@ int helper_layout(const char *name, uint32_t *out)
            F(brw_write_opts, text), F(brw_write_opts, col_text))
     LAYOUT(brw_bytes, F(brw_bytes, p), F(brw_bytes, len))
     LAYOUT(brw_pred, F(brw_pred, col), F(brw_pred, op), F(brw_pred, nvals), F(brw_pred, pad), F(brw_pred, i64), F(brw_pred, f64), F(brw_pred, str))
-    LAYOUT(brw_expr, F(brw_expr, op), F(brw_expr, col), F(brw_expr, value), F(brw_expr, i64))
+    LAYOUT(brw_expr, F(brw_expr, op), F(brw_expr, col), F(brw_expr, value), F(brw_expr, i64), F(brw_expr, str), F(brw_expr, type), F(brw_expr, preds), F(brw_expr, npreds), F(brw_expr, pad))
     LAYOUT(brw_agg, F(brw_agg, kind), F(brw_agg, col), F(brw_agg, expr), F(brw_agg, nexpr), F(brw_agg, pad))
-    LAYOUT(brw_key, F(brw_key, dim), F(brw_key, col))
+    LAYOUT(brw_key, F(brw_key, dim), F(brw_key, col), F(brw_key, expr), F(brw_key, nexpr), F(brw_key, pad))
     LAYOUT(brw_query, F(brw_query, file), F(brw_query, preds), F(brw_query, npreds), F(brw_query, nkeys), F(brw_query, keys),
            F(brw_query, aggs), F(brw_query, naggs), F(brw_query, order_by), F(brw_query, descending), F(brw_query, nthreads),
            F(brw_query, limit), F(brw_query, dim), F(brw_query, fact_col), F(brw_query, dim_col), F(brw_query, dim_preds),

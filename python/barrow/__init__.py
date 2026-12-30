@@ -1,7 +1,7 @@
 """barrow: a columnar file format that is scanned without decoding it first."""
 
 from ._lib import BarrowError
-from .expr import Agg, Column, Condition, Expr, Join, avg, col, count, count_distinct, dim, max, min, sum
+from .expr import Agg, Column, Condition, Expr, Join, avg, col, count, count_distinct, dim, max, min, sum, when
 from .file import File, Scan, Stats, open
 from .writer import write_table
 
@@ -57,5 +57,5 @@ def explain(text: str, tables: dict | None = None, **more) -> str:
 
 __all__ = [
     "Agg", "BarrowError", "Column", "Condition", "Expr", "File", "Join", "Scan", "Stats", "avg", "col", "count", "count_distinct", "dataset", "dim",
-    "explain", "max", "min", "open", "scan_polars", "sql", "sum", "write_table",
+    "explain", "max", "min", "open", "scan_polars", "sql", "sum", "when", "write_table",
 ]

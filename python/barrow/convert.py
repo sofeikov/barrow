@@ -10,7 +10,7 @@ import ctypes as C
 import datetime as dt
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from fractions import Fraction
 from functools import lru_cache
@@ -21,7 +21,8 @@ import pyarrow as pa
 from . import _lib
 from ._lib import Bytes, Pred
 
-_NS = {"D": 86_400 * 10**9, "h": 3600 * 10**9, "m": 60 * 10**9, "s": 10**9, "ms": 10**6, "us": 1000, "ns": 1}
+DAY = 86_400 * 10**9            # in nanoseconds
+_NS = {"D": DAY, "h": 3600 * 10**9, "m": 60 * 10**9, "s": 10**9, "ms": 10**6, "us": 1000, "ns": 1}
 _UNITS = {"s": "s", "m": "ms", "u": "us", "n": "ns"}       # as Arrow format strings write them
 _INT64 = (-(1 << 63), (1 << 63) - 1)
 
@@ -35,11 +36,28 @@ class Type:
     step: int = 1               # nanoseconds in 1, for date and time types
     aware: bool = False         # a timestamp with a time zone
     scale: int = 0              # of a decimal, which is stored as the integer value * 10**scale
+    format: str = ""            # as Arrow writes the type
 
 
 @lru_cache(maxsize=None)
 def parse_type(format: str) -> Type:
     """The type that an Arrow format string stands for."""
+    return replace(_parse(format), format=format)
+
+
+@lru_cache(maxsize=None)
+def type_of(arrow: pa.DataType) -> Type:
+    schema = _lib.ArrowSchema()
+    arrow._export_to_c(C.addressof(schema))
+    try:
+        return parse_type(schema.format.decode())
+    except KeyError:
+        raise TypeError(f"barrow has no values of type {arrow}") from None
+    finally:
+        _lib.release(schema)
+
+
+def _parse(format: str) -> Type:
     if format[:2] == "ts":
         unit, zone = _UNITS[format[2]], format[4:]
         return Type(pa.timestamp(unit, zone or None), "timestamp", step=_NS[unit], aware=bool(zone))
@@ -152,13 +170,13 @@ def _check_text(value) -> None:
 
 def _on_integers(t: Type, op: int, constants: list) -> tuple[int, tuple]:
     """Every constant lies between two integers, which are the same when it is one."""
-    around = [_around(t, c) for c in constants]
+    ends = [around(t, c) for c in constants]
     if op == _lib.OP_IN:
-        return op, tuple(a[0] for a in around if a and a[0] == a[1] and t.low <= a[0] <= t.high)
+        return op, tuple(a[0] for a in ends if a and a[0] == a[1] and t.low <= a[0] <= t.high)
     always = (_lib.OP_BETWEEN, (t.low, t.high))
-    if None in around:                      # a NaN is unequal to every number
+    if None in ends:                      # a NaN is unequal to every number
         return always if op == _lib.OP_NE else _NEVER
-    below, above = around[0]
+    below, above = ends[0]
     if op == _lib.OP_NE:
         return (op, (below,)) if below == above and t.low <= below <= t.high else always
     low, high = t.low, t.high
@@ -170,12 +188,12 @@ def _on_integers(t: Type, op: int, constants: list) -> tuple[int, tuple]:
         high = below
     else:                                   # GE, EQ, BETWEEN
         low = above
-        high = high if op == _lib.OP_GE else around[-1][0]
+        high = high if op == _lib.OP_GE else ends[-1][0]
     low, high = max(low, t.low), min(high, t.high)
     return (_lib.OP_BETWEEN, (low, high)) if low <= high else _NEVER
 
 
-def _around(t: Type, value) -> tuple[int, int] | None:
+def around(t: Type, value) -> tuple[int, int] | None:
     """The integers next to a constant, in steps of the column. None for a NaN."""
     if t.kind not in ("int", "decimal"):
         ns = _nanoseconds(t, value)
@@ -288,7 +306,18 @@ def number(value):
         value = float(value)
     if not isinstance(value, (int, float, Decimal, Fraction)):
         raise TypeError(f"an expression has columns and numbers, not {value!r}")
-    return value
+    return int(value) if isinstance(value, bool) else value
+
+
+def constant(value):
+    """A constant that a value can be chosen from. It takes the type of its neighbour when that is known."""
+    if isinstance(value, pa.Scalar):
+        value = value.as_py()
+    if isinstance(value, (bool, np.bool_, str, dt.date, dt.time, dt.timedelta, np.datetime64, np.timedelta64)):
+        if isinstance(value, np.datetime64) and (days := np.datetime_data(value.dtype)[0]) in ("Y", "M", "W", "h", "m"):       # pyarrow does not have these units
+            value = value.astype("M8[s]" if days in ("h", "m") else "M8[D]")
+        return bool(value) if isinstance(value, np.bool_) else value
+    return number(value)
 
 
 def as_double(value) -> float:

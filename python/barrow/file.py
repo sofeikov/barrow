@@ -13,8 +13,9 @@ import pyarrow as pa
 
 from . import _lib
 from ._lib import ArrowArray, ArrowArrayStream, ArrowSchema, BarrowError, lib
-from .convert import Type, as_decimal, as_double, make_preds, parse_type
-from .expr import Agg, Column, Condition, Dim, Expr, Join, Order
+from .calculate import steps
+from .convert import Type, make_preds, parse_type
+from .expr import Agg, Column, Condition, Dim, Expr, Join, Order, as_value
 
 _STRINGS = {"view": _lib.STR_VIEW, "utf8": _lib.STR_UTF8, "dict": _lib.STR_DICT, "auto": _lib.STR_AUTO}
 
@@ -68,10 +69,11 @@ class File:
         file = self._handle()
         return pa.schema([(name, _type_at(file, i).arrow) for i, name in enumerate(self.column_names)])
 
-    def describe(self, column: str) -> list[str]:
-        """The encoding tree of a column in each row group, such as 'dict[23](bitpack, fsst)'."""
+    def describe(self, column: str, row_group: int | None = None) -> list[str] | str:
+        """The encoding tree of a column, such as 'dict[23](bitpack, fsst)', in one row group or in each."""
         index, _ = self._column(column)
-        return [_lib.describe(self._handle(), rg, index) for rg in range(self.num_row_groups)]
+        found = [_lib.describe(self._handle(), rg, index) for rg in (range(self.num_row_groups) if row_group is None else [row_group])]
+        return found if row_group is None else found[0]
 
     def sizes(self) -> dict[str, int]:
         """The bytes that each column takes in the file. Columns with the same name are added up."""
@@ -143,11 +145,12 @@ class File:
         lib.brw_take(self._handle(), cols, ncols, numbers, n, _mode(strings), threads, out, schema)
         return pa.Table.from_batches([_import(out, schema)])
 
-    def query(self, select: Iterable[Agg] | Agg = (), where: Condition | None = None, group_by: Iterable[str | Dim] = (), *,
+    def query(self, select: Iterable[Agg] | Agg = (), where: Condition | None = None, group_by: Iterable[str | Expr | Dim] = (), *,
               order_by: int | str | None = None, descending: bool = False, limit: int | None = None, join: Join | None = None,
               threads: int = 0, zonemap: bool = True, pushdown: bool = True, late: bool = True, dict_group: bool = True) -> pa.Table:
         """Aggregates of the rows that satisfy `where`, for each group: first the keys, then `select`.
 
+        group_by   names of columns, and values that are calculated, such as col("time").hour().alias("hour")
         order_by   the index of an aggregate in `select`, or the name of a column of the result.
                    Nulls come last in both directions, and ties go by the keys.
         threads    0 takes all performance cores
@@ -157,7 +160,7 @@ class File:
         worth. What the query touched is in `last_stats`.
         """
         select = [select] if isinstance(select, Agg) else list(select)
-        group_by = [group_by] if isinstance(group_by, (str, Column, Dim)) else list(group_by)
+        group_by = [group_by] if isinstance(group_by, (str, Expr, Condition, Dim)) else list(group_by)
         q = _lib.Query(file=self._handle(), nthreads=threads, descending=descending, limit=-1 if limit is None else _limit(limit))
         q.flags = (not zonemap) * _lib.Q_NO_ZONEMAP | (not pushdown) * _lib.Q_NO_PUSHDOWN \
             | (not late) * _lib.Q_NO_LATE | (not dict_group) * _lib.Q_NO_DICT_GROUP
@@ -167,7 +170,7 @@ class File:
         q.nkeys, q.naggs = len(group_by), len(select)
         q.keys = (_lib.Key * len(group_by))(*[self._key(k, join) for k in group_by])
         q.aggs = (_lib.Agg * len(select))(*[self._agg(a) for a in select])
-        names = _distinct([_name(k) for k in group_by] + [a.name for a in select])
+        names = _distinct([k if isinstance(k, str) else getattr(k, "name", None) or "expr" for k in group_by] + [a.name for a in select])
         q.order_by = -1 if order_by is None else _order(order_by, names, len(group_by))
         out, schema, stats = ArrowArray(), ArrowSchema(), _lib.QueryStats()
         lib.brw_query_run(q, out, schema, stats)
@@ -219,39 +222,26 @@ class File:
         q.dim_preds, q.ndim_preds = join.file._preds(join.where)
 
     def _key(self, key, join: Join | None) -> _lib.Key:
-        if not isinstance(key, Dim):
-            return _lib.Key(0, self._column(_name(key))[0])
-        if join is None:
-            raise ValueError(f"{key} is a column of a joined table, but there is no join")
-        return _lib.Key(1, join.file._column(key.name)[0])
+        if isinstance(key, Dim):
+            if join is None:
+                raise ValueError(f"{key} is a column of a joined table, but there is no join")
+            return _lib.Key(1, join.file._column(key.name)[0])
+        if not isinstance(key, (str, Expr, Condition)):
+            raise TypeError(f"{key!r} is not a group key: that is the name of a column or an expression")
+        return _lib.Key(0, *self._value(key))
 
     def _agg(self, agg: Agg) -> _lib.Agg:
         if not isinstance(agg, Agg):
             raise TypeError(f"select takes aggregates such as barrow.sum('x'), not {agg!r}; group keys are in the result by themselves")
-        if agg.expr is None:
-            return _lib.Agg(agg.kind, -1)
-        if isinstance(agg.expr, Column):
-            return _lib.Agg(agg.kind, self._column(agg.expr.name)[0])
-        steps = self._steps(agg.expr)
-        return _lib.Agg(agg.kind, -1, (_lib.Expr * len(steps))(*steps), len(steps))
+        return _lib.Agg(agg.kind, -1) if agg.expr is None else _lib.Agg(agg.kind, *self._value(agg.expr))
 
-    def _steps(self, expr: Expr) -> list[_lib.Expr]:
-        kinds = {self._column(x)[1].kind for op, x in expr.steps if op == _lib.X_COL}
-        # As the library decides it too. A constant goes there in the form that is computed with.
-        exact = "decimal" in kinds and "float" not in kinds \
-            and not any(op == _lib.X_DIV or isinstance(x, float) for op, x in expr.steps)
-        steps = []
-        for op, x in expr.steps:
-            if op == _lib.X_COL:
-                steps.append(_lib.Expr(op, self._column(x)[0]))
-            elif op != _lib.X_CONST:
-                steps.append(_lib.Expr(op))
-            elif exact:
-                digits, scale = as_decimal(x)
-                steps.append(_lib.Expr(_lib.X_DEC, scale, 0, digits))
-            else:
-                steps.append(_lib.Expr(op, 0, as_double(x)))
-        return steps
+    def _value(self, x: str | Expr | Condition) -> tuple:
+        """A column, or the steps of an expression."""
+        x = as_value(x) if isinstance(x, Condition) else x
+        if isinstance(x, str) or len(x.steps) == 1 and x.steps[0][0] == _lib.X_COL:
+            return self._column(x if isinstance(x, str) else x.steps[0][1])[0],
+        found = steps(x, self._column)
+        return -1, (_lib.Expr * len(found))(*found), len(found)
 
 
 class Scan:
