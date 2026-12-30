@@ -229,7 +229,7 @@ Times in milliseconds, 1 thread / 8 threads. The queries are the sum of one colu
 
 ## What OR and NOT bring
 
-At first, a filter could only join its conditions with AND. `query` and `scan` refused an OR between two columns, and in SQL pyarrow tested it on decoded columns. Now barrow tests AND, OR and NOT in any mix, also in joins, scans, polars and SQL. The files did not change. Decisions 92 to 97 have the details.
+At first, a filter could only join its conditions with AND. `query` and `scan` refused an OR between two columns, and in SQL pyarrow tested it on decoded columns. Now barrow tests AND, OR and NOT in any mix, also in joins, scans, polars and SQL. The files did not change. Decisions 92 to 98 have the details.
 
 Seven queries, each with a count and one sum, on the taxi file and the ClickBench file. Times in milliseconds, 1 thread / 8 threads, with files that are open and in memory. The last column is SQL through `bw.dataset`.
 
@@ -247,7 +247,8 @@ Seven queries, each with a count and one sum, on the taxi file and the ClickBenc
 - **SQL gains where DuckDB hands over the filter.** That is so for four of the seven. With the version before, the two lists took 235 / 277 ms, and `SearchPhrase <> '' OR AdvEngineID <> 0` took 32 / 34 ms, because pyarrow tested them.
 - **For the other three, SQL stays as slow as before.** DuckDB 2.0 hands over no `>` on floats and no `LIKE`, and one such part keeps the whole OR. `where` of `bw.dataset` is the way around it.
 - **An OR costs about as much as its parts, or less.** The second condition looks only at rows that did not pass the first. On one thread, the two lists take 9.11 ms together, and 6.78 and 4.26 ms alone. Over the six filters with an OR, the time is between 18% less and 4% more than the sum of the parts.
-- **Queries without OR and NOT take about as long as before.** Over the benchmark queries on one thread, the CPU time was 0.4% higher on average in one run, and 1.0% in another. Queries of a millisecond or more were at most 4% slower. Some very short ones lose 0.01 ms, which is 5% of sens2.
+- **Long lists of numbers became quicker, also without OR and NOT.** On 2 million random numbers, `NOT IN` with 90 constants takes 7 ms in SQL on one thread, and took 28 ms before. Lists of 17 to 512 numbers gain.
+- **Queries without OR and NOT take about as long as before.** Over the benchmark queries on one thread, the CPU time was 0.4% to 1.6% higher on average, in three runs. Queries of a millisecond or more were at most 4% slower. Some very short ones lose 0.01 ms, which is 5% of sens2.
 - **This opens none of the 17 ClickBench queries that `query` cannot express.** They need `count(distinct)`, `having` or computed keys as well.
 
 `bench/conditions.py` measures the table, and `bench/results/conditions.json` has the numbers. Other programs used the computer heavily at the same time, so each time is the fastest of 15 rounds.
@@ -426,7 +427,7 @@ In order of value:
 ## Where things are
 
 - [README](../README.md): build and use.
-- [DECISIONS.md](DECISIONS.md): 95 decisions with reasons.
+- [DECISIONS.md](DECISIONS.md): 96 decisions with reasons.
 - [FORMAT.md](FORMAT.md): the file format.
 - [reviews/](reviews): the full review reports and the list of fixes.
 - `bench/`: all scripts. `bench/results/`: the raw numbers, with those of the x86-64 desktop in `x86-64/`. The files `*_checked.json` are with checksums. `bench/summary.py` computes the means.

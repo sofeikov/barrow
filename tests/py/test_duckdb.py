@@ -239,6 +239,8 @@ def test_expressions(tmp_path):
         (0, x.isin([1.0, np.nan])), (0, x.is_null(nan_is_null=True)), (0, i > 1), (0, pc.less(pc.scalar(int32(1)), i)), (0, ~i.isin([1])), (0, i.isin([1, None])), (0, i + 1 > 2), (0, i > x), (0, pc.starts_with(s, "a")),
         (1, big & (i > x)), (0, big | (i > x)), (0, ~(big & (i > x))), (0, ~(big | (i > x))), (2, (big & (i > x)) | (s == "b")), (1, ~big & ~(i > x)),
         (0, i == pa.scalar(None, pa.int32())), (0, i.cast(pa.string()) == "1"), (0, none), (1, big & none), (0, pc.if_else(i.is_valid(), none, none)),
+        # Almost the form of a list, but on two columns, with a part that barrow cannot test, or without the null.
+        (0, pc.if_else(i.is_valid(), x == 1.0, none)), (0, pc.if_else(i.is_valid(), (i == int32(2)) & (i > x), none)), (0, ~pc.if_else(i.is_valid(), i == int32(1), pc.scalar(False))),
     ]
     for all_of_it, cases in ((True, whole), (False, part)):
         for tests, e in cases:

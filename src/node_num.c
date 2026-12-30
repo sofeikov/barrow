@@ -765,7 +765,7 @@ void brw_num_gather(const brw_node *nd, const uint32_t *idx, size_t m, uint64_t 
 
 /* So many separate ranges, or members of a set, are looked for one after the other. More of them
  * go to a hash table. */
-#define MAX_RANGES 16
+#define MAX_RANGES 24
 
 enum {
     T_ALL,        /* every value */
@@ -911,8 +911,11 @@ static void prepare_set(tester *t, const brw_cpred *p, size_t n)
     t->kind = T_SET;
     t->p = p;
     if (p->dom == BRW_DOM_I64 && n < p->nset / 4) return;
+    /* With many free slots almost every search ends at its first slot, and the processor guesses that well.
+     * Up to 512 members, such a table still fits into the fastest cache. */
+    size_t slots = (size_t)p->nset * (p->nset <= 512 ? 8 : 2) + 4;
     unsigned bits = 6;
-    while ((size_t)1 << bits < (size_t)p->nset * 2 + 4) bits++;
+    while ((size_t)1 << bits < slots) bits++;
     if (!(t->table = calloc((size_t)1 << bits, 8))) return;      /* then the set itself is searched */
     t->shift = 64 - bits;
     for (uint32_t i = 0; i < p->nset; i++) {

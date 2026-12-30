@@ -269,7 +269,4 @@ def all_tests(draw, cols: list[Column], prefix: str, most: int = 4):
 
 
 def join(tests: list[Test | Joined]) -> bw.Condition | None:
-    where = None
-    for t in tests:
-        where = t.condition if where is None else where & t.condition
-    return where
+    return Joined("and", tests).condition if tests else None

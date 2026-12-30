@@ -355,6 +355,24 @@ def test_joined_columns_count_once(tmp_path):
     assert len(used) == 1, used
 
 
+def test_quick_parts_first(tmp_path):
+    """When the quick part of a filter decides about every row, barrow does not read the columns of the others."""
+    n = 20_000
+    table = pa.table({"i": np.arange(n) % 2 * 2, "x": np.arange(n) % 2 * 10.0, "k": np.arange(n) * 7 % 1000, "s": [f"name {i:06}" for i in range(n)]})
+    bw.write_table(table, tmp_path / "t.brw")
+    f = bw.open(tmp_path / "t.brw")
+
+    def touched(where):
+        rows = f.query(bw.count(), where=where, threads=1).to_pylist()[0]["count"]
+        return rows, f.last_stats.bytes_touched
+    # No zone map knows that no row has i = 1 or an x near 5.
+    for quick, slow in ((col("i") == 1, col("s").contains("0001")), (col("x").between(4, 6), col("k").isin(range(0, 1000, 10)))):
+        none, all_rows = touched(quick), touched(~quick)
+        assert none[0] == 0 and all_rows[0] == n
+        assert touched(quick & slow) == touched(slow & quick) == none
+        assert touched(~quick | slow) == touched(slow | ~quick) == all_rows
+
+
 def test_join_key_types(tmp_path):
     """Keys of two integer types are equal when the numbers are, not when their bits are."""
     values = sorted({s * 2**p + d for p in (0, 7, 8, 15, 16, 31, 32, 63, 64) for s in (-1, 1) for d in (-1, 0, 1)})

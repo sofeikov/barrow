@@ -79,6 +79,8 @@ def numbers(draw):
 @example(case=(pa.uint64(), [0, 2**64 - 1], "ge", [-1]))
 @example(case=(pa.int64(), [2**53, 2**53 + 1], "eq", [float(2**53)]))
 @example(case=(pa.float64(), [2.0**53, 2.0**53 + 2], "gt", [2**53 + 1]))
+@example(case=(pa.float64(), [2.0**53, math.nan, None], "ne", [2**53 + 1]))
+@example(case=(pa.float64(), [2.0**53, math.nan, None], "eq", [2**53 + 1]))
 def test_numbers(tmp_path_factory, case):
     t, values, op, constants = case
     column = pa.array([bool(v) if v is not None else None for v in values] if t == pa.bool_() else values, t)

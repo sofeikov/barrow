@@ -198,7 +198,7 @@ static int by_int(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-#define SET_MOST 300
+#define SET_MOST 600
 
 /* A predicate whose constants are in or near the data. */
 static void make_pred(brw_cpred *p, int dom, const uint64_t *v, size_t n, uint64_t *set)
@@ -209,7 +209,7 @@ static void make_pred(brw_cpred *p, int dom, const uint64_t *v, size_t n, uint64
     int what = (int)below(12);
     if (what == 0) { p->kind = BRW_P_ALL; return; }
     if (what < 4) {
-        size_t k = what == 1 ? below(4) : what == 2 ? below(20) : below(SET_MOST);
+        size_t k = what == 1 ? below(4) : what == 2 ? below(30) : below(SET_MOST);
         p->kind = BRW_P_SET;
         p->set = set;
         for (size_t i = 0; i < k; i++) {

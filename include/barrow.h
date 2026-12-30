@@ -213,7 +213,7 @@ enum {
 };
 
 /* A stream with one batch for each row group, of the columns `cols` (all when ncols < 0) of the
- * rows that satisfy every predicate. Row groups are pruned by their zone maps. The stream decodes
+ * rows that satisfy the conditions. Row groups are pruned by their zone maps. The stream decodes
  * ahead on `nthreads` threads (0 = all cores, 1 = none) and delivers batches in file order. It
  * keeps its own reference to the file, so `f` may be closed before the stream is released. */
 int brw_scan(brw_file *f, const int32_t *cols, int32_t ncols, const brw_pred *preds, int32_t npreds,
