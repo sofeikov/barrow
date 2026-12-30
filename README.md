@@ -105,7 +105,7 @@ Some of them in ms, on one thread. The full table is on the [results page](https
 What you should know about these numbers:
 
 - They come from an Apple M1 Pro, with the files in memory, a new file handle for each query, and checksums compared. DuckDB's times include the planning of its SQL. Without that, the means would be about 0.2x and 0.4x lower.
-- `barrow`'s own `query` cannot express 17 of the 43 ClickBench queries. **As SQL, with `bw.sql`, all 43 run.** barrow answers 25 of them alone and makes the groups for 2 more, and DuckDB answers 16 over the barrow file. The means are 0.99x on one thread and 0.84x on eight against DuckDB's own file, and 2.20x and 1.81x against zstd Parquet.
+- `barrow`'s own `query` cannot express 9 of the 43 ClickBench queries. **As SQL, with `bw.sql`, all 43 run.** barrow answers 31 of them alone and makes the groups for 2 more, and DuckDB answers 10 over the barrow file. The means are 1.06x on one thread and 0.92x on eight against DuckDB's own file, and 2.38x and 2.00x against zstd Parquet.
 - On 9 more queries that were written to hurt it, `barrow` loses 3 on one thread and 1 on eight.
 - On an x86-64 desktop the means are 1.8x and 1.5x, and `barrow` loses most of the 9 hard queries. That was measured with an older version.
 - The files for these runs were written with `text="auto"`, an earlier default. With the present one, `"fast"`, the first query on long text is faster: in a test of its own, without checksums, Q38 went from 0.75x to 1.13x.

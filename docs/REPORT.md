@@ -89,28 +89,29 @@ Only the reasons for adv2, adv3 and cb38 were measured. The others are inference
 
 ### SQL
 
-`bw.sql` answers any `SELECT` on barrow files. DuckDB reads the text and makes the plan, and barrow's own engine answers what it can. Of the 43 ClickBench queries, it answers 25 alone. For 2 more, it makes the groups and DuckDB does the rest. DuckDB answers the other 16 over `bw.dataset`, where barrow only reads the columns and tests conditions. All 43 give the same rows as on the Parquet files.
+`bw.sql` answers any `SELECT` on barrow files. DuckDB reads the text and makes the plan, and barrow's own engine answers what it can. Of the 43 ClickBench queries, it answers 31 alone. For 2 more, it makes the groups and DuckDB does the rest. DuckDB answers the other 10 over `bw.dataset`, where barrow only reads the columns and tests conditions. All 43 give the same rows as on the Parquet files.
 
 The table compares `bw.sql` with DuckDB on its own file and on zstd Parquet. Then it does the same for DuckDB alone over `bw.dataset`. The 19 other queries are on taxi, sensor and ClickBench data, and barrow answers all of them alone. A number above 1x means that the barrow file is faster. A tie is within 10%.
 
 | M1 Pro | 1 thread | 8 threads |
 |---|---|---|
-| **43 ClickBench queries, `bw.sql`**, against DuckDB's own file | 0.99x: 19 won, 5 tied, 19 lost | 0.84x: 15 won, 3 tied, 25 lost |
-| against zstd Parquet | 2.20x: 39 won, 3 tied, 1 lost | 1.81x: 36 won, 4 tied, 3 lost |
-| The same with DuckDB alone, against DuckDB's own file | 0.76x: 6 won, 17 tied, 20 lost | 0.70x: 2 won, 4 tied, 37 lost |
-| against zstd Parquet | 1.70x: 32 won, 8 tied, 3 lost | 1.50x: 38 won, 5 tied, 0 lost |
-| **19 other queries, `bw.sql`**, against DuckDB's own file | 1.62x: 14 won, 2 tied, 3 lost | 1.21x: 12 won, 3 tied, 4 lost |
-| against zstd Parquet | 4.15x: 19 won, 0 tied, 0 lost | 3.07x: 19 won, 0 tied, 0 lost |
-| The same with DuckDB alone, against DuckDB's own file | 0.73x: 4 won, 3 tied, 12 lost | 0.51x: 0 won, 2 tied, 17 lost |
-| against zstd Parquet | 1.86x: 15 won, 1 tied, 3 lost | 1.30x: 15 won, 1 tied, 3 lost |
+| **43 ClickBench queries, `bw.sql`**, against DuckDB's own file | 1.06x: 24 won, 3 tied, 16 lost | 0.92x: 18 won, 5 tied, 20 lost |
+| against zstd Parquet | 2.38x: 41 won, 1 tied, 1 lost | 2.00x: 39 won, 3 tied, 1 lost |
+| The same with DuckDB alone, against DuckDB's own file | 0.77x: 7 won, 16 tied, 20 lost | 0.70x: 2 won, 6 tied, 35 lost |
+| against zstd Parquet | 1.73x: 33 won, 7 tied, 3 lost | 1.52x: 38 won, 5 tied, 0 lost |
+| **19 other queries, `bw.sql`**, against DuckDB's own file | 1.64x: 14 won, 2 tied, 3 lost | 1.19x: 12 won, 3 tied, 4 lost |
+| against zstd Parquet | 4.20x: 19 won, 0 tied, 0 lost | 3.07x: 19 won, 0 tied, 0 lost |
+| The same with DuckDB alone, against DuckDB's own file | 0.74x: 5 won, 4 tied, 10 lost | 0.50x: 0 won, 1 tied, 18 lost |
+| against zstd Parquet | 1.89x: 16 won, 0 tied, 3 lost | 1.30x: 15 won, 1 tied, 3 lost |
 
-The files have the default settings, and checksums are compared. Each round opens the barrow file again, and the fastest of four rounds counts. Other work was going on on the computer, so each query was measured in a moment when the other programs used less than two of the ten cores.
+The files have the default settings, and checksums are compared. Each round opens the barrow file again. All queries were measured in five complete runs with four rounds each, and the fastest round counts. Other work was going on on the computer: other programs used 1.2 of the ten cores in the median, and 8.9 in the worst moment. But the five runs agree. No mean in the table moves by more than 0.09 when one run alone is taken.
 
-- **`bw.sql` is faster than DuckDB over the same file where barrow answers.** The mean is 1.56x on 1 thread and 1.51x on 8 for the 25 ClickBench queries, and 2.23x and 2.36x for the other 19.
-- **It is slower where DuckDB answers.** The query is planned twice then, which takes 2 to 3 ms. For the 16 ClickBench queries of this kind the mean is 0.92x and 0.82x, and half of them take less than 10 ms on 8 threads. The worst is Q29 with its 90 sums, 18.0 against 8.7 ms. Over all 43 queries, `bw.sql` is 1.29x and 1.21x as fast as DuckDB alone.
+- **`bw.sql` is faster than DuckDB over the same file where barrow answers.** The mean is 1.54x on 1 thread and 1.51x on 8 for the 31 ClickBench queries, and 2.22x and 2.35x for the other 19.
+- **`count(DISTINCT x)` by groups is new in barrow's own engine.** Six ClickBench queries use it. DuckDB answered them before, over `bw.dataset`. On 8 threads they now take 5.0, 7.0, 2.8, 3.0, 6.8 and 8.2 ms, and 7.2, 11.6, 3.6, 3.8, 10.0 and 15.5 with DuckDB alone.
+- **It is slower where DuckDB answers.** The query is planned twice then, which takes 2 to 3 ms. For the 10 ClickBench queries of this kind the mean is 0.93x and 0.83x, and half of them take less than 10 ms on 8 threads. The worst is Q29 with its 90 sums, 17.4 against 8.4 ms. Over all 43 queries, `bw.sql` is 1.38x and 1.32x as fast as DuckDB alone.
 - **The plan costs 1 to 2 ms** in this benchmark, which opens the file again each time, compared with the same query as a call of `f.query`. In a loop over one open file it is 0.6 ms. DuckDB on its own file answers `SELECT count(*)` in 0.5 ms, and `bw.sql` in 1.4.
-- **Two old weak points are gone or smaller.** The join of 15 million taxi rows with 265 zones took 439 ms through DuckDB, because DuckDB does not know the sizes of the tables. barrow does it in 48. ClickBench Q23, `SELECT *` with a `LIKE` and an `ORDER BY`, took 361 ms. DuckDB still answers it, but barrow now tests the `LIKE`, and it takes 118. On DuckDB's own file it is 39.
-- **What keeps barrow from the 16 queries:** `count(DISTINCT)` by groups in 6 of them, sorted rows in 4, groups by a calculated value in 4, and in 2 an aggregate of something that barrow does not calculate: the length of a text, and sums of integers such as `x + 1`, where DuckDB would raise an error if one does not fit.
+- **Two old weak points are gone or smaller.** The join of 15 million taxi rows with 265 zones took 416 ms through DuckDB, because DuckDB does not know the sizes of the tables. barrow does it in 46. ClickBench Q23, `SELECT *` with a `LIKE` and an `ORDER BY`, took 348 ms. DuckDB still answers it, but barrow now tests the `LIKE`, and it takes 115. On DuckDB's own file it is 38.
+- **What keeps barrow from the 10 queries:** sorted rows in 4 of them, groups by a calculated value in 4, and in 2 an aggregate of something that barrow does not calculate: the length of a text, and sums of integers such as `x + 1`, where DuckDB would raise an error if one does not fit.
 - With `bw.dataset` on a connection of your own, the numbers for "DuckDB alone" hold. For joins there, a setting of DuckDB that keeps the order of the query helps: it took 275 ms and not 433 on 1 thread, and 45 ms and not 251 on 8. See decision 67.
 
 An older run on the x86-64 desktop has DuckDB alone, with `text="auto"` and without checksums: 0.80x and 0.62x against DuckDB's own file, and 1.59x and 1.20x against zstd Parquet.

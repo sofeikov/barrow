@@ -84,6 +84,11 @@ def measure(name: str, con, paths: dict[str, str], threads: int, rounds: int) ->
     return row
 
 
+def faster(a: dict, b: dict) -> dict:
+    """The smaller time of two runs of one query, for each engine."""
+    return {k: min(v, b[k]) if k.removesuffix("_cpu") in ENGINES else v for k, v in a.items()}
+
+
 def summary(rows: list[dict]) -> None:
     for threads, clickbench in dict.fromkeys((r["threads"], r["query"][0] == "Q") for r in rows):
         some = [r for r in rows if (r["threads"], r["query"][0] == "Q") == (threads, clickbench)]
@@ -105,15 +110,19 @@ def main() -> None:
     args.add_argument("names", nargs="*")
     args.add_argument("--threads", type=int, nargs="+", default=[1, 8])
     args.add_argument("--rounds", type=int, default=3)
+    args.add_argument("--runs", type=int, default=1, help="complete runs, one after the other. The fastest round of all runs counts")
     args = args.parse_args()
     con, paths = prepare()
-    rows = []
-    for threads in args.threads:
-        con.execute(f"SET threads = {threads}")
-        print(f"\n{threads} thread{'s' * (threads > 1)}, milliseconds: the fastest of {args.rounds} rounds\nquery" + "".join(f"{e:>9}" for e in ENGINES) + "  tests")
-        for name in args.names or QUERIES:
-            rows.append(r := measure(name, con, paths, threads, args.rounds))
-            print(f"{name:<5}" + "".join(f"{r[e]:9.1f}" if e in r else f"{'':9}" for e in ENGINES) + f"{r['tests']:7}  {r['way']:24}{QUERIES[name][1][:60]}", flush=True)
+    best = {}
+    for run in range(args.runs):
+        for threads in args.threads:
+            con.execute(f"SET threads = {threads}")
+            print(f"\nrun {run + 1} of {args.runs}, {threads} thread{'s' * (threads > 1)}, milliseconds: the fastest of {args.rounds} rounds\nquery" + "".join(f"{e:>9}" for e in ENGINES) + "  tests")
+            for name in args.names or QUERIES:
+                r = measure(name, con, paths, threads, args.rounds)
+                best[threads, name] = faster(best.get((threads, name), r), r)
+                print(f"{name:<5}" + "".join(f"{r[e]:9.1f}" if e in r else f"{'':9}" for e in ENGINES) + f"{r['tests']:7}  {r['way']:24}{QUERIES[name][1][:60]}", flush=True)
+    rows = list(best.values())
     summary(rows)
     path = common.RESULTS / "sql.json"
     every = {(r["query"], r["threads"]): r for r in (json.loads(path.read_text())["rows"] if path.exists() else []) + rows}
