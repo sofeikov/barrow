@@ -249,7 +249,7 @@ A few special values are always exceptions: `NaN`, the infinities, and −0.0, w
 - **Bad for** computed floats. And 32-bit floats never get this encoding. barrow reads their 32 bits as a whole number, and gives that to the other encodings.
 
 ::: note Not the decimal type
-Some databases and Arrow have a type called decimal, for exact amounts of money. barrow has no such type and refuses these columns. The encoding in this section is only a way to store ordinary floats.
+Databases and Arrow also have a *type* called decimal, for exact amounts of money. The encoding in this section is something else: a way to store ordinary floats. A column of the type decimal is easier. 12.34 with two digits behind the point *is* the whole number 1234, so barrow stores that, and the encodings for whole numbers do the rest. There are no exceptions, and nothing is rounded ([decision 82](/decisions/#n82)).
 :::
 
 ## When numbers repeat

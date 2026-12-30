@@ -214,6 +214,11 @@ int64_t *brw_get_narrow_i64(brw_in *in, size_t n, brw_arena *a)
     return out;
 }
 
+const double brw_pow10[BRW_MAX_SCALE + 1] = {
+    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
+    1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28, 1e29, 1e30, 1e31, 1e32, 1e33, 1e34, 1e35, 1e36, 1e37, 1e38,
+};
+
 /* ---- XXH64 (https://github.com/Cyan4973/xxHash, the published algorithm) ---- */
 
 #define P1 UINT64_C(0x9E3779B185EBCA87)

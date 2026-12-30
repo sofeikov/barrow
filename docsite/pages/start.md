@@ -360,9 +360,11 @@ DuckDB runs the same SQL on both files. The times change a little from run to ru
 
 ## Good to know
 
-**Some types are refused.** Decimals, lists, structs, half floats, binary of a fixed length, and columns of nulls without a type raise a `BarrowError` that names the column. Integers, floats, booleans, text, binary, dates, times, timestamps and durations work. A column of categories comes back as plain text.
+**Some types are refused.** Lists, structs, half floats and binary of a fixed length raise a `BarrowError` that names the column. Integers, floats, decimals, booleans, text, binary, dates, times, timestamps and durations work. A column of categories comes back as plain text.
 
 **Some questions are refused.** `f.query` has no `or`, `not`, `having`, `offset` or `count(distinct)`, and it cannot compare two columns. If you write `and` for `&`, you get an error and not half of your filter. SQL is the way around all of these.
+
+**Money is exact.** A column of decimals stays exact, and so do its sums. Compare it with `Decimal("19.99")` and not with the float `19.99`, which is a slightly smaller number. barrow raises an error for such a float. [More about decimals](/api/#decimals).
 
 **Nulls** never pass a condition, `!=` included. Only `is_null()` finds them. In a result they come last, in both directions.
 

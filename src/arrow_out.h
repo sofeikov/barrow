@@ -22,6 +22,8 @@ void brw_own_free(brw_own *o);             /* drops the files too; NULL is allow
 /* Child arrays. `valid` may be NULL (no nulls) and is copied or used in place only if it lies in o's arena.
  * Numbers: 8-byte patterns as nodes hold them, turned back into the column's Arrow type. */
 int brw_out_num(brw_own *o, const brw_col *c, const uint64_t *v, const uint64_t *valid, size_t n, struct ArrowArray *out);
+/* Decimals of 128 bits, whose values may need all of them: two words each, the low one first. */
+int brw_out_i128(brw_own *o, const uint64_t *v, const uint64_t *valid, size_t n, struct ArrowArray *out);
 /* `strings` is BRW_STR_VIEW or BRW_STR_UTF8. The bytes that long views point to must live as long as `o`. */
 int brw_out_str(brw_own *o, const brw_col *c, const brw_sv *v, const uint64_t *valid, size_t n, int strings, int nthreads,
                 struct ArrowArray *out);

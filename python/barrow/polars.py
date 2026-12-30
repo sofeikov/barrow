@@ -3,9 +3,11 @@
 from collections.abc import Iterator
 
 import polars as pl
+import pyarrow as pa
 from polars.io.plugins import register_io_source
 
 from . import _lib
+from .convert import in_128_bits
 from .expr import Agg, Column, Condition
 from .file import File, open
 
@@ -17,13 +19,14 @@ def scan_polars(source, *, threads: int = 0) -> pl.LazyFrame:
     of its filters that compare one column with constants. polars does the rest.
     """
     file = source if isinstance(source, File) else open(source)
-    schema = pl.from_arrow(file.schema.empty_table()).schema
+    types = pa.schema([(f.name, in_128_bits(f.type)) for f in file.schema])
+    schema = pl.from_arrow(types.empty_table()).schema
 
     def read(columns: list[str] | None, predicate: pl.Expr | None, n_rows: int | None, batch_size: int | None) -> Iterator[pl.DataFrame]:
         # n_rows counts rows before the filter, so then polars has to do both.
         where, rest = _split(file, schema, predicate) if n_rows is None else (None, predicate)
         for batch in file.scan(columns, where, threads=threads).reader():
-            frame = pl.from_arrow(batch)
+            frame = pl.from_arrow(_narrow(batch))
             if n_rows is not None:
                 frame = frame.head(n_rows)
                 n_rows -= len(frame)
@@ -32,6 +35,12 @@ def scan_polars(source, *, threads: int = 0) -> pl.LazyFrame:
                 return
 
     return register_io_source(read, schema=schema, is_pure=True, explain_name="barrow", explain_detail=str(file.path))
+
+
+def _narrow(batch: pa.RecordBatch) -> pa.RecordBatch:
+    if not any(pa.types.is_decimal256(t) for t in batch.schema.types):
+        return batch                            # it has a number of rows also without columns
+    return pa.RecordBatch.from_arrays([a.cast(in_128_bits(a.type)) for a in batch.columns], batch.schema.names)
 
 
 def _split(file: File, schema: pl.Schema, predicate: pl.Expr | None) -> tuple[Condition | None, pl.Expr | None]:
@@ -90,7 +99,7 @@ def _values(dtype: pl.DataType, literals: list[pl.Expr]) -> list | None:
         series = pl.select(literal).to_series()
         if isinstance(series.dtype, pl.List):       # of is_in
             series = series.explode()
-        if not (series.dtype == dtype or (series.dtype.is_integer() and dtype.is_integer())) or series.null_count() or (dtype.is_float() and series.is_nan().any()):
+        if not (series.dtype == dtype or _exact(series.dtype, dtype)) or series.null_count() or (dtype.is_float() and series.is_nan().any()):
             return None
         # numpy keeps nanoseconds, but knows no time zones.
         naive = dtype.is_temporal() and dtype != pl.Time and getattr(dtype, "time_zone", None) is None
@@ -99,6 +108,11 @@ def _values(dtype: pl.DataType, literals: list[pl.Expr]) -> list | None:
             return None
         out += values
     return out
+
+
+def _exact(a: pl.DataType, b: pl.DataType) -> bool:
+    """Whether polars compares two types without rounding a value."""
+    return all(t.is_integer() or t.is_decimal() for t in (a, b))
 
 
 def _has_nan(file: File, schema: pl.Schema, name: str) -> bool:

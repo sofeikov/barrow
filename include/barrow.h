@@ -101,9 +101,14 @@ enum {
     BRW_TEXT_SMALL = 2    /* wherever the strings take 10% less than otherwise, at a higher level of zstd */
 };
 
-/* `schema` is a struct ("+s"). Column types: ints and uints of 8 to 64 bits, float, double, bool,
- * utf8, binary, date32, date64, time, timestamp and duration. Others are refused. `opts` may be
- * NULL. The caller keeps `schema` and releases it. */
+/* `schema` is a struct ("+s"). Column types: ints and uints of 8 to 64 bits, float, double, decimal,
+ * bool, utf8, binary, date32, date64, time, timestamp, duration and null. Others are refused. `opts`
+ * may be NULL. The caller keeps `schema` and releases it.
+ *
+ * A decimal is stored as an integer, the value times 10^scale: 12.50 with two digits behind the point is
+ * 1250. This integer must fit into int64, whatever the precision of the type is. Up to 18 digits always
+ * do. brw_writer_write refuses larger ones. The scale is 0 to 38. A file with decimals or a column of
+ * type null needs a library that knows version 3 of the format. */
 brw_writer *brw_writer_open(const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts);
 
 /* Write one row group: a struct array of 1 to rg_rows rows. Every group but the last must have
@@ -172,7 +177,7 @@ typedef struct {
 
 /* One condition on one column. A null value never satisfies a condition, except IS_NULL. The
  * constants are in the array of the column's class: i64 for integers, bool, date and time (uint64
- * as its bit pattern), f64 for float and double, str for strings. Floats compare as IEEE 754 does:
+ * as its bit pattern) and decimals (times 10^scale), f64 for float and double, str for strings. Floats compare as IEEE 754 does:
  * a NaN satisfies NE and nothing else. */
 typedef struct {
     int32_t col;
@@ -210,14 +215,23 @@ int brw_take(brw_file *f, const int32_t *cols, int32_t ncols, const int64_t *row
 
 enum { BRW_AGG_COUNT_STAR = 0, BRW_AGG_COUNT = 1, BRW_AGG_SUM = 2, BRW_AGG_MIN = 3, BRW_AGG_MAX = 4, BRW_AGG_AVG = 5 };
 
-/* An aggregate reads one column, or an expression over numeric columns in postfix order that is
- * computed in float64. Example: price * (1 - discount) is COL price, CONST 1, COL discount, SUB, MUL.
- * A row where any column of the expression is null is null. */
-enum { BRW_X_COL = 0, BRW_X_CONST = 1, BRW_X_ADD = 2, BRW_X_SUB = 3, BRW_X_MUL = 4, BRW_X_DIV = 5 };
+/* An aggregate reads one column, or an expression over numeric columns in postfix order. Example:
+ * price * (1 - discount) is COL price, DEC 1, COL discount, SUB, MUL. A row where any column of the
+ * expression is null is null.
+ *
+ * An expression with a decimal column is computed exactly, in integers, when all its other columns are
+ * decimals or integers, its constants are DEC, and it has no DIV. Then + and - have the larger scale of
+ * their two sides, and * has the sum of both. It is an error when a row needs more than int64 on the way,
+ * or more than 38 digits behind the point. Every other expression is computed in float64. */
+enum {
+    BRW_X_COL = 0, BRW_X_CONST = 1, BRW_X_ADD = 2, BRW_X_SUB = 3, BRW_X_MUL = 4, BRW_X_DIV = 5,
+    BRW_X_DEC = 6         /* a decimal constant: i64 divided by 10^col */
+};
 typedef struct {
     int32_t op;
-    int32_t col;
-    double value;
+    int32_t col;              /* of COL; the scale of DEC, 0 to 38 */
+    double value;             /* of CONST */
+    int64_t i64;              /* of DEC */
 } brw_expr;
 
 typedef struct {
@@ -243,7 +257,7 @@ typedef struct {
 /* SELECT keys, aggs FROM file [JOIN dim ON file.fact_col = dim.dim_col] WHERE preds [AND dim_preds]
  * GROUP BY keys ORDER BY order_by LIMIT limit.
  *
- * The join is an inner equi-join on an integer or string column. A dimension row that matches is
+ * The join is an inner equi-join on an integer, decimal or string column. Two decimals need the same scale. A dimension row that matches is
  * repeated for each match, as in SQL. */
 typedef struct {
     brw_file *file;
@@ -275,8 +289,9 @@ typedef struct {
 } brw_query_stats;
 
 /* The result as one struct array: keys k0, k1, ... in their column's type, then aggregates a0,
- * a1, ...: COUNT int64; SUM int64 for integers (an overflow is an error) and float64 for floats and
- * expressions; MIN and MAX the column's type; AVG float64. `stats` may be NULL. */
+ * a1, ...: COUNT int64; SUM int64 for integers (an overflow is an error), decimal(38, scale) for
+ * decimals, and float64 for floats; MIN and MAX the column's type; AVG float64. An expression counts as
+ * a decimal(38, scale) when it is computed exactly, and as float64 otherwise. `stats` may be NULL. */
 int brw_query_run(const brw_query *q, struct ArrowArray *out, struct ArrowSchema *out_schema, brw_query_stats *stats);
 
 #ifdef __cplusplus

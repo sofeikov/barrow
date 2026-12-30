@@ -30,7 +30,15 @@ A reader maps the file, reads the tail, checks the footer, and then touches only
 
 Every byte is covered. The footer and the chunks have checksums. The magic number, the version and the tail are compared with what they must be. The other bytes are the zeros before the first chunk and between chunks. No reader needs them, and a check of the whole file can test that they are zero.
 
-The version is 2 when any node of the file is a ZSTD node, and 1 otherwise. It is the same in the head and in the tail. Everything else is equal in both versions. So a reader that knows only version 1 says that the file is too new for it, instead of that it is damaged. And files without ZSTD nodes stay readable for it.
+The version is the lowest one that has all the file needs:
+
+| Version | The file has |
+|---|---|
+| 3 | a column of decimals or of the type null |
+| 2 | a ZSTD node |
+| 1 | neither |
+
+It is the same in the head and in the tail. Everything else is equal in all versions. So an old reader says that a file is too new for it, instead of that it is damaged. And files that need nothing new stay readable for it.
 
 ## Footer
 
@@ -69,9 +77,13 @@ The type of a column is its Arrow format string, such as `l` for int64, `tsu:UTC
 | Class | Types | Value in a node |
 |---|---|---|
 | I64 | bool, all integers, date, time, timestamp, duration | the value as int64; uint64 as `value ^ 2^63` |
+| I64 | decimal | `value * 10^scale` as int64 |
+| I64 | null | none: every row is null, so no chunk has a node |
 | I64 | float32 | the 32 bits, extended with zeros |
 | F64 | float64 | the 64 bits |
 | STR | utf8, binary | bytes |
+
+A decimal has the format string `d:P,S`, with `P` digits in all and `S` of them behind the point. Example: `d:15,2` has 12.50 as 1250. The string may end in `,32`, `,64`, `,128` or `,256`, the number of bits of a value in Arrow. Without it, they are 128. The file always stores an int64, whatever `P` is. `S` is 0 to 38.
 
 ## Column chunk
 

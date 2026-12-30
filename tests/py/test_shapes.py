@@ -15,7 +15,7 @@ import pyarrow.compute as pc
 import pytest
 from helper import share_all
 from oracle import SWITCHES, Aggregate, Case, Key
-from tables import FLOATS, INTS, TEXTS, TIMES, Column, Test, as_python, condition, int_range, join, stored, stored_table, table_of
+from tables import DECIMALS, FLOATS, INTS, TEXTS, TIMES, Column, Test, as_python, condition, decimal, int_range, join, stored, stored_table, table_of
 from test_streams import same
 
 import barrow as bw
@@ -23,8 +23,8 @@ from barrow import col
 
 DIR = tempfile.TemporaryDirectory(prefix="barrow-")
 ENCODINGS = ["const", "bitpack", "decimal", "dict", "rle", "sparse", "fsst", "scale", "front", "zstd"]
-TYPES = [*INTS, *FLOATS, *FLOATS, *TEXTS, pa.string(), pa.string(), pa.bool_(), *TIMES]
-LARGE_TYPES = [pa.int32(), pa.int64(), pa.uint64(), pa.string(), pa.float64(), pa.date32()]
+TYPES = [*INTS, *FLOATS, *FLOATS, *TEXTS, pa.string(), pa.string(), pa.bool_(), *TIMES, *DECIMALS]
+LARGE_TYPES = [pa.int32(), pa.int64(), pa.uint64(), pa.string(), pa.float64(), pa.date32(), pa.decimal128(15, 2)]
 
 
 # ---- data ----
@@ -76,6 +76,8 @@ def domain(rng, t: pa.DataType, k: int) -> pa.Array:
     if t in TEXTS:
         return pa.array(texts(rng, k), pa.binary()).cast(t)
     v = numbers(rng, k, *int_range(t))
+    if t in DECIMALS:
+        return pa.array([decimal(x, t) for x in v], t)
     return pa.array(v, t) if t in INTS else pa.array(v, pa.int32() if t.bit_width == 32 else pa.int64()).view(t)
 
 
@@ -181,8 +183,9 @@ def second_table(rng, fact: list[Column], large: bool):
     facts, once or several times, or others too. They may have another type of integers, with values that are equal
     in their low 64 bits only."""
     able = [i for i, c in enumerate(fact) if c.type not in FLOATS]
-    i = max(able[:-1], key=lambda i: pc.count_distinct(fact[i].array).as_py()) if large and rng.random() < 0.7 else pick(rng, able)
-    t, distinct = fact[i].type, pc.unique(fact[i].array)
+    i = max(able[:-1], key=lambda i: pc.count_distinct(stored(fact[i].array)).as_py()) if large and rng.random() < 0.7 else pick(rng, able)
+    t = fact[i].type
+    distinct = pc.unique(stored(fact[i].array)).cast(t) if t in DECIMALS else pc.unique(fact[i].array)      # pyarrow cannot do it for all of them
     n = pick(rng, [20_000, 130_000, 200_000, 1000, 20] if large else [0, 1, 20, 1000, 5000])
     way = rng.integers(3)
     if way == 0:
@@ -225,11 +228,13 @@ def ways_to_run(rng, case: Case, count: int):
 # ---- comparing ----
 
 def plain(c) -> pl.Series:
-    """All integers as int128, and only one zero and one NaN, so that equal values compare as equal."""
+    """All integers as int128, all decimals with 38 digits, and only one zero and one NaN, so that equal values compare as equal."""
     s = pl.Series(stored(c))
     if s.dtype.is_float():
         s = s.cast(pl.Float64) + 0.0
         return pl.select(pl.when(s.is_nan()).then(float("nan")).otherwise(s)).to_series()
+    if s.dtype.is_decimal() and s.dtype.scale:
+        return s.cast(pl.Decimal(38, s.dtype.scale))
     return s.cast(pl.Int128) if s.dtype.is_integer() or s.dtype.is_decimal() or s.dtype == pl.Boolean else s
 
 
@@ -255,7 +260,7 @@ def check_query(rng, case: Case, f: bw.File, d: bw.File, con, count: int) -> Non
     params = {}
     sql = case.sql(params)
     want, nk = frame(con.sql(sql, params=params).to_arrow_table()), len(case.keys)      # each aggregate, then its scale
-    exact = [want[f"x{nk + 2 * i}"] for i, a in enumerate(case.aggs) if a.kind == "sum" and not a.inexact]
+    exact = [want[f"x{nk + 2 * i}"] for i, a in enumerate(case.aggs) if a.kind == "sum" and not a.inexact and case.fact[int(a.x[1:].split(":")[0])].type not in DECIMALS]
     overflow = any(s.min() is not None and not -(1 << 63) <= s.min() <= s.max() < 1 << 63 for s in exact)
     for c in ways_to_run(rng, case, count):
         what = f"{sql} {params} order by {c.order_by} {c.descending} limit {c.limit} threads {c.threads} {c.switches}"

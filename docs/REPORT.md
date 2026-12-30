@@ -343,7 +343,7 @@ One wrong result was found and fixed before the reviews. It appeared only with t
 
 - **Damage after the check is not noticed.** An open file checks each chunk once. When another program changes the file after that, a result can be wrong without an error.
 - **Queries:** no `or`, `not`, `having`, `offset` or `count(distinct)`, no computed group keys, no comparison of two columns, and no sorting of plain rows. A query has at most one inner join on one key.
-- **Types:** decimal, list and struct columns are refused.
+- **Types:** list and struct columns are refused. A decimal must fit into 64 bits without its point, so it may have 18 digits.
 - **Different from DuckDB:** `x > 5` does not find NaN, and a sum beyond 64 bits is an error.
 - **Parallel work:** all 42 queries together get 4.9x faster with 8 threads, with a new handle and with an open file. DuckDB gets 4.7x. One thread adds sums of floats in a row group, so that results do not depend on the threads. Queries with very many groups gain little.
 - **Order of groups:** without `order_by` and `limit`, up to 16,384 groups go by their keys, on any number of threads. The sort makes a query with 3,000 to 16,384 groups 9% to 70% slower on 8 threads, by up to 1 ms.

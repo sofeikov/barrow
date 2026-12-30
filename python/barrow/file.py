@@ -12,8 +12,8 @@ import pyarrow as pa
 
 from . import _lib
 from ._lib import ArrowArray, ArrowArrayStream, ArrowSchema, BarrowError, Pred, lib
-from .convert import Type, make_pred, parse_type
-from .expr import Agg, Column, Condition, Dim, Join
+from .convert import Type, as_decimal, as_double, make_pred, parse_type
+from .expr import Agg, Column, Condition, Dim, Expr, Join
 
 _STRINGS = {"view": _lib.STR_VIEW, "utf8": _lib.STR_UTF8, "dict": _lib.STR_DICT, "auto": _lib.STR_AUTO}
 
@@ -202,8 +202,26 @@ class File:
             return _lib.Agg(agg.kind, -1)
         if isinstance(agg.expr, Column):
             return _lib.Agg(agg.kind, self._column(agg.expr.name)[0])
-        steps = [_lib.Expr(op, self._column(x)[0]) if op == _lib.X_COL else _lib.Expr(op, 0, x or 0) for op, x in agg.expr.steps]
+        steps = self._steps(agg.expr)
         return _lib.Agg(agg.kind, -1, (_lib.Expr * len(steps))(*steps), len(steps))
+
+    def _steps(self, expr: Expr) -> list[_lib.Expr]:
+        kinds = {self._column(x)[1].kind for op, x in expr.steps if op == _lib.X_COL}
+        # As the library decides it too. A constant goes there in the form that is computed with.
+        exact = "decimal" in kinds and "float" not in kinds \
+            and not any(op == _lib.X_DIV or isinstance(x, float) for op, x in expr.steps)
+        steps = []
+        for op, x in expr.steps:
+            if op == _lib.X_COL:
+                steps.append(_lib.Expr(op, self._column(x)[0]))
+            elif op != _lib.X_CONST:
+                steps.append(_lib.Expr(op))
+            elif exact:
+                digits, scale = as_decimal(x)
+                steps.append(_lib.Expr(_lib.X_DEC, scale, 0, digits))
+            else:
+                steps.append(_lib.Expr(op, 0, as_double(x)))
+        return steps
 
 
 class Scan:

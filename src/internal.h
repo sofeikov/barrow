@@ -14,6 +14,7 @@
  * is encoded, so that one set of kernels serves all of them:
  *
  *   I64   bool, int8..int64, uint8..uint32, date, time as their value;
+ *         a decimal as the integer without its point: 12.50 with two decimals is 1250;
  *         uint64 as value ^ 2^63, which keeps the order;
  *         float32 as its zero-extended bit pattern (its order is NOT the order of the floats)
  *   F64   float64, bit for bit
@@ -402,10 +403,15 @@ typedef struct {
     const char *format;      /* Arrow format string: the logical type */
     uint8_t cls;             /* BRW_CLS_* of its nodes */
     uint8_t xform;           /* BRW_XF_* */
-    uint8_t width;           /* bytes of a value in Arrow data: 1, 2, 4, 8; 0 for bool and strings */
+    uint8_t width;           /* bytes of a value in Arrow data: 1, 2, 4, 8, for decimals also 16 and 32; 0 for bool,
+                              * strings and null */
     uint8_t is_signed;       /* integers */
     uint8_t is_bool, is_utf8;
+    uint8_t is_null;         /* the type of a column that has nothing but nulls */
+    uint8_t is_dec, scale;   /* a decimal: the value is an integer divided by 10^scale */
 } brw_col;
+#define BRW_MAX_SCALE 38
+extern const double brw_pow10[BRW_MAX_SCALE + 1];
 /* Class and layout of an Arrow format string. -1 for a type that is not supported. */
 int brw_col_parse(const char *format, brw_col *out);
 

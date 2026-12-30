@@ -186,12 +186,12 @@ def test_expressions(f, trips):
         assert f.query(bw.sum(e)).column(0)[0].as_py() == pytest.approx(want.sum(), rel=1e-12)
         assert f.query(bw.max(e)).column(0)[0].as_py() == want.max()
     with pytest.raises(ValueError, match="not a float64"):
-        x + (2**53 + 1)
-    with pytest.raises(ValueError, match="not a float64"):
+        f.query(bw.sum(x + (2**53 + 1)))
+    with pytest.raises(TypeError, match="columns and numbers"):
         x * "2"
     with pytest.raises(TypeError, match="columns and numbers"):
         x + "a"
-    with pytest.raises(TypeError, match="columns and numbers"):
+    with pytest.raises(TypeError, match="a constant is null"):
         x + None
 
 

@@ -2,7 +2,8 @@
 
 A constant need not be a value of the column's type: `x > 2.5` on integers, a `datetime` with
 microseconds on a column of seconds, 300 on an int8. The comparison is then changed so that it
-keeps its meaning. What has no exact meaning is an error.
+keeps its meaning. What has no exact meaning is an error, and so is a float that is not what its text
+says: 19.99 is no float64, so a column of decimals is compared with Decimal("19.99").
 """
 
 import ctypes as C
@@ -27,11 +28,12 @@ _INT64 = (-(1 << 63), (1 << 63) - 1)
 @dataclass(frozen=True, slots=True)
 class Type:
     arrow: pa.DataType
-    kind: str                   # int, float, str, bytes, date, timestamp, time or duration
+    kind: str                   # int, float, decimal, str, bytes, date, timestamp, time, duration or null
     low: int = _INT64[0]        # the range of what is stored as an integer
     high: int = _INT64[1]
     step: int = 1               # nanoseconds in 1, for date and time types
     aware: bool = False         # a timestamp with a time zone
+    scale: int = 0              # of a decimal, which is stored as the integer value * 10**scale
 
 
 @lru_cache(maxsize=None)
@@ -45,7 +47,13 @@ def parse_type(format: str) -> Type:
     if format[:2] == "tt":
         unit = _UNITS[format[2]]
         return Type(pa.time32(unit) if unit in ("s", "ms") else pa.time64(unit), "time", step=_NS[unit])
+    if format[:2] == "d:":
+        digits, scale, bits = (*map(int, format[2:].split(",")), 128)[:3]
+        return Type(_DECIMALS[bits](digits, scale), "decimal", scale=scale)
     return _TYPES[format]
+
+
+_DECIMALS = {32: pa.decimal32, 64: pa.decimal64, 128: pa.decimal128, 256: pa.decimal256}
 
 
 def _int(arrow: pa.DataType) -> Type:
@@ -55,7 +63,7 @@ def _int(arrow: pa.DataType) -> Type:
 
 _TYPES = {
     "b": Type(pa.bool_(), "int", 0, 1), "f": Type(pa.float32(), "float"), "g": Type(pa.float64(), "float"),
-    "u": Type(pa.string(), "str"), "z": Type(pa.binary(), "bytes"),
+    "u": Type(pa.string(), "str"), "z": Type(pa.binary(), "bytes"), "n": Type(pa.null(), "null"),
     "tdD": Type(pa.date32(), "date", step=_NS["D"]), "tdm": Type(pa.date64(), "date", step=_NS["ms"]),
     **{f: _int(t) for f, t in zip("cCsSiIlL", (pa.int8(), pa.uint8(), pa.int16(), pa.uint16(), pa.int32(), pa.uint32(), pa.int64(), pa.uint64()))},
 }
@@ -74,7 +82,9 @@ def make_pred(column: int, t: Type, name: str, op: int, constants: tuple) -> Pre
         if op in (_lib.OP_PREFIX, _lib.OP_CONTAINS, _lib.OP_NOT_CONTAINS):
             raise TypeError("only text can start with something or contain it")
         constants = [_plain(c) for c in constants]
-        if t.kind == "float":
+        if t.kind == "null":
+            pred.op, values = _NEVER
+        elif t.kind == "float":
             pred.op, values = _on_doubles(op, constants)
             pred.f64 = (C.c_double * len(values))(*values)
         else:
@@ -139,17 +149,21 @@ def _on_integers(t: Type, op: int, constants: list) -> tuple[int, tuple]:
 
 def _around(t: Type, value) -> tuple[int, int] | None:
     """The integers next to a constant, in steps of the column. None for a NaN."""
-    if t.kind != "int":
+    if t.kind not in ("int", "decimal"):
         ns = _nanoseconds(t, value)
         return ns // t.step, -(-ns // t.step)
     if isinstance(value, int):
-        return int(value), int(value)
+        return (int(value) * 10**t.scale,) * 2
     if not isinstance(value, (float, Decimal, Fraction)):
         raise TypeError(f"{value!r} is not a number")
     if value != value:
         return None
     if math.isinf(value):
         value = 1 << 80 if value > 0 else -(1 << 80)       # beyond every type
+    elif t.kind == "decimal":
+        if isinstance(value, float) and Fraction(value) != Fraction(repr(value)) and abs(value) < 1 << 64:
+            raise ValueError(f"the float {value!r} is not exactly {value!r}; write Decimal('{value!r}')")
+        value = Fraction(value) * 10**t.scale
     return math.floor(value), math.ceil(value)
 
 
@@ -235,3 +249,45 @@ def _doubles(value) -> tuple[float, float]:
     if not isinstance(value, int):
         raise ValueError(f"{value!r} is not a float64; float() rounds it to {near!r}")
     return (near, math.nextafter(near, math.inf)) if near < value else (math.nextafter(near, -math.inf), near)
+
+
+# ---- constants of expressions ----
+
+def in_128_bits(t: pa.DataType) -> pa.DataType:
+    """DuckDB and polars have no larger decimals. Every value fits, as a file keeps 64 bits of it."""
+    return pa.decimal128(min(t.precision, 38), t.scale) if pa.types.is_decimal256(t) else t
+
+
+def number(value):
+    """A constant as an expression keeps it, until the types of the columns are known."""
+    value = _plain(value)
+    if not isinstance(value, (int, float, Decimal, Fraction)):
+        raise TypeError(f"an expression has columns and numbers, not {value!r}")
+    return value
+
+
+def as_double(value) -> float:
+    try:
+        near = float(value)
+    except OverflowError:
+        near = math.inf
+    if near != value and value == value:
+        raise ValueError(f"{value!r} is not a float64, which this expression is computed in")
+    return near
+
+
+def as_decimal(value) -> tuple[int, int]:
+    """An int64 and how many of its digits are behind the point: (125, 2) for 1.25."""
+    if isinstance(value, int):
+        digits, scale = int(value), 0
+    elif isinstance(value, Decimal) and not value.is_finite():
+        raise ValueError(f"{value!r} is no decimal number")
+    else:
+        exact = Fraction(value)
+        scale = next((s for s in range(39) if 10**s % exact.denominator == 0), None)
+        if scale is None:
+            raise ValueError(f"{value!r} has more than 38 digits behind the point")
+        digits = int(exact * 10**scale)
+    if not _INT64[0] <= digits <= _INT64[1]:
+        raise ValueError(f"{value!r} has more than 18 digits")
+    return digits, scale

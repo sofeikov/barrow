@@ -64,7 +64,7 @@ static bool is_str(const column *c) { return c->type.cls == BRW_CLS_STR; }
 static bool is_f64(const column *c) { return c->type.cls == BRW_CLS_F64; }
 static bool is_f32(const column *c) { return c->type.xform == BRW_XF_F32; }
 static bool is_u64(const column *c) { return c->type.xform == BRW_XF_U64; }
-static bool is_number(const column *c) { return strlen(c->format) == 1 && strchr("cCsSiIlLfgb", c->format[0]); }
+static bool is_number(const column *c) { return c->type.is_dec || (strlen(c->format) == 1 && strchr("cCsSiIlLfgbn", c->format[0])); }
 
 enum { KIND_CONST, KIND_SMALL, KIND_RUNS, KIND_SORTED, KIND_RARE, KIND_WIDE, KIND_SPECIAL, KIND_COUNT };
 
@@ -136,6 +136,7 @@ static void random_column(column *c, const char *format, size_t n, int kind, int
     c->n = n;
     c->exact = kind != KIND_WIDE && kind != KIND_SPECIAL;
     NEED(brw_col_parse(format, &c->type) == 0, "%s", brw_last_error());
+    if (c->type.is_null) nulls = 3;
     if (is_str(c)) {
         c->str = mem(n * sizeof *c->str);
         c->bytes = mem(n * 48);
@@ -163,16 +164,24 @@ static void table_free(table *t)
 
 static void put_bit(uint8_t *bits, size_t i, bool on) { if (on) bits[i / 8] |= (uint8_t)(1u << (i % 8)); }
 
+/* A number as Arrow data of w bytes. Decimals may have more than 8. */
+static void put_num(uint8_t *to, size_t w, uint64_t x)
+{
+    const uint64_t words[4] = { x, (int64_t)x < 0 ? ~UINT64_C(0) : 0, (int64_t)x < 0 ? ~UINT64_C(0) : 0, (int64_t)x < 0 ? ~UINT64_C(0) : 0 };
+    memcpy(to, words, w);
+}
+
 static void fill_array(const column *c, size_t from, size_t n, struct ArrowArray *a)
 {
     uint8_t *bits = c->valid ? mem((n + 7) / 8) : NULL;
     size_t w = c->type.width;
+    if (c->type.is_null) { *a = (struct ArrowArray){ .length = (int64_t)n, .null_count = (int64_t)n }; return; }
     *a = (struct ArrowArray){ .length = (int64_t)n, .null_count = c->valid ? -1 : 0, .n_buffers = is_str(c) ? 3 : 2, .buffers = mem(24) };
     for (size_t i = 0; bits && i < n; i++) put_bit(bits, i, c->valid[from + i]);
     a->buffers[0] = bits;
     if (!is_str(c)) {
         uint8_t *data = mem(w ? n * w : (n + 7) / 8);
-        for (size_t i = 0; i < n; i++) if (w) memcpy(data + i * w, &c->num[from + i], w); else put_bit(data, i, c->num[from + i] & 1);
+        for (size_t i = 0; i < n; i++) if (w) put_num(data + i * w, w, c->num[from + i]); else put_bit(data, i, c->num[from + i] & 1);
         a->buffers[1] = data;
         return;
     }
@@ -214,7 +223,7 @@ static void write_table(const table *t, const char *path, uint32_t rg_rows)
         NEED(brw_writer_write(w, &batch) == 0, "%s", brw_last_error());
         for (size_t c = 0; c < nc; c++) {
             for (int64_t b = 0; b < arrays[c].n_buffers; b++) free((void *)arrays[c].buffers[b]);
-            free(arrays[c].buffers);
+            if (arrays[c].buffers) free(arrays[c].buffers);
         }
     }
     NEED(brw_writer_close(w) == 0, "%s", brw_last_error());
@@ -225,6 +234,8 @@ static void write_table(const table *t, const char *path, uint32_t rg_rows)
 
 typedef struct {
     enum { V_NULL, V_INT, V_FLOAT, V_STR } kind;
+    bool dec;                  /* V_INT: the value is i / 10^scale */
+    int scale;
     brw_i128 i;
     double f;
     brw_sv s;
@@ -237,11 +248,11 @@ static val value_at(const column *c, size_t row)
     if (is_str(c)) { v.kind = V_STR; v.s = c->str[row]; }
     else if (is_f64(c)) { v.kind = V_FLOAT; v.f = brw_bits_f64(c->num[row]); }
     else if (is_f32(c)) { v.kind = V_FLOAT; v.f = brw_bits_f32(c->num[row]); }
-    else { v.kind = V_INT; v.i = is_u64(c) ? (brw_i128)c->num[row] : (brw_i128)(int64_t)c->num[row]; }
+    else { v.kind = V_INT; v.dec = c->type.is_dec; v.scale = c->type.scale; v.i = is_u64(c) ? (brw_i128)c->num[row] : (brw_i128)(int64_t)c->num[row]; }
     return v;
 }
 
-static double as_double(const val *v) { return v->kind == V_INT ? (double)v->i : v->f; }
+static double as_double(const val *v) { return v->kind == V_INT ? (double)v->i / brw_pow10[v->scale] : v->f; }
 
 /* The order of a result: NaN above all numbers, and nulls last. */
 static int compare(const val *a, const val *b)
@@ -318,6 +329,7 @@ typedef struct {
     const table *facts, *dim;
     group *g;
     size_t n, cap, slots, *slot;    /* a hash table of numbers + 1 */
+    bool overflow;             /* in an exact expression */
 } evaluator;
 
 static uint64_t hash_key(const val *v)
@@ -350,14 +362,70 @@ static group *find_group(evaluator *e, const val *key)
     }
 }
 
-static val evaluate(const table *t, const brw_agg *a, size_t row)
+/* The scale of an expression that is computed with decimals, -1 for float64, and -2 when it is refused. */
+static int exact_scale(const table *t, const brw_agg *a)
+{
+    int scale[70], top = 0;
+    bool decimals = false;
+    for (int i = 0; i < a->nexpr; i++) {
+        const brw_expr *x = &a->expr[i];
+        if (x->op == BRW_X_CONST || x->op == BRW_X_DIV) return -1;
+        if (x->op == BRW_X_COL && (is_f64(&t->col[x->col]) || is_f32(&t->col[x->col]))) return -1;
+        decimals |= x->op == BRW_X_COL && t->col[x->col].type.is_dec;
+    }
+    for (int i = 0; decimals && i < a->nexpr; i++) {
+        const brw_expr *x = &a->expr[i];
+        if (x->op == BRW_X_DEC) { scale[top++] = x->col; continue; }
+        if (x->op == BRW_X_COL) { scale[top++] = t->col[x->col].type.scale; continue; }
+        int b = scale[--top], *y = &scale[top - 1], less = *y < b ? *y : b, more = *y < b ? b : *y;
+        *y = x->op == BRW_X_MUL ? *y + b : more;
+        if (x->op == BRW_X_MUL ? *y > 38 : more - less > 18) return -2;
+    }
+    return decimals ? scale[0] : -1;
+}
+
+static bool in_int64(brw_i128 x) { return x >= INT64_MIN && x <= INT64_MAX; }
+
+/* `over` is set when a value on the way leaves int64. */
+static val evaluate_exact(const table *t, const brw_agg *a, size_t row, bool *over)
+{
+    val stack[70];
+    int top = 0;
+    bool bad = false;
+    for (int i = 0; i < a->nexpr; i++) {
+        const brw_expr *x = &a->expr[i];
+        if (x->op == BRW_X_DEC) { stack[top++] = (val){ .kind = V_INT, .scale = x->col, .i = x->i64 }; continue; }
+        if (x->op == BRW_X_COL) {
+            stack[top] = value_at(&t->col[x->col], row);
+            if (stack[top].kind == V_NULL) return stack[top];
+            bad |= !in_int64(stack[top++].i);
+            continue;
+        }
+        val b = stack[--top], *y = &stack[top - 1];
+        if (x->op == BRW_X_MUL) { y->i *= b.i; y->scale += b.scale; }
+        else {
+            for (; y->scale < b.scale; y->scale++) { y->i *= 10; bad |= !in_int64(y->i); if (bad) y->i = 0; }
+            for (; b.scale < y->scale; b.scale++) { b.i *= 10; bad |= !in_int64(b.i); if (bad) b.i = 0; }
+            y->i = x->op == BRW_X_ADD ? y->i + b.i : y->i - b.i;
+        }
+        bad |= !in_int64(y->i);
+        if (bad) y->i = 0;
+    }
+    *over |= bad;
+    stack[0].dec = true;
+    return stack[0];
+}
+
+static val evaluate(const table *t, const brw_agg *a, size_t row, bool *over)
 {
     if (!a->expr) return value_at(&t->col[a->col], row);
+    if (exact_scale(t, a) != -1) return evaluate_exact(t, a, row, over);
     double stack[70];
     int top = 0;
     for (int i = 0; i < a->nexpr; i++) {
         const brw_expr *x = &a->expr[i];
         if (x->op == BRW_X_CONST) { stack[top++] = x->value; continue; }
+        if (x->op == BRW_X_DEC) { stack[top++] = (double)x->i64 / brw_pow10[x->col]; continue; }
         if (x->op == BRW_X_COL) {
             val v = value_at(&t->col[x->col], row);
             if (v.kind == V_NULL) return v;
@@ -380,7 +448,9 @@ static void add_row(evaluator *e, size_t row, size_t dim_row)
     for (int i = 0; i < q->naggs; i++) {
         acc *a = &g->acc[i];
         if (q->aggs[i].kind == BRW_AGG_COUNT_STAR) { a->count++; continue; }
-        val v = evaluate(e->facts, &q->aggs[i], row);
+        bool over = false;
+        val v = evaluate(e->facts, &q->aggs[i], row, &over);
+        e->overflow |= over && q->aggs[i].kind != BRW_AGG_COUNT;       /* that needs no values */
         if (v.kind == V_NULL) continue;
         if (a->count++ == 0) a->min = a->max = v;
         if (compare(&v, &a->min) < 0) a->min = v;
@@ -398,9 +468,11 @@ static val finish(const acc *a, int kind, bool *overflow)
     if (kind == BRW_AGG_MIN) return a->min;
     if (kind == BRW_AGG_MAX) return a->max;
     bool ints = a->min.kind == V_INT;
-    if (kind == BRW_AGG_AVG) return (val){ .kind = V_FLOAT, .f = (ints ? (double)a->sum : a->fsum) / (double)a->count };
+    if (kind == BRW_AGG_AVG) return (val){ .kind = V_FLOAT, .f = ints ? (double)a->sum / ((double)a->count * brw_pow10[a->min.scale]) : a->fsum / (double)a->count };
     if (!ints) return (val){ .kind = V_FLOAT, .f = a->fsum };
-    *overflow |= a->sum > INT64_MAX || a->sum < INT64_MIN;
+    *overflow |= !a->min.dec && !in_int64(a->sum);
+    v.dec = a->min.dec;
+    v.scale = a->min.scale;
     v.i = a->sum;
     return v;
 }
@@ -448,6 +520,8 @@ static answer solve(const brw_query *q, const table *facts, const table *dim, si
             if (pass) add_row(&e, row, d);
         }
     }
+    r.overflow = e.overflow;
+    for (int i = 0; i < q->naggs; i++) r.overflow |= q->aggs[i].expr && exact_scale(facts, &q->aggs[i]) == -2;
     r.cell = mem(e.n * (size_t)(r.ncols + 1) * sizeof *r.cell);
     for (size_t g = 0; g < e.n; g++) {
         val *to = r.cell + g * (size_t)(r.ncols + 1);
@@ -473,12 +547,19 @@ static val cell_of(const struct ArrowArray *a, const char *format, size_t row)
     val v = { .kind = V_NULL };
     brw_col type;
     NEED(brw_col_parse(format, &type) == 0, "%s", brw_last_error());
+    if (type.is_null) { CHECK(a->n_buffers == 0 && a->null_count == a->length, "a column of nulls"); return v; }
     const uint8_t *bits = a->buffers[0], *data = a->buffers[1];
     if (bits && !(bits[row / 8] >> (row % 8) & 1)) return v;
     if (type.cls == BRW_CLS_STR) {
         const int32_t *off = a->buffers[1];
         v.kind = V_STR;
         v.s = brw_sv_make((const uint8_t *)a->buffers[2] + off[row], (size_t)(off[row + 1] - off[row]));
+        return v;
+    }
+    if (type.width >= 16) {
+        v = (val){ .kind = V_INT, .dec = true, .scale = type.scale };
+        memcpy(&v.i, data + row * type.width, 16);
+        if (type.width == 32) CHECK(memcmp(data + row * 32 + 16, (int64_t[2]){ v.i < 0 ? -1 : 0, v.i < 0 ? -1 : 0 }, 16) == 0, "the high half");
         return v;
     }
     uint64_t x = 0;
@@ -491,7 +572,7 @@ static val cell_of(const struct ArrowArray *a, const char *format, size_t row)
 
 static bool close_enough(const val *a, const val *b, double size)
 {
-    if (a->kind != b->kind) return false;
+    if (a->kind != b->kind || a->dec != b->dec || a->scale != b->scale) return false;
     if (a->kind != V_FLOAT || compare(a, b) == 0) return compare(a, b) == 0;
     return fabs(a->f - b->f) <= 1e-12 * size + 1e-300;
 }
@@ -524,7 +605,7 @@ static val *run_and_check(const brw_query *q, const answer *want, struct ArrowAr
     int bad = brw_query_run(q, out, &schema, &st);
     CHECK((bad != 0) == want->overflow, "%s", bad ? brw_last_error() : "no error");
     if (bad) {
-        CHECK(strstr(brw_last_error(), "fit into int64") && !out->release && !schema.release, "%s", brw_last_error());
+        CHECK((strstr(brw_last_error(), "fit into int64") || strstr(brw_last_error(), "digits")) && !out->release && !schema.release, "%s", brw_last_error());
         if (failures != before) describe(q);
         return NULL;
     }
@@ -575,7 +656,7 @@ static void check_threads(brw_query *q, int threads, const answer *want, const v
     val *many = run_and_check(q, want, &out);
     CHECK(!many || memcmp(&st, &alone, sizeof st) == 0, "statistics on %d threads: %llu bytes, not %llu", threads, (unsigned long long)st.bytes_touched, (unsigned long long)alone.bytes_touched);
     for (size_t k = 0; one && many && k < want->n * (size_t)(want->ncols + 1); k++) {
-        bool same = one[k].kind == many[k].kind && (one[k].kind != V_FLOAT || brw_f64_bits(one[k].f) == brw_f64_bits(many[k].f));
+        bool same = one[k].kind == many[k].kind && one[k].i == many[k].i && (one[k].kind != V_FLOAT || brw_f64_bits(one[k].f) == brw_f64_bits(many[k].f));
         CHECK(same, "cell %zu depends on the threads: %.17g, %.17g", k, one[k].f, many[k].f);
         if (!same) { describe(q); break; }
     }
@@ -609,7 +690,8 @@ static void check_query(brw_query *q, const table *facts, const table *dim, size
 
 /* ---- random queries ---- */
 
-static const char *const FORMATS[] = { "l", "u", "i", "g", "s", "z", "L", "f", "b", "tdD", "c", "tsu:UTC", "I", "ttn", "C", "S", "tdm" };
+static const char *const FORMATS[] = { "l", "u", "i", "g", "s", "z", "L", "f", "b", "tdD", "c", "tsu:UTC", "I", "ttn", "C", "S", "tdm",
+                                       "d:15,2", "n", "d:9,4,32", "d:20,0", "d:18,6,64", "d:40,2,256" };
 #define NFORMATS (sizeof FORMATS / sizeof *FORMATS)
 
 static table random_table(size_t ncols, size_t n)
@@ -653,19 +735,27 @@ static void random_pred(const table *t, int32_t col, brw_pred *p, constants *k)
     if (op == BRW_OP_BETWEEN && k->f[0] > k->f[1] && below(4)) { double x = k->f[0]; k->f[0] = k->f[1]; k->f[1] = x; }
 }
 
+static size_t exact_exprs;     /* expressions that were computed with decimals */
 static int random_expr(const table *t, brw_expr *e, bool *exact)
 {
     int n = 0, depth = 0;
     int32_t cols[32], nc = 0;
-    for (size_t c = 0; c < t->ncols; c++) if (is_number(&t->col[c])) cols[nc++] = (int32_t)c;
+    bool whole = below(2);             /* no floats, so that decimals are computed as such */
+    for (size_t c = 0; c < t->ncols; c++) {
+        const column *k = &t->col[c];
+        if (is_number(k) && !(whole && (is_f64(k) || is_f32(k) || (!k->exact && below(8))))) cols[nc++] = (int32_t)c;
+    }
     *exact = false;
     if (nc == 0) return 0;
     do {
-        if (depth >= 2 && below(2)) { e[n++] = (brw_expr){ .op = BRW_X_ADD + (int)below(4) }; depth--; }
-        else if (below(3) == 0) { e[n++] = (brw_expr){ .op = BRW_X_CONST, .value = (double)below(5) / 2 - 1 }; depth++; }
+        if (depth >= 2 && below(2)) { e[n++] = (brw_expr){ .op = BRW_X_ADD + (int)below(whole ? 3 : 4) }; depth--; }
+        else if (below(whole ? 3 : 6) == 0) { e[n++] = (brw_expr){ .op = BRW_X_DEC, .col = (int32_t)below(4), .i64 = (int64_t)below(400) - 100 }; depth++; }
+        else if (!whole && below(3) == 0) { e[n++] = (brw_expr){ .op = BRW_X_CONST, .value = (double)below(5) / 2 - 1 }; depth++; }
         else { e[n++] = (brw_expr){ .op = BRW_X_COL, .col = cols[below((size_t)nc)] }; depth++; }
     } while (n < 8);
     while (depth > 1) { e[n++] = (brw_expr){ .op = BRW_X_ADD + (int)below(3) }; depth--; }
+    *exact = exact_scale(t, &(brw_agg){ .expr = e, .nexpr = n }) >= 0;
+    exact_exprs += *exact;
     return n;
 }
 
@@ -686,6 +776,7 @@ static void random_query(const table *facts, const table *dim, brw_file *f, brw_
             size_t a = below(facts->ncols), b = below(dim->ncols);
             const column *x = &facts->col[a], *y = &dim->col[b];
             if (x->type.cls != y->type.cls || is_f64(x) || is_f32(x) || is_f32(y) || x->type.is_bool != y->type.is_bool) continue;
+            if (x->type.scale != y->type.scale || x->type.is_null || y->type.is_null) continue;
             if ((x->format[0] == 't' || y->format[0] == 't') && strcmp(x->format, y->format)) continue;
             q.dim = d;
             q.fact_col = (int32_t)a;
@@ -904,17 +995,19 @@ static void test_errors(void)
         { { .kind = BRW_AGG_SUM, .col = 0 }, "fit into int64" },
     };
     for (size_t i = 0; i < sizeof AGG / sizeof *AGG; i++) FAILS(q.aggs = &AGG[i].a, AGG[i].why);
-    static const brw_expr LONELY[] = { { BRW_X_COL, 0, 0 }, { BRW_X_ADD, 0, 0 } }, TWO[] = { { BRW_X_COL, 0, 0 }, { BRW_X_COL, 3, 0 } },
-                          TEXT[] = { { BRW_X_COL, 1, 0 } }, ODD[] = { { 9, 0, 0 } };
+    static const brw_expr LONELY[] = { { .op = BRW_X_COL }, { .op = BRW_X_ADD } }, TWO[] = { { .op = BRW_X_COL }, { .op = BRW_X_COL, .col = 3 } },
+                          TEXT[] = { { .op = BRW_X_COL, .col = 1 } }, ODD[] = { { .op = 9 } }, FINE[] = { { .op = BRW_X_DEC, .col = 39 } },
+                          BELOW[] = { { .op = BRW_X_DEC, .col = -1 } };
     static const struct { const brw_expr *e; int n; const char *why; } EXPR[] = {
         { LONELY, 2, "too few operands" }, { TWO, 2, "leaves 2 values" }, { TEXT, 1, "not a number" }, { ODD, 1, "unknown operation" }, { ODD, 0, "without steps" },
+        { FINE, 1, "39 digits" }, { BELOW, 1, "-1 digits" },
     };
     for (size_t i = 0; i < sizeof EXPR / sizeof *EXPR; i++) {
         agg = (brw_agg){ .kind = BRW_AGG_SUM, .col = -1, .expr = EXPR[i].e, .nexpr = EXPR[i].n };
         FAILS((void)0, EXPR[i].why);
     }
     brw_expr deep[200];
-    for (int i = 0; i < 200; i++) deep[i] = (brw_expr){ i < 100 ? BRW_X_CONST : BRW_X_ADD, 0, 1 };
+    for (int i = 0; i < 200; i++) deep[i] = (brw_expr){ .op = i < 100 ? BRW_X_CONST : BRW_X_ADD, .value = 1 };
     agg = (brw_agg){ .kind = BRW_AGG_SUM, .col = -1, .expr = deep, .nexpr = 199 };
     FAILS((void)0, "at once");
 
@@ -1277,6 +1370,7 @@ int main(int argc, char **argv)
     }
     unlink(FACTS);
     unlink(DIM);
+    if (argc == 1) CHECK(exact_exprs > 50, "only %zu expressions with decimals", exact_exprs);
     if (argc == 1) CHECK(zstd_chunks > 10, "only %zu ZSTD chunks in the random tables", zstd_chunks);
     printf("%d failures\n", failures);
     return failures != 0;

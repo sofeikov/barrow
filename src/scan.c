@@ -77,6 +77,20 @@ static void decode_block(const brw_node *nd, size_t b, unsigned width, void *out
 
 static void flip_signs(uint64_t *v, size_t n) { for (size_t i = 0; i < n; i++) v[i] ^= UINT64_C(1) << 63; }
 
+/* The same for decimals that take more than 8 bytes each. */
+static void compress_wide(const brw_node *nd, const brw_col *c, const picked *p, uint8_t *out)
+{
+    for (size_t b = 0; b < brw_blocks(p->n); b++) {
+        const uint64_t *mask = p->mask + b * BRW_BLOCK_WORDS;
+        if (brw_block_empty(mask)) continue;
+        uint64_t v[BRW_BLOCK], some[BRW_BLOCK];
+        brw_num_decode(nd, b, 1, v);
+        size_t k = bm_compress(v, mask, some, brw_block_len(p->n, b), 8);
+        brw_num_pack(c, some, k, out);
+        out += k * c->width;
+    }
+}
+
 /* The values of the marked rows as elements of `width` bytes. */
 static void compress_numbers(const brw_node *nd, unsigned width, const picked *p, uint8_t *out)
 {
@@ -103,6 +117,13 @@ static void decode_numbers(const brw_node *nd, const brw_col *c, void *out)
     size_t nb = brw_blocks(nd->n);
     if (c->is_bool) brw_num_mask(nd, &TRUE_BITS, 0, nb, NULL, out);
     else if (c->width == 8) brw_num_decode(nd, 0, nb, out);
+    else if (c->width > 8) {
+        for (size_t b = 0; b < nb; b++) {
+            uint64_t v[BRW_BLOCK];
+            brw_num_decode(nd, b, 1, v);
+            brw_num_pack(c, v, brw_block_len(nd->n, b), (uint8_t *)out + b * BRW_BLOCK * c->width);
+        }
+    }
     else brw_num_decode_narrow(nd, 0, nb, c->width, out);
     if (c->xform == BRW_XF_U64) flip_signs(out, nd->n);
 }
@@ -126,6 +147,8 @@ static int read_numbers(const brw_node *nd, const brw_col *c, const picked *p, s
         if (!bytes) return -1;
         compress_numbers(nd, 1, p, bytes);
         bm_pack(bytes, out, p->m);
+    } else if (c->width > 8) {
+        compress_wide(nd, c, p, out);
     } else {
         compress_numbers(nd, c->width, p, out);
         if (c->xform == BRW_XF_U64) flip_signs(out, p->m);
@@ -458,8 +481,8 @@ static int out_chunk(brw_own *o, brw_file *f, uint32_t rg, uint32_t col, const p
     const uint64_t *valid;
     size_t nulls;
     if (!ch) return -1;
-    int bad = out_valid(o, ch, p, &w->values, &valid, &nulls);
-    if (!bad) bad = c->cls != BRW_CLS_STR ? out_numbers(o, f, c, ch->root, p, &w->values, valid, nulls, out)
+    int bad = c->is_null ? brw_arr_null(o, p->m, out) : out_valid(o, ch, p, &w->values, &valid, &nulls);
+    if (!bad && !c->is_null) bad = c->cls != BRW_CLS_STR ? out_numbers(o, f, c, ch->root, p, &w->values, valid, nulls, out)
                                           : out_strings(o, f, c, ch, *p, strings, w, valid, nulls, out);
     if (brw_chunk_check(f, rg, col, ch)) {      /* also after an error, which this one says better */
         if (!bad) out->release = NULL;
@@ -976,6 +999,12 @@ static void put_numbers(const uint64_t *restrict v, const uint32_t *restrict at,
 #define X(W, T) case W: { T *restrict o = out; for (size_t i = 0; i < n; i++) o[at[i]] = (T)v[i]; return; }
     X(1, uint8_t) X(2, uint16_t) X(4, uint32_t) X(8, uint64_t)
 #undef X
+    default: {                 /* decimals: the other words repeat the sign */
+        uint64_t *restrict o = out;
+        size_t words = width / 8;
+        for (size_t i = 0; i < n; i++)
+            for (size_t k = 0; k < words; k++) o[at[i] * words + k] = k ? (uint64_t)((int64_t)v[i] >> 63) : v[i];
+    }
     }
 }
 
@@ -1049,6 +1078,7 @@ static int run_take(take_job *j, brw_own *o, brw_arena *tmp, int strings, int nt
     size_t n = j->p->n, nulls = 0;
     uint64_t *valid = NULL;
     bool text = j->c->cls == BRW_CLS_STR;
+    if (j->c->is_null) return brw_arr_null(o, n, out);
     j->width = text ? sizeof(brw_sv) : j->c->is_bool ? 1 : j->c->width;
     j->values = brw_alloc_raw(text || j->c->is_bool ? tmp : &o->arena, n * j->width);
     if (text) j->heaps = brw_alloc(tmp, j->p->nparts * sizeof *j->heaps);

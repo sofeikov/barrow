@@ -15,7 +15,7 @@ import pyarrow.compute as pc
 import pyarrow.dataset
 
 from . import _lib
-from .convert import _NS, Type, make_pred, parse_type
+from .convert import _NS, Type, in_128_bits, make_pred, parse_type
 from .expr import Condition
 from .file import File, Scan, _type_at, open
 
@@ -164,12 +164,12 @@ _COARSE, _MICROS = (pa.timestamp("s"), pa.timestamp("ms")), pa.timestamp("us")
 def _shown(t: pa.DataType) -> pa.DataType:
     """The type that DuckDB sees. It compares a TIMESTAMP with one of seconds or milliseconds itself, on the decoded
     column, and hands over nothing. Its reader for Parquet turns these into TIMESTAMP too."""
-    return _MICROS if t in _COARSE else t
+    return _MICROS if t in _COARSE else in_128_bits(t)
 
 
 def _stored(t: Type) -> Type:
     """The type of the constants that `_values` gives for a column."""
-    return t if t.kind in ("int", "float", "str", "bytes") else parse_type("l")
+    return t if t.kind in ("int", "float", "decimal", "str", "bytes") else parse_type("l")
 
 
 def _values(constants: pa.Array, t: Type) -> list | None:
@@ -180,7 +180,7 @@ def _values(constants: pa.Array, t: Type) -> list | None:
         return None
     if pa.types.is_timestamp(a) and pa.types.is_timestamp(b) and (a.tz is None) == (b.tz is None):     # which zone does not matter
         return [v * Fraction(_NS[a.unit], t.step) for v in constants.cast(pa.int64()).to_pylist()]
-    if a != b:
+    if a != b and not (pa.types.is_decimal(a) and pa.types.is_decimal(b)):
         return None
     if _stored(t) is not t:
         constants = constants.cast(pa.int32() if a.bit_width == 32 else pa.int64())

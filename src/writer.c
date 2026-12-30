@@ -18,7 +18,7 @@ typedef struct {
     int src;
     int text;                  /* BRW_TEXT_* */
     brw_buf buf;               /* the chunk of the row group being written */
-    uint32_t version;          /* that it needs */
+    uint32_t version;          /* that the chunk needs */
     rec_chunk rec;
     bool failed;
     char error[300];
@@ -36,7 +36,7 @@ struct brw_writer {
     uint64_t at;               /* bytes written */
     uint64_t rows;
     uint32_t rg_rows, ncols, nrgs;
-    uint32_t version;          /* that the chunks so far need */
+    uint32_t version;          /* that the types and the chunks so far need */
     int nthreads;
     brw_enc_opts enc;          /* without `text`, which each column has */
     wcol *cols;
@@ -146,14 +146,15 @@ static int writer_init(brw_writer *w, const char *path, const struct ArrowSchema
     w->scratch = calloc((size_t)w->workers, sizeof *w->scratch);
     if (!w->path || !w->cols || !w->scratch) return brw_fail("out of memory");
     w->ncols = (uint32_t)schema->n_children;
+    w->version = 1;
     for (uint32_t c = 0; c < w->ncols; c++) {
         if (add_column(&w->cols[c], schema->children[c], c)) return -1;
         w->cols[c].text = o && o->col_text ? o->col_text[c] : text;
         if (!known_text(w->cols[c].text)) return brw_fail("column '%.80s': unknown profile %d for text", w->cols[c].col.name, w->cols[c].text);
+        if (w->cols[c].col.is_dec || w->cols[c].col.is_null) w->version = 3;
     }
 
     if (create_tmp(w)) return -1;
-    w->version = 1;
     uint32_t head[FILE_HEAD / 4] = { MAGIC, w->version };       /* `finish` corrects the version */
     return put(w, head, sizeof head);
 }
@@ -213,8 +214,37 @@ static void fill_nulls(uint64_t *v, const uint64_t *valid, size_t n)
     }
 }
 
-/* The n values from slot `from` on. Uses the Arrow buffer itself where it holds them already. */
-static const uint64_t *gather_num(const wcol *c, const uint8_t *data, size_t from, size_t n, const uint64_t *valid, uint64_t *out)
+/* The low 8 bytes of n decimals that take `width` bytes each. The other bytes must repeat the sign, or else the
+ * value needs more than int64. The slots of nulls may hold anything. `row` is the number of the first. */
+static inline int narrow_decimals(const uint8_t *p, size_t width, size_t n, const uint64_t *valid, uint64_t row, uint64_t *restrict out)
+{
+    for (size_t at = 0; at < n; at += 64) {
+        size_t m = brw_min(n - at, 64);
+        uint64_t any = 0, wide = 0;
+        for (size_t i = 0; i < m; i++) {
+            uint64_t w[4] = { 0 }, sign;
+            memcpy(w, p + (at + i) * width, width);
+            sign = (uint64_t)((int64_t)w[0] >> 63);
+            for (size_t k = 1; k < width / 8; k++) any |= w[k] ^ sign;
+            out[at + i] = w[0];
+        }
+        if (any == 0) continue;
+        for (size_t i = 0; i < m; i++) {
+            uint64_t w[4] = { 0 };
+            memcpy(w, p + (at + i) * width, width);
+            for (size_t k = 1; k < width / 8; k++) wide |= (uint64_t)(w[k] != (uint64_t)((int64_t)w[0] >> 63)) << i;
+        }
+        if (valid) wide &= valid[at / 64];
+        if (wide)
+            return brw_fail("the decimal in row %llu is too large: it may have 18 digits in all, before and behind the point",
+                            (unsigned long long)(row + at + (size_t)__builtin_ctzll(wide)));
+    }
+    return 0;
+}
+
+/* The n values from slot `from` on. Uses the Arrow buffer itself where it holds them already. `row` is the number
+ * of the first in the file. NULL on error. */
+static const uint64_t *gather_num(const wcol *c, const uint8_t *data, size_t from, size_t n, const uint64_t *valid, uint64_t row, uint64_t *out)
 {
 #define WIDEN(T, EXPR) do { \
         const uint8_t *p = data + from * sizeof(T); \
@@ -222,6 +252,10 @@ static const uint64_t *gather_num(const wcol *c, const uint8_t *data, size_t fro
     } while (0)
     if (c->src == SRC_BOOL) {
         for (size_t i = 0; i < n; i++) out[i] = data[(from + i) / 8] >> ((from + i) % 8) & 1;
+    } else if (c->col.width == 16) {
+        if (narrow_decimals(data + from * 16, 16, n, valid, row, out)) return NULL;
+    } else if (c->col.width == 32) {
+        if (narrow_decimals(data + from * 32, 32, n, valid, row, out)) return NULL;
     } else if (c->col.width == 8) {
         const uint8_t *p = data + from * 8;
         if (c->col.xform == BRW_XF_U64) WIDEN(uint64_t, x ^ UINT64_C(1) << 63);
@@ -401,6 +435,7 @@ static int check_child(const wcol *c, const struct ArrowArray *a, const struct A
     if (!a || a->offset < 0 || a->length < batch->offset + batch->length)
         return brw_fail("the column is shorter than the batch");
     bool strings = c->col.cls == BRW_CLS_STR;
+    if (c->col.is_null) return a->dictionary ? brw_fail("the array does not have the type of the schema") : 0;      /* it has no buffers */
     if (a->dictionary || !a->buffers || (c->src == SRC_VIEWS ? a->n_buffers < 3 : a->n_buffers != (strings ? 3 : 2)))
         return brw_fail("the array does not have the type of the schema");
     return 0;
@@ -425,8 +460,8 @@ static int encode_chunk(const brw_writer *w, wcol *c, const struct ArrowArray *a
     out->len = 0;
 
     const uint64_t *valid = NULL;
-    size_t nulls = 0;
-    if (a->buffers[0] && a->null_count != 0) {
+    size_t nulls = c->col.is_null ? n : 0;
+    if (!c->col.is_null && a->buffers[0] && a->null_count != 0) {
         memset(s->valid + brw_words(n), 0, (brw_blocks(n) * BRW_BLOCK_WORDS - brw_words(n)) * 8);
         copy_bits(a->buffers[0], from, n, s->valid);
         nulls = n - bm_count(s->valid, n);
@@ -449,7 +484,8 @@ static int encode_chunk(const brw_writer *w, wcol *c, const struct ArrowArray *a
             enc.text = c->text;
             if (brw_enc_str((brw_strs){ v, n, valid }, &enc, out)) return -1;
         } else {
-            const uint64_t *v = gather_num(c, a->buffers[1], from, n, valid, s->values);
+            const uint64_t *v = gather_num(c, a->buffers[1], from, n, valid, w->rows, s->values);
+            if (!v) return -1;
             if (c->col.cls == BRW_CLS_F64 || c->col.xform == BRW_XF_F32) zone_float(v, n, c->col.xform == BRW_XF_F32, z);
             else zone_i64((const int64_t *)v, n, z);
             if (brw_enc_num(c->col.cls, v, n, &w->enc, out)) return -1;

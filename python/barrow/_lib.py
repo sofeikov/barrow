@@ -88,7 +88,7 @@ class Pred(C.Structure):            # brw_pred
 
 
 class Expr(C.Structure):            # brw_expr
-    _fields_ = [("op", C.c_int32), ("col", C.c_int32), ("value", C.c_double)]
+    _fields_ = [("op", C.c_int32), ("col", C.c_int32), ("value", C.c_double), ("i64", C.c_int64)]
 
 
 class Agg(C.Structure):             # brw_agg
@@ -127,7 +127,7 @@ OPEN_NO_VERIFY = 2
 OP_GT, OP_GE, OP_LT, OP_LE, OP_EQ, OP_NE, OP_BETWEEN, OP_IN, OP_PREFIX, OP_CONTAINS, OP_NOT_CONTAINS, OP_IS_NULL, OP_NOT_NULL = range(13)
 STR_VIEW, STR_UTF8, STR_DICT, STR_AUTO = range(4)
 AGG_COUNT_STAR, AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_AVG = range(6)
-X_COL, X_CONST, X_ADD, X_SUB, X_MUL, X_DIV = range(6)
+X_COL, X_CONST, X_ADD, X_SUB, X_MUL, X_DIV, X_DEC = range(7)
 Q_NO_ZONEMAP, Q_NO_PUSHDOWN, Q_NO_LATE, Q_NO_DICT_GROUP = 1, 2, 4, 8
 
 

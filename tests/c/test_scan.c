@@ -65,7 +65,7 @@ static uint64_t random_num(const column *c, int kind, size_t i, uint64_t before)
         x = c->type.width == 8 ? brw_f64_bits(d) : low;
     }
     unsigned width = c->type.width;
-    return c->type.is_bool ? x & 1 : width == 8 ? x : x & ((UINT64_C(1) << (8 * width)) - 1);
+    return width == 0 ? x & 1 : width >= 8 ? x : x & ((UINT64_C(1) << (8 * width)) - 1);
 }
 
 #define LONGEST 80
@@ -92,6 +92,7 @@ static column random_column(const char *format, size_t number, size_t n, int kin
     column c = { .format = format, .n = n };
     snprintf(c.name, sizeof c.name, "col %zu", number);
     NEED(brw_col_parse(format, &c.type) == 0, "%s", brw_last_error());
+    if (c.type.is_null) nulls = 3;
     if (is_str(&c)) {
         c.str = mem(n * sizeof *c.str);
         c.bytes = mem(n * LONGEST);
@@ -121,8 +122,16 @@ static void column_free(column *c)
 
 static void put_bit(uint8_t *bits, size_t i, bool on) { if (on) bits[i / 8] |= (uint8_t)(1u << (i % 8)); }
 
+/* A number as Arrow data of w bytes. Decimals may have more than 8. */
+static void put_num(uint8_t *to, size_t w, uint64_t x)
+{
+    const uint64_t words[4] = { x, (int64_t)x < 0 ? ~UINT64_C(0) : 0, (int64_t)x < 0 ? ~UINT64_C(0) : 0, (int64_t)x < 0 ? ~UINT64_C(0) : 0 };
+    memcpy(to, words, w);
+}
+
 static struct ArrowArray make_array(const column *c, size_t from, size_t n, const void **buffers)
 {
+    if (c->type.is_null) return (struct ArrowArray){ .length = (int64_t)n, .null_count = (int64_t)n };
     uint8_t *bits = mem((n + 7) / 8), *data;
     for (size_t i = 0; i < n; i++) put_bit(bits, i, is_valid(c, from + i));
     if (is_str(c)) {
@@ -139,7 +148,7 @@ static struct ArrowArray make_array(const column *c, size_t from, size_t n, cons
         size_t w = c->type.width;
         data = mem(w ? n * w : (n + 7) / 8);
         for (size_t i = 0; i < n; i++) {
-            if (w) memcpy(data + i * w, &c->num[from + i], w);
+            if (w) put_num(data + i * w, w, c->num[from + i]);
             else put_bit(data, i, c->num[from + i]);
         }
         buffers[1] = data;
@@ -200,6 +209,7 @@ static bool read_string(const struct ArrowArray *a, const char *format, size_t i
 /* Slot i of `a` holds row `row` of the column. */
 static bool same_value(const struct ArrowArray *a, const struct ArrowSchema *s, size_t i, const column *c, size_t row)
 {
+    if (c->type.is_null) return a->n_buffers == 0 && a->null_count == a->length;
     if ((!a->buffers[0] || bit_at(a->buffers[0], i)) != is_valid(c, row)) return false;
     if (!is_valid(c, row)) return true;
     if (is_str(c)) {
@@ -209,6 +219,11 @@ static bool same_value(const struct ArrowArray *a, const struct ArrowSchema *s, 
         return code < a->dictionary->length && read_string(a->dictionary, s->dictionary->format, code, &got) && brw_sv_eq(&got, &c->str[row]);
     }
     uint64_t got = 0;
+    if (c->type.width > 8) {
+        uint8_t want[32];
+        put_num(want, c->type.width, c->num[row]);
+        return memcmp((const uint8_t *)a->buffers[1] + i * c->type.width, want, c->type.width) == 0;
+    }
     if (c->type.is_bool) got = bit_at(a->buffers[1], i);
     else memcpy(&got, (const uint8_t *)a->buffers[1] + i * c->type.width, c->type.width);
     return got == c->num[row];
@@ -224,7 +239,7 @@ static void check_array(const struct ArrowArray *a, const struct ArrowSchema *s,
         if (!same_value(a, s, i, c, rows[i]) && wrong++ == 0) first = i;
     }
     CHECK(wrong == 0, "%s '%s': %zu rows of %zu are wrong, the first is %zu (row %zu)", c->name, s->format, wrong, n, first, rows[first]);
-    CHECK(a->null_count == (int64_t)nulls && (nulls == 0 || a->buffers[0]), "%s: %lld nulls, not %zu", c->name, (long long)a->null_count, nulls);
+    CHECK(a->null_count == (int64_t)nulls && (nulls == 0 || c->type.is_null || a->buffers[0]), "%s: %lld nulls, not %zu", c->name, (long long)a->null_count, nulls);
 }
 
 static size_t auto_layouts[2];  /* columns that AUTO gave as views, and as dictionaries */
@@ -257,7 +272,7 @@ typedef struct {
 static double as_double(const column *c, uint64_t x) { return c->type.cls == BRW_CLS_F64 ? brw_bits_f64(x) : brw_bits_f32(x); }
 static int64_t as_int(const column *c, uint64_t x)
 {
-    unsigned up = c->type.is_signed ? 64 - 8 * c->type.width : 0;
+    unsigned up = c->type.is_signed && c->type.width < 8 ? 64 - 8 * c->type.width : 0;
     return (int64_t)(x << up) >> up;
 }
 
@@ -335,6 +350,7 @@ static bool satisfies(const column *cols, size_t row, const pred *p)
 
 static const char *const FORMATS[] = {
     "c", "C", "s", "S", "i", "I", "l", "L", "f", "g", "b", "u", "z", "tdD", "tdm", "tts", "ttu", "tsm:UTC", "tDn", "u", "u", "g", "l",
+    "d:15,2", "d:9,4,32", "d:18,0,64", "d:76,10,256", "n",
 };
 #define NFORMATS (sizeof FORMATS / sizeof *FORMATS)
 

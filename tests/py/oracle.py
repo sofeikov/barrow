@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 import duckdb
 import pyarrow as pa
 from hypothesis import strategies as st
-from tables import FLOATS, INTS, RG_ROWS, ROWS, TEXTS, TIMES, Column, all_tests, columns, int_range, join, stored, stored_table, table_of, values
+from tables import DECIMALS, FLOATS, INTS, RG_ROWS, ROWS, TEXTS, TIMES, Column, all_tests, columns, int_range, join, stored, stored_table, table_of, values
 
 import barrow as bw
 from barrow import col
@@ -57,7 +57,7 @@ class Case:
         source = "fact"
         if self.dim:
             a, b = self.on
-            wide = "" if self.fact[int(a[1:])].type in TEXTS else "::HUGEINT"
+            wide = "" if self.fact[int(a[1:])].type in TEXTS + DECIMALS else "::HUGEINT"
             source += f" JOIN dim ON {a}{wide} = {b}{wide}"
         return (f"SELECT {', '.join(out)} FROM {source}" + (f" WHERE {' AND '.join(f'({w})' for w in where)}" if where else "")
                 + (f" GROUP BY {', '.join(k.name for k in self.keys)}" if self.keys else ""))
@@ -73,8 +73,8 @@ class Case:
 
 @st.composite
 def expressions(draw, cols: list[Column], depth: int = 3):
-    """An expression over the numeric columns, for barrow and in SQL."""
-    numeric = [i for i, c in enumerate(cols) if c.type in INTS + FLOATS or c.type == pa.bool_()]
+    """An expression over the numeric columns, for barrow and in SQL. A float in it makes it float64."""
+    numeric = [i for i, c in enumerate(cols) if c.type in INTS + FLOATS + DECIMALS or c.type == pa.bool_()]
     if depth == 0 or not numeric or draw(st.integers(0, 3)) == 0:
         if numeric and draw(st.integers(0, 3)):
             i = draw(st.sampled_from(numeric))
@@ -96,6 +96,7 @@ def aggregates(draw, cols: list[Column]):
     if draw(st.integers(0, 3)) == 0:
         e, sql = draw(expressions(cols))
         if isinstance(e, bw.Expr) and not isinstance(e, bw.Column):
+            e, sql = e * 1.0, f"({sql} * 1::DOUBLE)"
             return Aggregate(kind, sql, getattr(bw, kind)(e), kind in ("sum", "avg"))
     i = draw(st.sampled_from(range(len(cols))))
     t, x = cols[i].type, f"c{i}"
@@ -106,13 +107,15 @@ def aggregates(draw, cols: list[Column]):
             x += "::INT"
     if kind in ("min", "max") and t == pa.bool_():
         x += "::INT"
+    if t == pa.null():
+        x += "::BIGINT"
     return Aggregate(kind, x, getattr(bw, kind)(f"c{i}"), kind == "avg" or (kind == "sum" and t in FLOATS))
 
 
 @st.composite
 def dimension(draw, fact: list[Column]):
     """A second table, and the columns to join on: of the same type, or two types of integers."""
-    joinable = [i for i, c in enumerate(fact) if c.type not in FLOATS]
+    joinable = [i for i, c in enumerate(fact) if c.type not in [*FLOATS, pa.null()]]
     if not joinable or draw(st.integers(0, 2)):
         return None, None
     i = draw(st.sampled_from(joinable))
@@ -187,6 +190,7 @@ def check(case: Case, path) -> None:
     con.close()
     nk = len(case.keys)
     sums = [r[nk + 2 * i] for r in rows for i, a in enumerate(case.aggs) if a.kind == "sum" and not a.inexact]
+    sums = [s for s in sums if isinstance(s, int)]          # those of decimals have 128 bits
     with bw.open(path / "fact.brw") as f, (bw.open(path / "dim.brw") if case.dim else bw.open(path / "fact.brw")) as d:
         if any(s is not None and not -(1 << 63) <= s < 1 << 63 for s in sums):
             try:

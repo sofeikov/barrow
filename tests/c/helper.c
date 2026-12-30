@@ -122,7 +122,7 @@ int helper_layout(const char *name, uint32_t *out)
            F(brw_write_opts, text), F(brw_write_opts, col_text))
     LAYOUT(brw_bytes, F(brw_bytes, p), F(brw_bytes, len))
     LAYOUT(brw_pred, F(brw_pred, col), F(brw_pred, op), F(brw_pred, nvals), F(brw_pred, pad), F(brw_pred, i64), F(brw_pred, f64), F(brw_pred, str))
-    LAYOUT(brw_expr, F(brw_expr, op), F(brw_expr, col), F(brw_expr, value))
+    LAYOUT(brw_expr, F(brw_expr, op), F(brw_expr, col), F(brw_expr, value), F(brw_expr, i64))
     LAYOUT(brw_agg, F(brw_agg, kind), F(brw_agg, col), F(brw_agg, expr), F(brw_agg, nexpr), F(brw_agg, pad))
     LAYOUT(brw_key, F(brw_key, dim), F(brw_key, col))
     LAYOUT(brw_query, F(brw_query, file), F(brw_query, preds), F(brw_query, npreds), F(brw_query, nkeys), F(brw_query, keys),

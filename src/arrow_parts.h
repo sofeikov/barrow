@@ -16,6 +16,9 @@ int brw_own_keep(brw_own *o, const brw_chunk *c);
 /* An array of the validity bitmap and `ndata` more buffers. */
 int brw_arr(brw_own *o, const uint64_t *valid, size_t nulls, size_t n, const void *const *data, size_t ndata, struct ArrowArray *out);
 
+/* An array of the type null, which has no buffers. */
+int brw_arr_null(brw_own *o, size_t n, struct ArrowArray *out);
+
 /* Values of a numeric column from 8-byte patterns to their Arrow layout: `width` bytes each, or
  * bits, which need whole words of `out`. */
 void brw_num_pack(const brw_col *c, const uint64_t *v, size_t n, void *out);
