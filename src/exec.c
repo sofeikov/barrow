@@ -163,7 +163,7 @@ static int plan_exact(const x_query *x, x_input *in)
             const brw_col *type = x->col[e->col].type;
             brw_i128 bias = type->xform == BRW_XF_U64 ? (brw_i128)1 << 63 : 0;
             int64_t mn = 0, mx = 0;
-            if (!brw_x_int_range(x, x->col[e->col].col, &mn, &mx)) bias = 0;
+            brw_x_int_range(x, x->col[e->col].col, &mn, &mx);
             s[top] = (range){ mn + bias, mx + bias, type->scale };
             clamp_range(in, &s[top++]);
             continue;
@@ -176,8 +176,8 @@ static int plan_exact(const x_query *x, x_input *in)
             widen_range(&r, a->max * b->max);
             if (r.scale > BRW_MAX_SCALE) return brw_fail("an expression has %d digits behind the point, and there can be %d; " WAY_OUT, r.scale, BRW_MAX_SCALE);
         } else {
-            int up_a = b->scale > a->scale ? b->scale - a->scale : 0, up_b = a->scale > b->scale ? a->scale - b->scale : 0;
-            if (raise_range(in, a, up_a, &e->up_a) || raise_range(in, b, up_b, &e->up_b)) return -1;
+            int scale = a->scale > b->scale ? a->scale : b->scale;
+            if (raise_range(in, a, scale - a->scale, &e->up_a) || raise_range(in, b, scale - b->scale, &e->up_b)) return -1;
             r = e->op == BRW_X_ADD ? (range){ a->min + b->min, a->max + b->max, a->scale } : (range){ a->min - b->max, a->max - b->min, a->scale };
         }
         clamp_range(in, &r);
@@ -213,7 +213,7 @@ static int add_expression(x_query *x, const brw_agg *a, x_input *in)
             if (given->col < 0 || given->col > BRW_MAX_SCALE) return brw_fail("a constant with %d digits behind the point; there can be 0 to %d", given->col, BRW_MAX_SCALE);
             e->col = given->col;
             e->i64 = given->i64;
-            e->value = (double)e->i64 / brw_pow10[e->col];
+            brw_x_decimals(&(uint64_t){ (uint64_t)e->i64 }, 1, e->col, &e->value);
         }
         if (e->op != BRW_X_COL) continue;
         if ((e->col = use_column(x, given->col, "an expression on")) < 0) return -1;
@@ -484,8 +484,9 @@ static bool agg_cell(const x_query *x, const x_agg *a, const x_part *p, size_t g
         *v = brw_f64_bits(a->kind == BRW_AGG_AVG ? d / (double)count : d);
     } else if (op == S_SUM64 || op == S_SUM128) {
         int_sum(x, a, p, g, &sum);
-        double divisor = (double)count * brw_pow10[x->input[x->slot[a->value].input].scale];
-        *v = a->kind == BRW_AGG_AVG ? brw_f64_bits((double)sum / divisor) : (uint64_t)sum;
+        const x_input *in = &x->input[x->slot[a->value].input];
+        if (a->kind == BRW_AGG_AVG) { *v = brw_f64_bits((double)sum / ((double)count * brw_pow10[in->scale])); return true; }
+        *v = (uint64_t)sum;
         if (a->wide) v[1] = (uint64_t)(sum >> 64);
     } else {
         *v = ((const uint64_t *)state)[g];
@@ -613,9 +614,10 @@ static void set_order(const result *r, size_t task, int i, int o, size_t from, s
         for (size_t g = 0; g < n; g++) { e[g].key[i] = count[g] ^ flip; e[g].null[i] = 0; }
         return;
     }
+    bool wide = is_wide(x, o);
     for (size_t g = 0; g < n; g++) {
         e[g].null[i] = !cell(x, o, p, from + g, v, &s);
-        e[g].key[i] = e[g].null[i] ? 0 : sort_key(type, is_wide(x, o) ? clamp_i128(v) : v[0], &s) ^ flip;
+        e[g].key[i] = e[g].null[i] ? 0 : sort_key(type, wide ? clamp_i128(v) : v[0], &s) ^ flip;
     }
 }
 

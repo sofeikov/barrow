@@ -1,7 +1,9 @@
 """Decimals and columns of nulls: what goes in comes out, and arithmetic is that of Python's fractions."""
 
 import datetime as dt
+import itertools
 import math
+import operator
 from decimal import Decimal
 from fractions import Fraction
 
@@ -67,7 +69,8 @@ def test_too_large(tmp_path, t):
     limit = decimal(1 << 63, t)
     f = write(tmp_path / "t.brw", x=pa.array([-limit, limit - D("0.01")], t))
     assert f.scan().to_arrow()["x"].to_pylist() == [-limit, limit - D("0.01")]
-    for value in (limit, -limit - D("0.01"), D(10) ** 30, -D(10) ** 30):
+    beyond = [decimal(v, t) for v in (1 << 128, 1 << 192, -(1 << 128))] if t.bit_width == 256 else []        # the second word looks fine
+    for value in (limit, -limit - D("0.01"), D(10) ** 30, -D(10) ** 30, *beyond):
         with pytest.raises(bw.BarrowError, match=r"column 'x': the decimal in row 1500 .* 18 digits"):
             write(tmp_path / "t.brw", x=pa.array([D(1)] * 1500 + [value], t))
     assert bw.open(tmp_path / "t.brw").num_rows == 2         # the old file is still there
@@ -192,6 +195,49 @@ test_arithmetic = arithmetic(300)
 test_arithmetic_long = pytest.mark.long(arithmetic(4000))
 
 
+def test_every_corner(tmp_path):
+    """The bounds of the chunks tell whether int64 can be left. Here one pair of extreme values decides, and each time another one."""
+    t, m = pa.decimal128(38, 0), 1 << 32
+    for op, a, b in [
+        ("*", (-m, -1), (1, m)), ("*", (1, m), (-m, -1)), ("*", (1, m), (1, m)), ("*", (-m, -1), (-m, -1)), ("*", (-m, 0), (0, m // 2)), ("*", (-m, 0), (0, m // 2 + 1)),
+        ("-", (0, 1 << 62), (-(1 << 62), 0)), ("-", (-(1 << 62) - 1, 0), (0, 1 << 62)), ("-", (-(1 << 62), 0), (0, 1 << 62)),
+        ("+", (0, (1 << 63) - 1), (0, 1)), ("+", (-(1 << 63), 0), (-1, 0)), ("+", (1 - (1 << 63), (1 << 63) - 2), (0, 1)), ("+", (-(1 << 62), -(1 << 62)), (-(1 << 62), 1 - (1 << 62))),
+        ("+", (0, 1), (1, (1 << 63) + 5)), ("*", (0, 1), (1, (1 << 63) - 1)), ("*", (0, 1), (1, 1 << 63)),
+    ]:
+        pairs = list(itertools.product(a, b))
+        unsigned = b[1] >= (1 << 63) - 1
+        f = write(tmp_path / "t.brw", a=pa.array([D(x) for x, _ in pairs], t), b=pa.array([y if unsigned else D(y) for _, y in pairs], pa.uint64() if unsigned else t))
+        do = {"*": operator.mul, "-": operator.sub, "+": operator.add}[op]
+        query, want = bw.sum(do(col("a"), col("b"))), [do(x, y) for x, y in pairs]
+        if all(v in INT64 for v in [*want, *a, *b]):
+            assert one(f, query) == sum(want), (op, a, b)
+        else:
+            with pytest.raises(bw.BarrowError, match="18 digits"):
+                f.query(query)
+
+
+def test_digits_behind_the_point(tmp_path):
+    f = write(tmp_path / "t.brw", d=pa.array([D(1)], pa.decimal128(38, 0)), p=pa.array([D("0.01")], pa.decimal128(15, 2)))
+    for e, want in ((col("d") * D("1e-38"), "1e-38"), (col("p") * D("1e-36"), "1e-38"), (col("d") + D("1e-18"), "1.000000000000000001")):
+        assert one(f, bw.sum(e)) == D(want)
+    for e in (col("p") * D("1e-37"), col("d") + D("1e-19")):
+        with pytest.raises(bw.BarrowError, match=r"digits behind the point.* makes it float64"):
+            f.query(bw.sum(e))
+    # Two constants that are the same float64.
+    got = f.query([bw.sum(col("d") * (2**60 + 1)), bw.sum(col("d") * 2**60)])
+    assert [c[0].as_py() for c in got.columns] == [2**60 + 1, 2**60]
+
+
+def test_nearest_float(tmp_path):
+    """In float64, a decimal is the nearest float, also when it has more digits than a float can hold."""
+    rng = np.random.default_rng(3)
+    for scale in (0, 1, 2, 6, 10, 17, 18):
+        whole = [-(1 << 63), (1 << 63) - 1, *[s * ((1 << 53) + i) for s in (1, -1) for i in range(-3, 4)]] + [int(v) for digits in (15, 16, 17, 19) for v in rng.integers(-min(10**digits, 1 << 63), min(10**digits, (1 << 63) - 1), 700)]
+        values = [D(v).scaleb(-scale) for v in whole]
+        f = write(tmp_path / "t.brw", x=pa.array(values, pa.decimal128(38, scale)), k=np.arange(len(values)))
+        assert f.query(bw.min(col("x") * 1.0), group_by="k")["min_expr"].to_pylist() == [float(v) for v in values]
+
+
 def test_results(tmp_path):
     """Sums have 128 bits. Smallest and largest keep the type. An average is a float64."""
     top = [D("92233720368547758.07")] * 3000
@@ -199,11 +245,11 @@ def test_results(tmp_path):
     got = f.query([bw.sum("x"), bw.min("x"), bw.avg("x"), bw.min("s"), bw.sum("s"), bw.sum("n"), bw.min("n"), bw.avg("n"), bw.count("n")])
     assert got.schema.types == [pa.decimal128(38, 2), pa.decimal128(19, 2), pa.float64(), pa.decimal32(5, 1), pa.decimal128(38, 1), pa.int64(), pa.null(), pa.float64(), pa.int64()]
     assert list(got.to_pylist()[0].values()) == [sum(top), top[0], 92233720368547758.07, D("0.5"), D(1500), None, None, None, 0]
-    # The order is that of all 128 bits, also where two sums are beyond an int64.
-    x = pa.array([top[0]] * 40 + [-top[0]] * 40 + [D("0.01"), D("0.02"), D("-0.01"), None], pa.decimal128(38, 2))
-    k = [0] * 40 + [1] * 40 + [0, 2, 1, 3]
-    f = write(tmp_path / "o.brw", x=x, k=k)
-    for down, order in ((True, [0, 2, 1, 3]), (False, [1, 2, 0, 3])):
+    # The order is that of all 128 bits, also of two sums that are both above an int64, or both below.
+    times = {0: 40, 1: -40, 4: 41, 5: -41}
+    x = pa.array([top[0].copy_sign(n) for n in times.values() for _ in range(abs(n))] + [D("0.02"), None], pa.decimal128(38, 2))
+    f = write(tmp_path / "o.brw", x=x, k=[k for k, n in times.items() for _ in range(abs(n))] + [2, 3])
+    for down, order in ((True, [4, 0, 2, 1, 5, 3]), (False, [5, 1, 2, 0, 4, 3])):
         got = f.query(bw.sum("x"), group_by="k", order_by="sum_x", descending=down)
         assert got["k"].to_pylist() == order
         assert f.query(bw.sum("x"), group_by="k", order_by="sum_x", descending=down, limit=2).equals(got[:2])
@@ -237,9 +283,15 @@ def test_constants(tmp_path):
     for where, rows in ((col("p") == D("19.99"), 1), (col("p") == D("19.9900"), 1), (col("p") == D("19.991"), 0), (col("p") != D("19.991"), 3), (col("p") > D("19.985"), 2), (col("p") < 20, 2),
                         (col("p") >= 19.5, 3), (col("p") <= Fraction(59, 3), 0), (col("p").isin([20, D("19.98"), D("1.234")]), 2), (col("p").between(D("19.981"), 20), 2), (col("p") < math.inf, 3)):
         assert f.scan(where=where).to_arrow().num_rows == rows, where
-    for wrong in (19.99, np.float64(19.99), np.float32(19.99)):
-        with pytest.raises(ValueError, match=r"is not exactly .*; write Decimal\('19\.9"):
-            f.scan(where=col("p") == wrong)
+    for wrong in (19.99, np.float64(19.99), np.float32(19.99), np.float16(19.99), pa.scalar(19.99, pa.float32()), pa.scalar(19.99)):
+        text = "19.98" if isinstance(wrong, np.float16) else "19.99"          # 11 bits are too few for more
+        for where in (lambda: col("p") >= wrong, lambda: col("p").isin([1, wrong])):
+            with pytest.raises(ValueError, match=rf"the float {text} is not exactly {text}; write Decimal\('{text}'\)"):
+                f.scan(where=where())
+    for right in (np.float32(19.5), np.float16(19.5), pa.scalar(19.5, pa.float32())):
+        assert f.scan(where=col("p") >= right).to_arrow().num_rows == 3
+    # What is beyond all decimals, and what is no number.
+    assert [f.scan(where=w).to_arrow().num_rows for w in (col("p") < Fraction(10**400), col("p") > D("1E+400"), col("p") < 1e300, col("p") == D("sNaN"), col("p") == math.nan)] == [3, 0, 3, 0, 0]
 
 
 def test_join(tmp_path):
@@ -258,10 +310,12 @@ def test_join(tmp_path):
 def test_sql(tmp_path):
     """DuckDB has decimals of up to 128 bits, and barrow does its comparisons."""
     prices = [D(i) / 100 for i in range(4000)] + [None]
-    bw.write_table(pa.table({"p": pa.array(prices, pa.decimal256(50, 2)), "q": pa.array(prices, pa.decimal128(15, 2)), "none": pa.nulls(4001)}), tmp_path / "t.brw")
+    types = {"p": pa.decimal256(50, 2), "q": pa.decimal128(15, 2), "r": pa.decimal64(18, 2), "s": pa.decimal32(9, 2)}
+    bw.write_table(pa.table({**{x: pa.array(prices, t) for x, t in types.items()}, "none": pa.nulls(4001)}), tmp_path / "t.brw")
     con, data = duckdb.connect(), bw.dataset(tmp_path / "t.brw")
     con.register("t", data)
-    for x in "pq":
+    for x in types:
         assert con.sql(f"SELECT sum({x}), count(*) FROM t WHERE {x} >= 19.99 AND {x} < 20.01").fetchall() == [(D("39.99"), 2)]
         assert data.last_scan.tests == 2 and data.last_scan.rest is None
+        assert con.sql(f"SELECT {x} FROM t WHERE {x} = 19.99 OR q = 1").fetchall() == [(D(1),), (D("19.99"),)]          # pyarrow tests this
     assert con.sql("SELECT count(*), count(none) FROM t WHERE none IS NULL").fetchall() == [(4001, 0)]

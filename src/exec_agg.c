@@ -189,12 +189,33 @@ int brw_x_agg_init(x_worker *w)
     return w->stack && w->as_double && w->as_double_seen && w->done && w->need ? 0 : -1;
 }
 
+/* Each decimal becomes the nearest double. Up to 2^53, a number has an exact one, so that only the division rounds.
+ * Beyond that, integers are divided, and the lowest bit says whether something is left over. */
+void brw_x_decimals(const uint64_t *v, size_t n, int scale, double *restrict out)
+{
+    const double divisor = brw_pow10[scale];
+    uint64_t large = 0;
+    for (size_t i = 0; i < n; i++) {
+        out[i] = (double)(int64_t)v[i] / divisor;
+        large |= (v[i] + (UINT64_C(1) << 53)) >> 54;
+    }
+    if (!large || scale > 18) return;
+    const uint64_t unit = (uint64_t)divisor;
+    const int up = 65 - __builtin_clzll(unit);         /* so that the quotient has 55 bits or more */
+    for (size_t i = 0; i < n; i++) {
+        if (!((v[i] + (UINT64_C(1) << 53)) >> 54)) continue;
+        bool minus = (int64_t)v[i] < 0;
+        unsigned __int128 x = (unsigned __int128)(minus ? -v[i] : v[i]) << up, q = x / unit;
+        double d = (double)(q | (q * unit != x)) / (double)(UINT64_C(1) << up);
+        out[i] = minus ? -d : d;
+    }
+}
+
 static void to_doubles(const brw_col *type, const uint64_t *v, size_t n, double *out)
 {
-    const double divisor = brw_pow10[type->scale];
     if (type->xform == BRW_XF_F32) for (size_t i = 0; i < n; i++) out[i] = brw_bits_f32(v[i]);
     else if (type->xform == BRW_XF_U64) for (size_t i = 0; i < n; i++) out[i] = (double)(v[i] ^ UINT64_C(1) << 63);
-    else if (type->scale > 0) for (size_t i = 0; i < n; i++) out[i] = (double)(int64_t)v[i] / divisor;
+    else if (type->scale > 0) brw_x_decimals(v, n, type->scale, out);
     else for (size_t i = 0; i < n; i++) out[i] = (double)(int64_t)v[i];
 }
 
@@ -266,13 +287,6 @@ static void combine64(const x_step *e, const operand64 *a, const operand64 *b, u
 #undef OP
 #undef EACH
 
-static uint64_t combine64_constants(const x_step *e, uint64_t a, uint64_t b)
-{
-    a *= (uint64_t)e->up_a;
-    b *= (uint64_t)e->up_b;
-    return e->op == BRW_X_ADD ? a + b : e->op == BRW_X_SUB ? a - b : a * b;
-}
-
 /* The same, and mark the rows that need more than int64. */
 static void combine_checked(const x_step *e, const operand64 *a, const operand64 *b, uint64_t *restrict out, uint8_t *restrict bad, size_t n)
 {
@@ -311,11 +325,15 @@ static const uint64_t *eval_exact(x_worker *w, const x_input *in, const x_vec *v
         operand64 *a = &stack[top - 2], *b = &stack[top - 1];
         uint64_t *out = (uint64_t *)w->stack + 2 * (size_t)(top - 2) * VEC;
         if (a->v == out) out += VEC;
-        if (in->checked) combine_checked(e, a, b, out, bad, v->n);
-        else if (a->v || b->v) combine64(e, a, b, out, v->n);
-        else a->c = combine64_constants(e, a->c, b->c);
-        if (in->checked || a->v || b->v) a->v = out;
         top--;
+        if (!in->checked && !a->v && !b->v) {
+            const uint64_t c = a->c;                /* as a column of one row */
+            combine64(e, &(operand64){ &c, 0 }, b, &a->c, 1);
+            continue;
+        }
+        if (in->checked) combine_checked(e, a, b, out, bad, v->n);
+        else combine64(e, a, b, out, v->n);
+        a->v = out;
     }
     return stack[0].v;
 }

@@ -229,7 +229,7 @@ So under the real name there is always a complete file: the old one until the la
 One thing is *not* promised. The system writes files to the disk when it finds the time, some seconds later. A program can insist on it with a call named `fsync`. barrow does not do that, because small files would take much longer to write ([decision 27](/decisions/#n27)). If the power fails right after writing, the new file may be damaged. The checksums tell you so when you read it, but they do not bring the data back.
 
 ::: aside Three versions
-The number after `BRW1` is 1 for most files. It is 2 when a chunk has text that is compressed with zstd, which happens only when you ask for it. It is 3 when a column has decimals, or nothing but nulls and no type. The layout is the same in all of them. A reader that is too old can then say “this file is too new for me”, and need not guess why the bytes make no sense ([decision 47](/decisions/#n47)).
+The number after `BRW1` is 1 for most files. It is 2 when a chunk has text that is compressed with zstd, which happens only when you ask for it. It is 3 when the table has a column of decimals, or one of Arrow's type `null`, which can hold nothing but nulls. The layout is the same in all of them. A reader that is too old can then say “this file is too new for me”, and need not guess why the bytes make no sense (decisions [47](/decisions/#n47) and [91](/decisions/#n91)).
 :::
 
 ::: takeaway What to remember

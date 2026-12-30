@@ -136,6 +136,17 @@ def test_every_region(good, right, tmp_path, region):
     assert failed == (set(right) - {"footer"} if region == "chunks" else set())
 
 
+def test_column_of_nulls(tmp_path):
+    """It has no values that could be wrong. But a chunk that is damaged is an error, in whatever way it is read."""
+    bw.write_table(pa.table({"none": pa.nulls(N), "k": np.arange(N) % 3}), tmp_path / "good.brw", rg_rows=GROUP)
+    with bw.open(tmp_path / "good.brw") as f:
+        assert f.take([0, N - 1], ["none"])["none"].to_pylist() == [None] * 2
+    bad = changed(tmp_path / "good.brw", tmp_path / "bad.brw", 64)            # the first chunk begins there
+    for way in (lambda f: f.scan(["none"]).to_arrow(), lambda f: f.take([0], ["none"]), lambda f: f.take(np.arange(N), ["none"]), lambda f: f.query(bw.count(), group_by="none")):
+        with bw.open(bad) as f, pytest.raises(bw.BarrowError, match="'none', row group 0: .*checksum"):
+            way(f)
+
+
 def test_switched_off(good, right, tmp_path):
     """Without the checks some of these results are wrong, and nothing says so. f.verify() still does."""
     silent = 0

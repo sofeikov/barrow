@@ -77,20 +77,6 @@ static void decode_block(const brw_node *nd, size_t b, unsigned width, void *out
 
 static void flip_signs(uint64_t *v, size_t n) { for (size_t i = 0; i < n; i++) v[i] ^= UINT64_C(1) << 63; }
 
-/* The same for decimals that take more than 8 bytes each. */
-static void compress_wide(const brw_node *nd, const brw_col *c, const picked *p, uint8_t *out)
-{
-    for (size_t b = 0; b < brw_blocks(p->n); b++) {
-        const uint64_t *mask = p->mask + b * BRW_BLOCK_WORDS;
-        if (brw_block_empty(mask)) continue;
-        uint64_t v[BRW_BLOCK], some[BRW_BLOCK];
-        brw_num_decode(nd, b, 1, v);
-        size_t k = bm_compress(v, mask, some, brw_block_len(p->n, b), 8);
-        brw_num_pack(c, some, k, out);
-        out += k * c->width;
-    }
-}
-
 /* The values of the marked rows as elements of `width` bytes. */
 static void compress_numbers(const brw_node *nd, unsigned width, const picked *p, uint8_t *out)
 {
@@ -108,6 +94,20 @@ static void compress_numbers(const brw_node *nd, unsigned width, const picked *p
         uint16_t *restrict to = (uint16_t *)(void *)out;
         for (size_t i = 0; i < k; i++) to[i] = (uint16_t)few[i];
         out += 2 * k;
+    }
+}
+
+/* The same for decimals that take more than 8 bytes each. */
+static void compress_wide(const brw_node *nd, const brw_col *c, const picked *p, uint8_t *out)
+{
+    for (size_t b = 0; b < brw_blocks(p->n); b++) {
+        const uint64_t *mask = p->mask + b * BRW_BLOCK_WORDS;
+        if (brw_block_empty(mask)) continue;
+        uint64_t v[BRW_BLOCK], some[BRW_BLOCK];
+        brw_num_decode(nd, b, 1, v);
+        size_t k = bm_compress(v, mask, some, brw_block_len(p->n, b), 8);
+        brw_num_pack(c, some, k, out);
+        out += k * c->width;
     }
 }
 
@@ -1078,7 +1078,14 @@ static int run_take(take_job *j, brw_own *o, brw_arena *tmp, int strings, int nt
     size_t n = j->p->n, nulls = 0;
     uint64_t *valid = NULL;
     bool text = j->c->cls == BRW_CLS_STR;
-    if (j->c->is_null) return brw_arr_null(o, n, out);
+    if (j->c->is_null) {
+        for (size_t i = 0; i < j->p->nparts; i++) {        /* only for the checks */
+            const brw_chunk *ch = brw_file_chunk(j->f, j->p->parts[i].rg, j->col);
+            if (!ch) return -1;
+            brw_chunk_done(ch);
+        }
+        return brw_arr_null(o, n, out);
+    }
     j->width = text ? sizeof(brw_sv) : j->c->is_bool ? 1 : j->c->width;
     j->values = brw_alloc_raw(text || j->c->is_bool ? tmp : &o->arena, n * j->width);
     if (text) j->heaps = brw_alloc(tmp, j->p->nparts * sizeof *j->heaps);

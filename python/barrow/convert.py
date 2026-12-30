@@ -53,6 +53,12 @@ def parse_type(format: str) -> Type:
     return _TYPES[format]
 
 
+def in_128_bits(t: pa.DataType) -> pa.DataType:
+    """DuckDB and polars have no larger decimals, and DuckDB hands over no filter on smaller ones. Every value fits, as a
+    file keeps 64 bits of it."""
+    return pa.decimal128(min(t.precision, 38), t.scale) if pa.types.is_decimal(t) else t
+
+
 _DECIMALS = {32: pa.decimal32, 64: pa.decimal64, 128: pa.decimal128, 256: pa.decimal256}
 
 
@@ -81,6 +87,9 @@ def make_pred(column: int, t: Type, name: str, op: int, constants: tuple) -> Pre
             return pred
         if op in (_lib.OP_PREFIX, _lib.OP_CONTAINS, _lib.OP_NOT_CONTAINS):
             raise TypeError("only text can start with something or contain it")
+        if t.kind == "decimal":
+            for c in constants:
+                _check_text(c)
         constants = [_plain(c) for c in constants]
         if t.kind == "null":
             pred.op, values = _NEVER
@@ -121,6 +130,17 @@ def _plain(value):
     return value
 
 
+def _check_text(value) -> None:
+    """Nobody sees that 19.99 is a slightly smaller number, so such a float is no constant for decimals."""
+    if isinstance(value, pa.Scalar) and pa.types.is_floating(value.type) and value.is_valid:
+        value = value.type.to_pandas_dtype()(value.as_py())        # a float32 has a shorter text
+    if not isinstance(value, (float, np.floating)):
+        return
+    text, exact = str(value), float(value)
+    if math.isfinite(exact) and abs(exact) < 1 << 64 and Fraction(text) != Fraction(exact):
+        raise ValueError(f"the float {text} is not exactly {text}; write Decimal('{text}')")
+
+
 # ---- columns stored as integers ----
 
 def _on_integers(t: Type, op: int, constants: list) -> tuple[int, tuple]:
@@ -156,13 +176,11 @@ def _around(t: Type, value) -> tuple[int, int] | None:
         return (int(value) * 10**t.scale,) * 2
     if not isinstance(value, (float, Decimal, Fraction)):
         raise TypeError(f"{value!r} is not a number")
-    if value != value:
+    if value.is_nan() if isinstance(value, Decimal) else value != value:
         return None
-    if math.isinf(value):
+    if not isinstance(value, Fraction) and math.isinf(value):
         value = 1 << 80 if value > 0 else -(1 << 80)       # beyond every type
-    elif t.kind == "decimal":
-        if isinstance(value, float) and Fraction(value) != Fraction(repr(value)) and abs(value) < 1 << 64:
-            raise ValueError(f"the float {value!r} is not exactly {value!r}; write Decimal('{value!r}')")
+    elif t.scale:
         value = Fraction(value) * 10**t.scale
     return math.floor(value), math.ceil(value)
 
@@ -253,14 +271,13 @@ def _doubles(value) -> tuple[float, float]:
 
 # ---- constants of expressions ----
 
-def in_128_bits(t: pa.DataType) -> pa.DataType:
-    """DuckDB and polars have no larger decimals. Every value fits, as a file keeps 64 bits of it."""
-    return pa.decimal128(min(t.precision, 38), t.scale) if pa.types.is_decimal256(t) else t
-
-
 def number(value):
     """A constant as an expression keeps it, until the types of the columns are known."""
+    if isinstance(value, np.ndarray) and value.ndim == 0:
+        value = value[()]
     value = _plain(value)
+    if isinstance(value, np.longdouble) and (float(value) == value or value != value):
+        value = float(value)
     if not isinstance(value, (int, float, Decimal, Fraction)):
         raise TypeError(f"an expression has columns and numbers, not {value!r}")
     return value
@@ -272,22 +289,20 @@ def as_double(value) -> float:
     except OverflowError:
         near = math.inf
     if near != value and value == value:
-        raise ValueError(f"{value!r} is not a float64, which this expression is computed in")
+        hint = "" if math.isinf(near) else f"; write {near!r}"
+        raise ValueError(f"{value!r} is not a float64, which this expression is computed in{hint}")
     return near
 
 
 def as_decimal(value) -> tuple[int, int]:
     """An int64 and how many of its digits are behind the point: (125, 2) for 1.25."""
-    if isinstance(value, int):
-        digits, scale = int(value), 0
-    elif isinstance(value, Decimal) and not value.is_finite():
+    if isinstance(value, Decimal) and not value.is_finite():
         raise ValueError(f"{value!r} is no decimal number")
-    else:
-        exact = Fraction(value)
-        scale = next((s for s in range(39) if 10**s % exact.denominator == 0), None)
-        if scale is None:
-            raise ValueError(f"{value!r} has more than 38 digits behind the point")
-        digits = int(exact * 10**scale)
+    exact = Fraction(value)
+    scale = next((s for s in range(39) if 10**s % exact.denominator == 0), None)
+    if scale is None:
+        raise ValueError(f"{value!r} has more than 38 digits behind the point")
+    digits = int(exact * 10**scale)
     if not _INT64[0] <= digits <= _INT64[1]:
         raise ValueError(f"{value!r} has more than 18 digits")
     return digits, scale

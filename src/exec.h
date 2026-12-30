@@ -372,6 +372,9 @@ static inline uint64_t brw_x_order(uint64_t bits)
 static inline uint64_t brw_x_unorder(uint64_t key) { return key ^ (uint64_t)((int64_t)key >> 63) >> 1; }
 
 int brw_x_agg_init(x_worker *w);
+/* Decimals, given without their point, as doubles. */
+void brw_x_decimals(const uint64_t *v, size_t n, int scale, double *restrict out);
+
 void brw_x_state_init(const x_query *x, void **state, size_t from, size_t to);
 /* Add the values of src[from .. from + n) to the groups gid[0 .. n) of dst. */
 void brw_x_state_merge(const x_query *x, void **dst, const uint32_t *gid, void *const *src, size_t from, size_t n);
