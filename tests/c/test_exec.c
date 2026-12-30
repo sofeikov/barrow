@@ -4,6 +4,7 @@
  * its ideas switched off in several ways, and must give what the evaluator gives. */
 #include "frames.h"
 
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -981,6 +982,33 @@ static void test_failures(void)
             CHECK(failed == none, "way %d, call %d without memory: %s", way, k, failed ? "an error without cause" : "no error, or another one");
         }
     }
+    /* The first rows: by text, by numbers, and without an order. The memory for copies of text is not part of this,
+     * because it comes from malloc, and the functions that read text end the process without it. */
+    brw_close(f);
+    write_table(&t, FACTS, 2048);
+    f = brw_open(FACTS, 0);
+    NEED(f, "%s", brw_last_error());
+    int64_t *rows = mem(5000 * sizeof *rows), *want = mem(5000 * sizeof *want);
+    for (int way = 0; way < 4; way++) {
+        const brw_order by[] = { { way == 1 ? 1 : 2, way == 3 ? BRW_ORDER_DESC : 0 }, { 0, 0 } };
+        const int norder = way == 2 ? 0 : 2;
+        const int64_t n = way == 3 ? 300 : 5000;
+        CHECK(brw_top(f, NULL, 0, by, norder, n, 1, want) == n, "way %d: %s", way, brw_last_error());
+        atomic_store(&until_none, INT_MAX);
+        CHECK(brw_top(f, NULL, 0, by, norder, n, 8, rows) == n, "way %d: %s", way, brw_last_error());
+        const int calls = INT_MAX - atomic_exchange(&until_none, 0);
+        for (int i = 0; i < 100; i++) {
+            const int k = calls <= 100 ? i + 1 : 1 + (int)((int64_t)i * calls / 100);
+            brw_fail("an earlier error");
+            atomic_store(&until_none, k);
+            int64_t got = brw_top(f, NULL, 0, by, norder, n, 8, rows);
+            bool none = atomic_exchange(&until_none, 0) <= 0;
+            if (none) CHECK(got == -1 && strstr(brw_last_error(), "out of memory"), "the first rows, way %d, call %d without memory: %lld, %s", way, k, (long long)got, brw_last_error());
+            else CHECK(got == n && !memcmp(rows, want, (size_t)n * sizeof *rows), "the first rows, way %d, call %d: other rows, or an error without cause", way, k);
+        }
+    }
+    free(rows);
+    free(want);
     share_all(false);
     brw_close(f);
     table_free(&t);
