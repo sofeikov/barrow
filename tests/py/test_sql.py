@@ -79,7 +79,7 @@ class Both:
     def agree(self, text: str, ordered: bool = True, **options) -> pa.Table:
         got, want = bw.sql(text, self.files, **options), self.con.sql(text).to_arrow_table()
         assert got.schema == want.schema and got.num_rows == want.num_rows, text
-        rows, right = (list(zip(*((c.cast(pa.int64()) if c.type == pa.timestamp("ns") else c).to_pylist() for c in t.columns))) for t in (got, want))
+        rows, right = (list(zip(*((c.cast(pa.int64()) if pa.types.is_timestamp(c.type) and c.type.unit == "ns" else c).to_pylist() for c in t.columns))) for t in (got, want))
         if not ordered:
             rows, right = sorted(rows, key=place), sorted(right, key=place)
         for a, b in zip(rows, right):
@@ -815,9 +815,10 @@ def test_values_of_several_units(tmp_path):
     """DuckDB has one TIME and one TIMESTAMPTZ, and a file has columns with several units of them."""
     n = 100
     data = Both(tmp_path, pa.table({"i": pa.array(range(n)), "a": pa.array(range(n), pa.time32("s")), "b": pa.array([7 * i for i in range(n)], pa.time64("us")),
-                                    "c": pa.array(range(n), pa.timestamp("ms", "UTC")), "d": pa.array([None if i % 3 else i for i in range(n)], pa.timestamp("us", "UTC"))}))
+                                    "c": pa.array(range(n), pa.timestamp("ms", "UTC")), "d": pa.array([None if i % 3 else i for i in range(n)], pa.timestamp("us", "UTC")),
+                                    "e": pa.array([None if i % 3 else i for i in range(n)], pa.timestamp("ns", "UTC")), "f": pa.array(range(n), pa.timestamp("ns", "America/New_York"))}))
     for text in ("SELECT CASE WHEN i < 50 THEN a ELSE b END AS v, count(*) FROM trips GROUP BY 1 ORDER BY 1", "SELECT max(CASE WHEN i < 50 THEN b ELSE a END), min(coalesce(d, c)), max(coalesce(d, c)) FROM trips",
-                 "SELECT coalesce(d, c) AS v, count(*) FROM trips GROUP BY 1 ORDER BY 1"):
+                 "SELECT coalesce(d, c) AS v, count(*) FROM trips GROUP BY 1 ORDER BY 1", "SELECT max(coalesce(e, f)) FROM trips"):
         assert data.way(text) == "barrow"
         data.agree(text)
 
@@ -831,12 +832,44 @@ def test_a_long_case(both):
         both.agree(text)
 
 
+def test_a_deep_case(both):
+    for text in ("CASE WHEN i < {0} THEN {1} END", "CASE WHEN i > {0} THEN {0} ELSE {1} END"):
+        x = "i"
+        for k in range(100):
+            x = text.format(k, x)
+        text = f"SELECT count({x}), sum({x}) FROM trips"
+        assert both.way(text) == "barrow"
+        both.agree(text)
+
+
+def test_what_only_the_engine_refuses(tmp_path):
+    """`explain` tries the query on no rows, so it knows what the types forbid."""
+    data = Both(tmp_path, pa.table({"i": [1, 2], "p": pa.array([Decimal(1), Decimal(2)], pa.decimal128(18, 0)), "q": pa.array([Decimal("0.5"), None], pa.decimal128(19, 19))}))
+    deep = "i"
+    for _ in range(70):
+        deep = f"(i - {deep})"
+    for text, why in (("SELECT min(CASE WHEN i < 2 THEN p ELSE q END) AS v FROM trips", "too far apart"), (f"SELECT sum({deep}) AS v FROM trips", "more than 64 values at once")):
+        assert why in bw.explain(text, data.files) and data.way(text) == "duckdb"
+        data.agree(text)
+        with pytest.raises(bw.BarrowError, match=why):
+            bw.sql(text, data.files, engine="barrow")
+
+
 def test_groups_that_are_nearly_rows(tmp_path):
     """Smaller groups help only when they are few: a and b have few values, and the pairs of them are many."""
     r = random.Random(3)
     data = Both(tmp_path, pa.table({"a": [f"a{r.randrange(200)}" for _ in range(8192)], "b": [f"b{r.randrange(200)}" for _ in range(8192)], "c": ["x", "y"] * 4096}), rg_rows=8192)
     assert data.way("SELECT upper(a) AS v, count(*) FROM trips GROUP BY 1") == data.way("SELECT upper(a) AS v, c, count(*) FROM trips GROUP BY 1, 2") == "both"
     assert data.way("SELECT upper(a) AS v, b, count(*) FROM trips GROUP BY 1, 2") == data.way("SELECT a || b AS v, count(*) FROM trips GROUP BY 1") == "duckdb"
+    n, few = 1 << 17, np.arange(1 << 17) // 1024 * 1024
+    mixed = np.random.default_rng(1).permuted(np.arange(n).reshape(-1, 1024), axis=1).ravel()       # each block has a small range of its own
+    moment = pa.array(np.arange(n) // 64 * 10**6, pa.timestamp("us"))
+    data = Both(tmp_path, pa.table({"id": mixed, "wide": mixed * 8 + few, "g": pa.array(["a", "b", "c", "d"] * (n // 4)), "ts": moment, "k": mixed % 1000}), rg_rows=n)
+    for way, keys in (("duckdb", "round(id / 1000)"), ("duckdb", "round(wide / 1000)"), ("both", "strftime(ts, '%Y-%m-%d')"), ("both", "round(k / 10)"), ("duckdb", "upper(g), id + 1"), ("both", "upper(g), id % 7"),
+                      ("both", "upper(g), hour(ts)"), ("both", "upper(g), date_trunc('day', ts)"), ("duckdb", "upper(g), k, date_trunc('second', ts)"), ("both", "upper(g), CASE WHEN id > 5 THEN 1 ELSE 0 END"), ("both", "upper(g), id > 7")):
+        text = f"SELECT {keys}, count(*) AS n FROM trips GROUP BY ALL"
+        assert data.way(text) == way, text
+        data.agree(text, False)
 
 
 def test_keys_that_nobody_sees(both):

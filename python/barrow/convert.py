@@ -149,12 +149,19 @@ def _bytes(t: Type, value) -> Bytes:
 def _plain(value):
     """Scalars of numpy and pyarrow as Python objects, except numpy's dates, which would lose digits."""
     if isinstance(value, pa.Scalar):
-        value = value.as_py()
+        value = _of_arrow(value)
     if isinstance(value, np.generic) and not isinstance(value, (np.datetime64, np.timedelta64)):
         value = value.item()
     if value is None:
         raise TypeError("a constant is null")
     return value
+
+
+def _of_arrow(value: pa.Scalar):
+    t = value.type
+    if value.is_valid and getattr(t, "unit", None) == "ns" and not getattr(t, "tz", None) and not pa.types.is_time(t):        # Python has no nanoseconds
+        return (np.timedelta64 if pa.types.is_duration(t) else np.datetime64)(value.value, "ns")
+    return value.as_py()
 
 
 def _check_text(value) -> None:
@@ -314,7 +321,7 @@ def number(value):
 def constant(value):
     """A constant that a value can be chosen from. It takes the type of its neighbour when that is known."""
     if isinstance(value, pa.Scalar):
-        value = value.as_py()
+        value = _of_arrow(value)
     if isinstance(value, (bool, np.bool_, str, dt.date, dt.time, dt.timedelta, np.datetime64, np.timedelta64)):
         if isinstance(value, (np.datetime64, np.timedelta64)):
             return _time_constant(value)

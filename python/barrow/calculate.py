@@ -56,6 +56,8 @@ class _Node:
                 return b.type if a.type.kind == "null" else a.type
             if a.type.kind in _NUMBERS and b.type.kind in _NUMBERS:
                 return a.type if a.type == b.type else _larger(types)
+            if a.free and b.free:           # a date and a datetime: the one that holds both
+                return min(types, key=lambda t: t.step)
             return b.type if a.free else a.type
         return self.x if op == "cast" else types[0] if op == "trunc" else _INT
 
@@ -102,8 +104,9 @@ def _add(out: list[Step], node: _Node, find) -> None:
     elif op == _lib.X_CONST:
         out += _constant(node)
     elif op == _lib.X_IF:
-        preds, n = make_preds(x, find)
-        out.append(Step(op, 1, preds=preds, npreds=n))           # 1: the value of the condition is the second one
+        condition, first = x
+        preds, n = make_preds(condition, find)
+        out.append(Step(op, not first, preds=preds, npreds=n))
     elif op in (_lib.X_IDIV, _lib.X_MOD):
         divisor, to_zero = x
         out.append(Step(op, to_zero, 0, divisor))
@@ -134,7 +137,7 @@ def _constant(node: _Node) -> list[Step]:
     if node.wanted and node.wanted.kind in ("date", "timestamp", "time", "duration"):
         t = node.wanted
     low, high = around(t, x)
-    if low != high:
+    if low != high or not t.low <= low <= t.high:
         raise ValueError(f"{x!r} is not a value of type {t.arrow}")
     return [_number(low), _as(t)]
 

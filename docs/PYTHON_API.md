@@ -95,8 +95,8 @@ f.query([bw.count(), bw.sum(col("fare_amount") * 100 + 5)], group_by=[size.alias
 | with numbers | `+ - * /`, and `x // 7` and `x % 7` for an integer and a positive constant. These two round down, as in Python: `-7 // 2` is -4 |
 | parts of a date or a time | `.year()`, `.quarter()`, `.month()`, `.day()`, `.dayofyear()`, `.isoweekday()` (Monday is 1), `.week()` and `.isoyear()` (ISO 8601), `.hour()`, `.minute()`, `.second()`. The result is an int64 |
 | the start of a period | `.trunc("month")`, or `"year"`, `"quarter"`, `"week"`, `"day"`, `"hour"`, `"minute"`, `"second"`. The type stays the same |
-| the length of a text | `.length()` in characters, `.byte_length()` in bytes of UTF-8 |
-| one of several values | `when(condition, value).when(condition, value).otherwise(value)`. The first condition that is true decides. Without `otherwise`, the rest is null |
+| the length of a text | `.length()` in characters, `.byte_length()` in bytes of UTF-8. Binary data has bytes only, so both give the same |
+| one of several values | `when(condition, value).when(condition, value).otherwise(value)`. The first condition that is true decides. Without `otherwise`, the rest is null. There can be thousands of conditions |
 | another type | `.cast("float64")`, or an integer type, `"date32"`, `"timestamp[ms]"` and so on. A finer time becomes a coarser one by rounding down |
 
 - `.alias("name")` names a key. Without it, a calculated key is called `expr`. A condition as a key is true, false or null, and `(col("extra") > 0).alias("paid")` gives it a name.
@@ -157,7 +157,7 @@ DuckDB reads the text and makes a plan of it. barrow's own engine answers as muc
 | barrow makes the groups, and DuckDB works on them | the second one, for its `having` | `barrow makes the groups, and DuckDB does the rest: SELECT …` |
 | DuckDB answers the query, over `bw.dataset` | `select median(extra) from trips` | `DuckDB answers it. barrow does not do this: …` |
 
-- **The result is the one of DuckDB in all three cases**: values, names, types, and the order that `order by` asks for. Sums and averages of floats can differ in the last digits, because the two add in another order. Without `order by`, and among equal rows, the order can differ too. So with a `limit`, the two may also keep other rows, where several are equal in the `order by` or where there is none. barrow keeps those that come first in the file.
+- **The result is the one of DuckDB in all three cases**: values, names, types, and the order that `order by` asks for. Sums and averages of floats can differ in the last digits, because the two add in another order. Without `order by`, and among equal rows, the order can differ too. So with a `limit`, the two may also keep other rows, where several are equal in the `order by` or where there is none. barrow keeps those that come first in the file. When a group has both `0.0` and `-0.0`, `min` and `max` may give either.
 - **barrow answers** groups by columns and by calculated values, `distinct`, the aggregates `count`, `sum`, `avg`, `min`, `max` and `count(distinct x)`, also of a calculated value such as `sum(fare * (1 - tax))`, one join on one key, plain rows, and the first rows with `limit`, with or without an `order by` of plain columns. Subqueries and `with` are fine, as long as the whole is one of these.
 - **It calculates** arithmetic, `case`, `coalesce`, `filter (where …)`, `year`, `extract`, `date_trunc` and `time_bucket`, dates and times plus or minus days or an interval, `length` and `strlen`, and casts between numbers and between times.
 - **DuckDB works on the groups** for `having`, for calculations on aggregates such as `sum(a) / count(*)`, and for an `order by` with several keys. It also does this for a key that barrow cannot calculate, such as `upper(city)` or `regexp_replace(…)`: barrow groups by `city`, and DuckDB makes larger groups of these. Then the function runs once for each city and not for each row. This happens only when the file shows that the values repeat.
@@ -168,7 +168,7 @@ DuckDB reads the text and makes a plan of it. barrow's own engine answers as muc
 - `engine="barrow"` raises a `BarrowError` with the reason where DuckDB would help. `engine="duckdb"` never asks barrow's engine.
 - The meaning is the one of SQL and DuckDB: `x > 5` finds NaN, which `f.query` does not. `trips` and `TRIPS` are the same name.
 - Each query has a fixed price for its plan, because DuckDB reads the text. See the [report](REPORT.md#sql) for times. `f.query` does not have it.
-- DuckDB stops with an error when a product of decimals has more digits than its type can hold. barrow may still give the number.
+- DuckDB stops with an error in three cases where barrow gives the result. The first is a product of decimals with more digits than its type can hold, which still fits into 64 bits. The second is an error in a row that `filter (where …)` leaves out. The third is a step that overflows in a row whose value is null in the end.
 - `bw.sql` has connections of DuckDB of its own. Tables that you create elsewhere are not visible in them. Several threads can call it at the same time. If a program makes new processes with `fork`, the new ones can use it as well.
 - DuckDB has a limit of its own for very long conditions. With thousands of parts such as `a = 1 and b = 2 or …`, it can end the process. A list, `a in (…)`, has no such limit.
 

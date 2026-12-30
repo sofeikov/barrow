@@ -68,7 +68,7 @@ typedef struct {
     x_step *step;
     int n;
     int64_t min, max;           /* X_I64: no value is outside */
-    const char *what;           /* the type that a value may leave, or NULL */
+    const char *what;           /* the type that a value may leave, or NULL when there is none or more than one */
 } x_calc;
 
 /* A column of the fact table, or one that is calculated from these. */

@@ -356,7 +356,7 @@ from 'trips.brw' group by street
 
 barrow cannot turn a text into capital letters. But it does not have to. The same address occurs many times, and its capital letters are the same each time. So barrow makes the groups by `address`, and hands these to DuckDB with their counts and sums. DuckDB calculates `upper` once for each address, and puts groups with the same result together: "Main St" and "MAIN ST" become one, their counts are added up, and so are their sums. The average is the sum divided by the count, at the very end. An average of the two averages would be wrong, because one of them may stand for more trips.
 
-This works for each function that always gives the same result for the same input, up to a regular expression. It pays only when the values repeat. With a different address in every row, there would be as many groups as rows, and nothing would be won. So `bw.sql` looks at the dictionaries in the file first. They tell how many different values there are ([decision 126](/decisions/#n126)).
+This works for each function that always gives the same result for the same input, up to a regular expression. It pays only when the values repeat. With a different address in every row, there would be as many groups as rows, and nothing would be won. So `bw.sql` looks at the encodings in the file first. The size of a dictionary, for example, tells how many different values there are ([decision 126](/decisions/#n126)).
 
 ### Making it look the same
 
@@ -370,7 +370,7 @@ How many different users are there? As many as there are groups by user. So barr
 
 ## What it is worth, and what it costs
 
-ClickBench is a public list of 43 queries on the log of a web site. All 43 run, and a test compares the rows with those from the Parquet files. In `bw.sql`, barrow answers 35 of them alone, makes the groups for 2 more, and leaves 6 to DuckDB. The figure compares the times on a barrow file with those of DuckDB on its own format, and on Parquet with zstd compression. The files were written with `text="[[ data.sql.run.text ]]"`[% if data.sql.run.text != "fast" %], an earlier default[% endif %][% if not data.sql.run.checksums %], and barrow did not compare checksums in this run[% endif %].
+ClickBench is a public list of 43 queries on the log of a web site. All 43 run, and a test compares the rows with those from the Parquet files. In `bw.sql`, barrow answers 39 of them alone. For the other 4 it makes the groups, and DuckDB works on these. The figure compares the times on a barrow file with those of DuckDB on its own format, and on Parquet with zstd compression. The files were written with `text="[[ data.sql.run.text ]]"`[% if data.sql.run.text != "fast" %], an earlier default[% endif %][% if not data.sql.run.checksums %], and barrow did not compare checksums in this run[% endif %].
 
 <figure class="widget">
 <div data-widget="sqltimes"></div>
@@ -388,7 +388,7 @@ The first number is the geometric mean of the ratios, and within 10% counts as a
 
 So: **much faster than DuckDB on Parquet. On one thread, a little faster than DuckDB on its own file, and on eight as fast.** DuckDB's format is made for DuckDB. Nothing has to be handed over, and its conditions reach the data without a border in between. A tie with it is a good result. The first sentence is the reason to do all this: a file in the size range of Parquet that answers faster ([results](/report/results/)).
 
-ClickBench has some questions that barrow leaves to DuckDB. Another 19 queries, most of them on taxi trips and sensors, are of the kind that barrow answers alone. There `bw.sql` is [[ data.sql.other_t1_own.native.mean | x(1) ]] and [[ data.sql.other_t8_own.native.mean | x(1) ]] as fast as DuckDB on its own file, on one and on eight threads.
+Another 19 queries are on taxi trips, sensors and page views. barrow answers all of them alone. There `bw.sql` is [[ data.sql.other_t1_own.native.mean | x(1) ]] and [[ data.sql.other_t8_own.native.mean | x(1) ]] as fast as DuckDB on its own file, on one and on eight threads.
 
 The reason is where the work happens. When barrow runs a query itself, the filter, the groups and the sums can all work on encoded data. Through DuckDB, only the filter does. The rest gets decoded columns, or dictionaries at best:
 
@@ -400,7 +400,7 @@ The reason is where the work happens. When barrow runs a query itself, the filte
 
 Two things cost something. The first is the plan. DuckDB binds the text, writes the plan as JSON, and tells the names and types of the result. That is 1 to 2 ms when the file was just opened, and you see it in the smallest queries. Q0 is `SELECT count(*)`, without a filter: [[ time("Q0", 1, "sql") ]] with `bw.sql`, and [[ time("Q0", 1, "native") ]] on DuckDB's own file.
 
-The second is the query that DuckDB answers after all. barrow has read its plan for nothing then, and DuckDB plans it again. This takes 2 to 3 ms, and more for a long text. The worst case is Q29 with its 90 sums, `sum(width), sum(width + 1), sum(width + 2)` and so on: [[ time("Q29", 1, "sql") ]], against [[ time("Q29", 1, "barrow") ]] with DuckDB alone. If you know that DuckDB has to do the work, `bw.sql(..., engine="duckdb")` skips the first plan.
+The second is the query that DuckDB answers after all. barrow has read its plan for nothing then, and DuckDB plans it again. This takes 2 to 3 ms, and more for a long text. No query of ClickBench is of this kind any more, but one with a `median` is. If you know that DuckDB has to do the work, `bw.sql(..., engine="duckdb")` skips the first plan.
 
 ### The query that was the worst: Q23
 

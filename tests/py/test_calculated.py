@@ -1,7 +1,9 @@
 """Values that are calculated for each row, as group keys and in aggregates: through the API, against DuckDB and Python."""
 
+import copy
 import datetime as dt
 import math
+import pickle
 from decimal import Decimal as D
 
 import duckdb
@@ -239,6 +241,73 @@ def test_many_cases(data):
     assert each(data, inner)[0].to_pylist() == ["small" if v is None or v <= 0 else "large" if v > 500 else None for v in table["i"].to_pylist()]
 
 
+def test_cases_inside_of_cases(data):
+    """The one that is deeper is calculated first, so the depth has no limit on either side."""
+    f, _, table = data
+    x = table["i"].to_pylist()
+    then, rest, both = col("i"), col("i"), col("i")
+    for k in range(300):
+        then, rest = when(col("i") > k, then).otherwise(-k), when(col("i") <= k, -k).otherwise(rest)
+    for k in range(5):
+        both = when(col("i") > k * 100, both).otherwise(both * 2)
+    a, b, c = each(data, then, rest, both)
+
+    def deep(v, k=4):
+        return v if k < 0 else deep(v, k - 1) if v > k * 100 else 2 * deep(v, k - 1)
+
+    assert a.to_pylist() == [then_of(v) for v in x]
+    assert b.to_pylist() == [rest_of(v) for v in x] and [v for v in c.to_pylist() if v is not None] == [deep(v) for v in x if v is not None]
+    nested = 1
+    for k in range(1200):
+        nested = when(col("i") > k, nested)
+    assert f.query(bw.count(nested)).column(0)[0].as_py() == 0
+    several = f.query(bw.count(), group_by=when(col("i") > 0, when(col("i") > 10, 1)))
+    assert sorted(several.column(0).to_pylist(), key=str) == [1, None]
+
+
+def then_of(v):
+    """when(i > 299, when(i > 298, … i …) else -298) else -299: the first test that fails decides, from the outside."""
+    return next((-k for k in reversed(range(300)) if v is None or not v > k), v)
+
+
+def rest_of(v):
+    return next((-k for k in reversed(range(300)) if v is not None and v <= k), v)
+
+
+def test_types_of_chains(data):
+    """A chain of constants has the type that holds all of them, in any order."""
+    day, moment = dt.date(2020, 1, 2), dt.datetime(2020, 1, 2, 3, 4, 5)
+    midnight = dt.datetime(2020, 1, 2)
+    i = data[2]["i"].to_pylist()
+    for a, b in ((day, moment), (moment, day)):
+        for x in (when(col("i") > 0, a).otherwise(b), when(col("i") > 0, a).when(col("i") <= 0, b).otherwise(b)):
+            got, = each(data, x)
+            first, second = (midnight if v is day else v for v in (a, b))
+            assert got.type == pa.timestamp("us") and got.to_pylist() == [first if v is not None and v > 0 else second for v in i]
+    got, = each(data, when(col("i") > 0, np.timedelta64(5, "s")).otherwise(dt.timedelta(microseconds=5)))
+    assert got.type == pa.duration("us") and set(got.to_pylist()) == {dt.timedelta(seconds=5), dt.timedelta(microseconds=5)}
+
+
+def test_constants_that_do_not_fit(data):
+    f, _, _ = data
+    for x, column in ((dt.datetime(2300, 1, 1), "ns"), (dt.date(1, 1, 1), "ns"), (np.datetime64("400000-01-01"), "us")):
+        with pytest.raises(ValueError, match="is not a value of type"):
+            f.query(bw.min(when(col("i") > 2, col(column)).otherwise(x)))
+    exact = pa.scalar(1_600_000_000_000_000_005, pa.timestamp("ns"))              # Python has no nanoseconds
+    got = f.query(bw.count(), group_by=when(col("i") > 0, exact)).column(0)
+    assert set(got.cast(pa.int64()).to_pylist()) == {exact.value, None}
+    assert f.query(bw.count(), col("ns") == exact).column(0)[0].as_py() == 0 and f.query(bw.count(), col("ns") != exact).column(0)[0].as_py() > 0
+
+
+def test_copies(data):
+    f, _, _ = data
+    for x in (when(col("i") > 1, "x"), when(col("i") > 1, "x").when(col("i") < 0, col("text")).otherwise("y"), col("us").year() + 1):
+        want = f.query(bw.count(), group_by=x)
+        for y in (copy.copy(x), copy.deepcopy(x), pickle.loads(pickle.dumps(x))):
+            assert f.query(bw.count(), group_by=y).equals(want)
+        assert f.query(pickle.loads(pickle.dumps(bw.min(x)))).equals(f.query(bw.min(x)))
+
+
 def test_a_column_without_type(tmp_path):
     """A column of nulls goes with any other value."""
     bw.write_table(pa.table({"i": range(3), "none": pa.nulls(3), "text": ["a", "b", "c"]}), tmp_path / "n.brw")
@@ -257,7 +326,8 @@ def test_errors_name_their_cause(data):
     f, _, _ = data
     big = col("big")
     for why, value in (("does not fit into the type 'c'", big.cast("int8")), ("more than int64", big * 4), ("the calendar of a year that is more than 3 billion years away", big.cast("timestamp[s]").year()),
-                       ("does not fit into the type 'c'", (col("i") * 2).cast("int8")), ("more than int64", (big * 4).cast("int8"))):
+                       ("does not fit into the type 'c'", (col("i") * 2).cast("int8")), ("more than int64", (big * 4).cast("int8")),
+                       ("does not fit into the type 'c'", col("i").cast("int8") * 10**16), ("into the type of one of its steps", big.cast("int16").cast("int8"))):
         with pytest.raises(bw.BarrowError, match=why):
             f.query(bw.max(value))
 

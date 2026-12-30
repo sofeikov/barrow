@@ -205,10 +205,21 @@ class When(Expr):
     @property
     def steps(self) -> tuple:               # made when they are needed: there may be thousands of cases, and each one makes another When
         steps = _steps(self.last)
-        for condition, x in reversed(self.cases):       # so there are never more than two values at once
-            steps += _steps(x)
-            steps.append((_lib.X_IF, condition))
+        kept = _kept(steps)
+        for condition, x in reversed(self.cases):
+            value = _steps(x)
+            most = _kept(value)
+            first = most > kept             # what keeps more values at once goes first, so a long chain never needs more than two
+            if first:
+                steps, kept = value + steps, most
+            else:
+                steps += value
+                kept += kept == most
+            steps.append((_lib.X_IF, (condition, first)))
         return tuple(steps)
+
+    def __reduce__(self):
+        return When, (self.cases, self.last)
 
     def when(self, condition: Condition, value) -> "When":
         """The value for the other rows that satisfy this condition."""
@@ -223,8 +234,25 @@ def _steps(x) -> list:
     return [*x.steps] if isinstance(x, Expr) else [(_lib.X_NULL, None) if x is None else (_lib.X_CONST, x)]
 
 
+def _kept(steps: list) -> int:
+    """How many values these steps keep at once. For a part of a date it may be one more."""
+    stack = []
+    for op, _ in steps:
+        if op in (_lib.X_COL, _lib.X_CONST, _lib.X_NULL):
+            stack.append(1)
+        elif op == _lib.X_IF or op in (_lib.X_ADD, _lib.X_SUB, _lib.X_MUL, _lib.X_DIV):
+            b = stack.pop()
+            if b >= stack[-1]:
+                stack[-1] = b + 1
+        elif isinstance(op, str):
+            stack[-1] += 1
+    return stack[0]
+
+
 def _choice(value):
-    return as_value(value) if isinstance(value, Condition) else value if value is None or isinstance(value, Expr) else constant(value)
+    if isinstance(value, Condition):
+        value = as_value(value)
+    return Expr(value.steps, value.name) if isinstance(value, When) else value if value is None or isinstance(value, Expr) else constant(value)
 
 
 def when(condition: Condition, value) -> When:

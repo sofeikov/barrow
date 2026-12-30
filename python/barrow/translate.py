@@ -64,6 +64,7 @@ def explain(text: str, tables: dict | None = None, **more) -> str:
     with _Query(text, tables, more, 0) as query:
         try:
             query.translate()
+            query.rehearse()
         except Unknown as why:
             with query.duckdb({}):          # it raises what is wrong with the text
                 pass
@@ -189,6 +190,17 @@ class _Query:
                 self.above()
         except (LookupError, TypeError, ValueError, ArithmeticError, AttributeError, RecursionError, duckdb.Error) as why:      # a plan of a form that is not known here
             raise Unknown(f"{type(why).__name__}: {why}") from why
+
+    def rehearse(self) -> None:
+        """Raise Unknown when barrow's engine refuses what `translate` made, for its types or its size. No row is read for that."""
+        if isinstance(self.answer, Groups):
+            args = dict(self.answer.arguments)
+            file, where = args.pop("file"), args.pop("where")
+            never = Column(file.column_names[0]).isin([])
+            try:
+                file.query(**args, where=never if where is None else where & never)
+            except (BarrowError, TypeError, ValueError, OverflowError) as why:
+                raise Unknown(str(why)) from why
 
     def run_barrow(self) -> pa.Table:
         self.translate()
@@ -683,7 +695,7 @@ _DAYS = {x for x in _ARROW if x not in _INTS}           # what a date part can b
 _PARTS = {"dayofmonth": "day", "weekofyear": "week", "isodow": "isoweekday",
           **{x: x for x in ("year", "quarter", "month", "week", "day", "dayofyear", "isoyear", "hour", "minute", "second")}}
 _LENGTHS = {"strlen": "byte_length", **dict.fromkeys(("length", "len", "char_length", "character_length"), "length")}
-_OTHER_UNITS = {"TIME": pa.time64("us"), "TIMESTAMP WITH TIME ZONE": pa.timestamp("us", "UTC")}
+_OTHER_UNITS = {"TIME": pa.time64("us"), "TIMESTAMP WITH TIME ZONE": pa.timestamp("us", "UTC"), "TIMESTAMPTZ_NS": pa.timestamp("ns", "UTC")}
 _SECOND = {"TIMESTAMP_S": 1, "TIMESTAMP_MS": 10**3, "TIMESTAMP": 10**6, "TIMESTAMP_NS": 10**9}
 _BUCKETS = datetime(2000, 1, 3) - _EPOCH                # time_bucket counts from this Monday
 
@@ -1086,11 +1098,14 @@ class _Translation:
         for each row. The encodings in the file tell how many there can be in a row group."""
         files = [self.query.tables[name].file for name in r.tables]
         main = max(files, key=lambda f: f.num_rows)
-        others = math.prod(_different(files[x.side], x.name) for x in keys if isinstance(x, Ref) and files[x.side] is not main)
-        columns = [x.name for x in keys if isinstance(x, Ref) and files[x.side] is main]
         size, sample = main.num_rows / max(1, main.num_row_groups), _sample(main)
-        groups = sum(min(size, others * math.prod(_most_different(main, name, rg) for name in columns)) for rg in sample) / max(1, len(sample))
-        if groups > 0.5 * size:         # calculated keys are left out: most have few values, such as the year
+        whole = {x: _different(files[x.side], x.name) for k in keys for x in _refs(k)}
+
+        def in_group(x: Ref, rg: int) -> float:
+            return min(whole[x], _in_row_group(main, x.name, rg)[0]) if files[x.side] is main else whole[x]
+
+        parts = sum(min(size, math.prod(_most_values(k, lambda x: in_group(x, rg)) for k in keys)) for rg in sample) / max(1, len(sample)) * main.num_row_groups
+        if min(parts, math.prod(_most_values(k, whole.__getitem__) for k in keys)) > 0.5 * main.num_rows:
             raise why
 
     def logical_order_by(self, n, child) -> Rows | Groups:
@@ -1134,19 +1149,48 @@ def _sample(file: File) -> range:
     return range(0, file.num_row_groups, max(1, file.num_row_groups // 16))
 
 
-def _most_different(file: File, name: str, rg: int) -> float:
-    """How many different values a column can have in a row group, by its encoding. Rare values outside of a range may be missing."""
-    found = re.match(r"(const)|(?:dict|rle|sparse)\[(\d+)\]|raw(8|16)\b|(?:scale\[\d+\]\()?bitpack<for:([\d.]+)", file.describe(name, rg))
-    if not found:
-        return math.inf
-    const, count, bits, width = found.groups()
-    return 1 if const else int(count) + 1 if count else 2 ** float(bits or width)
+def _in_row_group(file: File, name: str, rg: int) -> tuple[float, int]:
+    """About how many different values a column can have in a row group, by its encoding, and a divisor of their distances."""
+    found = re.match(r"(?:scale\[(\d+)\]\()?(?:(const)|(?:dict|rle|sparse)\[(\d+)\]|raw(8|16)\b|bitpack<for:([\d.]+))?", file.describe(name, rg))
+    scale, const, count, bits, width = found.groups()
+    blocks = math.ceil(file.num_rows / file.num_row_groups / 1024)          # each one has a smallest value of its own
+    return 1 if const else int(count) + 1 if count else 2 ** int(bits) if bits else blocks * 2 ** float(width) if width else math.inf, int(scale or 1)
 
 
 def _different(file: File, name: str) -> float:
-    """The same for the whole file. Values that several row groups have count for each of them."""
-    sample = _sample(file)
-    return min(file.num_rows, sum(_most_different(file, name, rg) for rg in sample) / max(1, len(sample)) * file.num_row_groups)
+    """The same for the whole file. There can be no more values than numbers between the smallest and the largest, which the zone maps tell."""
+    found = [_in_row_group(file, name, rg) for rg in _sample(file)]
+    if not found:
+        return 0
+    several = sum(n for n, _ in found) / len(found) * file.num_row_groups           # values that several row groups have count for each of them
+    t = file.schema.field(name).type
+    if several > 256 and (pa.types.is_integer(t) or pa.types.is_temporal(t)):
+        low, high = (c[0] for c in file.query([expr.min(name), expr.max(name)]).columns)
+        if low.is_valid:
+            low, high = (x.as_py() if pa.types.is_integer(t) else x.value for x in (low, high))
+            several = min(several, (high - low) // min(d for _, d in found) + 1)
+    return min(file.num_rows, several)
+
+
+# Calculated keys that have few values, whatever they are made of
+_FEW = {"year": 50, "isoyear": 50, "quarter": 4, "month": 12, "week": 53, "day": 31, "dayofmonth": 31, "weekofyear": 53, "dayofyear": 366, "dayofweek": 7, "weekday": 7, "isodow": 7,
+        "hour": 24, "minute": 60, "second": 60, **dict.fromkeys(_LENGTHS, 256)}
+
+
+def _most_values(e, of) -> float:
+    """About how many different values a key can have. `of` tells it for a column."""
+    if not isinstance(e, Call):
+        return of(e) if isinstance(e, Ref) else 1
+    if e.type == "BOOLEAN":
+        return 3
+    if e.op == "CASE_EXPR":
+        return sum(_most_values(x, of) for x in {str(x): x for x in (*e.args[1:-1:2], e.args[-1])}.values())
+    most = math.prod(of(x) for x in set(_refs(e)))
+    if e.op == "%" and isinstance(e.args[1], Const) and e.args[1].value:
+        return min(most, 2 * abs(e.args[1].value))
+    if e.op == "date_trunc" and isinstance(e.args[0], Const) and e.args[0].value in ("year", "quarter", "month", "week", "day"):
+        return min(most, 3660)
+    return min(most, _FEW.get(e.op, math.inf))
 
 
 def _of_smaller(a: Call, keys: list, smaller: list[Call], later) -> str:

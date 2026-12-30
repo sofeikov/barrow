@@ -28,6 +28,7 @@ When a page says "[[ data.summary.t1.native.mean | x ]]", that is DuckDB's time 
 
 The same as a table. Within 10% counts as a tie.
 
+[% macro time(query, threads, what) %][[ (data.sql.rows | selectattr("query", "equalto", query) | selectattr("threads", "equalto", threads) | first)[what] | ms ]][% endmacro %]
 [% macro cell(s) %][[ s.won ]] won, [% if s.tied %][[ s.tied ]] tied, [% endif %][[ s.lost ]] lost, mean [[ s.mean | x ]][% endmacro %]
 | barrow with a new handle against | 1 thread | 8 threads |
 |---|---|---|
@@ -44,7 +45,7 @@ The means differ a lot between the data sets. The sensor data is smooth, regular
 
 [% set q29 = data.queries | selectattr("name", "equalto", "adv1") | first %]
 [% set why = {
-  "adv1": "90 sums of one column, `sum(x)`, `sum(x + 1)` and so on. DuckDB rewrites them into one sum and one count. barrow computes 90 expressions",
+  "adv1": "90 sums of one column, `sum(x)`, `sum(x + 1)` and so on. DuckDB rewrites them into one sum and one count. barrow computed 90 expressions in this run",
   "cb38": "Few rows need long addresses. With zstd in the dictionaries, all entries of a piece must be decompressed for them. With the present default, barrow [wins this query](/decisions/#n79)",
   "cb40": "A small query. The cause was not looked for",
   "adv2": "Few rows are joined with a table of 2 million. barrow reads and tests all 2 million keys of that table",
@@ -60,13 +61,13 @@ In each pair of times, the first is barrow's and the second is DuckDB's, on its 
 
 The reasons for Q38, adv2 and adv3 were measured, and DuckDB's `EXPLAIN` shows the one sum of Q29. The others are inferences.
 
-Q29 deserves a second look, because it shows a difference of kind. DuckDB has an **optimizer**: it changes a query into another one with the same answer and less work, before it reads any data. barrow has none. It does exactly what you ask. No encoding makes up for that.
+Q29 deserves a second look, because it shows a difference of kind. DuckDB has an **optimizer**: it changes a query into another one with the same answer and less work, before it reads any data. No encoding makes up for that. barrow had nothing like it when these times were taken. Since then, it has learned this one rule: `sum(x + 1)` is `sum(x)` plus the number of rows, so 90 such sums need one ([chapter 7](/report/engine/#values-that-are-not-in-the-file)). As SQL, Q29 now takes [[ time("Q29", 1, "sql") ]] on a barrow file, and [[ time("Q29", 1, "native") ]] on DuckDB's own.
 
 ## What the comparison leaves out
 
 **DuckDB plans, and barrow does not.** DuckDB reads SQL, checks names, and makes a plan. That usually takes less than a millisecond, but that is a lot when the whole query takes only one or two. barrow gets its query as Python calls and has nothing to plan. Without the planning time, the mean of [[ data.summary.t1.with_planning.of ]] queries falls from [[ data.summary.t1.with_planning.mean | x ]] to [[ data.summary.t1.without_planning.mean | x ]] on 1 thread, and from [[ data.summary.t8.with_planning.mean | x ]] to [[ data.summary.t8.without_planning.mean | x ]] on 8. The correction is rough, and it probably takes away too much. (Q29 and Q6 are left out of it. For them, DuckDB does little else than planning: [[ q29.t1.plan | ms ]] of [[ q29.t1.native | ms ]] in Q29.)
 
-**DuckDB can do far more.** barrow's own functions have no `having`, no conditions on a calculated value, no regular expressions, and at most one join. Of the 43 ClickBench queries, 22 are among the 33 here. barrow could not do the others yet when these were chosen, such as the 8 with `count(distinct)`. Four of the 22 that are here are simpler here than in ClickBench, for both systems: Q35 has fewer keys, and Q38, Q40 and Q41 have no `offset`. As SQL all 43 run on a barrow file, with DuckDB's help for 8 of them. [Chapter 10](/report/sql/) shows how fast that is.
+**DuckDB can do far more.** barrow's own functions have no `having`, no conditions on a calculated value, no regular expressions, and at most one join. Of the 43 ClickBench queries, 22 are among the 33 here. barrow could not do the others yet when these were chosen, such as the 8 with `count(distinct)`. Four of the 22 that are here are simpler here than in ClickBench, for both systems: Q35 has fewer keys, and Q38, Q40 and Q41 have no `offset`. As SQL all 43 run on a barrow file, with DuckDB's help for 4 of them. [Chapter 10](/report/sql/) shows how fast that is.
 
 **The order of the rows matters.** ClickBench is stored in an order that puts the page views of one user next to each other. Equal values in a row are what encodings like. With all rows in random order, barrow wins [[ data.shuffled.t1.native.won ]] of the 33 on 1 thread and [[ data.shuffled.t8.native.won ]] on 8, with means of [[ data.shuffled.t1.native.mean | x ]] and [[ data.shuffled.t8.native.mean | x ]]. This run did not compare checksums. The same run without checksums, but in the stored order, has means of [[ data.unchecked.t1.native.mean | x ]] and [[ data.unchecked.t8.native.mean | x ]]. The files grow as well, in every format.
 

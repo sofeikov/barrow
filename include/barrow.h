@@ -273,7 +273,8 @@ enum {
     BRW_X_MONTHS = 10, BRW_X_MONTH_START = 11,
     BRW_X_BYTES = 12, BRW_X_CHARS = 13,         /* the length of the string before it, in bytes or code points */
     /* Of the two values before it, the first where the conditions hold, or else the second. With col = 1 it is the other way round.
-     * So a long CASE needs no more than two values at once: the last value, the one before it, IF, the one before that, IF. */
+     * So a long CASE needs no more than two values at once: the last value, the one before it, IF, the one before that, IF.
+     * When one of the two values is an IF again, that one goes first, for the same reason. */
     BRW_X_IF = 14,
     BRW_X_STR = 15,       /* the string constant `str` */
     /* The value before it as one of the type `type`, an Arrow format string. An integer can become any type that

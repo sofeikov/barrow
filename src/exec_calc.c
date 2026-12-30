@@ -424,6 +424,7 @@ static int add_column(planner *p, int last)
 {
     x_query *x = p->x;
     int first = p->is[last].first;
+    bool several = false;
     x_calc *c = brw_alloc(&x->arena, sizeof *c);
     if (!c || !(c->step = brw_alloc_raw(&x->arena, (size_t)(last - first + 1) * sizeof *c->step))) return -1;
     x_col col = { .calc = c, .type = brw_x_type(x, p->step[last].form == X_F64 || p->step[last].to_double ? "g" : p->step[last].form == X_STR ? "u" : "l") };
@@ -433,10 +434,14 @@ static int add_column(planner *p, int last)
         if (p->is[i].same != i || (i < last && reads_length(p, i + 1))) continue;
         if (reads_length(p, i)) e.col = p->step[i - 1].col;
         if (e.op == BRW_X_COL || reads_length(p, i)) col.nullable |= x->col[e.col].nullable;
-        if (e.op == BRW_X_TYPE && e.check) c->what = c->what && strcmp(c->what, p->is[i].type->format) != 0 ? "of one of the steps" : p->is[i].type->format;
+        if (e.op == BRW_X_TYPE && e.check) {
+            several |= c->what && strcmp(c->what, p->is[i].type->format) != 0;
+            c->what = p->is[i].type->format;
+        }
         col.nullable |= e.op == BRW_X_NULL || e.check;
         c->step[c->n++] = e;
     }
+    if (several) c->what = NULL;
     c->min = (int64_t)p->is[last].min;
     c->max = (int64_t)p->is[last].max;
     for (int k = 0; k < x->ncols; k++) if (x->col[k].calc && same_steps(x->col[k].calc, c)) return k;
@@ -512,6 +517,7 @@ void brw_x_use_values(x_query *x, int c)
 /* ---- a worker ---- */
 
 #define NULL_ROW 1              /* flags of a value */
+/* What is wrong with a row. Only the first thing is kept: later steps go on with a value that is wrong already. */
 #define BAD_ROW 2               /* it left int64 */
 #define BAD_TYPE 4              /* it left the type that TYPE asks for */
 #define BAD_DATE 8              /* it is too far away for the calendar */
@@ -752,7 +758,7 @@ static void combine_checked(const x_step *e, const operand *a, const operand *b,
         over |= e->op == BRW_X_ADD ? __builtin_add_overflow(p, q, &r) : e->op == BRW_X_SUB ? __builtin_sub_overflow(p, q, &r)
                                                                                            : __builtin_mul_overflow(p, q, &r);
         out[i] = (uint64_t)r;
-        flag[i] |= (uint8_t)(over ? BAD_ROW : 0);
+        flag[i] = flag[i] ? flag[i] : over ? BAD_ROW : 0;
     }
 }
 
@@ -849,7 +855,7 @@ static operand of_integer(const place *p, const x_step *e, const operand *a)
         uint8_t *flag = own_flags(p, a->flag), bad = e->op == BRW_X_TYPE ? BAD_TYPE : BAD_DATE;
         for (size_t i = 0; i < p->n; i++) {
             int64_t x = (int64_t)(a->v ? v[i] : a->c);
-            flag[i] |= x < e->min || x > e->max ? bad : 0;
+            flag[i] = flag[i] ? flag[i] : x < e->min || x > e->max ? bad : 0;
         }
         r.flag = flag;
     }
@@ -959,7 +965,8 @@ static operand only_one(const place *p, const x_step *e, const operand *a, int64
         uint8_t *flag = own_flags(p, r.flag);
         for (size_t i = 0; i < p->n; i++) {
             int64_t x = (int64_t)(a->v ? ((const uint64_t *)a->v)[i] : a->c), y;
-            flag[i] |= (uint8_t)(__builtin_mul_overflow(x, up, &y) ? BAD_ROW : 0);
+            int over = __builtin_mul_overflow(x, up, &y);
+            flag[i] = flag[i] ? flag[i] : over ? BAD_ROW : 0;
         }
         r.flag = flag;
     }
@@ -1019,7 +1026,8 @@ static operand choose_values(const place *p, const x_step *e, const operand *a, 
         const uint64_t *x = a->v, *y = b->v;
         for (size_t i = 0; i < n; i++) {
             int64_t t = (int64_t)(first[i] ? x ? x[i] : a->c : y ? y[i] : b->c);
-            p->flag[i] |= (uint8_t)(__builtin_mul_overflow(t, first[i] ? e->up_a : e->up_b, &t) ? BAD_ROW : 0);
+            int over = __builtin_mul_overflow(t, first[i] ? e->up_a : e->up_b, &t);
+            p->flag[i] = p->flag[i] ? p->flag[i] : over ? BAD_ROW : 0;
         }
     }
     pick(first, &(operand_i64){ a->v, a->c }, exact ? (uint64_t)e->up_a : 1, &(operand_i64){ b->v, b->c }, exact ? (uint64_t)e->up_b : 1, out, n);
@@ -1061,6 +1069,7 @@ static int check_flags(const x_calc *k, const uint8_t *flag, size_t n)
     if (!bad) return 0;
     if (bad & BAD_ROW) return brw_fail("a calculated value needs more than int64 in some row, which is 18 digits; " WAY_OUT);
     if (bad & BAD_DATE) return brw_fail("a calculated value needs the calendar of a year that is more than 3 billion years away, in some row");
+    if (!k->what) return brw_fail("a calculated value does not fit into the type of one of its steps in some row");
     return brw_fail("a calculated value does not fit into the type '%s' in some row", k->what);
 }
 
