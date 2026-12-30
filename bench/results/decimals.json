@@ -1,0 +1,141 @@
+{
+ "machine": {
+  "cpu": "Apple M1 Pro",
+  "cores": 10,
+  "versions": {
+   "python": "3.13.12",
+   "numpy": "2.5.5",
+   "pyarrow": "27.0.0",
+   "duckdb": "2.0.1",
+   "polars": "2.2.0",
+   "vortex": "0.99.0",
+   "lance": "15.0.0"
+  }
+ },
+ "rows": [
+  {
+   "part": "size",
+   "format": "barrow",
+   "type": "decimal",
+   "bytes": 31929888
+  },
+  {
+   "part": "size",
+   "format": "parquet",
+   "type": "decimal",
+   "bytes": 36649329
+  },
+  {
+   "part": "size",
+   "format": "duckdb",
+   "type": "decimal",
+   "bytes": 40382464
+  },
+  {
+   "part": "size",
+   "format": "barrow",
+   "type": "float",
+   "bytes": 31964872
+  },
+  {
+   "part": "size",
+   "format": "parquet",
+   "type": "float",
+   "bytes": 39731947
+  },
+  {
+   "part": "size",
+   "format": "duckdb",
+   "type": "float",
+   "bytes": 35926016
+  },
+  {
+   "part": "queries",
+   "query": "sum",
+   "threads": 1,
+   "ms": {
+    "barrow decimal": 0.3602920041885227,
+    "barrow float": 2.006082999287173,
+    "duckdb": 2.9390840063570067,
+    "duckdb on parquet": 46.72558300080709,
+    "duckdb on barrow": 11.615625000558794
+   }
+  },
+  {
+   "part": "queries",
+   "query": "q6",
+   "threads": 1,
+   "ms": {
+    "barrow decimal": 0.6977080047363415,
+    "barrow float": 0.8392079907935113,
+    "duckdb": 3.0536670092260465,
+    "duckdb on parquet": 16.83437499741558,
+    "duckdb on barrow": 2.3780829942552373
+   }
+  },
+  {
+   "part": "queries",
+   "query": "q1",
+   "threads": 1,
+   "ms": {
+    "barrow decimal": 26.006041007349268,
+    "barrow float": 27.535791989066638,
+    "duckdb": 34.389499996905215,
+    "duckdb on parquet": 121.9539169978816,
+    "duckdb on barrow": 117.91537499811966
+   }
+  },
+  {
+   "part": "queries",
+   "query": "sum",
+   "threads": 8,
+   "ms": {
+    "barrow decimal": 0.24541599850635976,
+    "barrow float": 0.3975420113420114,
+    "duckdb": 1.1137080000480637,
+    "duckdb on parquet": 9.234707991709001,
+    "duckdb on barrow": 3.3499999990453944
+   }
+  },
+  {
+   "part": "queries",
+   "query": "q6",
+   "threads": 8,
+   "ms": {
+    "barrow decimal": 0.24975000997073948,
+    "barrow float": 0.25949999690055847,
+    "duckdb": 1.4626249903813004,
+    "duckdb on parquet": 5.213707991060801,
+    "duckdb on barrow": 2.057082994724624
+   }
+  },
+  {
+   "part": "queries",
+   "query": "q1",
+   "threads": 8,
+   "ms": {
+    "barrow decimal": 3.9082919975044206,
+    "barrow float": 4.031165997730568,
+    "duckdb": 7.080583993229084,
+    "duckdb on parquet": 21.36029199755285,
+    "duckdb on barrow": 23.267124997801147
+   }
+  },
+  {
+   "part": "read",
+   "threads": 1,
+   "ms": {
+    "decimal": 18.32129199465271,
+    "float": 8.148084001732059
+   }
+  },
+  {
+   "part": "read",
+   "threads": 8,
+   "ms": {
+    "decimal": 4.46270800603088,
+    "float": 2.0358330075396225
+   }
+  }
+ ]
+}

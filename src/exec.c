@@ -540,6 +540,7 @@ typedef struct {
 typedef struct {
     x_query *x;
     bool sorted;
+    bool rounded;               /* the keys of `order_by` are only 64 bits of a longer value */
     size_t ntasks, n;
     found *task;
     ref *order;                 /* the rows of the result */
@@ -592,7 +593,7 @@ static bool before(const result *r, const ref *a, const ref *b)
     int o = x->q->order_by, c;
     if (a->null[0] != b->null[0]) return b->null[0];
     if (a->key[0] != b->key[0]) return a->key[0] < b->key[0];
-    if (o >= 0 && !a->null[0] && (output_type(x, o)->cls == BRW_CLS_STR || is_wide(x, o)) && (c = compare_cells(r, o, a, b)) != 0)
+    if (r->rounded && !a->null[0] && (c = compare_cells(r, o, a, b)) != 0)
         return x->q->descending ? c > 0 : c < 0;
     if (a->null[1] != b->null[1]) return b->null[1];
     if (a->key[1] != b->key[1]) return a->key[1] < b->key[1];
@@ -994,7 +995,8 @@ static void run_task(void *ctx, size_t task, int worker)
 
 static int run(x_query *x, struct ArrowArray *out, struct ArrowSchema *schema)
 {
-    result r = { .x = x };
+    int o = x->q->order_by;
+    result r = { .x = x, .rounded = o >= 0 && (output_type(x, o)->cls == BRW_CLS_STR || is_wide(x, o)) };
     x->nthreads = x->q->nthreads;
     x->nworkers = brw_workers(x->nthreads);
     x->worker = brw_alloc(&x->arena, (size_t)x->nworkers * sizeof *x->worker);

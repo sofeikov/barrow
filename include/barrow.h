@@ -222,7 +222,8 @@ enum { BRW_AGG_COUNT_STAR = 0, BRW_AGG_COUNT = 1, BRW_AGG_SUM = 2, BRW_AGG_MIN =
  * An expression with a decimal column is computed exactly, in integers, when all its other columns are
  * decimals or integers, its constants are DEC, and it has no DIV. Then + and - have the larger scale of
  * their two sides, and * has the sum of both. It is an error when a row needs more than int64 on the way,
- * or more than 38 digits behind the point. Every other expression is computed in float64. */
+ * when the result has more than 38 digits behind the point, or when the two sides of + or - differ by more
+ * than 18 of them. Every other expression is computed in float64. */
 enum {
     BRW_X_COL = 0, BRW_X_CONST = 1, BRW_X_ADD = 2, BRW_X_SUB = 3, BRW_X_MUL = 4, BRW_X_DIV = 5,
     BRW_X_DEC = 6         /* a decimal constant: i64 divided by 10^col */

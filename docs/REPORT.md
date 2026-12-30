@@ -200,6 +200,33 @@ This table has all of these queries: DuckDB's time on its own file divided by ba
 
 `bench/text_columns.py` measures all of this, with checksums, and `bench/results/text_columns.json` has the numbers.
 
+## What exact decimals cost
+
+Money needs exact sums. With floats, the prices of the table below add up to 152,944,159,450.22998. The exact sum is 152,944,159,450.23. barrow stores a decimal as a whole number, here of cents, and adds up whole numbers. Decisions 82 to 89 have the details.
+
+The table is invented. It has 4 million rows like `lineitem` of the TPC-H benchmark, and four of its eight columns are money: `decimal(15,2)`, or the same values as `float64`. Size in MB:
+
+| | Decimals | Floats |
+|---|---|---|
+| barrow | **31.9** | **32.0** |
+| Parquet zstd, DuckDB | 36.6 | 39.7 |
+| DuckDB file | 40.4 | 35.9 |
+
+Times in milliseconds, 1 thread / 8 threads. The queries are the sum of one column, and Q6 and Q1 of TPC-H. DuckDB computes with decimals in all three columns. All exact results are equal, to the last digit.
+
+| | barrow, decimals | barrow, floats | DuckDB file | DuckDB on Parquet | DuckDB on barrow |
+|---|---|---|---|---|---|
+| Sum | **0.36** / **0.25** | 2.01 / 0.40 | 2.94 / 1.11 | 46.7 / 9.2 | 11.6 / 3.4 |
+| Q6: three filters, one product | **0.70** / **0.25** | 0.84 / 0.26 | 3.05 / 1.46 | 16.8 / 5.2 | 2.4 / 2.1 |
+| Q1: groups, eight aggregates | **26.0** / **3.9** | 27.5 / 4.0 | 34.4 / 7.1 | 122 / 21.4 | 118 / 23.3 |
+
+- **Exact is not slower than rounded here.** The sum is 5.6 times faster on one thread, because it adds up packed integers without unpacking them into an array. For the products, the zone maps prove that 64 bits are enough, so no row is checked.
+- **SQL through DuckDB can be slow.** Q1 takes 118 ms on a barrow file and 34 on DuckDB's own. The reading is not the reason: from an Arrow table in memory, DuckDB needs as long. With floats it takes about 16% less.
+- **Reading costs twice as much as for floats.** The four columns take 18.3 ms and not 8.1 on one thread, and 4.5 and not 2.0 on 8. An Arrow decimal has 16 bytes and a float 8.
+- **Tables without decimals pay nearly nothing.** Against the version before, the queries of this report take 0.8% more CPU time on average, on one thread. The largest difference that stayed when we measured again is 3%, for ClickBench Q31. The files are the same, byte for byte.
+
+`bench/decimals.py` measures the two tables and the reading, and `bench/results/decimals.json` has the numbers. Other programs used the computer at the same time, so each time is the fastest of 60 rounds.
+
 ## Reading into Arrow
 
 Time in ms, 1 thread / 8 threads, plain strings, files in memory. DuckDB was not measured as a reader.
