@@ -247,7 +247,7 @@ Seven queries, each with a count and one sum, on the taxi file and the ClickBenc
 - **SQL gains where DuckDB hands over the filter.** That is so for four of the seven. With the version before, the two lists took 235 / 277 ms, and `SearchPhrase <> '' OR AdvEngineID <> 0` took 32 / 34 ms, because pyarrow tested them.
 - **For the other three, SQL stays as slow as before.** DuckDB 2.0 hands over no `>` on floats and no `LIKE`, and one such part keeps the whole OR. `where` of `bw.dataset` is the way around it.
 - **An OR costs about as much as its parts, or less.** The second condition looks only at rows that did not pass the first. On one thread, the two lists take 9.11 ms together, and 6.78 and 4.26 ms alone. Over the six filters with an OR, the time is between 18% less and 4% more than the sum of the parts.
-- **Queries without OR and NOT take as long as before.** Over the benchmark queries, the CPU time is 0.4% higher on average, on one thread. The five that looked worst were measured again. Four are equal or faster, and one takes 0.26 ms and not 0.25.
+- **Queries without OR and NOT take about as long as before.** Over the benchmark queries on one thread, the CPU time was 0.4% higher on average in one run, and 1.0% in another. Queries of a millisecond or more were at most 4% slower. Some very short ones lose 0.01 ms, which is 5% of sens2.
 - **This opens none of the 17 ClickBench queries that `query` cannot express.** They need `count(distinct)`, `having` or computed keys as well.
 
 `bench/conditions.py` measures the table, and `bench/results/conditions.json` has the numbers. Other programs used the computer heavily at the same time, so each time is the fastest of 15 rounds.
