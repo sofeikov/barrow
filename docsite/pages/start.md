@@ -347,6 +347,7 @@ polars gets a *lazy frame*: a query that runs only when you call `collect`. Its 
 | use a file next to other tables in DuckDB | `bw.dataset` on your connection. Joins can be [very slow](/report/sql/#joins-or-what-happens-when-nobody-knows-the-size) there |
 | work with polars expressions | `bw.scan_polars` |
 | hand many rows to another program | `f.scan(columns, where=...)` |
+| get the ten largest, or the last ones before a certain time | `f.top(10, col("fare").desc(), columns, where)` |
 | get a few rows by their number | `f.take(rows, columns)` |
 | see what a file is made of | `f.schema`, `f.sizes()`, `f.describe(column)` |
 | check that a file is undamaged | `f.verify()` |

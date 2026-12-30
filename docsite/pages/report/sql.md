@@ -328,7 +328,7 @@ Not every plan ends in a call of `f.query`. There are three cases, and `bw.expla
 
 | Case | Example | How it runs |
 |---|---|---|
-| barrow answers the query | the one above, or a join with the zones | One call of `f.query` or `f.scan` |
+| barrow answers the query | the one above, a join with the zones, or `order by fare desc limit 10` | One call of `f.query`, `f.scan` or `f.top` |
 | barrow makes the groups | `... having count(*) > 5000`, or `sum(fare) / count(*)` | barrow makes a small table with one row for each group, and DuckDB does the last step on it |
 | DuckDB answers the query | `median(fare)`, a group by `hour(pickup)`, a window | DuckDB reads the file as in the first half of this chapter |
 
@@ -357,7 +357,7 @@ How many different users are there? As many as there are groups by user. So barr
 
 ## What it is worth, and what it costs
 
-ClickBench is a public list of 43 queries on the log of a web site. All 43 run, and a test compares the rows with those from the Parquet files. In `bw.sql`, barrow answers 31 of them alone, makes the groups for 2 more, and leaves 10 to DuckDB. The figure compares the times on a barrow file with those of DuckDB on its own format, and on Parquet with zstd compression. The files were written with `text="[[ data.sql.run.text ]]"`[% if data.sql.run.text != "fast" %], an earlier default[% endif %][% if not data.sql.run.checksums %], and barrow did not compare checksums in this run[% endif %].
+ClickBench is a public list of 43 queries on the log of a web site. All 43 run, and a test compares the rows with those from the Parquet files. In `bw.sql`, barrow answers 35 of them alone, makes the groups for 2 more, and leaves 6 to DuckDB. The figure compares the times on a barrow file with those of DuckDB on its own format, and on Parquet with zstd compression. The files were written with `text="[[ data.sql.run.text ]]"`[% if data.sql.run.text != "fast" %], an earlier default[% endif %][% if not data.sql.run.checksums %], and barrow did not compare checksums in this run[% endif %].
 
 <figure class="widget">
 <div data-widget="sqltimes"></div>
@@ -373,9 +373,9 @@ ClickBench is a public list of 43 queries on the log of a web site. All 43 run, 
 
 The first number is the geometric mean of the ratios, and within 10% counts as a tie. An older version of barrow ran on an x86-64 desktop as well, with DuckDB alone: [[ data.x86.sql.clickbench_t1.native.mean | x(2) ]] and [[ data.x86.sql.clickbench_t8.native.mean | x(2) ]] against DuckDB's own file, [[ data.x86.sql.clickbench_t1.parquet.mean | x(2) ]] and [[ data.x86.sql.clickbench_t8.parquet.mean | x(2) ]] against Parquet.
 
-So: **much faster than DuckDB on Parquet. On one thread, as fast as DuckDB on its own file, and on eight a little slower.** DuckDB's format is made for DuckDB. Nothing has to be handed over, and its conditions reach the data without a border in between. A tie with it is a good result. The first sentence is the reason to do all this: a file in the size range of Parquet that answers faster ([results](/report/results/)).
+So: **much faster than DuckDB on Parquet. On one thread, a little faster than DuckDB on its own file, and on eight as fast.** DuckDB's format is made for DuckDB. Nothing has to be handed over, and its conditions reach the data without a border in between. A tie with it is a good result. The first sentence is the reason to do all this: a file in the size range of Parquet that answers faster ([results](/report/results/)).
 
-ClickBench has many questions that barrow leaves to DuckDB. Another 19 queries, most of them on taxi trips and sensors, are of the kind that barrow answers alone. There `bw.sql` is [[ data.sql.other_t1_own.native.mean | x(1) ]] and [[ data.sql.other_t8_own.native.mean | x(1) ]] as fast as DuckDB on its own file, on one and on eight threads.
+ClickBench has some questions that barrow leaves to DuckDB. Another 19 queries, most of them on taxi trips and sensors, are of the kind that barrow answers alone. There `bw.sql` is [[ data.sql.other_t1_own.native.mean | x(1) ]] and [[ data.sql.other_t8_own.native.mean | x(1) ]] as fast as DuckDB on its own file, on one and on eight threads.
 
 The reason is where the work happens. When barrow runs a query itself, the filter, the groups and the sums can all work on encoded data. Through DuckDB, only the filter does. The rest gets decoded columns, or dictionaries at best:
 
@@ -389,7 +389,7 @@ Two things cost something. The first is the plan. DuckDB binds the text, writes 
 
 The second is the query that DuckDB answers after all. barrow has read its plan for nothing then, and DuckDB plans it again. This takes 2 to 3 ms, and more for a long text. The worst case is Q29 with its 90 sums, `sum(width), sum(width + 1), sum(width + 2)` and so on: [[ time("Q29", 1, "sql") ]], against [[ time("Q29", 1, "barrow") ]] with DuckDB alone. If you know that DuckDB has to do the work, `bw.sql(..., engine="duckdb")` skips the first plan.
 
-### The worst query: Q23
+### The query that was the worst: Q23
 
 ```sql
 SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10
@@ -397,7 +397,9 @@ SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10
 
 This query brings two problems together. DuckDB keeps the `LIKE` to itself, so barrow does not know that only 232 of 2 million rows matter. And `*` means all 105 columns. With DuckDB alone, barrow decodes all of them for all rows: [[ time("Q23", 1, "barrow") ]], against [[ time("Q23", 1, "native") ]] on DuckDB's own file and [[ time("Q23", 1, "parquet") ]] on Parquet.
 
-barrow has no sorted rows, so in `bw.sql` DuckDB answers it as well. But now barrow has seen the plan, and tests the `LIKE` itself: [[ time("Q23", 1, "sql") ]]. DuckDB's own file is still ahead. DuckDB reads only `URL` and `EventTime` at first, finds the ten rows, and gets the other columns for these ten. barrow decodes 105 columns for all 232.
+DuckDB is quick on its own file, because it reads only `URL` and `EventTime` at first, finds the ten rows, and gets the other columns for these ten. With the plan in its hands, barrow can do the same. It searches the addresses of one row group first. After that, it leaves out every row group whose times are all too late ([chapter 7](/report/engine/#the-first-rows-in-an-order)). Of the 16 row groups, it searches three. Then it decodes 105 columns for ten rows. With `bw.sql`, the query takes [[ time("Q23", 1, "sql") ]].
+
+This took three steps. At first, barrow handed all columns of all rows to DuckDB. Then it tested the `LIKE` itself, and decoded 105 columns for 232 rows: that was 115 ms. The last step needed a new part of the engine.
 
 ### Joins, or what happens when nobody knows the size
 
