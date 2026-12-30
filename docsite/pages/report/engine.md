@@ -243,7 +243,7 @@ DuckDB agrees with most of this, but not with all. For the last filter it counts
 
 The query language of barrow is small. It has filters with "and", "or" and "not", the five aggregates, simple arithmetic inside of them, groups by columns, one join, and an order of the groups with a limit. It has no `HAVING`, no `OFFSET`, no `count(DISTINCT …)`, no groups by a computed value, no comparison of two columns, and no sorting of plain rows. 17 of the 43 queries of ClickBench need something that barrow cannot say, and 4 more run here in a simpler form.
 
-For all of these, there is [DuckDB on top of a barrow file](/report/sql/). barrow then reads and filters, and DuckDB does the rest.
+For all of these, there is [SQL](/report/sql/). `bw.sql` lets barrow do what it can of a query, and DuckDB does the rest.
 
 A second gap is that barrow does not rewrite a query. Q29 asks for 90 sums: `sum(width + 0)`, `sum(width + 1)`, and so on. DuckDB sees that one sum and one count are enough for all of them. barrow adds the column up 90 times. It takes [[ q.adv1.t1.new | ms ]] on one thread, and DuckDB takes [[ q.adv1.t1.native | ms ]].
 

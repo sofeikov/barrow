@@ -20,7 +20,7 @@ DECISIONS = ROOT / "docs" / "DECISIONS.md"
 # bench/query_times.py writes queries.json. After a new run, copy it over queries_checked.json, or name it here.
 QUERY_RUN, SCAN_RUN, TAKE_RUN = "queries_checked", "scans_checked", "takes_checked"
 RUN = {"text": "auto", "checksums": True}
-SQL_RUN = {"text": "auto", "checksums": False}      # sql.json is older: `bw.open` did not compare checksums by default then
+SQL_RUN = {"text": "fast", "checksums": True}       # sql.json is newer
 
 TIE = 1.1       # within 10% counts as a tie, as in bench/summary.py
 FORMATS = {     # names in sizes.json -> names on the site
@@ -173,13 +173,16 @@ def scans() -> dict:
 
 
 def sql(where: str = "") -> dict:
-    """SQL through DuckDB over a barrow file, against DuckDB on its own file and on Parquet."""
+    """SQL over a barrow file, against DuckDB on its own file and on Parquet: `clickbench_t1` is DuckDB on bw.dataset, and
+    `clickbench_t1_own` is bw.sql, which is also compared with the first (`barrow`). An older run has only the first."""
     rows = _rows("sql", where)
     out = {"rows": rows}
     for t in (1, 8):
         for name, wanted in (("clickbench", lambda q: q.startswith("Q")), ("other", lambda q: not q.startswith("Q"))):
             group = [r for r in rows if r["threads"] == t and wanted(r["query"])]
             out[f"{name}_t{t}"] = {theirs: score({r["query"]: r[theirs] / r["barrow"] for r in group}) for theirs in ("native", "parquet")}
+            if all("sql" in r for r in group):
+                out[f"{name}_t{t}_own"] = {theirs: score({r["query"]: r[theirs] / r["sql"] for r in group}) for theirs in ("native", "parquet", "barrow")}
     return out
 
 

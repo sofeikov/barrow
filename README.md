@@ -68,14 +68,14 @@ f.take([4, 0], ["city"])                                      # single rows by n
 
 Five rows stay as they are. With many rows, `distance` becomes packed integers, and the filter runs on those. `city` becomes a dictionary, and its codes are the positions in an array of groups. `f.describe("city")` shows what the writer chose.
 
-DuckDB runs any SQL on a file. It asks barrow only for the columns that it needs, and barrow tests many of the filters on the encoded data:
+The same in SQL, or any other `select`:
 
 ```python
-import duckdb
-
-trips = bw.dataset("trips.brw")
-duckdb.sql("select city, count(distinct fare) from trips where fare > 5 group by city")
+bw.sql("select city, count(*), sum(fare) from 'trips.brw' where distance > 10 group by city")
+bw.sql("select city, median(fare) from t group by city having count(*) > 1", t=f)
 ```
+
+DuckDB reads the text and plans the query. If barrow's engine can do what the plan says, it answers, on the encoded data. That holds for the first query. If not, DuckDB answers over the file, as in the second one. The result is the same, and `bw.explain` tells who it is.
 
 Results are Arrow tables: `pl.DataFrame(result)` makes one of polars, and `result.to_pandas()` one of pandas. `bw.scan_polars(path)` gives a polars `LazyFrame`. More in [Get started](https://sofeikov.github.io/barrow/start/).
 
@@ -105,7 +105,7 @@ Some of them in ms, on one thread. The full table is on the [results page](https
 What you should know about these numbers:
 
 - They come from an Apple M1 Pro, with the files in memory, a new file handle for each query, and checksums compared. DuckDB's times include the planning of its SQL. Without that, the means would be about 0.2x and 0.4x lower.
-- `barrow`'s own `query` cannot express 17 of the 43 ClickBench queries. **As SQL through DuckDB all 43 run**, but slower than on DuckDB's own file (0.76x and 0.68x) and faster than on zstd Parquet (1.7x and 1.5x). Joins can be much slower.
+- `barrow`'s own `query` cannot express 17 of the 43 ClickBench queries. **As SQL, with `bw.sql`, all 43 run.** barrow answers 25 of them alone and makes the groups for 2 more, and DuckDB answers 16 over the barrow file. The means are 0.99x on one thread and 0.84x on eight against DuckDB's own file, and 2.20x and 1.81x against zstd Parquet.
 - On 9 more queries that were written to hurt it, `barrow` loses 3 on one thread and 1 on eight.
 - On an x86-64 desktop the means are 1.8x and 1.5x, and `barrow` loses most of the 9 hard queries. That was measured with an older version.
 - The files for these runs were written with `text="auto"`, an earlier default. With the present one, `"fast"`, the first query on long text is faster: in a test of its own, without checksums, Q38 went from 0.75x to 1.13x.
@@ -146,21 +146,21 @@ An open file is fast because it keeps text dictionaries in memory. [Chapter 9](h
 | **Encodings** | bit-packing with a base for each block, differences, patches for outliers, decimals, common divisors, runs, one frequent value, sorted dictionaries with shared prefixes, FSST for text, zstd on request. They nest, and the writer chooses |
 | **Filters** | comparisons of a column with constants, `between`, `isin`, nulls, *starts with* and *contains*, joined with *and*, *or* and *not* |
 | **Queries** | `count`, `sum`, `avg`, `min`, `max`, also of expressions such as `fare * (1 - extra)`, `group by` on several keys, `order by`, `limit`, one join |
-| **SQL** | all that DuckDB can do, through `bw.dataset` |
+| **SQL** | any `select`, through `bw.sql`. barrow answers what it can, and DuckDB the rest. `bw.dataset` is a table for a connection of DuckDB |
 | **Exchange** | Arrow tables and streams, polars, pandas, DuckDB, without a copy where the layout allows it |
 | **Threads** | row groups are shared, and so are parts of a row group. Every value of a result has the same bits for any number of threads |
 
-What it does not have: SQL of its own, `count(distinct)`, `having`, more than one join in a query, updates of a file, and columns of the types list and struct. DuckDB fills the gaps in the queries.
+What the engine does not have: `count(distinct)`, `having`, groups by a calculated value, and more than one join in a query. DuckDB fills these gaps. What nothing fills: updates of a file, and columns of the types list and struct.
 
 ## Why trust it
 
 | Check | Evidence |
 |---|---|
-| **Same results as DuckDB** | The benchmark queries, all 43 ClickBench queries as SQL, and more than 1,200 random tables and queries give the same results in both. |
+| **Same results as DuckDB** | The benchmark queries, all 43 ClickBench queries as SQL, and more than 1,200 random tables and queries give the same results in both. So do 10,000 random queries as SQL. |
 | **Same results without the tricks** | Each query also runs with each idea switched off, and with 1 and 8 threads. |
 | **Damage is found** | Each chunk and the footer have a checksum. The tests change one byte in every region of a file, and each way to read it gives an error or the right result. |
 | **Memory-safe by test** | The C tests read damaged bytes under AddressSanitizer and UndefinedBehaviorSanitizer. |
-| **Decisions are written down** | [96 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
+| **Decisions are written down** | [102 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
 
 And why not to: AI agents wrote this code and these documents, and no person has reviewed all of it. Do not keep your only copy of any data in a `barrow` file.
 
@@ -175,7 +175,7 @@ The [technical report](https://sofeikov.github.io/barrow/report/) explains the s
 | [Numbers](https://sofeikov.github.io/barrow/report/numbers/), [text](https://sofeikov.github.io/barrow/report/strings/), [choosing](https://sofeikov.github.io/barrow/report/choosing/) | the encodings, and how the writer picks one |
 | [Filtering without decoding](https://sofeikov.github.io/barrow/report/filters/) | the idea that helps most |
 | [Groups and joins](https://sofeikov.github.io/barrow/report/engine/), [threads](https://sofeikov.github.io/barrow/report/threads/), [single rows](https://sofeikov.github.io/barrow/report/rows/) | the engine |
-| [SQL through DuckDB](https://sofeikov.github.io/barrow/report/sql/) | who tests which condition |
+| [SQL](https://sofeikov.github.io/barrow/report/sql/) | how barrow answers a query that it cannot read, and what DuckDB does |
 | [Why believe any of this](https://sofeikov.github.io/barrow/report/trust/), [results](https://sofeikov.github.io/barrow/report/results/), [how it was built](https://sofeikov.github.io/barrow/report/story/) | tests, losses, wrong claims, and the code as a course |
 
 ## Develop

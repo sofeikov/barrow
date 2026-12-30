@@ -115,7 +115,7 @@ All four mistakes supported what somebody already wanted to be true. That is no 
 
 ## What the later rounds added
 
-The first version was complete on 26 December. Five additions followed. Each one is a pull request of its own.
+The first version was complete on 26 December. More additions followed. Each one is a pull request of its own.
 
 | Addition | Why | What it cost |
 |---|---|---|
@@ -124,6 +124,9 @@ The first version was complete on 26 December. Five additions followed. Each one
 | [SQL through DuckDB](/report/sql/) | The small query language cannot express many questions | Some conditions still run on decoded data |
 | [Threads that share a row group](/report/threads/) | With 16 uneven row groups, some of the 8 threads had nothing to do | More places where threads meet, and those are the hardest to test |
 | [No zstd by default](/decisions/#n79) | The rule from above | Larger files |
+| [Exact decimals](/decisions/#n82) | A sum of prices was a float, and could be off by a cent | A single value must fit into 64 bits |
+| [OR and NOT in filters](/report/filters/) | One OR in SQL sent the whole condition to DuckDB | More rules for what may skip a block |
+| [SQL on barrow's own engine](/report/sql/#answering-a-query-that-barrow-cannot-read) | Through DuckDB, groups and sums work on decoded data | Each query pays 1 to 2 ms for its plan |
 
 ## The code as a course
 

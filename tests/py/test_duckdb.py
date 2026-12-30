@@ -575,7 +575,7 @@ def test_errors(tmp_path):
 
 
 def test_documentation(tmp_path, monkeypatch):
-    """The example in the part "SQL" of docs/PYTHON_API.md."""
+    """The example in the part "Files in a connection of DuckDB" of docs/PYTHON_API.md."""
     monkeypatch.chdir(tmp_path)
     n = 2000
     rng = np.random.default_rng(2)
@@ -583,7 +583,7 @@ def test_documentation(tmp_path, monkeypatch):
                       "tip_amount": rng.random(n) * 9, "extra": pa.array(rng.random(n), mask=rng.random(n) < 0.1)})
     bw.write_table(table, "trips.brw")
     text = (Path(__file__).parents[2] / "docs" / "PYTHON_API.md").read_text()
-    code = text.split("\n## SQL\n")[1].split("```python\n")[1].split("```")[0]
+    code = text.split("\n### Files in a connection of DuckDB\n")[1].split("```python\n")[1].split("```")[0]
     names = {"bw": bw}
     exec(code.replace("duckdb.sql(", "result = duckdb.sql("), names)
     con = duckdb.connect()

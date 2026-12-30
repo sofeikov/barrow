@@ -149,7 +149,7 @@ DUCKDB = {
     "SELECT sum(strlen(name)), sum(k) FROM trips": "sum of strlen",
     "SELECT g, CASE WHEN k > 1 THEN 1 END AS c, count(*) FROM trips GROUP BY 1, 2": "CASE",
     "SELECT x, 1 / x, count(*) FROM trips GROUP BY 1, 2": "a calculation on a key of floats",
-    "SELECT x::VARCHAR, count(*) FROM trips GROUP BY x": "a calculation on a key of floats",
+    "SELECT f::VARCHAR, count(*) FROM trips GROUP BY f": "a calculation on a key of floats",       # x has both zeros, and either may be the first
     "SELECT g, k, count(*) FROM trips GROUP BY g, k, k * 2": "a computed key that the result does not show",
     "SELECT g, n FROM (SELECT g, count(*) AS n FROM trips GROUP BY g ORDER BY g OFFSET 2) LIMIT 2": "a limit of a limit",
     "SELECT count(*) FROM trips WHERE ts::date = '9999-12-31'": "a time outside of the years 1 to 9999",

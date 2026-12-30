@@ -35,7 +35,8 @@ f.query(
 f.last_stats                                         # rows scanned and passed, row groups pruned, bytes touched
 
 bw.scan_polars("trips.brw")                          # polars LazyFrame; an open File works too
-bw.dataset("trips.brw")                              # a table for the SQL of DuckDB: see "SQL"
+bw.sql("select count(*) from 'trips.brw'")           # any SELECT: see "SQL"
+bw.dataset("trips.brw")                              # a table for a connection of DuckDB
 f.close()                                            # or `with bw.open(...) as f`; results stay valid
 ```
 
@@ -82,7 +83,45 @@ A column of the type `null` has no values at all. `pa.nulls(10)` makes one, and 
 
 ## SQL
 
-DuckDB runs any SQL on a barrow file:
+`bw.sql` answers any `SELECT` on barrow files, and gives a pyarrow Table:
+
+```python
+bw.sql("select payment_type, count(*) from 'trips.brw' where extra > 0 group by payment_type")
+
+bw.sql("""
+    select z.borough, count(*) as trips, avg(t.fare_amount) as fare
+    from trips t join zones z on t.pickup_location_id = z.zone_id
+    where t.trip_distance > 10
+    group by z.borough having count(*) > 100
+    order by trips desc
+""", trips="trips.brw", zones=bw.open("zones.brw"))  # paths or open Files, by their names in the query
+```
+
+DuckDB reads the text and makes a plan of it. barrow's own engine answers as much of this plan as it can, on the encoded data. There are three cases, and `bw.explain` tells which one a query is:
+
+| Case | Example | What `bw.explain` says |
+|---|---|---|
+| barrow answers the query | the first query above | `barrow answers it.` |
+| barrow makes the groups, and DuckDB works on them | the second one, for its `having` | `barrow makes the groups, and DuckDB does the rest: SELECT …` |
+| DuckDB answers the query, over `bw.dataset` | `select median(extra) from trips` | `DuckDB answers it. barrow does not do this: …` |
+
+- **The result is the one of DuckDB in all three cases**: values, names, types, and the order that `order by` asks for. Sums and averages of floats can differ in the last digits, because the two add in another order. Without `order by`, and among equal rows, the order can differ too.
+- **barrow answers** groups by plain columns, `distinct`, the aggregates `count`, `sum`, `avg`, `min` and `max`, also of a calculation such as `sum(fare * (1 - tax))`, one `count(distinct x)` of the whole table, one join on one key, and plain rows without `order by`. Subqueries and `with` are fine, as long as the whole is one of these.
+- **DuckDB works on the groups** for `having`, for calculations on aggregates such as `sum(a) / count(*)`, and for an `order by` with several keys.
+- **DuckDB answers the rest**: `median`, `count(distinct x)` by groups, groups by a calculated value, `case`, windows, sorted rows, `union`, outer joins, more than one join. When such a query reads a file once, barrow still tests the whole `where` that it knows, with `like '%a%'`, `like 'a%'` and `>` on floats. DuckDB alone would not hand these over.
+- `tables` can also be a dict: `bw.sql(text, {"trips": f})`. A name in quotes that ends in `.brw` is a path. It needs no entry.
+- A table can be a `bw.dataset` with a condition. A table of pyarrow, polars or pandas works too, and then DuckDB answers the query. Python variables are not looked up.
+- `threads` is for both engines. 0 takes all performance cores in barrow, and all cores in DuckDB.
+- `engine="barrow"` raises a `BarrowError` with the reason where DuckDB would help. `engine="duckdb"` never asks barrow's engine.
+- The meaning is the one of SQL and DuckDB: `x > 5` finds NaN, which `f.query` does not. `trips` and `TRIPS` are the same name.
+- Each query has a fixed price for its plan, because DuckDB reads the text. See the [report](REPORT.md#sql) for times. `f.query` does not have it.
+- DuckDB stops with an error when a product of decimals has more digits than its type can hold. barrow may still give the number.
+- `bw.sql` has connections of DuckDB of its own. Tables that you create elsewhere are not visible in them. Several threads can call it at the same time. If a program makes new processes with `fork`, the new ones can use it as well.
+- DuckDB has a limit of its own for very long conditions. With thousands of parts such as `a = 1 and b = 2 or …`, it can end the process. A list, `a in (…)`, has no such limit.
+
+### Files in a connection of DuckDB
+
+`bw.dataset` makes a file a table for a connection of your own. Use it to join files with the tables there, to write results into them, or for DuckDB's own relations:
 
 ```python
 import duckdb
@@ -97,6 +136,7 @@ duckdb.sql("""
 trips.last_scan                                      # the columns, and tests=3: barrow tested all three conditions
 ```
 
+- DuckDB does the work here, and barrow's engine does not take part. barrow reads the columns and tests conditions.
 - DuckDB finds the variable `trips`. `con.register("trips", trips)` gives it a name of its own on one connection.
 - DuckDB asks for the columns that a query needs, and hands over a part of the filter. barrow tests what it can of that part on the encoded data, and skips row groups. pyarrow tests the rest.
 - barrow tests comparisons of a column with a constant, `IN`, `IS NULL` and `IS NOT NULL`, joined by `AND`, `OR` and `NOT`. That is all that DuckDB 2.0 hands over. Only `AND` and `OR` that are nested more than 100 deep are not tested here. Then pyarrow tests the whole filter on the rows that barrow leaves, and `last_scan.rest` shows it.
