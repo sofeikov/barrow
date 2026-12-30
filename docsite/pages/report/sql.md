@@ -158,7 +158,7 @@ duckdb.sql("select median(fare) from s")
 
 This works with every program that reads Arrow. But if you write the condition in the SQL instead, barrow decodes everything, and DuckDB throws most of it away. It would be better if the other program told barrow what it needs. This is called **pushdown**: a condition moves from the top of a query down to the place where the data is read.
 
-**polars** has a place for that. `bw.scan_polars` gives polars a function, and polars calls it when the query runs. It passes the columns that the query needs, its filter, and a number of rows if there is a `head()`. barrow takes the filter apart at every "and", keeps the parts that compare one column with constants, and leaves the rest to polars:
+**polars** has a place for that. `bw.scan_polars` gives polars a function, and polars calls it when the query runs. It passes the columns that the query needs, its filter, and a number of rows if there is a `head()`. barrow keeps the parts that compare one column with constants, also when they are joined by "or" and "not", and leaves the rest to polars:
 
 ```python
 (bw.scan_polars("trips.brw")
@@ -175,36 +175,39 @@ There is one strict rule in this deal. When DuckDB hands over a condition, it do
 
 ## Who tests what
 
-"Or say that it cannot" needs somebody else who can. That is pyarrow, which understands every condition that DuckDB hands over. So there are three testers, one after another, and each gets only the rows that the one before let through:
+"Or say that it cannot" needs somebody else who can. That is pyarrow, which understands every condition that DuckDB hands over. So there can be three testers, one after another, and each gets only the rows that the one before let through:
 
 1. **barrow** tests on the encoded data. That is the fast way: whole row groups fall away by their bounds, and the rest is compared in packed form ([chapter 6](/report/filters/)).
-2. **pyarrow** tests on the rows that are left, when there is something in the filter that barrow cannot do. These rows are decoded, but DuckDB has not seen them yet.
+2. **pyarrow** is the safety net. It tests on the rows that are left, when there is something in the filter that barrow cannot do. These rows are decoded, but DuckDB has not seen them yet.
 3. **DuckDB** tests what it did not hand over, on the decoded columns.
+
+The net is empty most of the time. barrow can do all that DuckDB 2.0 hands over, except conditions that are nested more than 100 deep. But the next version of DuckDB may hand over more, or write it in another way.
 
 <figure class="widget">
 <div data-widget="pushdown"></div>
-<figcaption>Who tests which part of a <code>WHERE</code>. Pick a condition, and follow the rows from the file to the answer. Compare <code>distance &lt;= 10</code> with <code>distance &gt; 10</code>, and the <code>LIKE</code> with the entry that follows it. The bars show how many rows are still there. The less barrow hands out, the less work is left for the others. Every entry was run with DuckDB [[ data.run.machine.versions.duckdb ]] on the million made-up trips. A <code>count(*)</code> needs no column, and then DuckDB asks for the first one.</figcaption>
+<figcaption>Who tests which part of a <code>WHERE</code>. Pick a condition, and follow the rows from the file to the answer. pyarrow is left out, because it has nothing to do in any of them. Compare <code>distance &lt;= 10</code> with <code>distance &gt; 10</code>, and the <code>LIKE</code> with the entry that follows it. The bars show how many rows are still there. The less barrow hands out, the less work is left for the others. Every entry was run with DuckDB [[ data.run.machine.versions.duckdb ]] on the million made-up trips. A <code>count(*)</code> needs no column, and then DuckDB asks for the first one.</figcaption>
 </figure>
 
 The pattern behind it:
 
 | Condition | Who tests it |
 |---|---|
-| A column compared with a constant, `IN`, `NOT IN`, `IS NULL`, any of these joined by `AND` | barrow |
+| A column compared with a constant, `IN`, `NOT IN`, `IS NULL`, and any of these joined by `AND`, `OR` and `NOT` | barrow |
 | `x = 1 OR x = 2` | barrow, as `IN` |
-| Any other `OR` of such conditions, and `NOT IN` with more than 100 constants | pyarrow |
+| `AND` and `OR` that are nested more than 100 deep | pyarrow |
 | `>`, `>=`, `<>`, `NOT IN` and `BETWEEN` on floats, and an integer compared with `2.5` | DuckDB |
 | `LIKE '%a%'`, `LIKE 'a%'`, other functions of a column, two columns compared | DuckDB. Some functions it rewrites as a range, such as `year(pickup) = 2024`, and that goes to barrow |
+| An `OR` with one of these in it | DuckDB, the whole `OR` |
 
 After each scan, `trips.last_scan` tells what happened. For the query at the top of this chapter:
 
 ```text
-ScanInfo(columns=['zone', 'payment', 'fare'], tests=1,
-         rest=<pyarrow.compute.Expression (((passengers == 4) or
-              (payment == "free")) and (pickup >= 2024-03-20 00:00:00.000000))>)
+ScanInfo(columns=['zone', 'payment', 'fare'], tests=3, rest=None)
 ```
 
-DuckDB asked for three of the seven columns. barrow tested one condition, the date. `rest` is what pyarrow tested: here the whole filter, with the date once more. That is a little waste. But to take the date out, barrow would have to build a new expression from the pieces, and one more place for a mistake was not worth it ([decision 60](/decisions/#n60)).
+DuckDB asked for three of the seven columns. barrow tested all three conditions, the date and the two that are joined by `or`. `rest` is what pyarrow has to test, and here it is nothing. If there is a rest, it is the whole filter, also the parts that barrow has tested. That is a little waste. But to take these parts out, barrow would have to build a new expression from the pieces, and one more place for a mistake was not worth it ([decision 60](/decisions/#n60)).
+
+When barrow knows only a part of a filter, it has to be careful in one direction. It may let through too many rows, because pyarrow tests them once more. It must never let through too few. In `a and b`, barrow can leave out a `b` that it does not know, and gets too many rows. In `a or b` it cannot: a row that fails `a` might pass `b`. So it leaves out the whole `or`. A `not` turns too many into too few, so barrow takes it only when it knows everything inside ([decision 96](/decisions/#n96)).
 
 ## How to read a filter that nobody shows you
 

@@ -20,7 +20,7 @@ The history is public. It starts on 25 December 2026 with copied loops, one head
 | 1. The format | A file that opens without parsing, with bounds to skip by | A footer with fixed-size records, bounds for each row group and for blocks of 1,024 values, and checksums. [Chapter 2](/report/file/) |
 | 2. The encoder | Look at a sample, pick an encoding | Ten encodings that can be put inside of each other, chosen by estimated size. [Chapters 3](/report/numbers/) and [5](/report/choosing/) |
 | 3. Nulls and text | Missing values, dictionaries, short codes for text | All of that, and zstd for long text when you ask for it. [Chapter 4](/report/strings/) |
-| 4. The engine | Filter, group and join on encoded data, with threads | Works, with a small query language: one join, no `or`, no `having`. [Chapters 6](/report/filters/), [7](/report/engine/) and [8](/report/threads/) |
+| 4. The engine | Filter, group and join on encoded data, with threads | Works, with a small query language: one join, no `having`, no `count(distinct)`. [Chapters 6](/report/filters/), [7](/report/engine/) and [8](/report/threads/) |
 | 5. Access | Rows by number, and results for other programs | Works with pyarrow, polars and DuckDB. [Chapters 9](/report/rows/) and [10](/report/sql/) |
 
 The core has [[ parts.core | n ]] lines of C. The two largest parts are the encodings, with [[ total(["src/node.c", "src/node_num.c", "src/enc_num.c", "src/node_str.c", "src/fsst.c", "src/frames.c"]) ]], and the engine, with [[ parts.engine | n ]]. The Python layer has [[ parts.python | n ]] lines. The tests have [[ (parts.tests_c + parts.tests_py) | n ]].
@@ -133,7 +133,7 @@ barrow is small enough to read in full, and large enough to be real. This order 
 |---:|---|---:|---|
 | 1 | [FORMAT.md](/format/), [format.h](repo:src/format.h), [file.c](repo:src/file.c), [writer.c](repo:src/writer.c) | [[ total(["src/format.h", "src/file.c", "src/writer.c"]) ]] | Write a reader for the footer in Python |
 | 2 | [node.c](repo:src/node.c), [enc_num.c](repo:src/enc_num.c), [node_num.c](repo:src/node_num.c) without its filters | [[ total(["src/node.c", "src/enc_num.c", "src/node_num.c"]) ]] | Add an encoding |
-| 3 | The filters in the same file, then [exec_scan.c](repo:src/exec_scan.c) and [scan.c](repo:src/scan.c) | [[ total(["src/exec_scan.c", "src/scan.c"]) ]] | Switch block bounds off, and measure |
+| 3 | The filters in the same file, then [filter.c](repo:src/filter.c), [exec_scan.c](repo:src/exec_scan.c) and [scan.c](repo:src/scan.c) | [[ total(["src/filter.c", "src/exec_scan.c", "src/scan.c"]) ]] | Switch block bounds off, and measure |
 | 4 | [fsst.c](repo:src/fsst.c), [node_str.c](repo:src/node_str.c) | [[ total(["src/fsst.c", "src/node_str.c"]) ]] | Decompress one FSST text in Python |
 | 5 | [exec.h](repo:src/exec.h), [exec.c](repo:src/exec.c), [exec_group.c](repo:src/exec_group.c), [exec_agg.c](repo:src/exec_agg.c), [exec_join.c](repo:src/exec_join.c) | [[ total(["src/exec.h", "src/exec.c", "src/exec_group.c", "src/exec_agg.c", "src/exec_join.c"]) ]] | Add `offset` to a query |
 | 6 | [file.py](repo:python/barrow/file.py), [duckdb.py](repo:python/barrow/duckdb.py) | [[ total(["python/barrow/file.py", "python/barrow/duckdb.py"]) ]] | Print the conditions that DuckDB hands over |

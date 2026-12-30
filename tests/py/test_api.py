@@ -1,7 +1,9 @@
 """The interface of docs/PYTHON_API.md: what it accepts, what it refuses, and how long things live."""
 
 import datetime as dt
+import functools
 import gc
+import operator
 import threading
 from pathlib import Path
 
@@ -12,7 +14,7 @@ import pyarrow as pa
 import pytest
 
 import barrow as bw
-from barrow import col
+from barrow import _lib, col
 
 
 @pytest.fixture(scope="module")
@@ -113,6 +115,16 @@ def test_scan(f, trips):
     assert f.scan([], where).to_arrow().num_rows == want.num_rows
 
 
+def test_or_makes_lists():
+    """x == 1 | x == 2 is one list, whatever stands before and between them."""
+    x, s, either = col("x"), col("s"), functools.partial(functools.reduce, operator.or_)
+    ids, names, both = [x == i for i in range(100)], [s == str(i) for i in range(100)], (x > 1) & (s == "a")
+    for steps, parts in ((1, ids), (3, [s == "a", *ids]), (3, [c for pair in zip(ids, names) for c in pair]), (5, [both, *ids]), (5, [*ids, both]), (6, [*ids, both, *names]),
+                         (3, [s.contains("a"), *ids]), (4, [~(x == 1), *ids]), (1, [x.isin([1, 2]), *ids]), (1, [x.isin([]), *ids]), (3, [either(ids + names), either(names + ids)])):
+        assert len(either(parts).steps) == steps, either(parts).steps
+    assert (both | (x == 2) | (s == "b") | (x == 3)).steps == (*both.steps, ("s", _lib.OP_IN, ("b",)), ("x", _lib.OP_IN, (2, 3)), (None, _lib.OP_OR, 3))
+
+
 def test_libraries_agree(f, trips):
     """pyarrow, polars and DuckDB read the same stream."""
     for strings in (None, "view", "utf8", "dict", "auto"):
@@ -202,7 +214,9 @@ def test_wrong_requests(f, zones):
         (bw.BarrowError, "no column 'nope'", lambda: f.scan(where=col("nope") > 1)), (bw.BarrowError, "not a number", lambda: f.query(bw.sum("kind"))),
         (bw.BarrowError, "without output", lambda: f.query()), (bw.BarrowError, "do not go together", lambda: f.query(bw.count(), join=bw.Join(zones, ("kind", "zone_id")))),
         (TypeError, "neither true nor false", lambda: 1 < c < 5), (TypeError, "neither true nor false", lambda: (c > 1) and (c < 5)),
-        (TypeError, r"unsupported operand", lambda: (c > 1) | (c < 5)), (TypeError, "constants only", lambda: c == col("id")),
+        (TypeError, r"unsupported operand", lambda: (c > 1) | True), (TypeError, r"unsupported operand", lambda: 1 & (c < 5)), (TypeError, "neither true nor false", lambda: (c > 1) or (c < 5)),
+        (TypeError, "neither true nor false", lambda: not (c > 1)), (bw.BarrowError, "no column 'nope'", lambda: f.scan(where=~((c > 1) | (col("nope") > 1)))),
+        (bw.BarrowError, "nested more than 100 deep", lambda: f.query(bw.count(), functools.reduce(lambda a, i: (a & (c != i)) | (c == i), range(51), c > 1))), (TypeError, "constants only", lambda: c == col("id")),
         (TypeError, "not an expression", lambda: c + 1 > 5), (TypeError, "not an expression", lambda: c + 1 == 5), (TypeError, "nothing equals None", lambda: c == None),  # noqa: E711
         (TypeError, "nothing equals None", lambda: c.isin([1, None])), (TypeError, "list of values", lambda: col("kind").isin("cash")),
         (TypeError, "only text", lambda: f.scan(where=c.contains(1))), (TypeError, "made with col", lambda: f.scan(where=True)),
@@ -326,6 +340,49 @@ def test_join_reads_what_it_needs(tmp_path):
             assert few.to_pydict() == {"text": [f"text {i * i}" for i in range(5, 9000, 1000)], "v": [7 * i for i in range(5, 9000, 1000)], "count": [1] * 9}
             if on == "k":
                 assert f.last_stats.bytes_touched < 0.3 * (sum(d.sizes().values()) + sum(f.sizes().values()))
+
+
+def test_joined_columns_count_once(tmp_path):
+    """Two tests may read one column of the joined table, and barrow chooses which one runs first."""
+    n = 20_000
+    bw.write_table(pa.table({"k": np.arange(n)}), tmp_path / "f.brw")
+    bw.write_table(pa.table({"k": np.arange(n), "s": [f"name {i:06}" for i in range(n)]}), tmp_path / "d.brw")
+    f, d = bw.open(tmp_path / "f.brw"), bw.open(tmp_path / "d.brw")
+    slow, quick, used = col("s").contains("0001"), col("s") > "name 000000", set()
+    for where in (quick, slow & quick, quick & slow, slow | ~quick, ~quick | slow):
+        f.query(bw.count(), join=bw.Join(d, on="k", where=where), threads=1)
+        used.add(f.last_stats.bytes_touched)
+    assert len(used) == 1, used
+
+
+def test_quick_parts_first(tmp_path):
+    """When the quick part of a filter decides about every row, barrow does not read the columns of the others."""
+    n = 20_000
+    table = pa.table({"i": np.arange(n) % 2 * 2, "x": np.arange(n) % 2 * 10.0, "k": np.arange(n) * 7 % 1000, "s": [f"name {i:06}" for i in range(n)]})
+    bw.write_table(table, tmp_path / "t.brw")
+    f = bw.open(tmp_path / "t.brw")
+
+    def touched(where):
+        rows = f.query(bw.count(), where=where, threads=1).to_pylist()[0]["count"]
+        return rows, f.last_stats.bytes_touched
+    # No zone map knows that no row has i = 1 or an x near 5.
+    for quick, slow in ((col("i") == 1, col("s").contains("0001")), (col("x").between(4, 6), col("k").isin(range(0, 1000, 10)))):
+        none, all_rows = touched(quick), touched(~quick)
+        assert none[0] == 0 and all_rows[0] == n
+        assert touched(quick & slow) == touched(slow & quick) == none
+        assert touched(~quick | slow) == touched(slow | ~quick) == all_rows
+
+
+def test_long_lists(tmp_path):
+    """Lists of numbers are searched in another way when they are longer than 24, and again above 32,768."""
+    x = np.random.default_rng(1).integers(-300_000, 300_000, 200_000)
+    bw.write_table(pa.table({"i": x, "f": x / 4}), tmp_path / "t.brw")
+    f = bw.open(tmp_path / "t.brw")
+    for n in (23, 24, 25, 1000, 32_768, 32_769):
+        members = np.random.default_rng(n).choice(np.arange(-150_000, 150_000), n, replace=False) * 2       # no two are neighbours
+        found = int(np.isin(x, members).sum())
+        for where in (col("i").isin(members.tolist()), col("f").isin((members / 4).tolist())):
+            assert [f.query(bw.count(), where=w).to_pylist() for w in (where, ~where)] == [[{"count": found}], [{"count": len(x) - found}]], n
 
 
 def test_join_key_types(tmp_path):

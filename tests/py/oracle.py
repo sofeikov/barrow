@@ -52,8 +52,7 @@ class Case:
         for a in self.aggs:
             out.append("count(*)" if a.x is None else f"{a.kind}({a.x})")
             out.append(f"{a.kind}(abs({a.x}::DOUBLE)) FILTER (isfinite({a.x}::DOUBLE))" if a.inexact else "0")
-        where = [t.sql(c.type in FLOATS, params) for tests, cols in ((self.tests, self.fact), (self.dim_tests, self.dim))
-                 for t in tests for c in [cols[int(t.column[1:])]]]
+        where = [t.sql(params) for t in [*self.tests, *self.dim_tests]]
         source = "fact"
         if self.dim:
             a, b = self.on
@@ -143,7 +142,7 @@ def cases(draw, rows=ROWS):
     aggs = draw(st.lists(aggregates(fact), min_size=0 if keys else 1, max_size=4))
     sortable = [i for i, a in enumerate(aggs) if not a.inexact]
     return Case(
-        fact, dim, on, draw(all_tests(fact, "c")), draw(all_tests(dim, "d", 1)) if dim else [], keys, aggs,
+        fact, dim, on, draw(all_tests(fact, "c")), draw(all_tests(dim, "d", 2)) if dim else [], keys, aggs,
         order_by=draw(st.none() | st.sampled_from(sortable)) if sortable else None, descending=draw(st.booleans()),
         limit=draw(st.none() | st.integers(0, 12)), rg_rows=draw(RG_ROWS),
         switches=dict.fromkeys(draw(st.lists(st.sampled_from(SWITCHES), unique=True)), False), threads=draw(st.sampled_from([1, 4])))

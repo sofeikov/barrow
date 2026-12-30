@@ -42,13 +42,16 @@ f.close()                                            # or `with bw.open(...) as 
 ## Queries
 
 - Group keys from the joined table are written `bw.dim("borough")`.
-- Conditions: `>`, `>=`, `<`, `<=`, `==`, `!=`, `.between(lo, hi)`, `.isin(list)`, `.startswith(s)`, `.contains(s)`, `.not_contains(s)`, `.is_null()`, `.not_null()`, joined by `&`. Constants may be Python numbers, `str`, `bytes`, `bool`, `date`, `datetime` and `timedelta`; they are converted to the type of the column.
+- Conditions: `>`, `>=`, `<`, `<=`, `==`, `!=`, `.between(lo, hi)`, `.isin(list)`, `.startswith(s)`, `.contains(s)`, `.not_contains(s)`, `.is_null()`, `.not_null()`, joined by `&` (and), `|` (or) and `~` (not). Constants may be Python numbers, `str`, `bytes`, `bool`, `date`, `datetime` and `timedelta`; they are converted to the type of the column.
+- Put each comparison in brackets: `(col("x") > 5) | ~(col("y") == 2)`. `a < x < b`, `and`, `or` and `not` raise `TypeError`, because Python would drop a part of them without a word.
+- A null passes neither a condition nor its opposite, as in SQL. `~(col("x") > 5)` leaves out the rows where `x` is null. To have them too, write `~(col("x") > 5) | col("x").is_null()`. NaN is not a null: `~(col("x") > 5)` finds it.
+- `|` between equalities of one column makes a list: `(x == 1) | (x == 2)` is `x.isin([1, 2])`. `&` and `|` may be nested 100 deep, and `a | b | c` is not nested.
 - `query(..., zonemap=False, pushdown=False, late=False, dict_group=False)` turns off one idea at a time, to measure what it is worth.
 - Aggregates: `count()` (rows), `count("x")` (not null), `sum`, `min`, `max`, `avg`, each of a column name or an expression of `col`, numbers and `+ - * /`. `.alias("name")` names the output; the default is like `sum_x`.
 - Names in a result are unique: a second `sum_x` is called `sum_x_2`.
 - Nulls come last in both directions, and ties go by the keys. Without `order_by` and `limit`, up to 16,384 groups go by their keys, on any number of threads. The order of more groups is not defined.
 - `sum` of integers that does not fit into int64 raises `BarrowError`. Sums of [decimals](#decimals) have 128 bits.
-- There is no `or`, no `not`, no `having`, no `offset` and no `count(distinct)`: use [SQL](#sql) for these. There is also no comparison between two columns. `a < x < b`, `and` and `or` raise `TypeError`, because Python would drop a part of them without a word.
+- There is no `having`, no `offset` and no `count(distinct)`: use [SQL](#sql) for these. There is also no comparison between two columns.
 - An expression may keep at most 64 values at once. Only a chain nested to the right gets there: `a - (b - (c - ...))`. More raise `BarrowError`.
 
 ## Decimals
@@ -91,13 +94,13 @@ duckdb.sql("""
     where passenger_count >= 2 and (payment_type = 'Cash' or extra is null)
     group by payment_type having count(*) > 10
 """).to_arrow_table()
-trips.last_scan                                      # the columns, tests=1, and the filter, because it has an OR
+trips.last_scan                                      # the columns, and tests=3: barrow tested all three conditions
 ```
 
 - DuckDB finds the variable `trips`. `con.register("trips", trips)` gives it a name of its own on one connection.
 - DuckDB asks for the columns that a query needs, and hands over a part of the filter. barrow tests what it can of that part on the encoded data, and skips row groups. pyarrow tests the rest.
-- barrow tests comparisons of a column with a constant, `IN`, `NOT IN` with up to 100 constants, `IS NULL` and `IS NOT NULL`, all joined by `AND`. `x = 1 OR x = 2` works like `IN`. When a filter has anything else, such as `a = 1 OR b = 2`, pyarrow tests the whole filter on the rows that barrow leaves.
-- DuckDB 2.0 does not hand over everything. These run in DuckDB, on the decoded column: `LIKE '%a%'`, `LIKE 'a%'` and other functions, comparisons of two columns, `>`, `>=`, `<>`, `NOT IN` and `BETWEEN` on floats, a boolean column alone (`WHERE paid`, but `paid = true` is handed over), an integer column with a constant such as `5.5`, a decimal column with a constant that has more digits behind the point, durations, and times in nanoseconds. DuckDB rewrites a few functions first, such as `year(t) = 2024`, and hands over the range.
+- barrow tests comparisons of a column with a constant, `IN`, `IS NULL` and `IS NOT NULL`, joined by `AND`, `OR` and `NOT`. That is all that DuckDB 2.0 hands over. Only `AND` and `OR` that are nested more than 100 deep are not tested here. Then pyarrow tests the whole filter on the rows that barrow leaves, and `last_scan.rest` shows it.
+- DuckDB 2.0 does not hand over everything. These run in DuckDB, on the decoded column: `LIKE '%a%'`, `LIKE 'a%'` and other functions, comparisons of two columns, `>`, `>=`, `<>`, `NOT IN` and `BETWEEN` on floats, a boolean column alone (`WHERE paid`, but `paid = true` is handed over), an integer column with a constant such as `5.5`, a decimal column with a constant that has more digits behind the point, durations, and times in nanoseconds. DuckDB rewrites a few functions first, such as `year(t) = 2024`, and hands over the range. When one part of an `OR` is on this list, DuckDB keeps the whole `OR`: `a = 1 OR s LIKE '%a%'`.
 - `where` is for such conditions. barrow tests it, and the dataset has only the rows that pass:
 
 ```python

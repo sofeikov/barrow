@@ -9,6 +9,7 @@ says: 19.99 is no float64, so a column of decimals is compared with Decimal("19.
 import ctypes as C
 import datetime as dt
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
@@ -75,9 +76,16 @@ _TYPES = {
 }
 
 
-def make_pred(column: int, t: Type, name: str, op: int, constants: tuple) -> Pred:
-    """The condition as the library takes it. Raises TypeError or ValueError for constants that do
-    not go with the column."""
+def make_preds(where, find: Callable[[str], tuple[int, Type]]) -> tuple:
+    """A condition, or None, as the library takes it: an array and its length. `find` gives the number and the type of a column."""
+    if where is None:
+        return None, 0
+    preds = [Pred(-1, op, x) if name is None else _pred(*find(name), name, op, x) for name, op, x in where.steps]
+    return (Pred * len(preds))(*preds), len(preds)
+
+
+def _pred(column: int, t: Type, name: str, op: int, constants: tuple) -> Pred:
+    """Raises TypeError or ValueError for constants that do not go with the column."""
     pred = Pred(column, op, len(constants))
     if op in (_lib.OP_IS_NULL, _lib.OP_NOT_NULL):
         return pred
@@ -106,9 +114,8 @@ def make_pred(column: int, t: Type, name: str, op: int, constants: tuple) -> Pre
         raise kind(f"column '{name}' of type {t.arrow}: {e}") from None
 
 
-# A test that no row passes, and one that every row passes that is not null.
+# A test that is false for every value. As all tests of values, it is neither true nor false for a null, also under a "not".
 _NEVER = (_lib.OP_IN, ())
-_ALWAYS = (_lib.OP_NOT_NULL, ())
 
 
 def _bytes(t: Type, value) -> Bytes:
@@ -148,11 +155,12 @@ def _on_integers(t: Type, op: int, constants: list) -> tuple[int, tuple]:
     around = [_around(t, c) for c in constants]
     if op == _lib.OP_IN:
         return op, tuple(a[0] for a in around if a and a[0] == a[1] and t.low <= a[0] <= t.high)
+    always = (_lib.OP_BETWEEN, (t.low, t.high))
     if None in around:                      # a NaN is unequal to every number
-        return _ALWAYS if op == _lib.OP_NE else _NEVER
+        return always if op == _lib.OP_NE else _NEVER
     below, above = around[0]
     if op == _lib.OP_NE:
-        return (op, (below,)) if below == above and t.low <= below <= t.high else _ALWAYS
+        return (op, (below,)) if below == above and t.low <= below <= t.high else always
     low, high = t.low, t.high
     if op == _lib.OP_GT:
         low = below + 1
@@ -250,7 +258,7 @@ def _on_doubles(op: int, constants: list) -> tuple[int, tuple]:
         return _lib.OP_GE, (around[0][1],)
     if op in (_lib.OP_LT, _lib.OP_LE):
         return _lib.OP_LE, (around[0][0],)
-    return _NEVER if op == _lib.OP_EQ else _ALWAYS
+    return op, (math.nan,)              # equal to no number
 
 
 def _doubles(value) -> tuple[float, float]:

@@ -1,0 +1,263 @@
+{
+ "machine": {
+  "cpu": "Apple M1 Pro",
+  "cores": 10,
+  "versions": {
+   "python": "3.13.12",
+   "numpy": "2.5.5",
+   "pyarrow": "27.0.0",
+   "duckdb": "2.0.1",
+   "polars": "2.2.0",
+   "vortex": "0.99.0",
+   "lance": "15.0.0"
+  }
+ },
+ "rows": [
+  {
+   "query": "two ranges",
+   "table": "taxi",
+   "sql": "trip_distance < 1 OR trip_distance > 20",
+   "threads": 1,
+   "passed": 0.27844107366162546,
+   "tests": 0,
+   "ms": {
+    "barrow": 12.400000006891787,
+    "duckdb": 73.44487500085961,
+    "duckdb on parquet": 123.82012500893325,
+    "duckdb on barrow": 73.68345800205134
+   },
+   "alone": [
+    11.171416990691796,
+    3.223499996238388
+   ]
+  },
+  {
+   "query": "two columns",
+   "table": "taxi",
+   "sql": "tip_amount > 20 OR fare_amount > 100",
+   "threads": 1,
+   "passed": 0.0011331876844655848,
+   "tests": 0,
+   "ms": {
+    "barrow": 3.3705829991959035,
+    "duckdb": 85.44604199414607,
+    "duckdb on parquet": 157.4819590023253,
+    "duckdb on barrow": 77.31279199651908
+   },
+   "alone": [
+    1.797500008251518,
+    1.9054169970331714
+   ]
+  },
+  {
+   "query": "two lists",
+   "table": "taxi",
+   "sql": "pickup_location_id IN (132, 138) OR dropoff_location_id IN (132, 138)",
+   "threads": 1,
+   "passed": 0.06449943330401971,
+   "tests": 2,
+   "ms": {
+    "barrow": 9.111583000048995,
+    "duckdb": 91.1662080034148,
+    "duckdb on parquet": 194.41250000090804,
+    "duckdb on barrow": 10.978916005115025
+   },
+   "alone": [
+    6.782374999602325,
+    4.261207999661565
+   ]
+  },
+  {
+   "query": "text or number",
+   "table": "hits",
+   "sql": "SearchPhrase <> '' OR AdvEngineID <> 0",
+   "threads": 1,
+   "passed": 0.1051475,
+   "tests": 2,
+   "ms": {
+    "barrow": 1.684417002252303,
+    "duckdb": 12.890415993751958,
+    "duckdb on parquet": 36.91412499756552,
+    "duckdb on barrow": 3.4093339927494526
+   },
+   "alone": [
+    1.6458330064779148,
+    0.4129169974476099
+   ]
+  },
+  {
+   "query": "two searches",
+   "table": "hits",
+   "sql": "URL LIKE '%google%' OR Title LIKE '%Google%'",
+   "threads": 1,
+   "passed": 0.00105,
+   "tests": 0,
+   "ms": {
+    "barrow": 18.76149998861365,
+    "duckdb": 142.54162499855738,
+    "duckdb on parquet": 357.6091249997262,
+    "duckdb on barrow": 145.5249169957824
+   },
+   "alone": [
+    16.60670799901709,
+    1.8522909958846867
+   ]
+  },
+  {
+   "query": "OR of ANDs",
+   "table": "hits",
+   "sql": "(RegionID = 229 AND AdvEngineID <> 0) OR (CounterID = 62 AND ResolutionWidth > 1900)",
+   "threads": 1,
+   "passed": 0.0813915,
+   "tests": 4,
+   "ms": {
+    "barrow": 1.4092080091359094,
+    "duckdb": 8.476041999529116,
+    "duckdb on parquet": 17.75512499443721,
+    "duckdb on barrow": 3.091416001552716
+   },
+   "alone": [
+    0.6821660062996671,
+    0.6706670101266354
+   ]
+  },
+  {
+   "query": "NOT IN",
+   "table": "hits",
+   "sql": "RegionID NOT IN (229, 2, 208)",
+   "threads": 1,
+   "passed": 0.4733335,
+   "tests": 1,
+   "ms": {
+    "barrow": 2.6370419946033508,
+    "duckdb": 9.48245900508482,
+    "duckdb on parquet": 12.977791004232131,
+    "duckdb on barrow": 4.328416995122097
+   },
+   "alone": []
+  },
+  {
+   "query": "two ranges",
+   "table": "taxi",
+   "sql": "trip_distance < 1 OR trip_distance > 20",
+   "threads": 8,
+   "passed": 0.27844107366162546,
+   "tests": 0,
+   "ms": {
+    "barrow": 2.2864999918965623,
+    "duckdb": 16.4329999970505,
+    "duckdb on parquet": 31.18408400041517,
+    "duckdb on barrow": 21.673417009878904
+   },
+   "alone": [
+    2.1373330091591924,
+    0.8461670076940209
+   ]
+  },
+  {
+   "query": "two columns",
+   "table": "taxi",
+   "sql": "tip_amount > 20 OR fare_amount > 100",
+   "threads": 8,
+   "passed": 0.0011331876844655848,
+   "tests": 0,
+   "ms": {
+    "barrow": 0.8553749939892441,
+    "duckdb": 18.32379199913703,
+    "duckdb on parquet": 32.82266600581352,
+    "duckdb on barrow": 23.727583000436425
+   },
+   "alone": [
+    0.4213330103084445,
+    0.425124992034398
+   ]
+  },
+  {
+   "query": "two lists",
+   "table": "taxi",
+   "sql": "pickup_location_id IN (132, 138) OR dropoff_location_id IN (132, 138)",
+   "threads": 8,
+   "passed": 0.06449943330401971,
+   "tests": 2,
+   "ms": {
+    "barrow": 1.6132079908857122,
+    "duckdb": 21.390624999185093,
+    "duckdb on parquet": 42.67354198964313,
+    "duckdb on barrow": 5.361083007301204
+   },
+   "alone": [
+    1.309792001848109,
+    0.9576660086167976
+   ]
+  },
+  {
+   "query": "text or number",
+   "table": "hits",
+   "sql": "SearchPhrase <> '' OR AdvEngineID <> 0",
+   "threads": 8,
+   "passed": 0.1051475,
+   "tests": 2,
+   "ms": {
+    "barrow": 0.4699580022133887,
+    "duckdb": 4.511167004238814,
+    "duckdb on parquet": 15.494374994887039,
+    "duckdb on barrow": 2.9742079932475463
+   },
+   "alone": [
+    0.3684169932967052,
+    0.22129200806375593
+   ]
+  },
+  {
+   "query": "two searches",
+   "table": "hits",
+   "sql": "URL LIKE '%google%' OR Title LIKE '%Google%'",
+   "threads": 8,
+   "passed": 0.00105,
+   "tests": 0,
+   "ms": {
+    "barrow": 3.6494579981081188,
+    "duckdb": 25.904125010129064,
+    "duckdb on parquet": 84.32766699115746,
+    "duckdb on barrow": 37.650665995897725
+   },
+   "alone": [
+    3.23220799327828,
+    0.6917499995324761
+   ]
+  },
+  {
+   "query": "OR of ANDs",
+   "table": "hits",
+   "sql": "(RegionID = 229 AND AdvEngineID <> 0) OR (CounterID = 62 AND ResolutionWidth > 1900)",
+   "threads": 8,
+   "passed": 0.0813915,
+   "tests": 4,
+   "ms": {
+    "barrow": 0.37816599069628865,
+    "duckdb": 2.7557919966056943,
+    "duckdb on parquet": 6.232583007658832,
+    "duckdb on barrow": 2.5807500060182065
+   },
+   "alone": [
+    0.19704100850503892,
+    0.22020901087671518
+   ]
+  },
+  {
+   "query": "NOT IN",
+   "table": "hits",
+   "sql": "RegionID NOT IN (229, 2, 208)",
+   "threads": 8,
+   "passed": 0.4733335,
+   "tests": 1,
+   "ms": {
+    "barrow": 0.5325420061126351,
+    "duckdb": 2.917624995461665,
+    "duckdb on parquet": 4.8058749962365255,
+    "duckdb on barrow": 2.6857089978875592
+   },
+   "alone": []
+  }
+ ]
+}

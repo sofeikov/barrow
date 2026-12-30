@@ -39,6 +39,7 @@ static uint64_t rnd(void)
     return rng_state * UINT64_C(0x2545F4914F6CDD1D);
 }
 static size_t below(size_t n) { return (size_t)((rnd() >> 16) % n); }
+#include "conditions.h"
 static void *mem(size_t n) { void *p = calloc(n ? n : 1, 1); NEED(p, "memory"); return p; }
 
 /* ---- tables ---- */
@@ -265,6 +266,8 @@ static int compare(const val *a, const val *b)
 }
 
 /* ---- the naive evaluator ---- */
+
+#define MOST_PREDS 24
 
 static bool satisfies(const column *c, size_t row, const brw_pred *p)
 {
@@ -497,6 +500,20 @@ static void sort_rows(const brw_query *q, val *cell, size_t n, int by)
     qsort(cell, n, (size_t)(q->nkeys + q->naggs + 1) * sizeof *cell, row_order);
 }
 
+/* Whether a row satisfies all conditions. */
+static bool passes(const table *t, size_t row, const brw_pred *p, int n)
+{
+    int value[MOST_PREDS], depth = 0, all = 2;
+    for (int i = 0; i < n; i++) {
+        if (p[i].op >= BRW_OP_AND) { depth = join_values(&p[i], value, depth); continue; }
+        const column *c = &t->col[p[i].col];
+        bool about_null = p[i].op == BRW_OP_IS_NULL || p[i].op == BRW_OP_NOT_NULL;
+        value[depth++] = value_at(c, row).kind == V_NULL && !about_null ? 1 : 2 * satisfies(c, row, &p[i]);
+    }
+    for (int i = 0; i < depth; i++) all = value[i] < all ? value[i] : all;
+    return all == 2;
+}
+
 /* The rows have one cell more: the magnitude of what was added up, as a tolerance. */
 static answer solve(const brw_query *q, const table *facts, const table *dim, size_t most)
 {
@@ -506,18 +523,14 @@ static answer solve(const brw_query *q, const table *facts, const table *dim, si
     e.slot = mem(e.slots * sizeof *e.slot);
     if (q->nkeys == 0) find_group(&e, NULL);
     for (size_t row = 0; row < facts->n; row++) {
-        bool pass = true;
-        for (int p = 0; p < q->npreds && pass; p++) pass = satisfies(&facts->col[q->preds[p].col], row, &q->preds[p]);
-        if (!pass) continue;
+        if (!passes(facts, row, q->preds, q->npreds)) continue;
         r.passed++;
         if (!dim) { add_row(&e, row, 0); continue; }
         val k = value_at(&facts->col[q->fact_col], row);
         for (size_t d = 0; d < dim->n && k.kind != V_NULL; d++) {
             val x = value_at(&dim->col[q->dim_col], d);
             if (x.kind == V_NULL || compare(&k, &x) != 0) continue;
-            pass = true;
-            for (int p = 0; p < q->ndim_preds && pass; p++) pass = satisfies(&dim->col[q->dim_preds[p].col], d, &q->dim_preds[p]);
-            if (pass) add_row(&e, row, d);
+            if (passes(dim, d, q->dim_preds, q->ndim_preds)) add_row(&e, row, d);
         }
     }
     r.overflow = e.overflow;
@@ -735,6 +748,22 @@ static void random_pred(const table *t, int32_t col, brw_pred *p, constants *k)
     if (op == BRW_OP_BETWEEN && k->f[0] > k->f[1] && below(4)) { double x = k->f[0]; k->f[0] = k->f[1]; k->f[1] = x; }
 }
 
+/* Conditions on up to `tests` columns, half the time joined. Returns their number. */
+static int random_preds(const table *t, brw_pred *p, constants *k, int tests)
+{
+    int n = 0, depth = 0;
+    bool joined = below(2);
+    for (int i = 0; i < tests; i++) {
+        random_pred(t, (int32_t)below(t->ncols), &p[n++], &k[i]);
+        depth++;
+        while (joined && below(2) && n < MOST_PREDS - tests) {
+            p[n] = random_join(depth);
+            depth -= p[n++].nvals - 1;
+        }
+    }
+    return n;
+}
+
 static size_t exact_exprs;     /* expressions that were computed with decimals */
 static int random_expr(const table *t, brw_expr *e, bool *exact)
 {
@@ -761,16 +790,15 @@ static int random_expr(const table *t, brw_expr *e, bool *exact)
 
 static void random_query(const table *facts, const table *dim, brw_file *f, brw_file *d)
 {
-    brw_pred preds[3], dim_preds[2];
-    constants consts[5];
+    brw_pred preds[MOST_PREDS], dim_preds[MOST_PREDS];
+    constants consts[8];
     brw_key keys[4];
     brw_agg aggs[5];
     brw_expr exprs[5][16];
     bool sortable[9];
     brw_query q = { .file = f, .preds = preds, .keys = keys, .aggs = aggs, .limit = -1, .order_by = -1 };
     memset(consts, 0, sizeof consts);
-    q.npreds = (int)below(4);
-    for (int i = 0; i < q.npreds; i++) random_pred(facts, (int32_t)below(facts->ncols), &preds[i], &consts[i]);
+    q.npreds = random_preds(facts, preds, consts, (int)below(5));
     if (d && below(2)) {
         for (int tries = 0; tries < 50 && !q.dim; tries++) {
             size_t a = below(facts->ncols), b = below(dim->ncols);
@@ -783,8 +811,7 @@ static void random_query(const table *facts, const table *dim, brw_file *f, brw_
             q.dim_col = (int32_t)b;
         }
         q.dim_preds = dim_preds;
-        if (q.dim) q.ndim_preds = (int)below(3);
-        for (int i = 0; i < q.ndim_preds; i++) random_pred(dim, (int32_t)below(dim->ncols), &dim_preds[i], &consts[3 + i]);
+        if (q.dim) q.ndim_preds = random_preds(dim, dim_preds, &consts[4], (int)below(4));
     }
     q.nkeys = (int)below(4);
     for (int i = 0; i < q.nkeys; i++) {
@@ -981,6 +1008,23 @@ static void test_errors(void)
     pred.col = 0;
     FAILS((q.preds = &pred, q.npreds = 1, pred.op = BRW_OP_PREFIX, pred.nvals = 1), "PREFIX");
     FAILS((q.dim_preds = &pred, q.ndim_preds = 1), "no join");
+    pred = (brw_pred){ .col = 0, .op = BRW_OP_NOT_NULL };
+    enum { MANY = 204 };
+    brw_pred steps[MANY] = { pred, pred, { .op = BRW_OP_OR, .nvals = 3 } }, not = { .op = BRW_OP_NOT, .nvals = 1 };
+    FAILS((q.preds = steps, q.npreds = 3), "OR of 3 conditions, but only 2 come before it");
+    FAILS((q.preds = steps, q.npreds = 3, steps[2].nvals = -1), "OR of -1 conditions");
+    FAILS((q.preds = steps, q.npreds = 3, steps[2].op = BRW_OP_AND), "AND of -1 conditions");
+    FAILS((q.preds = &not, q.npreds = 1), "NOT without a condition");
+    FAILS((q.preds = steps, q.npreds = 3, steps[2] = not, steps[2].nvals = 2), "NOT of 2 conditions");
+    for (int i = 1; i < MANY; i++) steps[i] = i % 2 ? pred : (brw_pred){ .op = i % 4 ? BRW_OP_AND : BRW_OP_OR, .nvals = 2 };
+    FAILS((q.preds = steps, q.npreds = 203), "nested more than 100 deep");
+    q = good, q.preds = steps, q.npreds = 201;
+    struct ArrowArray nested;
+    struct ArrowSchema nested_schema;
+    NEED(brw_query_run(&q, &nested, &nested_schema, NULL) == 0, "%s", brw_last_error());
+    nested.release(&nested);
+    nested_schema.release(&nested_schema);
+    pred.op = BRW_OP_PREFIX;
     brw_key bad_key = { 1, 0 };
     FAILS(q.keys = &bad_key, "no join");
     bad_key = (brw_key){ 0, -1 };

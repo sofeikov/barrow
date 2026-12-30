@@ -232,6 +232,7 @@ def collect() -> dict:
         "memory": memory,
         "text": _rows("text"),
         "text_columns": text_columns(),
+        "conditions": _rows("conditions"),
         "verify": _rows("verify"),
         "decisions": decisions(),
     }

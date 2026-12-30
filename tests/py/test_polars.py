@@ -95,7 +95,7 @@ def pushed(path, where: pl.Expr) -> tuple[int, bool]:
 
         register_io_source(source, schema=schema).filter(where).collect()
     done, rest = seen[0]
-    return 0 if done is None else len(done.tests), rest is not None
+    return 0 if done is None else sum(name is not None for name, _, _ in done.steps), rest is not None
 
 
 def test_what_barrow_does(tmp_path):
@@ -114,7 +114,13 @@ def test_what_barrow_does(tmp_path):
     for where in simple:
         assert pushed(tmp_path / "t.brw", where) == (1, False), where
     assert pushed(tmp_path / "t.brw", functools.reduce(operator.and_, simple)) == (len(simple), False)
-    for where in (c("nan") > 1, c("nan") >= 1, c("i") > c("x"), (c("i") == 1) | (c("i") == 3), c("s").str.contains("a|b"), c("i") * 2 > 3, c("s").str.ends_with("a"), c("x") == np.nan):
+    one, two, three = simple[0], c("x") <= 2, c("s") == "a"
+    for tests, where in (
+            (1, (c("i") == 1) | (c("i") == 3)), (1, functools.reduce(operator.or_, (c("i") == i for i in range(500)))), (2, (c("s") == "a") | (c("i") == 3) | (c("i") == 5)),
+            (1, ~one), (1, ~c("i").is_in([1, 5])), (1, ~c("s").str.contains("a", literal=True)), (3, one | (two & three)), (3, ~(one | (two & ~three))), (1, ~(c("nan") > 1))):
+        assert pushed(tmp_path / "t.brw", where) == (tests, False), where
+    deep = functools.reduce(lambda e, i: (e & (c("i") != i)) | (c("x") == i), range(60), one)
+    for where in (c("nan") > 1, c("nan") >= 1, c("i") > c("x"), ~(c("nan") < 2), two | (c("i") > c("x")), ~(two & (c("nan") < 2)), deep, c("s").str.contains("a|b"), c("i") * 2 > 3, c("s").str.ends_with("a"), c("x") == np.nan):
         assert pushed(tmp_path / "t.brw", where) == (0, True), where
         assert pushed(tmp_path / "t.brw", where & (c("i") > 1)) == (1, True), where
 

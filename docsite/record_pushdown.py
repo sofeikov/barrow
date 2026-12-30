@@ -1,10 +1,10 @@
-"""Records who tests which part of a WHERE, for the figure `pushdown`: barrow, pyarrow or DuckDB.
+"""Records who tests which part of a WHERE, for the figure `pushdown`: barrow or DuckDB.
 
     .venv/bin/python docsite/record_pushdown.py
 
-Every entry is run on the made-up trips of the page "Get started". What each of the three tests, and how many rows it lets
+Every entry is run on the made-up trips of the page "Get started". What each of the two tests, and how many rows barrow lets
 through, is read from the dataset and from DuckDB's EXPLAIN. By hand are only the reasons, and which words of the SQL belong
-to whom. An entry whose words do not fit to what happened stops the script."""
+to whom. An entry whose words do not fit to what happened stops the script, and so does one that needs pyarrow."""
 
 import datetime as dt
 import json
@@ -25,14 +25,13 @@ from barrow import _lib, col  # noqa: E402
 from barrow.expr import Condition  # noqa: E402
 
 OUT = Path(__file__).resolve().parent / "recorded" / "pushdown.json"
-SIGNS = {_lib.OP_GT: ">", _lib.OP_GE: ">=", _lib.OP_LT: "<", _lib.OP_LE: "<=", _lib.OP_EQ: "=", _lib.OP_NE: "<>"}
-B, P, D, BP = "barrow", "pyarrow", "duckdb", "both"      # "both": barrow tests it first, and pyarrow once more
+SIGNS = {_lib.OP_GT: ">", _lib.OP_GE: ">=", _lib.OP_LT: "<", _lib.OP_LE: "<=", _lib.OP_EQ: "=", _lib.OP_IN: "=", _lib.OP_NE: "<>"}
+B, D = "barrow", "duckdb"
 
 # Group, parts of the WHERE with who tests each, and the reason.
 ENTRIES = [
-    ("Several conditions", [("pickup >= '2024-03-20'", BP), " AND ", ("(passengers = 4 OR payment = 'free')", P), " AND ", ("address LIKE '%Bridge%'", D)],
-     "All three have work here. barrow takes the date. The OR needs two columns, so barrow cannot test it, and pyarrow tests the filter on the rows that are left. "
-     "It tests the date once more, because the filter comes as one piece. DuckDB never hands over a search in text."),
+    ("Several conditions", [("pickup >= '2024-03-20'", B), " AND ", ("(passengers = 4 OR payment = 'free')", B), " AND ", ("address LIKE '%Bridge%'", D)],
+     "Both have work here. barrow takes the date and the OR, and hands out addresses only for the rows that pass. DuckDB never hands over a search in text, so it searches in these few."),
     ("One column and a constant", [("payment = 'cash'", B)],
      "The best case. In each row group, barrow looks up the code of 'cash' in the dictionary, and compares codes of 2 bits. No text is made for this, and DuckDB does not even get the column."),
     ("One column and a constant", [("pickup >= '2024-03-20'", B)],
@@ -55,9 +54,13 @@ ENTRIES = [
     ("Several conditions", [("passengers = 3 OR passengers = 4", B)],
      "An OR between equalities of one column is a list of values. barrow tests it as passengers IN (3, 4)."),
     ("Several conditions", [("payment NOT IN ('cash', 'free')", B)],
-     "Two conditions for barrow: one for each constant. With more than 100 constants, pyarrow gets the filter."),
-    ("Several conditions", [("passengers = 4 OR payment = 'free'", P)],
-     "DuckDB hands this over, but barrow has no OR between two columns. So barrow decodes both columns, and pyarrow tests the filter before DuckDB sees a row."),
+     "The opposite of a list. barrow looks for the two values, and turns the answer round for the rows that have a value."),
+    ("Several conditions", [("passengers = 4 OR payment = 'free'", B)],
+     "Two columns, and one condition on each. barrow tests the first, and looks at the second only for the rows that did not pass. DuckDB does not even get the columns."),
+    ("Several conditions", [("passengers = 4 OR address LIKE '%Bridge%'", D)],
+     "An OR cannot be taken apart: a row with 3 passengers may still pass by its address. DuckDB keeps the LIKE, so it has to keep the other half as well."),
+    ("Several conditions", [("NOT (passengers = 4 OR payment = 'free')", B)],
+     "DuckDB turns this into passengers <> 4 AND payment <> 'free' before it hands it over. barrow does the same with a NOT."),
     ("Several conditions", [("passengers = 4", B), " AND ", ("address LIKE '%Bridge%'", D)],
      "An AND can be taken apart. barrow tests the first half, and hands out addresses only for the rows that pass. DuckDB searches in these few."),
     ("Several conditions", [("fare > 4 * distance", D)],
@@ -83,31 +86,23 @@ def trips(n: int = 1_000_000) -> pa.Table:
 
 # ---- what happens in a scan ----
 
-seen: dict = {}
-
-
-def _counted(reader: pa.RecordBatchReader, name: str) -> pa.RecordBatchReader:
-    seen[name] = 0
-
-    def batches():
-        for batch in reader:
-            seen[name] += batch.num_rows
-            yield batch
-    return pa.RecordBatchReader.from_batches(reader.schema, batches())
-
-
-class _CountedScan:
-    def __init__(self, scan):
-        self._scan = scan
-
-    def reader(self):
-        return _counted(self._scan.reader(), "barrow")
+given: list[int] = []        # the rows that the last scan handed to DuckDB
 
 
 def watch() -> None:
-    """Count the rows that leave barrow, and those that leave pyarrow."""
+    """Count the rows that leave barrow."""
     original = bridge._reader
-    bridge._reader = lambda scan, *more: _counted(original(_CountedScan(scan), *more), "pyarrow")
+
+    def counted(*args):
+        reader = original(*args)
+        given[:] = [0]
+
+        def batches():
+            for batch in reader:
+                given[0] += batch.num_rows
+                yield batch
+        return pa.RecordBatchReader.from_batches(reader.schema, batches())
+    bridge._reader = counted
 
 
 def plan(node: dict):
@@ -123,9 +118,23 @@ def constant(column: str, value):
     return dt.datetime(1970, 1, 1) + dt.timedelta(seconds=float(value))
 
 
-def as_text(column: str, op: int, values: list) -> str:
-    texts = [f"'{v}'" if isinstance(v, (str, dt.datetime)) else f"{v:g}" for v in values]
-    return f"{column} IN ({', '.join(texts)})" if op == _lib.OP_IN else f"{column} {SIGNS[op]} {texts[0]}"
+def as_text(condition: Condition) -> list[str]:
+    """A condition as SQL, in parts that are joined by AND."""
+    stack = []          # the text of each part, and the operation that joins it
+    for column, op, values in condition.steps:
+        if column is not None:
+            texts = [f"'{v}'" if isinstance(v, (str, dt.datetime)) else f"{v:g}" for v in values]
+            stack.append((f"{column} IN ({', '.join(texts)})" if len(texts) > 1 else f"{column} {SIGNS[op]} {texts[0]}", None))
+            continue
+        parts = [f"({text})" if inner else text for text, inner in stack[-values:]]       # `values` is how many it joins
+        del stack[-values:]
+        if op == _lib.OP_NOT:
+            stack.append((f"NOT {parts[0]}", None))
+        elif op == _lib.OP_AND and not stack and condition.steps[-1] == (column, op, values):
+            return parts
+        else:
+            stack.append((f" {'AND' if op == _lib.OP_AND else 'OR'} ".join(parts), op))
+    return [text for text, _ in stack]
 
 
 def record(con, path: Path, group: str, parts, why: str) -> dict:
@@ -134,30 +143,28 @@ def record(con, path: Path, group: str, parts, why: str) -> dict:
     con.register("trips", data)
     words = "true" if where else "".join(p if isinstance(p, str) else p[0] for p in parts)
     rows = con.execute(f"SELECT count(*) FROM trips WHERE {words}").fetchone()[0]
-    given = seen.copy()
+    handed = given[0]
     assert rows == con.execute(f"SELECT count(*) FROM own WHERE {'contains(address, $1)' if where else words}", ["Bridge"] if where else None).fetchone()[0], words
 
     scan = data.last_scan
-    tests = []
+    assert scan.rest is None, words
+    condition = col("address").contains("Bridge") if where else None
     if scan.tests:
-        found, _ = data._tests(bridge._parse(data._filter)[0])
-        tests = [(x, op, tuple(constant(x, v) for v in values)) for x, op, values in found]
-    condition = col("address").contains("Bridge") if where else Condition(tuple(tests)) if tests else None
+        found, _ = data._condition(bridge._parse(data._filter)[0])
+        condition = Condition(tuple(step if step[0] is None else (step[0], step[1], tuple(constant(step[0], v) for v in step[2])) for step in found.steps))
     data.file.query(bw.count(), condition)
     stats = data.file.last_stats
-    assert stats.rows_passed == given["barrow"], words
+    assert stats.rows_passed == handed, words
 
     nodes = [n for top in json.loads(con.execute(f"EXPLAIN (FORMAT json) SELECT count(*) FROM trips WHERE {words}").fetchone()[1]) for n in plan(top)]
     kept = [p[0] for p in parts if p[-1] == D and not isinstance(p, str)]
     who = {p[1] for p in parts if not isinstance(p, str)}
     assert any(n["name"] == "FILTER" for n in nodes) == bool(kept), words
-    assert (scan.rest is not None) == bool(who & {P, BP}), words
-    assert bool(tests) == bool(who & {B, BP}), words
+    assert bool(scan.tests) == (B in who), words
     return {
         "group": group, "sql": [[p, None] if isinstance(p, str) else list(p) for p in ([] if where else parts)], "where": 'col("address").contains("Bridge")' if where else None,
-        "barrow": ['address contains "Bridge"'] if where else [as_text(*t) for t in tests],
-        "pyarrow": str(scan.rest) if scan.rest is not None else None, "duckdb": kept, "why": why,
-        "rows": [data.file.num_rows, given["barrow"], given["pyarrow"], rows], "row_groups": [stats.rgs_pruned, stats.rgs_total], "columns": scan.columns,
+        "barrow": ['address contains "Bridge"'] if where else as_text(condition) if condition is not None else [], "duckdb": kept, "why": why,
+        "rows": [data.file.num_rows, handed, rows], "row_groups": [stats.rgs_pruned, stats.rgs_total], "columns": scan.columns,
     }
 
 
@@ -173,7 +180,7 @@ def main() -> None:
     path.unlink()
     OUT.write_text(json.dumps({"rows": table.num_rows, "columns": table.column_names, "entries": entries}, separators=(",", ":")) + "\n")
     for e in entries:
-        print("".join(p for p, _ in e["sql"]) or e["where"], "| barrow", e["barrow"], "| pyarrow", e["pyarrow"], "| duckdb", e["duckdb"], e["rows"], e["row_groups"], e["columns"])
+        print("".join(p for p, _ in e["sql"]) or e["where"], "| barrow", e["barrow"], "| duckdb", e["duckdb"], e["rows"], e["row_groups"], e["columns"])
     print(f"{OUT.name}: {OUT.stat().st_size:,} bytes")
 
 

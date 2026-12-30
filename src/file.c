@@ -767,8 +767,6 @@ static int zone_f64(const brw_cpred *p, const brw_zone *z)
     if (p->kind == BRW_P_SET) {
         const double *set = (const double *)p->set;
         for (uint32_t i = 0; i < p->nset && r < 2; i++) r = (int)brw_max((size_t)r, (size_t)zone_cmp(BRW_OP_EQ, set[i], mn, mx));
-        r = p->invert ? 2 - r : r;
-        nan_ok = p->invert;
     } else {
         r = zone_cmp(p->op1, p->c1, mn, mx);
         nan_ok = p->op1 == BRW_OP_NE;
@@ -777,6 +775,7 @@ static int zone_f64(const brw_cpred *p, const brw_zone *z)
             nan_ok = nan_ok && p->op2 == BRW_OP_NE;
         }
     }
+    if (p->invert) { r = 2 - r; nan_ok = !nan_ok; }
     if (!(z->flags & BRW_ZONE_NAN)) return z->flags & BRW_ZONE_VALID ? r : 1;
     if (!(z->flags & BRW_ZONE_VALID)) return nan_ok ? 2 : 0;    /* NaNs only */
     return r == (nan_ok ? 2 : 0) ? r : 1;

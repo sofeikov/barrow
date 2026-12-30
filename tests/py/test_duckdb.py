@@ -108,31 +108,56 @@ def filters(draw, table: pa.Table, known: dict[str, tuple[str, list[str]]], para
 
 
 @st.composite
-def queries(draw, table: pa.Table, known) -> tuple[str, dict]:
+def queries(draw, table: pa.Table, known) -> tuple[str, str, dict]:
+    """A query, a LIMIT that may follow it, and its constants."""
     params: dict = {}
     where = draw(st.just("") | filters(table, known, params).map("WHERE {}".format))
     names = draw(st.lists(st.sampled_from(table.column_names), min_size=1, unique=True))
     # As text, NaN is equal to itself, and -0.0 is not 0.0.
     what = draw(st.sampled_from([", ".join(f"{x}::VARCHAR" for x in names)] * 2 + ["count(*)", "1"]))
-    return f"SELECT {what} FROM {{}} {where} {draw(st.sampled_from(['', '', '', 'LIMIT 3', 'LIMIT 2000 OFFSET 5']))}", params
+    return f"SELECT {what} FROM {{}} {where}", draw(st.sampled_from(["", "", "", "LIMIT 3", "LIMIT 2000 OFFSET 5"])), params
 
 
-def check(tmp_path_factory, table: pa.Table, rg_rows: int, threads: int, data):
-    con, _ = connect(tmp_path_factory.getbasetemp() / "d.brw", table, rg_rows, threads)
+def check(tmp_path_factory, table: pa.Table, rg_rows: int, threads: int, data, whole: bool):
+    """`whole`: barrow has to test all that DuckDB hands over."""
+    con, bridge = connect(tmp_path_factory.getbasetemp() / "d.brw", table, rg_rows, threads)
     known = {}
     for x, kind, *_ in con.execute("DESCRIBE own").fetchall():
         known[x] = kind, [v for v, in con.execute(f"SELECT DISTINCT {x}::VARCHAR FROM (SELECT {x} FROM own WHERE {x} IS NOT NULL LIMIT 200) ORDER BY 1 LIMIT 5").fetchall()]
     for _ in range(3):
-        agree(con, *data.draw(queries(table, known)))
+        sql, limit, params = data.draw(queries(table, known))
+        # DuckDB may look up the constants of a long list with a hash join. That mixes the rows, of any dataset.
+        joins = "Join" in con.execute("EXPLAIN " + sql.format("bridge"), params).fetchall()[0][1]
+        agree(con, f"{sql} {'ORDER BY ALL' if joins else ''} {limit}", params)
+        assert not whole or bridge.last_scan is None or bridge.last_scan.rest is None, bridge.last_scan
     con.close()
 
 
 def random(examples):
-    return settings(max_examples=examples, deadline=None)(given(table=tables(), rg_rows=RG_ROWS, threads=st.sampled_from([1, 4]), data=st.data())(check))
+    return settings(max_examples=examples, deadline=None)(given(table=tables(), rg_rows=RG_ROWS, threads=st.sampled_from([1, 4]), data=st.data(), whole=st.just(True))(check))
 
 
 test_filters = random(100)
 test_filters_long = pytest.mark.long(random(3000))
+
+
+def knows(patch, *names: str) -> None:
+    """Take comparisons from barrow, so that pyarrow has to test them. Otherwise DuckDB 2.0 hands over almost nothing that barrow cannot test."""
+    patch.setattr(bw.duckdb, "_COMPARE", {name: op for name, op in bw.duckdb._COMPARE.items() if name in names})
+
+
+def partly(examples):
+    """The same, but pyarrow has to help."""
+    def check_partly(tmp_path_factory, known, table, rg_rows, threads, data):
+        with pytest.MonkeyPatch.context() as patch:
+            knows(patch, *known)
+            check(tmp_path_factory, table, rg_rows, threads, data, whole=False)
+    names = st.lists(st.sampled_from(sorted(bw.duckdb._COMPARE)), max_size=4, unique=True)
+    return settings(max_examples=examples, deadline=None)(given(known=names, table=tables(), rg_rows=RG_ROWS, threads=st.sampled_from([1, 4]), data=st.data())(check_partly))
+
+
+test_partly_known = partly(100)
+test_partly_known_long = pytest.mark.long(partly(3000))
 
 
 # ---- who tests a filter ----
@@ -156,10 +181,13 @@ def sample(tmp_path_factory):
 @pytest.mark.parametrize("tests, where", [
     *[(1, w) for w in (
         "i = 1", "i <> 1", "1 < i", "i + 1 = 2", "i::BIGINT = 1", "i IN (1, 5)", "i = 1 OR i = 3", "i IN (1, 2) OR i = 3", "i IS NULL", "i IS NOT NULL", "NOT (i = 1)",
-        "x = 1", "x < 2", "x <= 2", "x IN (1, 7)", "x IN (0, 1)", "x = 1 OR x = 0", "g = 0.1", "g IN (0.1, 1)", "s = 'a'", "s <> ''", "s > 'a'", "s IN ('a', 'b')", "s IS NULL", "b = 'a'::BLOB", "b >= '\\x00'::BLOB",
+        "x = 1", "x < 2", "x <= 2", "x IN (1, 7)", "x IN (0, 1)", "x IN (0.0)", "x = 1 OR x = 0", "g = 0.1", "g IN (0.1, 1)", "s = 'a'", "s <> ''", "s > 'a'", "s IN ('a', 'b')", "s IS NULL", "b = 'a'::BLOB", "b >= '\\x00'::BLOB",
         "o = true", "d = DATE '2020-01-01'", "us > TIMESTAMP '2019-01-01'", "ms = TIMESTAMP '2020-01-01'", "ms > TIMESTAMP '2019-12-31 23:59:59.9995'", "ms < '2020-01-02'", "ms > TIMESTAMP_MS '2019-01-01'",
-        "sec >= DATE '2020-01-01'", "sec <> TIMESTAMP '2020-01-01 00:00:00.5'", "sec IN (TIMESTAMP '2020-01-01', TIMESTAMP '2020-01-01 00:00:00.5')", "z = TIMESTAMPTZ '2020-01-01 00:00:00+00'", "h > TIME '04:00:00'")],
-    *[(2, w) for w in ("i >= 1 AND i < 3", "i BETWEEN 1 AND 2", "i NOT IN (1, 5)", "year(d) = 2020", "date_trunc('day', us) = TIMESTAMP '2020-01-01'", "i = 1 AND s = 'a'")],
+        "sec >= DATE '2020-01-01'", "sec <> TIMESTAMP '2020-01-01 00:00:00.5'", "sec IN (TIMESTAMP '2020-01-01', TIMESTAMP '2020-01-01 00:00:00.5')", "z = TIMESTAMPTZ '2020-01-01 00:00:00+00'", "z <> TIMESTAMPTZ '2020-01-01 00:00:00.0005+00'", "NOT (z = TIMESTAMPTZ '2020-01-01 00:00:00.0005+00')", "h > TIME '04:00:00'")],
+    *[(1, w) for w in ("i NOT IN (1, 5)", f"i NOT IN {tuple(range(3, 200))}", "NOT (i IN (1, 2, 3))", "s NOT IN ('a', 'b')", "sec NOT IN (TIMESTAMP '2020-01-01', TIMESTAMP '2020-01-01 00:00:00.5')")],
+    *[(2, w) for w in ("i >= 1 AND i < 3", "i BETWEEN 1 AND 2", "year(d) = 2020", "date_trunc('day', us) = TIMESTAMP '2020-01-01'", "i = 1 AND s = 'a'", "i = 1 OR s = 'b'", "x IN (0, 1) OR i = 2", "i IS NULL OR i = 3",
+                       "g IN (0, 2) OR s IS NULL", "i NOT BETWEEN 1 AND 2", "i NOT IN (1, 5) OR x = 2", "NOT (i IN (1, 2) AND s = 'b')")],
+    *[(3, w) for w in ("(i = 1 OR x < 1) AND s = 'a'", "s <> 'a' AND (l = 1 OR us < TIMESTAMP '2020-01-01')", "NOT (i = 1 AND (s = 'a' OR l > 3))", "(i = 1 AND s = 'a') OR l > 3")],
 ])
 def test_barrow_tests(sample, tests, where):
     con, data = sample
@@ -168,11 +196,13 @@ def test_barrow_tests(sample, tests, where):
 
 
 @pytest.mark.parametrize("tests, where", [
-    (0, "i = 1 OR s = 'b'"), (0, "x IN (0, 1) OR i = 2"), (0, "i IS NULL OR i = 3"), (1, "(i = 1 OR x < 1) AND s = 'a'"), (0, f"i NOT IN {tuple(range(3, 200))}"),
-    (0, "g IN (0, 2) OR s IS NULL"), (1, "s <> 'a' AND (l = 1 OR us < TIMESTAMP '2020-01-01')"),
+    (0, "i < 2 OR s = 'b'"), (1, "i < 2 AND s = 'a'"), (1, "(i = 1 OR x < 1) AND s = 'a'"), (2, "(i < 2 AND s = 'a') OR l = 5"), (0, "(i < 2 AND x <= 1) OR l = 5"), (1, "i NOT IN (2, 5) AND l < 5"),
+    (2, "s = 'a' AND (l = 1 OR us < TIMESTAMP '2020-01-01') AND i IS NOT NULL"), (3, "(i = 1 AND l < 3) OR (s = 'b' AND i <> 1) OR x IS NULL"),
 ])
-def test_pyarrow_tests_the_rest(sample, tests, where):
+def test_pyarrow_tests_the_rest(sample, monkeypatch, tests, where):
+    """All rows that satisfy a OR (b AND c) satisfy a OR b, so barrow can test this when it does not know c."""
     con, data = sample
+    knows(monkeypatch, "equal")
     for what in ("count(*)", "i, s", "b, s, x::VARCHAR", "l"):
         agree(con, f"SELECT {what} FROM {{}} WHERE {where}")
         assert data.last_scan.tests == tests and data.last_scan.rest is not None
@@ -196,16 +226,44 @@ def test_expressions(tmp_path):
     bw.write_table(table, tmp_path / "t.brw")
     data, i, x, s = bw.dataset(tmp_path / "t.brw"), pc.field("i"), pc.field("x"), pc.field("s")
     int32 = lambda v: pa.scalar(v, pa.int32())
-    cases = [
-        (1, x > 5.0), (1, x != 1.0), (1, x == np.nan), (0, x.isin([1.0, np.nan])), (0, x.is_null(nan_is_null=True)), (0, i > 1), (1, i > int32(1)), (0, pc.less(pc.scalar(int32(1)), i)),
-        (0, ~i.isin([1])), (0, i.isin([1, None])), (0, ~(i > int32(1))), (0, i + 1 > 2), (0, i > x), (0, pc.starts_with(s, "a")), (1, (i > int32(1)) & (i > x)),
-        (0, i == pa.scalar(None, pa.int32())), (1, pc.field("t") == pa.scalar(START, pa.timestamp("ms"))), (0, i.cast(pa.string()) == "1"), (0, pc.scalar(True)), (0, pc.scalar(False)),
+    big, listed, none = i > int32(1), i.isin(pa.array([1, 7], pa.int32())), pc.scalar(pa.scalar(None, pa.bool_()))
+    whole = [
+        (1, x > 5.0), (1, x != 1.0), (1, x == np.nan), (1, big), (1, pc.field("t") == pa.scalar(START, pa.timestamp("ms"))), (1, ~big), (1, ~(x > 5.0)), (1, ~~(x <= 5.0)), (1, ~(x == np.nan)), (1, ~(x != np.nan)),
+        (1, i.is_valid()), (1, ~i.is_valid()), (1, ~i.is_null()), (2, big | (x < 5.0)), (2, ~(big | (x < 5.0))), (2, ~(big & (x < 5.0))), (3, ~(big & ~((x < 5.0) | (s == "a")))),
+        (0, pc.scalar(True)), (0, pc.scalar(False)), (1, big | pc.scalar(False)), (1, big | pc.scalar(True)), (1, ~(big & pc.scalar(True))), (0, ~(pc.scalar(False) | pc.scalar(False))),
+        # Not null but false when i is null, so ~ of it is true.
+        (1, pc.if_else(i.is_valid(), pc.scalar(False), none)), (1, ~pc.if_else(i.is_valid(), pc.scalar(False), none)), (1, pc.if_else(i.is_valid(), pc.scalar(True), none)), (2, pc.if_else(i.is_valid(), pc.scalar(False), none) | (x < 5.0)),
+        (2, listed), (2, ~listed), (3, ~listed & (x < 5.0)), (4, ~(listed | (x < 5.0) | s.is_null())), (3, ~(listed & big)),
     ]
-    for tests, e in cases:
-        got = data.scanner(["x", "s"], e).to_reader().read_all()
-        want = table.filter(e).select(["x", "s"])
-        assert str(got.cast(want.schema).to_pylist()) == str(want.to_pylist()), e       # as text, NaN is equal to itself
-        assert data.last_scan.tests == tests and (data.last_scan.rest is None) == (tests == 1 and str(e).count("(") == 1), e
+    part = [
+        (0, x.isin([1.0, np.nan])), (0, x.is_null(nan_is_null=True)), (0, i > 1), (0, pc.less(pc.scalar(int32(1)), i)), (0, ~i.isin([1])), (0, i.isin([1, None])), (0, i + 1 > 2), (0, i > x), (0, pc.starts_with(s, "a")),
+        (1, big & (i > x)), (0, big | (i > x)), (0, ~(big & (i > x))), (0, ~(big | (i > x))), (2, (big & (i > x)) | (s == "b")), (1, ~big & ~(i > x)),
+        (0, i == pa.scalar(None, pa.int32())), (0, i.cast(pa.string()) == "1"), (0, none), (1, big & none), (0, pc.if_else(i.is_valid(), none, none)),
+        # Almost the form of a list, but on two columns, with a part that barrow cannot test, or without the null.
+        (0, pc.if_else(i.is_valid(), x == 1.0, none)), (0, pc.if_else(i.is_valid(), (i == int32(2)) & (i > x), none)), (0, ~pc.if_else(i.is_valid(), i == int32(1), pc.scalar(False))),
+    ]
+    for all_of_it, cases in ((True, whole), (False, part)):
+        for tests, e in cases:
+            got = data.scanner(["x", "s", "x"], e).to_reader().read_all()
+            want = table.filter(e).select(["x", "s", "x"])
+            assert str([c.to_pylist() for c in got.cast(want.schema).columns]) == str([c.to_pylist() for c in want.columns]), e       # as text, NaN is equal to itself
+            assert data.last_scan.tests == tests and (data.last_scan.rest is None) == all_of_it, e
+
+
+def test_nesting(tmp_path):
+    """barrow leaves to pyarrow what is nested too deep for it. A list is an AND of two tests here, and a constant one of none.
+    Both need one level more than a test."""
+    table = pa.table({"i": pa.array([1, 2, None, 4, 5], pa.int32())})
+    bw.write_table(table, tmp_path / "t.brw")
+    data, i = bw.dataset(tmp_path / "t.brw"), pc.field("i")
+    for innermost in (i == pa.scalar(1, pa.int32()), i.isin(pa.array([1, 4], pa.int32())), pc.scalar(True), pc.scalar(False)):
+        for start in (0, 1):
+            e, whole = innermost, []
+            for depth in range(1, 105):
+                e = e & (i != pa.scalar(5, pa.int32())) if (start + depth) % 2 else e | (i == pa.scalar(2, pa.int32()))
+                assert data.scanner(["i"], e).to_reader().read_all().equals(table.filter(e))
+                whole.append(data.last_scan.rest is None)
+            assert whole == [depth <= sum(whole) for depth in range(1, 105)] and sum(whole) in (99, 100)
 
 
 def test_unknown_pickles(sample, monkeypatch):
@@ -338,9 +396,14 @@ def test_long_filters(tmp_path, threads):
     for i in range(400):
         nested = f"({nested} OR s = '{i}') AND i <> {i + 2}"
     pairs, either = " OR ".join(f"(i = {i} AND k = {i})" for i in range(700)), " OR ".join(f"i = {i}" if i % 2 else f"s = '{i}'" for i in range(850))
-    for where in (pairs, either, nested):
+    for where, tests in ((pairs, 1400), (either, 2), (nested, 0)):
         agree(con, f"SELECT count(*), sum(i) FROM {{}} WHERE {where}")
-        assert data.last_scan.rest is not None
+        seen = data.last_scan
+        assert (seen.tests >= tests and seen.rest is None) if tests else seen.rest is not None, seen.tests
+        with pytest.MonkeyPatch.context() as patch:
+            knows(patch)
+            agree(con, f"SELECT count(*), sum(i) FROM {{}} WHERE {where}")
+            assert data.last_scan.rest is not None
     # Not on `own`: with so many conditions, a table of DuckDB can end the process too.
     where = " AND ".join(f"i <> {i}" for i in range(3000))
     assert con.sql(f"SELECT count(*), min(i) FROM bridge WHERE {where}").fetchall() == [(2000, 3000)] and data.last_scan.tests == 3000
@@ -351,8 +414,10 @@ def test_long_filters(tmp_path, threads):
     assert want != [(0,)] and all(deeper(calls) == want for calls in range(50, 900, 50))
 
 
-def test_small_stack(sample):
+@pytest.mark.parametrize("known", [("equal", "not_equal"), ()])
+def test_small_stack(sample, monkeypatch, known):
     """DuckDB may call from its own threads, which have a small stack on macOS."""
+    knows(monkeypatch, *known)
     data, i, got = sample[1], pc.field("i"), []
     both = functools.reduce(operator.and_, (i != pa.scalar(k, pa.int32()) for k in range(3, 3000)))
     either = functools.reduce(operator.or_, ((i == pa.scalar(k, pa.int32())) | (pc.field("s") == "b") for k in range(3, 1000)))
@@ -364,7 +429,7 @@ def test_small_stack(sample):
     thread.start()
     threading.stack_size(before)
     thread.join()
-    assert got == [[1, 2], [2, 3]]
+    assert got == [[1, 2], [2, 3]] and (data.last_scan.rest is None) == bool(known)
 
 
 def test_dictionaries(tmp_path):
@@ -409,13 +474,15 @@ def test_where(tmp_path, where, sql):
 
 
 @pytest.mark.long
-def test_more_than_2_gb(tmp_path):
+def test_more_than_2_gb(tmp_path, monkeypatch):
     """pyarrow tests a filter beside text that does not fit into a string array, and on this text."""
     table = pa.table({"s": pa.chunked_array([["x" * (1 << 30)]] * 3), "i": range(3), "k": [5, 5, 6]})
     bw.write_table(table, tmp_path / "t.brw")
     data = bw.dataset(tmp_path / "t.brw")
-    for where, rows in (("i = 0 OR k = 6", 2), ("i = 1 OR s = 'y'", 1), ("k = 5 OR i > 1", 3)):
-        assert duckdb.sql(f"SELECT count(*), sum(strlen(s)) FROM data WHERE {where}").fetchall() == [(rows, rows << 30)] and data.last_scan.rest is not None
+    for known in (("equal", "greater"), ()):
+        knows(monkeypatch, *known)
+        for where, rows in (("i = 0 OR k = 6", 2), ("i = 1 OR s = 'y'", 1), ("k = 5 OR i > 1", 3)):
+            assert duckdb.sql(f"SELECT count(*), sum(strlen(s)) FROM data WHERE {where}").fetchall() == [(rows, rows << 30)] and (data.last_scan.rest is None) == bool(known)
 
 
 def test_limit(tmp_path):
@@ -433,6 +500,7 @@ def test_limit(tmp_path):
         assert con.sql("SELECT i FROM bridge WHERE i > 5 LIMIT 2 OFFSET 1").fetchall() == [(7,), (8,)]
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(bw.duckdb, "_batches", counted)
+        knows(patch, "equal")
         assert con.sql("SELECT s FROM bridge WHERE i > 5 OR s = 'a' LIMIT 1").fetchall() == [("a text of some length 6",)]
     assert 0 < len(read) < 100
     agree(con, "SELECT * FROM {} ORDER BY i DESC LIMIT 5")
@@ -485,9 +553,12 @@ def test_errors(tmp_path):
     damaged[len(damaged) // 2] ^= 1
     path.write_bytes(damaged)
     data = bw.dataset(bw.open(path, verify=True))
-    for where in ("true", "i = 1 OR s = 'a'"):
-        with pytest.raises(duckdb.Error, match="checksum"):
-            duckdb.sql(f"SELECT max(i), max(s) FROM data WHERE {where}").fetchall()
+    for known in (("less", "not_equal"), ()):
+        with pytest.MonkeyPatch.context() as patch:
+            knows(patch, *known)
+            for where in ("true", "i < 5 OR s <> '7'"):
+                with pytest.raises(duckdb.Error, match="checksum"):
+                    duckdb.sql(f"SELECT max(i), max(s) FROM data WHERE {where}").fetchall()
     for call in (lambda: data.join(data, "i"), lambda: data.filter(pc.field("i") > 1), lambda: data.sort_by("i"), lambda: data.get_fragments(), lambda: data.replace_schema(data.schema),
                  data.to_table, data.to_batches, data.count_rows, lambda: data.head(3), lambda: data.take([0]), lambda: polars.scan_pyarrow_dataset(data).collect()):
         with pytest.raises(NotImplementedError, match="only DuckDB"):
@@ -521,7 +592,7 @@ def test_documentation(tmp_path, monkeypatch):
     want = con.sql(code.split('"""')[1]).to_arrow_table()
     assert sorted(map(str, names["result"].drop_columns("avg(tip_amount)").to_pylist())) == sorted(map(str, want.drop_columns("avg(tip_amount)").to_pylist())) and want.num_rows == 2
     assert sum(names["result"]["avg(tip_amount)"].to_pylist()) == pytest.approx(sum(want["avg(tip_amount)"].to_pylist()))
-    assert names["trips"].last_scan.tests == 1 and names["trips"].last_scan.rest is not None
+    assert names["trips"].last_scan.tests == 3 and names["trips"].last_scan.rest is None
 
 
 def test_repr(sample):

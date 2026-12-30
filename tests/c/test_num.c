@@ -183,8 +183,8 @@ static bool matches(const brw_cpred *p, uint64_t v)
     switch (p->kind) {
     case BRW_P_ALL: in = true; break;
     case BRW_P_RANGE: in = p->lo <= (int64_t)v && (int64_t)v <= p->hi; break;
-    case BRW_P_CMP: return compare(p->op1, x, p->c1);
-    case BRW_P_CMP2: return compare(p->op1, x, p->c1) && compare(p->op2, x, p->c2);
+    case BRW_P_CMP: in = compare(p->op1, x, p->c1); break;
+    case BRW_P_CMP2: in = compare(p->op1, x, p->c1) && compare(p->op2, x, p->c2); break;
     default:
         for (uint32_t i = 0; i < p->nset && !in; i++)
             in = p->dom == BRW_DOM_I64 ? p->set[i] == v : brw_bits_f64(p->set[i]) == x;
@@ -198,7 +198,7 @@ static int by_int(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-#define SET_MOST 300
+#define SET_MOST 600
 
 /* A predicate whose constants are in or near the data. */
 static void make_pred(brw_cpred *p, int dom, const uint64_t *v, size_t n, uint64_t *set)
@@ -209,7 +209,7 @@ static void make_pred(brw_cpred *p, int dom, const uint64_t *v, size_t n, uint64
     int what = (int)below(12);
     if (what == 0) { p->kind = BRW_P_ALL; return; }
     if (what < 4) {
-        size_t k = what == 1 ? below(4) : what == 2 ? below(20) : below(SET_MOST);
+        size_t k = what == 1 ? below(4) : what == 2 ? below(30) : below(SET_MOST);
         p->kind = BRW_P_SET;
         p->set = set;
         for (size_t i = 0; i < k; i++) {

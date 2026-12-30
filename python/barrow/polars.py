@@ -1,6 +1,8 @@
 """barrow files as polars LazyFrames."""
 
-from collections.abc import Iterator
+import functools
+import operator
+from collections.abc import Callable, Iterator
 
 import polars as pl
 import pyarrow as pa
@@ -8,7 +10,7 @@ from polars.io.plugins import register_io_source
 
 from . import _lib
 from .convert import in_128_bits
-from .expr import Agg, Column, Condition
+from .expr import Agg, Column, Condition, all_of, any_of
 from .file import File, open
 
 
@@ -16,7 +18,7 @@ def scan_polars(source, *, threads: int = 0) -> pl.LazyFrame:
     """A LazyFrame over a barrow file, given by its path or as an open File.
 
     The file reads only the columns that the query needs, and only the rows that satisfy those parts
-    of its filters that compare one column with constants. polars does the rest.
+    of its filters that compare columns with constants. polars does the rest.
     """
     file = source if isinstance(source, File) else open(source)
     types = pa.schema([(f.name, in_128_bits(f.type)) for f in file.schema])
@@ -45,20 +47,44 @@ def _narrow(batch: pa.RecordBatch) -> pa.RecordBatch:
 
 def _split(file: File, schema: pl.Schema, predicate: pl.Expr | None) -> tuple[Condition | None, pl.Expr | None]:
     """What barrow can test of a filter, and what is left."""
-    where, rest = None, None
-    parts = [] if predicate is None else [predicate]
-    while parts:
-        e = parts.pop()
-        inputs = e.meta.pop()
-        if len(inputs) == 2 and e.meta.eq(inputs[1] & inputs[0]):
-            parts += inputs
-            continue
-        test = _translate(file, schema, e, inputs)
-        if test is None:
-            rest = e if rest is None else e & rest
+    has_nan = functools.cache(lambda name: _has_nan(file, schema, name))
+    known, rest = [], []
+    for e in [] if predicate is None else _parts(predicate, operator.and_):
+        c = _condition(e, schema, has_nan)
+        if c is None:
+            rest.append(e)
         else:
-            where = test if where is None else test & where
-    return where, rest
+            known.append(c)
+    return all_of(known) if known else None, functools.reduce(operator.and_, rest) if rest else None
+
+
+def _parts(e: pl.Expr, join: Callable) -> list[pl.Expr]:
+    """a, b and c of a | b | c. There may be thousands, too many for recursion."""
+    out, todo = [], [e]
+    while todo:
+        e = todo.pop()
+        inputs = e.meta.pop()
+        if len(inputs) == 2 and e.meta.eq(join(inputs[1], inputs[0])):
+            todo += inputs
+        else:
+            out.append(e)
+    return out
+
+
+def _condition(e: pl.Expr, schema: pl.Schema, has_nan: Callable[[str], bool], depth: int = 0) -> Condition | None:
+    """What means the same as `e` in barrow, also for nulls, if there is such a thing."""
+    if depth == _lib.MAX_NESTED:
+        return None
+    for joined, join in ((all_of, operator.and_), (any_of, operator.or_)):
+        parts = _parts(e, join)
+        if len(parts) > 1:
+            parts = [_condition(part, schema, has_nan, depth + 1) for part in parts]
+            return None if None in parts else joined(parts)
+    inputs = e.meta.pop()
+    if len(inputs) == 1 and e.meta.eq(~inputs[0]):
+        inner = _condition(inputs[0], schema, has_nan, depth + 1)
+        return None if inner is None else ~inner
+    return _test(e, inputs, schema, has_nan)
 
 
 # Each with the same test in polars. polars writes the constants on either side.
@@ -71,8 +97,8 @@ _TESTS = [
 ]
 
 
-def _translate(file: File, schema: pl.Schema, e: pl.Expr, inputs: list[pl.Expr]) -> Condition | None:
-    """The test `e`, if it is one of a column that means the same in barrow."""
+def _test(e: pl.Expr, inputs: list[pl.Expr], schema: pl.Schema, has_nan: Callable[[str], bool]) -> Condition | None:
+    """The same if `e` is a test of one column."""
     columns = [i for i in inputs if i.meta.is_column()]
     literals = [i for i in inputs if i.meta.is_literal()][::-1]
     if len(columns) != 1 or len(columns) + len(literals) != len(inputs):
@@ -87,7 +113,7 @@ def _translate(file: File, schema: pl.Schema, e: pl.Expr, inputs: list[pl.Expr])
         op = _lib.OP_BETWEEN if e.meta.eq(x.is_between(*literals)) else None
     else:
         op = next((op for op, test in _TESTS if e.meta.eq(test(x, literals[0]))), None)
-    if op is None or (op in (_lib.OP_GT, _lib.OP_GE) and _has_nan(file, schema, name)):
+    if op is None or (op in (_lib.OP_GT, _lib.OP_GE) and has_nan(name)):
         return None
     return Condition(((name, op, tuple(values)),))
 

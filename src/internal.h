@@ -217,8 +217,8 @@ enum {
 };
 enum {
     BRW_P_RANGE = 0,      /* I64: lo <= x <= hi, or not, when `invert` */
-    BRW_P_CMP = 1,        /* F64, F32: x op1 c1 */
-    BRW_P_CMP2 = 2,       /* F64, F32: x op1 c1 and x op2 c2 */
+    BRW_P_CMP = 1,        /* F64, F32: x op1 c1, or not, when `invert`: a NaN satisfies "not x < 5" */
+    BRW_P_CMP2 = 2,       /* F64, F32: x op1 c1 and x op2 c2, or not, when `invert` */
     BRW_P_SET = 3,        /* any: x is in the set, or not, when `invert` */
     BRW_P_STR = 4,        /* STR: x `op1` str[0], or not, when `invert`; BRW_OP_GT..NE, BETWEEN,
                            * PREFIX, CONTAINS */
@@ -476,6 +476,44 @@ int brw_pred_compile(const brw_file *f, const brw_pred *in, brw_fpred *out, brw_
 int brw_zone_test(const brw_file *f, uint32_t rg, const brw_fpred *p);
 /* Rows of blocks [b0, b0 + nb) that satisfy `p`, nulls handled. `sel` as in brw_num_mask. */
 void brw_chunk_mask(const brw_chunk *c, const brw_fpred *p, size_t b0, size_t nb, const uint64_t *sel, uint64_t *words);
+
+/* ---- filter.c: conditions joined by AND, OR and NOT ---- */
+
+typedef struct {
+    int kind;                    /* BRW_OP_AND, BRW_OP_OR, or a test */
+    int test;                    /* number of the test */
+    int first, next;             /* its first part, and the next part of the node above; -1: none */
+    int level;                   /* 0 for the root */
+} brw_fnode;
+/* Node 0 is an AND of everything. There is no NOT: the tests of its parts are turned around instead. */
+typedef struct {
+    const brw_file *file;
+    brw_fpred *test;
+    brw_fnode *node;
+    int ntests, nnodes;
+    int levels;                  /* of AND and OR */
+} brw_filter;
+/* What a thread needs to run it. */
+typedef struct {
+    size_t words;                /* of the mask of a row group */
+    uint8_t *zone;               /* for each node, as brw_zone_test says it */
+    int *first, *next;           /* the parts of a node that decide anything, in the order in which they run */
+    double *rank;
+    uint64_t *masks;             /* two for each level */
+} brw_fwork;
+/* `in` as brw_query has it. The tests keep its order. */
+int brw_filter_compile(brw_filter *f, const brw_file *file, const brw_pred *in, int32_t n, brw_arena *a);
+int brw_filter_work(const brw_filter *f, brw_fwork *w, brw_arena *a);
+/* Whether every row satisfies it, because there are no conditions. */
+static inline bool brw_filter_none(const brw_filter *f) { return f->node[0].first < 0; }
+/* As brw_zone_test. */
+int brw_filter_zone(const brw_filter *f, brw_fwork *w, uint32_t rg);
+/* The rows that satisfy test number `test`, for whole row groups, with `sel` as in brw_num_mask. Returns 0, or -1 on error. */
+typedef int brw_test_rows(void *ctx, int test, const uint64_t *sel, uint64_t *words);
+/* How many rows of a row group satisfy the filter, and which, in whole blocks. When all or none do, `mask` may be left as it was.
+ * `zones`: whether to use the zone maps. */
+int brw_filter_rows(const brw_filter *f, brw_fwork *w, uint32_t rg, bool zones, brw_test_rows *test, void *ctx, uint64_t *mask,
+                    uint32_t *left);
 
 /* ---- node_num.c / util.c: bit helpers ---- */
 

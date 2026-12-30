@@ -5,6 +5,8 @@ them, and values beyond the calendar of Python can be tested too.
 """
 
 import datetime as dt
+import functools
+import operator
 from dataclasses import dataclass, field
 from decimal import Decimal
 
@@ -146,18 +148,19 @@ class Test:
     op: str
     constants: list                 # as they are stored
     condition: bw.Condition
+    floats: bool = False
 
-    def sql(self, floats: bool, params: dict) -> str:
+    def sql(self, params: dict) -> str:
         """For a table whose dates and times are integers. DuckDB says that NaN = NaN, and that NaN is
         above all other numbers. barrow compares as IEEE 754 does, so NaNs need care here."""
-        x = self.column
+        x, floats = self.column, self.floats
         if self.op in ("is_null", "not_null"):
             return f"{x} IS {'NOT ' if self.op == 'not_null' else ''}NULL"
         if self.op == "isin":
             names = [_param(params, c) for c in self.constants if c == c]
-            return f"{x} IN ({', '.join(names)})" if names else "false"
+            return f"{x} IN ({', '.join(names)})" if names else f"CASE WHEN {x} IS NOT NULL THEN false END"
         if floats and any(c != c for c in self.constants):
-            return f"{x} IS NOT NULL" if self.op == "ne" else "false"
+            return f"CASE WHEN {x} IS NOT NULL THEN {str(self.op == 'ne').lower()} END"
         names = [_param(params, c) for c in self.constants]
         if self.op in ("startswith", "contains", "not_contains"):
             return {"startswith": "starts_with({}, {})", "contains": "contains({}, {})", "not_contains": "NOT contains({}, {})"}[self.op].format(x, names[0])
@@ -165,16 +168,50 @@ class Test:
             return f"{x} BETWEEN {names[0]} AND {names[1]}"
         return f"{x} {OPS[self.op]} {names[0]}" + (f" AND NOT isnan({x})" if floats and self.op in ("gt", "ge") else "")
 
-    def holds(self, v) -> bool:
-        """The same for one value, as Python sees it."""
-        c = self.constants
-        if v is None or self.op in ("is_null", "not_null"):
+    def truth(self, value) -> bool | None:
+        """The same for one row, as Python sees it. `value` gives the value of a column. None is what SQL calls unknown."""
+        c, v = self.constants, value(self.column)
+        if self.op in ("is_null", "not_null"):
             return (v is None) == (self.op == "is_null")
+        if v is None:
+            return None
         return {
             "gt": lambda: v > c[0], "ge": lambda: v >= c[0], "lt": lambda: v < c[0], "le": lambda: v <= c[0], "eq": lambda: v == c[0],
             "ne": lambda: v != c[0], "between": lambda: c[0] <= v <= c[1], "isin": lambda: any(v == x for x in c),
             "startswith": lambda: v.startswith(c[0]), "contains": lambda: c[0] in v, "not_contains": lambda: c[0] not in v,
         }[self.op]()
+
+
+@dataclass
+class Joined:
+    """Conditions joined by AND or OR, or the opposite of one, in the same three forms."""
+    op: str
+    parts: list
+
+    @property
+    def condition(self) -> bw.Condition:
+        parts = [p.condition for p in self.parts]
+        return ~parts[0] if self.op == "not" else functools.reduce(operator.and_ if self.op == "and" else operator.or_, parts)
+
+    def sql(self, params: dict) -> str:
+        parts = [f"({p.sql(params)})" for p in self.parts]
+        return f"NOT {parts[0]}" if self.op == "not" else f" {self.op} ".join(parts)
+
+    def truth(self, value) -> bool | None:
+        parts = [p.truth(value) for p in self.parts]
+        if self.op == "not":
+            return None if parts[0] is None else not parts[0]
+        settled = self.op == "or"
+        return settled if settled in parts else None if None in parts else not settled
+
+
+def join_some(tests: list, choose) -> list:
+    """The same tests, some of them joined. `choose` picks one of a list."""
+    tests = list(tests)
+    while tests and choose([False, True]):
+        op, n = choose(["or", "and", "not"]), choose(range(1, len(tests) + 1))
+        tests[-n:] = [Joined(op, tests[-n:])] if op != "not" else [*tests[-n:-1], Joined(op, tests[-1:])]
+    return tests
 
 
 def _param(params: dict, value) -> str:
@@ -222,17 +259,14 @@ def tests(draw, name: str, c: Column):
     if op in ("startswith", "contains", "not_contains") and draw(st.booleans()):
         given = [given[0][:draw(st.integers(0, 9))]]
     pairs = [as_python(c.type, v) for v in given]
-    return Test(name, op, [p[1] for p in pairs], condition(name, op, [p[0] for p in pairs]))
+    return Test(name, op, [p[1] for p in pairs], condition(name, op, [p[0] for p in pairs]), c.type in FLOATS)
 
 
 @st.composite
-def all_tests(draw, cols: list[Column], prefix: str, most: int = 3):
+def all_tests(draw, cols: list[Column], prefix: str, most: int = 4):
     picked = draw(st.lists(st.sampled_from(range(len(cols))), max_size=most))
-    return [draw(tests(f"{prefix}{i}", cols[i])) for i in picked]
+    return join_some([draw(tests(f"{prefix}{i}", cols[i])) for i in picked], lambda some: draw(st.sampled_from(some)))
 
 
-def join(tests: list[Test]) -> bw.Condition | None:
-    where = None
-    for t in tests:
-        where = t.condition if where is None else where & t.condition
-    return where
+def join(tests: list[Test | Joined]) -> bw.Condition | None:
+    return Joined("and", tests).condition if tests else None

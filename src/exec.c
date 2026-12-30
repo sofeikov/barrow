@@ -76,12 +76,11 @@ static int check_shape(const brw_query *q)
 static int choose_rgs(x_query *x)
 {
     uint32_t n = brw_num_rgs(x->f);
+    brw_fwork work;
     x->rgs = brw_alloc_raw(&x->arena, n * sizeof *x->rgs);
-    if (!x->rgs) return -1;
+    if (!x->rgs || brw_filter_work(&x->filter, &work, &x->arena)) return -1;
     for (uint32_t rg = 0; rg < n; rg++) {
-        bool never = false;
-        for (int i = 0; i < x->npreds && !never && !(x->q->flags & BRW_Q_NO_ZONEMAP); i++) never = brw_zone_test(x->f, rg, &x->pred[i]) == 0;
-        if (never) continue;
+        if (!(x->q->flags & BRW_Q_NO_ZONEMAP) && brw_filter_zone(&x->filter, &work, rg) == 0) continue;
         x->rgs[x->nrgs++] = rg;
         x->rows += brw_rg_rows(x->f, rg);
     }
@@ -91,13 +90,10 @@ static int choose_rgs(x_query *x)
 static int add_preds(x_query *x)
 {
     const brw_query *q = x->q;
-    x->pred = brw_alloc(&x->arena, (size_t)q->npreds * sizeof *x->pred);
-    x->pred_col = brw_alloc(&x->arena, (size_t)q->npreds * sizeof *x->pred_col);
-    if (!x->pred || !x->pred_col) return -1;
-    x->npreds = q->npreds;
-    for (int i = 0; i < q->npreds; i++) if (brw_pred_compile(x->f, &q->preds[i], &x->pred[i], &x->arena)) return -1;
-    if (choose_rgs(x)) return -1;
-    for (int i = 0; i < q->npreds; i++) if ((x->pred_col[i] = use_column(x, q->preds[i].col, "a predicate on")) < 0) return -1;
+    if (brw_filter_compile(&x->filter, x->f, q->preds, q->npreds, &x->arena) || choose_rgs(x)) return -1;
+    x->test_col = brw_alloc(&x->arena, (size_t)x->filter.ntests * sizeof *x->test_col);
+    if (!x->test_col) return -1;
+    for (int i = 0; i < x->filter.ntests; i++) if ((x->test_col[i] = use_column(x, x->filter.test[i].col, "a predicate on")) < 0) return -1;
     return 0;
 }
 

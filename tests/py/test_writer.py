@@ -2,6 +2,7 @@
 
 import ctypes as C
 import datetime as dt
+import re
 import time
 from pathlib import Path
 
@@ -41,8 +42,8 @@ def test_constants():
     for name in dir(_lib):
         if name.startswith(("OP_", "STR_", "AGG_", "X_", "TEXT_")):
             assert f"BRW_{name} = {getattr(_lib, name)}" in header, name
-        if name.startswith("Q_"):
-            assert f"#define BRW_{name} {getattr(_lib, name)} " in header, name
+        if name.startswith(("Q_", "MAX_")):
+            assert re.search(rf"#define BRW_{name} {getattr(_lib, name)}\s", header), name
 
 
 def mixed(n: int, seed: int = 0) -> pa.Table:

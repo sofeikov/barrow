@@ -21,7 +21,7 @@
 | `city = 'Bern'` | **1** | 0 | **1** | **1** | 0 | **1** | **1** | 0 |
 | both | 0 | 0 | 0 | **1** | 0 | 0 | **1** | 0 |
 
-Two conditions with `AND` give two bitmaps. A bit of the result is 1 when it is 1 in both. A processor does that for 64 rows with one instruction.
+Two conditions with `AND` give two bitmaps. A bit of the result is 1 when it is 1 in both. A processor does that for 64 rows with one instruction. `OR` and `NOT` work on bitmaps too, with [a twist for each](#and-or-and-not).
 
 The bitmap is the only thing that a filter hands on. So the values themselves are never needed, as long as something else can produce the right bits. There are four ways to save work on them:
 
@@ -199,17 +199,56 @@ Text looks like the hard case. Strings have different lengths, and comparing the
 - **With zstd**, bytes cannot be compared. But the lengths are stored apart, so for `=` barrow decompresses only pieces of text that have a string of the right length.
 - **“contains” on text without a dictionary** is the slow case. barrow has to decompress every block that still has rows. Only when at most 128 rows are left in a block, it takes their strings alone.
 
+## AND, OR and NOT
+
+A filter can have several conditions. Joining their bitmaps is quick. The real question is how much of the second condition barrow can save when it knows the first.
+
+- **AND:** the second condition looks only at the rows that passed the first. All others are out already.
+- **OR:** it is the other way round. The second condition looks only at the rows that did *not* pass the first. All others are in already.
+
+Take `fare > 40 or city = 'Bern'` and the table at the top. The fare lets rows 1, 3, 4 and 6 through. So the city is asked only for rows 0, 2, 5 and 7, and it adds 0, 2 and 5. When no row of a block is open any more, barrow skips the block. When no row of the row group is open, it does not even open the next column.
+
+The bounds of the row group help an `OR` as well. If they say "every row" for one condition, the whole `OR` is true, and no value is read. If they say "no row", this condition falls away, and the others decide.
+
+**NOT looks trivial: turn every bit round. But that gives wrong answers when a value is missing.** Take a trip whose fare is not known, a **null**. Is it above 40? SQL says: unknown. Is it *not* above 40? Also unknown. So the trip belongs neither to `fare > 40` nor to `not (fare > 40)`. A bitmap has a 0 for this row. Turned round, the 0 becomes a 1, and the trip is in the answer.
+
+barrow therefore moves each `NOT` down to the single conditions before it starts:
+
+| You write | barrow tests |
+|---|---|
+| `not (a or b)` | `(not a) and (not b)` |
+| `not (a and b)` | `(not a) or (not b)` |
+| `not (not a)` | `a` |
+
+Then only single conditions have a "not", and each of them leaves out its own nulls. The rest of the filter is made of `AND` and `OR`, and for these a null is simply a row that did not pass.
+
+One more trap: `not (x > 5)` looks like `x <= 5`. With NaN, "not a number", it is not. NaN is not greater than 5, so it passes the first, and it is not smaller or equal either, so it fails the second. barrow keeps the comparison `x > 5` and turns its answer round, for the rows that have a value.
+
+[% set said = {
+  "two ranges": "Trips below 1 mile **or** above 20", "two columns": "A tip above 20 **or** a fare above 100", "two lists": "From **or** to one of two airports",
+  "text or number": "With a search phrase **or** from an advertisement", "two searches": "“google” in the address **or** “Google” in the title",
+  "OR of ANDs": "One region **and** an advertisement, **or** one website **and** a wide screen", "NOT IN": "**Not** from one of three regions"} %]
+Here are seven such filters, on taxi trips and page views. Each query counts the rows and adds up one column, on one thread, with files that are open and in memory:
+
+| Filter | Rows that pass | barrow | DuckDB, own file | DuckDB, zstd Parquet |
+|---|---|---|---|---|
+[% for r in data.conditions if r.threads == 1 %]
+| [[ said[r.query] ]] | [[ "%.1f" | format(100 * r.passed) ]]% | [[ r.ms.barrow | ms ]] | [[ r.ms.duckdb | ms ]] | [[ r.ms["duckdb on parquet"] | ms ]] |
+[% endfor %]
+
+These queries were chosen for their filters, and that is the work barrow does best. The [results](/report/results/) have the whole picture.
+
 ## Which condition goes first
 
-With several conditions, the order matters. The conditions that follow need not look at a block without any row left. So a cheap condition that removes many rows should go first.
+With several conditions, the order matters. With `AND`, the conditions that follow need not look at a block without any row left. So a cheap condition that removes many rows should go first. With `OR`, a cheap condition that lets many rows *through* should go first.
 
-`query` sorts the conditions for you, separately in each row group. It guesses two things. The first is the cost: a range of integers counts as 1, a comparison of floats or text as 3, and a search in text as 50. The second is the share of rows that will be left, for integers from the bounds in the footer. For text and floats it takes a fixed share, such as 0.1 for `=` and 0.4 for a search in text. The condition with the lowest value of
+barrow sorts the conditions for you, separately in each row group. It guesses two things. The first is the cost: a range of integers counts as 1, a comparison of floats or text as 3, and a search in text as 50. The second is the share of rows that will be left, for integers from the bounds in the footer. For text and floats it takes a fixed share, such as 0.1 for `=` and 0.4 for a search in text. In an `AND`, the condition with the lowest value of
 
 $$\frac{\text{cost}}{1.05 - \text{share}}$$
 
-goes first. Take `code <= 9` in a row group with codes from 0 to 99. It is guessed to leave a tenth of the rows, so it gets 1 / (1.05 − 0.1), about 1.1. A search in text gets 50 / (1.05 − 0.4), about 77, and has to wait. These are guesses, not measurements. If the values are not spread evenly between their bounds, the guess of the share is wrong. The answer is right in any order, and only the time changes.
+goes first. In an `OR` the rows that count are those that are *not* left, so the share is turned round, and barrow divides by 0.05 + share. Take `code <= 9` in a row group with codes from 0 to 99. It is guessed to leave a tenth of the rows, so it gets 1 / (1.05 − 0.1), about 1.1. A search in text gets 50 / (1.05 − 0.4), about 77, and has to wait. These are guesses, not measurements. If the values are not spread evenly between their bounds, the guess of the share is wrong. The answer is right in any order, and only the time changes.
 
-`scan`, which returns rows, sorts more simply. It takes tests for null first, then numbers, then text, and a search in text last. It does not guess how many rows are left. Conditions of the same kind stay in the order in which you write them, so write the one first that removes most rows.
+`scan`, which returns rows, uses the same order.
 
 ## Decode late
 
@@ -263,7 +302,7 @@ There is a gap in these measurements. The bounds of the blocks have no switch of
 - **Rows in no order.** The bounds decide nothing, and every packed value is compared. That is still quicker than decoding first, as taxi1 in the table shows, but it takes time for each row. With files that are already open, barrow's mean against DuckDB's own file is [[ data.summary.t1.open.mean | x ]] in the original order, and [[ data.shuffled.t1.open.mean | x ]] with all rows shuffled. It does not fall further, because DuckDB takes longer as well. It uses bounds too, and it loses them.
 - **Random numbers.** `noise` in the figure does not get smaller, so it is stored as plain 8-byte floats. There is nothing to translate and no block to rule out.
 - **Searches in long text that does not repeat.** All of it must be decompressed. [Chapter 4](/report/strings/) has the times.
-- **Questions that are not in the list.** barrow compares columns with constants, and joins conditions with `AND`. It has no `OR` except a list of values for one column (`isin`), no comparison of two columns, and no functions such as `lower(city)`. With SQL, [DuckDB answers these](/report/sql/) on the decoded columns.
+- **Questions that are not in the list.** barrow compares columns with constants, and joins these conditions with `AND`, `OR` and `NOT`. It has no comparison of two columns, and no functions such as `lower(city)`. With SQL, [DuckDB answers these](/report/sql/) on the decoded columns.
 
 ::: takeaway In short
 A filter needs a bitmap, not values. The bounds in the footer and in the blocks decide many rows without looking at them, if the data has some order. For the rest, barrow translates the constant into the encoding once, and compares many packed numbers with each instruction. Other columns are decoded only where a row has passed.

@@ -46,18 +46,56 @@ def _binary(op: int, a, b) -> Expr:
 
 
 class Condition:
-    """Tests that must all hold for a row."""
+    """What must hold for a row: a test of one column, or conditions joined with & (and), | (or) and ~ (not).
 
-    __slots__ = ("tests",)
+    As in SQL, a null satisfies neither a test nor its opposite. Only is_null() and not_null() say something about it."""
 
-    def __init__(self, tests: tuple):
-        self.tests = tests          # (column, operation, constants)
+    __slots__ = ("steps",)
 
-    def __and__(self, other):
-        return Condition(self.tests + other.tests) if isinstance(other, Condition) else NotImplemented
+    def __init__(self, steps: tuple):
+        # In postfix order. A test is (column, operation, constants), and what joins the `n` conditions before it (None, operation, n).
+        self.steps = steps
+
+    def __and__(self, other): return all_of([self, other]) if isinstance(other, Condition) else NotImplemented
+    def __or__(self, other): return any_of([self, other]) if isinstance(other, Condition) else NotImplemented
+
+    def __invert__(self):
+        op = self.steps[-1][1]
+        return Condition(self.steps[:-1] if op == _lib.OP_NOT else (*self.steps, (None, _lib.OP_NOT, 1)))
 
     def __bool__(self):
-        raise TypeError("a condition is neither true nor false: join conditions with &, and write a <= x <= b as x.between(a, b)")
+        raise TypeError("a condition is neither true nor false: join conditions with &, | and ~, and write a <= x <= b as x.between(a, b)")
+
+
+def all_of(conditions: list[Condition]) -> Condition:
+    """One or more conditions joined with &."""
+    return _joined(_lib.OP_AND, conditions)
+
+
+def any_of(conditions: list[Condition]) -> Condition:
+    """One or more conditions joined with |. x == 1 | x == 2 becomes x.isin([1, 2]): there may be thousands of them.
+    The lists are the last parts of the result, so that the next | finds them there."""
+    lists, others = {}, []
+    for c in conditions:
+        *steps, (_, last, n) = c.steps
+        if last != _lib.OP_OR:
+            steps, n = [*c.steps], 1
+        while n and steps[-1][1] in (_lib.OP_EQ, _lib.OP_IN):       # a test at the end of a part is all of it
+            name, _, constants = steps.pop()
+            lists.setdefault(name, []).extend(constants)
+            n -= 1
+        if n:
+            others.append(Condition((*steps, (None, _lib.OP_OR, n))))
+    return _joined(_lib.OP_OR, [*others, *(Condition(((name, _lib.OP_IN, tuple(some)),)) for name, some in lists.items())])
+
+
+def _joined(op: int, conditions: list[Condition]) -> Condition:
+    steps, n = [], 0
+    for c in conditions:
+        _, last, count = c.steps[-1]        # a & b & c is one AND of three
+        steps += c.steps[:-1] if last == op else c.steps
+        n += count if last == op else 1
+    return Condition(tuple(steps) if n == 1 else (*steps, (None, op, n)))
 
 
 class Column(Expr):
