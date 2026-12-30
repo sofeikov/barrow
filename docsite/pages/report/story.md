@@ -20,7 +20,7 @@ The history is public. It starts on 25 December 2026 with copied loops, one head
 | 1. The format | A file that opens without parsing, with bounds to skip by | A footer with fixed-size records, bounds for each row group and for blocks of 1,024 values, and checksums. [Chapter 2](/report/file/) |
 | 2. The encoder | Look at a sample, pick an encoding | Ten encodings that can be put inside of each other, chosen by estimated size. [Chapters 3](/report/numbers/) and [5](/report/choosing/) |
 | 3. Nulls and text | Missing values, dictionaries, short codes for text | All of that, and zstd for long text when you ask for it. [Chapter 4](/report/strings/) |
-| 4. The engine | Filter, group and join on encoded data, with threads | Works, with a small query language: one join, no `or`, no `having`. [Chapters 6](/report/filters/), [7](/report/engine/) and [8](/report/threads/) |
+| 4. The engine | Filter, group and join on encoded data, with threads | Works, with a small query language: one join, no `having`, no `count(distinct)`. [Chapters 6](/report/filters/), [7](/report/engine/) and [8](/report/threads/) |
 | 5. Access | Rows by number, and results for other programs | Works with pyarrow, polars and DuckDB. [Chapters 9](/report/rows/) and [10](/report/sql/) |
 
 The core has [[ parts.core | n ]] lines of C. The two largest parts are the encodings, with [[ total(["src/node.c", "src/node_num.c", "src/enc_num.c", "src/node_str.c", "src/fsst.c", "src/frames.c"]) ]], and the engine, with [[ parts.engine | n ]]. The Python layer has [[ parts.python | n ]] lines. The tests have [[ (parts.tests_c + parts.tests_py) | n ]].

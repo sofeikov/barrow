@@ -227,6 +227,31 @@ Times in milliseconds, 1 thread / 8 threads. The queries are the sum of one colu
 
 `bench/decimals.py` measures the two tables and the reading, and `bench/results/decimals.json` has the numbers. Other programs used the computer at the same time, so each time is the fastest of 60 rounds.
 
+## What OR and NOT bring
+
+At first, a filter could only join its conditions with AND. `query` and `scan` refused an OR between two columns, and in SQL pyarrow tested it on decoded columns. Now barrow tests AND, OR and NOT in any mix, also in joins, scans, polars and SQL. The files did not change. Decisions 92 to 97 have the details.
+
+Seven queries, each with a count and one sum, on the taxi file and the ClickBench file. Times in milliseconds, 1 thread / 8 threads, with files that are open and in memory. The last column is SQL through `bw.dataset`.
+
+| Filter | Rows that pass | barrow | DuckDB file | DuckDB on Parquet | DuckDB on barrow |
+|---|---|---|---|---|---|
+| `trip_distance < 1 OR trip_distance > 20` | 27.8% | **12.4** / **2.29** | 73.4 / 16.4 | 124 / 31.2 | 73.7 / 21.7 |
+| `tip_amount > 20 OR fare_amount > 100` | 0.1% | **3.37** / **0.86** | 85.4 / 18.3 | 157 / 32.8 | 77.3 / 23.7 |
+| `pickup_location_id IN (132, 138) OR dropoff_location_id IN (132, 138)` | 6.4% | **9.11** / **1.61** | 91.2 / 21.4 | 194 / 42.7 | 11.0 / 5.36 |
+| `SearchPhrase <> '' OR AdvEngineID <> 0` | 10.5% | **1.68** / **0.47** | 12.9 / 4.51 | 36.9 / 15.5 | 3.41 / 2.97 |
+| `URL LIKE '%google%' OR Title LIKE '%Google%'` | 0.1% | **18.8** / **3.65** | 143 / 25.9 | 358 / 84.3 | 146 / 37.7 |
+| `(RegionID = 229 AND AdvEngineID <> 0) OR (CounterID = 62 AND ResolutionWidth > 1900)` | 8.1% | **1.41** / **0.38** | 8.48 / 2.76 | 17.8 / 6.23 | 3.09 / 2.58 |
+| `RegionID NOT IN (229, 2, 208)` | 47.3% | **2.64** / **0.53** | 9.48 / 2.92 | 13.0 / 4.81 | 4.33 / 2.69 |
+
+- **barrow is faster on all seven**, against DuckDB's own file by 3.6x to 25x on one thread. We chose queries that spend their time in the filter, and that is what barrow does best. barrow also keeps dictionaries of an open file in memory, and DuckDB's times include its planning. So do not read this as a mean over all queries.
+- **SQL gains where DuckDB hands over the filter.** That is so for four of the seven. With the version before, the two lists took 235 / 277 ms, and `SearchPhrase <> '' OR AdvEngineID <> 0` took 32 / 34 ms, because pyarrow tested them.
+- **For the other three, SQL stays as slow as before.** DuckDB 2.0 hands over no `>` on floats and no `LIKE`, and one such part keeps the whole OR. `where` of `bw.dataset` is the way around it.
+- **An OR costs about as much as its parts, or less.** The second condition looks only at rows that did not pass the first. On one thread, the two lists take 9.11 ms together, and 6.78 and 4.26 ms alone. Over the six filters with an OR, the time is between 18% less and 4% more than the sum of the parts.
+- **Queries without OR and NOT take as long as before.** Over the benchmark queries, the CPU time is 0.4% higher on average, on one thread. The five that looked worst were measured again. Four are equal or faster, and one takes 0.26 ms and not 0.25.
+- **This opens none of the 17 ClickBench queries that `query` cannot express.** They need `count(distinct)`, `having` or computed keys as well.
+
+`bench/conditions.py` measures the table, and `bench/results/conditions.json` has the numbers. Other programs used the computer heavily at the same time, so each time is the fastest of 15 rounds.
+
 ## Reading into Arrow
 
 Time in ms, 1 thread / 8 threads, plain strings, files in memory. DuckDB was not measured as a reader.
@@ -369,7 +394,7 @@ One wrong result was found and fixed before the reviews. It appeared only with t
 ### Known limits
 
 - **Damage after the check is not noticed.** An open file checks each chunk once. When another program changes the file after that, a result can be wrong without an error.
-- **Queries:** no `or`, `not`, `having`, `offset` or `count(distinct)`, no computed group keys, no comparison of two columns, and no sorting of plain rows. A query has at most one inner join on one key.
+- **Queries:** no `having`, `offset` or `count(distinct)`, no computed group keys, no comparison of two columns, and no sorting of plain rows. A query has at most one inner join on one key.
 - **Types:** list and struct columns are refused. A decimal must fit into 64 bits without its point, so it may have 18 digits.
 - **Different from DuckDB:** `x > 5` does not find NaN, and a sum of integers beyond 64 bits is an error.
 - **Parallel work:** all 42 queries together get 4.9x faster with 8 threads, with a new handle and with an open file. DuckDB gets 4.7x. One thread adds sums of floats in a row group, so that results do not depend on the threads. Queries with very many groups gain little.
@@ -401,7 +426,7 @@ In order of value:
 ## Where things are
 
 - [README](../README.md): build and use.
-- [DECISIONS.md](DECISIONS.md): 89 decisions with reasons.
+- [DECISIONS.md](DECISIONS.md): 95 decisions with reasons.
 - [FORMAT.md](FORMAT.md): the file format.
 - [reviews/](reviews): the full review reports and the list of fixes.
 - `bench/`: all scripts. `bench/results/`: the raw numbers, with those of the x86-64 desktop in `x86-64/`. The files `*_checked.json` are with checksums. `bench/summary.py` computes the means.

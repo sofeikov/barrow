@@ -241,7 +241,7 @@ DuckDB agrees with most of this, but not with all. For the last filter it counts
 
 ## What a query cannot say
 
-The query language of barrow is small. It has filters joined by "and", the five aggregates, simple arithmetic inside of them, groups by columns, one join, and an order of the groups with a limit. It has no "or" and no "not", no `HAVING`, no `OFFSET`, no `count(DISTINCT …)`, no groups by a computed value, no comparison of two columns, and no sorting of plain rows. 17 of the 43 queries of ClickBench need something that barrow cannot say, and 4 more run here in a simpler form.
+The query language of barrow is small. It has filters with "and", "or" and "not", the five aggregates, simple arithmetic inside of them, groups by columns, one join, and an order of the groups with a limit. It has no `HAVING`, no `OFFSET`, no `count(DISTINCT …)`, no groups by a computed value, no comparison of two columns, and no sorting of plain rows. 17 of the 43 queries of ClickBench need something that barrow cannot say, and 4 more run here in a simpler form.
 
 For all of these, there is [DuckDB on top of a barrow file](/report/sql/). barrow then reads and filters, and DuckDB does the rest.
 

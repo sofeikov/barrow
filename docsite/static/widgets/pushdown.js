@@ -1,7 +1,7 @@
-// Who tests which part of a WHERE when DuckDB reads a barrow file: barrow on the encoded data, pyarrow on the rows that are
-// left, or DuckDB on the decoded columns.
+// Who tests which part of a WHERE when DuckDB reads a barrow file: barrow on the encoded data, or DuckDB on the decoded
+// columns. pyarrow may stand between them, but it has nothing to do in any of these.
 //
-// The reader picks a condition. The figure shows the way of the rows through the three programs, what each of them tests,
+// The reader picks a condition. The figure shows the way of the rows through the two programs, what each of them tests,
 // how many rows go on, and why the work is divided like this. Nothing is computed here: docsite/record_pushdown.py ran every
 // condition on a table of made-up trips, and read the division from `last_scan` and from DuckDB's EXPLAIN.
 //
@@ -12,7 +12,6 @@ import { table } from "./charts.js";
 
 const STAGES = [
   { key: "barrow", name: "barrow", place: "on the encoded data", idle: "Nothing to test: it decodes the columns and hands out every row." },
-  { key: "pyarrow", name: "pyarrow", place: "on the rows that are left", idle: "Not needed." },
   { key: "duckdb", name: "DuckDB", place: "on decoded columns", idle: "Nothing left to test." },
 ];
 
@@ -21,10 +20,9 @@ export const css = `
 .pd-controls select { width: 100%; font-family: var(--mono); font-size: .82rem; text-overflow: ellipsis; }
 .pd-sql { background: var(--code-bg); border: 1px solid var(--rule); border-radius: 10px; padding: .8rem 1rem; font-family: var(--mono); font-size: .84rem; line-height: 2; overflow-wrap: anywhere; }
 .pd-sql span { display: inline; padding-bottom: .16rem; border-bottom: 3px solid var(--rule-strong); }
-.pd-sql .barrow { border-color: var(--c-barrow); } .pd-sql .pyarrow { border-color: var(--c-other); } .pd-sql .duckdb { border-color: var(--c-duckdb); }
-.pd-sql .both { border-image: linear-gradient(90deg, var(--c-barrow) 50%, var(--c-other) 50%) 1; }
+.pd-sql .barrow { border-color: var(--c-barrow); } .pd-sql .duckdb { border-color: var(--c-duckdb); }
 .pd-stage { display: grid; grid-template-columns: 11rem minmax(0, 1fr); gap: .3rem 1.1rem; align-items: center; border: 1px solid var(--rule-strong); border-left-width: 4px; border-radius: 10px; padding: .7rem .9rem; background: var(--bg-raised); }
-.pd-stage.barrow { border-left-color: var(--c-barrow); } .pd-stage.pyarrow { border-left-color: var(--c-other); } .pd-stage.duckdb { border-left-color: var(--c-duckdb); }
+.pd-stage.barrow { border-left-color: var(--c-barrow); } .pd-stage.duckdb { border-left-color: var(--c-duckdb); }
 .pd-stage b { display: block; font-size: .95rem; font-weight: 680; }
 .pd-stage small { display: block; font-size: .78rem; color: var(--muted); }
 .pd-stage.idle { border-style: dashed; border-left-style: solid; border-left-color: var(--rule-strong); background: transparent; }
@@ -43,8 +41,7 @@ export const css = `
 `;
 
 const words = (e) => (e.where ? `bw.dataset(…, ${e.where})` : e.sql.map(([text]) => text).join(""));
-const plain = (text) => text.replace(/^\((.*)\)$/s, "$1").replaceAll(" 00:00:00.000000", "");
-const tested = (e, key) => (key === "pyarrow" ? (e.pyarrow ? [plain(e.pyarrow)] : []) : e[key].map((t) => t.replaceAll(" 00:00:00'", "'")));
+const tested = (e, key) => e[key].map((t) => t.replaceAll(" 00:00:00'", "'"));
 
 export default async function mount(el) {
   const { entries, columns } = await loadData("pushdown");
@@ -72,21 +69,21 @@ export default async function mount(el) {
       parts.push(h("div", { class: `pd-stage ${s.key} ${tests.length ? "" : "idle"}`.trim() },
         h("div", {}, h("b", {}, s.name), h("small", {}, s.place)),
         tests.length ? h("div", { class: "pd-tests" }, tests.map((t) => h("div", {}, t))) : h("div", { class: "pd-idle" }, s.idle)),
-      flow(e.rows[i + 1], i === 2 ? "in the answer" : "rows go on"));
+      flow(e.rows[i + 1], i === 1 ? "in the answer" : "rows go on"));
     });
     stage.replaceChildren(...parts);
     why.textContent = e.why;
     skipped.set(`${e.row_groups[0]} of ${e.row_groups[1]}`);
     out.set(fmtN(e.rows[1]));
     width.set(`${e.columns.length} of ${columns.length}`);
-    answer.set(fmtN(e.rows[3]));
+    answer.set(fmtN(e.rows[2]));
   }
 
   const cell = (e, key) => tested(e, key).join(" and ") || "–";
   el.append(
     h("div", { class: "pd-controls" }, h("label", { class: "w-label", for: "pd-select" }, "Condition"), select),
     sql, stage, why, h("div", { class: "w-readout" }, skipped, out, width, answer),
-    table(["Condition", "barrow tests", "pyarrow tests", "DuckDB tests", "Rows from barrow", "Answer"],
-      entries.map((e) => [words(e), cell(e, "barrow"), cell(e, "pyarrow"), cell(e, "duckdb"), fmtN(e.rows[1]), fmtN(e.rows[3])]), "Show all conditions as a table"));
+    table(["Condition", "barrow tests", "DuckDB tests", "Rows from barrow", "Answer"],
+      entries.map((e) => [words(e), cell(e, "barrow"), cell(e, "duckdb"), fmtN(e.rows[1]), fmtN(e.rows[2])]), "Show all conditions as a table"));
   draw(entries[start]);
 }

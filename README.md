@@ -61,7 +61,8 @@ f.query(
     group_by=["city"],
 )                                        # Leeds: 1 trip, 60. York: 2 trips, 66
 
-f.scan(["city", "fare"], where=col("fare") > 20).to_arrow()   # rows, as an Arrow table
+dear_or_short = (col("fare") > 20) | ~(col("distance") > 2)
+f.scan(["city", "fare"], where=dear_or_short).to_arrow()      # rows, as an Arrow table
 f.take([4, 0], ["city"])                                      # single rows by number
 ```
 
@@ -143,13 +144,13 @@ An open file is fast because it keeps text dictionaries in memory. [Chapter 9](h
 |---|---|
 | **Types** | integers of 8 to 64 bits, `float32`, `float64`, exact decimals of up to 18 digits, booleans, strings, binary, dates, times, timestamps, durations, each with nulls |
 | **Encodings** | bit-packing with a base for each block, differences, patches for outliers, decimals, common divisors, runs, one frequent value, sorted dictionaries with shared prefixes, FSST for text, zstd on request. They nest, and the writer chooses |
-| **Filters** | comparisons of a column with constants, `between`, `isin`, nulls, *starts with*, *contains* and *does not contain*, joined with *and* |
+| **Filters** | comparisons of a column with constants, `between`, `isin`, nulls, *starts with* and *contains*, joined with *and*, *or* and *not* |
 | **Queries** | `count`, `sum`, `avg`, `min`, `max`, also of expressions such as `fare * (1 - extra)`, `group by` on several keys, `order by`, `limit`, one join |
 | **SQL** | all that DuckDB can do, through `bw.dataset` |
 | **Exchange** | Arrow tables and streams, polars, pandas, DuckDB, without a copy where the layout allows it |
 | **Threads** | row groups are shared, and so are parts of a row group. Every value of a result has the same bits for any number of threads |
 
-What it does not have: SQL of its own, *or* across columns, `count(distinct)`, `having`, more than one join in a query, updates of a file, and columns of the types list and struct. DuckDB fills the gaps in the queries.
+What it does not have: SQL of its own, `count(distinct)`, `having`, more than one join in a query, updates of a file, and columns of the types list and struct. DuckDB fills the gaps in the queries.
 
 ## Why trust it
 
@@ -159,7 +160,7 @@ What it does not have: SQL of its own, *or* across columns, `count(distinct)`, `
 | **Same results without the tricks** | Each query also runs with each idea switched off, and with 1 and 8 threads. |
 | **Damage is found** | Each chunk and the footer have a checksum. The tests change one byte in every region of a file, and each way to read it gives an error or the right result. |
 | **Memory-safe by test** | The C tests read damaged bytes under AddressSanitizer and UndefinedBehaviorSanitizer. |
-| **Decisions are written down** | [89 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
+| **Decisions are written down** | [95 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
 
 And why not to: AI agents wrote this code and these documents, and no person has reviewed all of it. Do not keep your only copy of any data in a `barrow` file.
 

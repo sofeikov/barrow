@@ -137,7 +137,7 @@ f.query([bw.count(), bw.avg("fare")]).to_pylist()
 [{'count': 1000000, 'avg_fare': 10.99502725}]
 ```
 
-**Filter.** `where` takes conditions on columns. Join them with `&`, and put each one in parentheses:
+**Filter.** `where` takes conditions on columns. Join them with `&` for *and* and `|` for *or*, turn one round with `~`, and put each one in parentheses:
 
 ```python
 f.query([bw.count(), bw.avg("fare")],
@@ -146,6 +146,17 @@ f.query([bw.count(), bw.avg("fare")],
 
 ```text
 [{'count': 3792, 'avg_fare': 32.69969672995781}]
+```
+
+Trips that are very short or paid in cash, but not those with four passengers:
+
+```python
+short_or_cash = (col("distance") < 1) | (col("payment") == "cash")
+f.query(bw.count(), where=short_or_cash & ~(col("passengers") == 4)).to_pylist()
+```
+
+```text
+[{'count': 351043}]
 ```
 
 **Group.** One result for each payment type. polars prints it more nicely:
@@ -257,7 +268,7 @@ It decodes only these rows, or a little around them ([chapter 9](/report/rows/))
 
 ## The same in SQL and polars
 
-`f.query` is small on purpose. It has no `or`, no `having` and no `count(distinct)`. DuckDB has all of that, and can work on the file:
+`f.query` is small on purpose. It has no `having` and no `count(distinct)`. DuckDB has all of that, and can work on the file:
 
 ```python
 import duckdb
@@ -308,7 +319,7 @@ polars gets a *lazy frame*: a query that runs only when you call `collect`. Its 
 | If you want to ... | use ... |
 |---|---|
 | count, add up or average, by group, with simple conditions | `f.query`. It is mostly the fastest way, often two to three times as fast as the same in SQL |
-| use `or`, `having`, `count(distinct)`, windows, or any other SQL | `bw.dataset` and DuckDB |
+| use `having`, `count(distinct)`, windows, or any other SQL | `bw.dataset` and DuckDB |
 | search in text and then use SQL | `bw.dataset(path, col("url").contains("..."))` |
 | join two files on one key | `f.query` with `bw.Join`. Through DuckDB it can be [very slow](/report/sql/#joins-or-what-happens-when-nobody-knows-the-size) |
 | work with polars expressions | `bw.scan_polars` |
@@ -362,7 +373,7 @@ DuckDB runs the same SQL on both files. The times change a little from run to ru
 
 **Some types are refused.** Lists, structs, half floats and binary of a fixed length raise a `BarrowError` that names the column. Integers, floats, decimals, booleans, text, binary, dates, times, timestamps and durations work. A column of categories comes back as plain text.
 
-**Some questions are refused.** `f.query` has no `or`, `not`, `having`, `offset` or `count(distinct)`, and it cannot compare two columns. If you write `and` for `&`, you get an error and not half of your filter. SQL is the way around all of these.
+**Some questions are refused.** `f.query` has no `having`, `offset` or `count(distinct)`, and it cannot compare two columns. If you write `and` for `&` or `or` for `|`, you get an error and not half of your filter. SQL is the way around all of these.
 
 **Money is exact.** A column of decimals stays exact, and so do its sums. Compare it with `Decimal("19.99")` and not with the float `19.99`, which is a slightly smaller number. barrow raises an error for such a float. [More about decimals](/api/#decimals).
 
