@@ -279,7 +279,7 @@ bw.sql("""
 """)
 ```
 
-DuckDB reads the text, and barrow's engine answers the query when it can. This one it can. It has no `median`, and no `count(distinct)` by groups, so DuckDB answers a query with one of those, over the same file:
+DuckDB reads the text, and barrow's engine answers the query when it can. This one it can. It has no `median`, so DuckDB answers a query with one, over the same file:
 
 ```python
 query = """
@@ -313,7 +313,7 @@ bw.explain(query, trips="trips.brw")
 ```
 
 ```text
-DuckDB answers it. barrow does not do this: count(DISTINCT) by groups.
+DuckDB answers it. barrow does not do this: the aggregate median.
 ```
 
 If you work with DuckDB anyway, a file can be a table on your own connection, next to the others there. DuckDB finds the Python variable `trips` by itself:
@@ -341,8 +341,8 @@ polars gets a *lazy frame*: a query that runs only when you call `collect`. Its 
 
 | If you want to ... | use ... |
 |---|---|
-| count, add up or average, by group, with simple conditions | `f.query`. It is the fastest way |
-| ask the same in SQL, or use `having`, `count(distinct)`, windows, or any other SQL | `bw.sql`. It takes about a millisecond more than `f.query` where barrow answers, because DuckDB reads the text first |
+| count, count different values, add up or average, by group, with simple conditions | `f.query`. It is the fastest way |
+| ask the same in SQL, or use `having`, `median`, windows, or any other SQL | `bw.sql`. It takes about a millisecond more than `f.query` where barrow answers, because DuckDB reads the text first |
 | join two files on one key | `bw.sql`, or `f.query` with `bw.Join` |
 | use a file next to other tables in DuckDB | `bw.dataset` on your connection. Joins can be [very slow](/report/sql/#joins-or-what-happens-when-nobody-knows-the-size) there |
 | work with polars expressions | `bw.scan_polars` |
@@ -395,7 +395,7 @@ The same SQL runs on both files, in DuckDB on the first and in barrow on the sec
 
 **Some types are refused.** Lists, structs, half floats and binary of a fixed length raise a `BarrowError` that names the column. Integers, floats, decimals, booleans, text, binary, dates, times, timestamps and durations work. A column of categories comes back as plain text.
 
-**Some questions are refused.** `f.query` has no `having`, `offset` or `count(distinct)`, and it cannot compare two columns. If you write `and` for `&` or `or` for `|`, you get an error and not half of your filter. SQL is the way around all of these.
+**Some questions are refused.** `f.query` has no `having` and no `offset`, and it cannot compare two columns. If you write `and` for `&` or `or` for `|`, you get an error and not half of your filter. SQL is the way around all of these.
 
 **Money is exact.** A column of decimals stays exact, and so do its sums. Compare it with `Decimal("19.99")` and not with the float `19.99`, which is a slightly smaller number. barrow raises an error for such a float. [More about decimals](/api/#decimals).
 

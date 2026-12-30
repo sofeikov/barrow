@@ -20,7 +20,7 @@ barrow is a columnar file format and a small query engine, built on the kernels 
 
 All means of speed-ups are geometric means. These limits belong next to the numbers:
 
-- barrow's own `query` cannot run 17 of the 43 ClickBench queries. Four more ran in a simpler form, in both systems. DuckDB is a full SQL system, and barrow is not. As SQL all 43 run on barrow files, 18 of them in DuckDB: see "SQL".
+- barrow's own `query` cannot run 9 of the 43 ClickBench queries. Four more ran in a simpler form, in both systems. DuckDB is a full SQL system, and barrow is not. As SQL all 43 run on barrow files, 12 of them with the help of DuckDB: see "SQL".
 - 11 of the 33 queries were written for this project: 7 on taxi data and 4 on synthetic sensor data. The sensor data is smooth and suits barrow.
 - The files have 2 to 15 million rows and fit into memory. ClickBench here means 2 of its 100 files.
 - The speeds come from one Apple M1 Pro, except in the part "On x86-64". Other programs used less than 10% of it, but differences of a few percent are noise.
@@ -259,7 +259,7 @@ Seven queries, each with a count and one sum, on the taxi file and the ClickBenc
 - **An OR costs about as much as its parts, or less.** The second condition looks only at rows that did not pass the first. On one thread, the two lists take 9.11 ms together, and 6.78 and 4.26 ms alone. Over the six filters with an OR, the time is between 18% less and 4% more than the sum of the parts.
 - **Long lists of numbers became quicker, also without OR and NOT.** On 2 million random numbers, `NOT IN` with 90 constants takes 7 ms in SQL on one thread, and took 28 ms before. Lists of 17 to 32,768 numbers gain.
 - **Queries without OR and NOT take about as long as before.** Over the benchmark queries on one thread, the CPU time was 0.4% to 1.6% higher on average, in three runs. Queries of a millisecond or more were at most 4% slower. Some very short ones lose 0.01 ms, which is 5% of sens2.
-- **This opens none of the 17 ClickBench queries that `query` cannot express.** They need `count(distinct)`, `having` or computed keys as well.
+- **This opened none of the ClickBench queries that `query` could not express then.** They needed `count(distinct)`, `having` or computed keys as well.
 
 `bench/conditions.py` measures the table, and `bench/results/conditions.json` has the numbers. Other programs used the computer heavily at the same time, so each time is the fastest of 15 rounds.
 
@@ -405,7 +405,7 @@ One wrong result was found and fixed before the reviews. It appeared only with t
 ### Known limits
 
 - **Damage after the check is not noticed.** An open file checks each chunk once. When another program changes the file after that, a result can be wrong without an error.
-- **Queries:** no `having`, `offset` or `count(distinct)`, no computed group keys, no comparison of two columns, and no sorting of plain rows. A query has at most one inner join on one key.
+- **Queries:** no `having` or `offset`, no computed group keys, no comparison of two columns, and no sorting of plain rows. A query has at most one inner join on one key.
 - **Types:** list and struct columns are refused. A decimal must fit into 64 bits without its point, so it may have 18 digits.
 - **Different from DuckDB:** `x > 5` does not find NaN, and a sum of integers beyond 64 bits is an error.
 - **Parallel work:** all 42 queries together get 4.9x faster with 8 threads, with a new handle and with an open file. DuckDB gets 4.7x. One thread adds sums of floats in a row group, so that results do not depend on the threads. Queries with very many groups gain little.

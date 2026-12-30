@@ -20,7 +20,7 @@ The history is public. It starts on 25 December 2026 with copied loops, one head
 | 1. The format | A file that opens without parsing, with bounds to skip by | A footer with fixed-size records, bounds for each row group and for blocks of 1,024 values, and checksums. [Chapter 2](/report/file/) |
 | 2. The encoder | Look at a sample, pick an encoding | Ten encodings that can be put inside of each other, chosen by estimated size. [Chapters 3](/report/numbers/) and [5](/report/choosing/) |
 | 3. Nulls and text | Missing values, dictionaries, short codes for text | All of that, and zstd for long text when you ask for it. [Chapter 4](/report/strings/) |
-| 4. The engine | Filter, group and join on encoded data, with threads | Works, with a small query language: one join, no `having`, no `count(distinct)`. [Chapters 6](/report/filters/), [7](/report/engine/) and [8](/report/threads/) |
+| 4. The engine | Filter, group and join on encoded data, with threads | Works, with a small query language: one join, no `having`, no groups by a calculated value. [Chapters 6](/report/filters/), [7](/report/engine/) and [8](/report/threads/) |
 | 5. Access | Rows by number, and results for other programs | Works with pyarrow, polars and DuckDB. [Chapters 9](/report/rows/) and [10](/report/sql/) |
 
 The core has [[ parts.core | n ]] lines of C. The two largest parts are the encodings, with [[ total(["src/node.c", "src/node_num.c", "src/enc_num.c", "src/node_str.c", "src/fsst.c", "src/frames.c"]) ]], and the engine, with [[ parts.engine | n ]]. The Python layer has [[ parts.python | n ]] lines. The tests have [[ (parts.tests_c + parts.tests_py) | n ]].
@@ -79,7 +79,7 @@ A bug gives a wrong number. A bad benchmark gives a right number that says the w
 
 The first table had 26 queries, and barrow won all 26. A reviewer found no trick in the times, and still called the claim misleading.
 
-The question was who had chosen the queries. The list had only what the engine could run. ClickBench has 43 queries, and barrow's own query language cannot express 17 of them. But some that it can express were missing too. A note called the missing ones trivial, or close to one in the list. One of them was number 29, and barrow lost it by a factor of 7. Also, all files were in memory, and the rows lay in an order that suits barrow. With files that came from the disk, barrow won only 7 of 14 queries.
+The question was who had chosen the queries. The list had only what the engine could run. ClickBench has 43 queries, and barrow's own query language could not express 17 of them then. But some that it could express were missing too. A note called the missing ones trivial, or close to one in the list. One of them was number 29, and barrow lost it by a factor of 7. Also, all files were in memory, and the rows lay in an order that suits barrow. With files that came from the disk, barrow won only 7 of 14 queries.
 
 The disk was a real weakness, and one hint to the operating system fixed it ([decision 32](/decisions/#n32)). The list got queries that were written to hurt barrow, and those of ClickBench that were missing. [bench/queries.py](repo:bench/queries.py) now names each one that is left out, with the reason.
 
@@ -127,6 +127,7 @@ The first version was complete on 26 December. More additions followed. Each one
 | [Exact decimals](/decisions/#n82) | A sum of prices was a float, and could be off by a cent | A single value must fit into 64 bits |
 | [OR and NOT in filters](/report/filters/) | One OR in SQL sent the whole condition to DuckDB | More rules for what may skip a block |
 | [SQL on barrow's own engine](/report/sql/#answering-a-query-that-barrow-cannot-read) | Through DuckDB, groups and sums work on decoded data | Each query pays 1 to 2 ms for its plan |
+| [`count(distinct x)` by groups](/report/engine/#how-many-different-ones) | Six ClickBench queries went to DuckDB for it | 16 bytes of memory for each different pair of group and value |
 
 ## The code as a course
 
@@ -138,7 +139,7 @@ barrow is small enough to read in full, and large enough to be real. This order 
 | 2 | [node.c](repo:src/node.c), [enc_num.c](repo:src/enc_num.c), [node_num.c](repo:src/node_num.c) without its filters | [[ total(["src/node.c", "src/enc_num.c", "src/node_num.c"]) ]] | Add an encoding |
 | 3 | The filters in the same file, then [filter.c](repo:src/filter.c), [exec_scan.c](repo:src/exec_scan.c) and [scan.c](repo:src/scan.c) | [[ total(["src/filter.c", "src/exec_scan.c", "src/scan.c"]) ]] | Switch block bounds off, and measure |
 | 4 | [fsst.c](repo:src/fsst.c), [node_str.c](repo:src/node_str.c) | [[ total(["src/fsst.c", "src/node_str.c"]) ]] | Decompress one FSST text in Python |
-| 5 | [exec.h](repo:src/exec.h), [exec.c](repo:src/exec.c), [exec_group.c](repo:src/exec_group.c), [exec_agg.c](repo:src/exec_agg.c), [exec_join.c](repo:src/exec_join.c) | [[ total(["src/exec.h", "src/exec.c", "src/exec_group.c", "src/exec_agg.c", "src/exec_join.c"]) ]] | Add `offset` to a query |
+| 5 | [exec.h](repo:src/exec.h), [exec.c](repo:src/exec.c), [exec_group.c](repo:src/exec_group.c), [exec_agg.c](repo:src/exec_agg.c), [exec_distinct.c](repo:src/exec_distinct.c), [exec_join.c](repo:src/exec_join.c) | [[ total(["src/exec.h", "src/exec.c", "src/exec_group.c", "src/exec_agg.c", "src/exec_distinct.c", "src/exec_join.c"]) ]] | Add `offset` to a query |
 | 6 | [file.py](repo:python/barrow/file.py), [duckdb.py](repo:python/barrow/duckdb.py) | [[ total(["python/barrow/file.py", "python/barrow/duckdb.py"]) ]] | Print the conditions that DuckDB hands over |
 
 **1. A reader for the footer.** The first step teaches the most for each line. This start works, and it uses only the standard library:
