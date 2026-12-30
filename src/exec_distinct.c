@@ -12,7 +12,7 @@
 
 /* The runs of one worker are merged when they have so many pairs, or half as many of strings, and again when they
  * have twice as many as were left then. So a worker keeps at most two or three times as many pairs as there are
- * different ones. The first SAMPLE parts show whether it is worth it: equal pairs are in the same part. */
+ * different ones, or this number if that is more. The first SAMPLE parts show whether it is worth it: equal pairs are in the same part. */
 #define MANY_ASIDE (UINT64_C(1) << 22)
 #define SAMPLE 4
 /* With so many groups or fewer, each worker has counts of its own. */
@@ -151,7 +151,7 @@ static int forget_strings(x_worker *w, int d)
 {
     x_pairs *p = &w->pairs[d];
     const x_reader *reader = &w->reader[w->x->nkeys + d];
-    if (p->s.copied || !brw_x_seldom(&p->text, p->s.n, true)) return 0;
+    if (p->s.copied || !brw_x_seldom(&p->text, p->s.n)) return 0;
     for (pair_run *r = p->runs; r; r = r->next) {
         if (!r->s) continue;
         if (!(r->sv = malloc(brw_max(r->n, 1) * sizeof *r->sv))) return out_of_memory();
@@ -213,7 +213,7 @@ static int set_aside(x_worker *w, int d)
 static int set_aside_if_large(x_worker *w, int d)
 {
     x_pairs *p = &w->pairs[d];
-    if (!brw_x_seldom(&p->use, p->n, true)) return 0;
+    if (!brw_x_seldom(&p->use, p->n)) return 0;
     p->nloose = brw_x_all_new(&p->use, p->n) ? p->nloose + 1 : 0;
     if (set_aside(w, d)) return -1;
     p->loose = p->nloose % LOOSE_RUNS != 0;

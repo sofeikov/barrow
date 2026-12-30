@@ -268,7 +268,7 @@ def test_wrong_requests(f, zones):
         (TypeError, "only text", lambda: f.scan(where=c.contains(1))), (TypeError, "made with col", lambda: f.scan(where=True)),
         (TypeError, "made with col", lambda: f.scan(where=bw.dim("borough") == "EWR")), (TypeError, "not the name", lambda: f.scan([1])),
         (TypeError, "group keys are in the result", lambda: f.query(["zone"])), (TypeError, "name of a column or an expression", lambda: bw.sum(1)),
-        (TypeError, "count_distinct takes a column, not an expression", lambda: bw.count_distinct(c + 1)), (TypeError, "count_distinct takes", lambda: bw.count_distinct(5)),
+        (TypeError, "count_distinct takes a column or its name, not an expression", lambda: bw.count_distinct(c + 1)), (TypeError, "count_distinct takes a column or its name, not 5", lambda: bw.count_distinct(5)),
         (ValueError, "there is no join", lambda: f.query(bw.count(), group_by=[bw.dim("borough")])), (TypeError, "barrow.Join", lambda: f.query(bw.count(), join=zones)),
         (ValueError, "the result has zone, count", lambda: f.query(bw.count(), group_by="zone", order_by="fare")),
         (ValueError, "1 aggregates", lambda: f.query(bw.count(), group_by="zone", order_by=1)), (ValueError, "order_by is -1", lambda: f.query(bw.count(), order_by=-1)),

@@ -368,7 +368,9 @@ static int set_aside_if_large(x_worker *w)
 {
     x_groups *g = &w->g;
     uint64_t n = g->stay ? g->nlocal : g->n;
-    if (!brw_x_seldom(&g->use, n, w->x->ndistinct > 0 && !w->x->ordered)) return 0;
+    if (!brw_x_many(&g->use, n)) return 0;
+    /* Pairs that go with the groups wait for their last numbers, so equal ones pile up until the end. */
+    if (w->x->ndistinct && !w->x->ordered && brw_x_from_few(&g->use, n)) return 0;
     g->nloose = brw_x_all_new(&g->use, n) ? g->nloose + 1 : 0;
     if (set_aside(w)) return -1;
     g->loose = g->nloose % LOOSE_RUNS != 0;

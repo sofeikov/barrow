@@ -1,8 +1,8 @@
 """The queries, each as SQL (for DuckDB and polars) and as a barrow call.
 
 `{t}` stands for the table. ClickBench queries keep their official numbers, counted from 0. The taxi, sensor
-and "adv" queries are ours. The "adv" queries were chosen to be bad for barrow. A query that barrow cannot
-express is not in the list, and that is 17 of the 43 in ClickBench: see SKIPPED."""
+and "adv" queries are ours. The "adv" queries were chosen to be bad for barrow. A query that barrow could
+not express when the list was made is not in it. It still cannot express 9 of the 43 in ClickBench: see SKIPPED."""
 
 import datetime as dt
 from dataclasses import dataclass

@@ -127,7 +127,7 @@ The first version was complete on 26 December. More additions followed. Each one
 | [Exact decimals](/decisions/#n82) | A sum of prices was a float, and could be off by a cent | A single value must fit into 64 bits |
 | [OR and NOT in filters](/report/filters/) | One OR in SQL sent the whole condition to DuckDB | More rules for what may skip a block |
 | [SQL on barrow's own engine](/report/sql/#answering-a-query-that-barrow-cannot-read) | Through DuckDB, groups and sums work on decoded data | Each query pays 1 to 2 ms for its plan |
-| [`count(distinct x)` by groups](/report/engine/#how-many-different-ones) | Six ClickBench queries went to DuckDB for it | 16 bytes of memory for each different pair of group and value |
+| [`count(distinct x)` by groups](/report/engine/#how-many-different-ones) | Six ClickBench queries went to DuckDB for it | Memory for each different pair of group and value, in each thread that meets it |
 
 ## The code as a course
 

@@ -23,14 +23,15 @@
 #define BRW_X_MAX_DEPTH 64      /* values that an expression may keep at once */
 #define PARTS 256               /* groups are cut by their hash into so many parts */
 /* A worker with so many groups sets them aside, unless each has had GAIN rows or more. If they had
- * less than 5/4 rows, every further row of the row group becomes a group, without a look. The same
- * holds for pairs of a group and a value. */
+ * less than 5/4 rows, the next rows of the row group become groups without a look: see LOOSE_RUNS.
+ * The same holds for pairs of a group and a value. */
 #define MANY_GROUPS 32768
 #define GAIN 4
 /* Of values that are drawn from C different ones, about n * n / 2C came back when n were seen. With
  * count(distinct), a table stays while that says that C is at most this many, though it saves little yet. */
 #define SMALL_ENOUGH 262144
-/* After so many runs in which nearly all were new, look for equal ones again. A large row group may change in the middle. */
+/* Of so many runs, one looks for equal groups or pairs, and the others do not while nearly all of them are new. A large
+ * row group may change in the middle. */
 #define LOOSE_RUNS 4
 /* Up to so many groups, floats are added up in several banks: see exec_agg.c. */
 #define MOST_BANKED 256
@@ -266,14 +267,17 @@ static inline uint64_t brw_x_table_size(size_t n)
     return size;
 }
 
-/* Whether a table has many entries, and they come back so seldom that it is set aside. `wait`: see SMALL_ENOUGH. Of values
- * that are drawn from few, twice as many entries make it four times as many that came back. When it is only twice as
- * many, they come back soon or never, and to wait does not pay. */
-static inline bool brw_x_seldom(x_use *u, uint64_t n, bool wait)
+/* Whether a table has many entries, and saves little work. */
+static inline bool brw_x_many(const x_use *u, uint64_t n) { return n >= MANY_GROUPS && u->asked < GAIN * n; }
+/* Whether its values may be drawn from few: see SMALL_ENOUGH. */
+static inline bool brw_x_from_few(const x_use *u, uint64_t n) { return n < SMALL_ENOUGH && u->asked - n >= n * n / (2 * SMALL_ENOUGH); }
+/* Whether a table of pairs or strings is set aside. Of values that are drawn from few, twice as many entries make it four
+ * times as many that came back. When it is only twice as many, they come back soon or never, and to wait does not pay. */
+static inline bool brw_x_seldom(x_use *u, uint64_t n)
 {
-    if (n < MANY_GROUPS || u->asked >= GAIN * n) return false;
+    if (!brw_x_many(u, n)) return false;
+    if (!brw_x_from_few(u, n)) return true;
     uint64_t back = u->asked - n;
-    if (!wait || n >= SMALL_ENOUGH || back < n * n / (2 * SMALL_ENOUGH)) return true;
     if (u->first == 0) { u->first = n; u->back = back; }
     return n >= 2 * u->first && 2 * back * u->first < 3 * u->back * n;
 }
