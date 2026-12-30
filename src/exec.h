@@ -27,6 +27,9 @@
  * holds for pairs of a group and a value. */
 #define MANY_GROUPS 32768
 #define GAIN 4
+/* Of values that are drawn from C different ones, about n * n / 2C came back when n were seen. With
+ * count(distinct), a table stays while that says that C is at most this many, though it saves little yet. */
+#define SMALL_ENOUGH 262144
 /* Prefetch from this many places in a hash table on: 2 MB. */
 #define LARGE_TABLE (1u << 18)
 /* Runs with so few groups in all are merged at once. */
@@ -184,11 +187,16 @@ typedef struct {
     uint32_t *direct;           /* token -> group */
     uint64_t asked;             /* keys looked up since it was empty */
     bool loose;                 /* several groups may have the same key, and `table` is empty */
+    /* Groups that stay when a row group ends, although floats are added up: see end_row_group. How floats are added
+     * depends on the number of groups, so it must be the number in this row group, whatever the worker had before. */
+    bool stay;
+    uint32_t nlocal, *local;    /* groups with rows in this row group, and the number of each among them, or NONE */
 } x_groups;
 
-/* The strings that a worker has seen as keys. */
+/* The strings that a worker has seen as keys, or as values of a count(distinct). */
 typedef struct {
     uint32_t n, cap;
+    bool copied;                /* some of them, because their bytes fade */
     brw_sv *sv;
     uint64_t *hash;
     uint64_t *table, mask;      /* as in x_groups */
@@ -246,6 +254,21 @@ static inline uint64_t brw_x_table_size(size_t n)
     return size;
 }
 
+/* Whether to set aside n entries of a table that were found by looking `asked` times. `wait`: see SMALL_ENOUGH. */
+static inline bool brw_x_too_large(uint64_t n, uint64_t asked, bool wait)
+{
+    if (n < MANY_GROUPS || asked >= GAIN * n) return false;
+    return !wait || n >= SMALL_ENOUGH || asked - n < n * n / (2 * SMALL_ENOUGH);
+}
+/* Whether a table of so many places is far too large for n entries. To clear it for each run would take longer than the rest. */
+static inline bool brw_x_too_wide(uint64_t places, size_t n) { return places > 8 * brw_x_table_size(n); }
+
+/* Both halves of the product of 128 bits. Every bit of a and b changes the low bits as well as the high ones. */
+static inline uint64_t brw_x_fold(uint64_t a, uint64_t b)
+{
+    unsigned __int128 m = (unsigned __int128)a * b;
+    return (uint64_t)m ^ (uint64_t)(m >> 64);
+}
 static inline uint64_t brw_x_hash_step(uint64_t h, uint64_t x)
 {
     h = (h ^ x) * UINT64_C(0x9e3779b97f4a7c15);
@@ -444,6 +467,7 @@ int brw_x_number_strings(x_worker *w, x_strings *s, int k, const x_raw *raw, siz
 void brw_x_same_numbers(const brw_col *type, const uint64_t *restrict v, size_t n, uint64_t *restrict out);
 /* A hash of the keys of a group, which is the same for every worker. */
 uint64_t brw_x_hash_group(const x_worker *w, uint32_t g);
+void brw_x_strings_clear(x_strings *s);
 void brw_x_strings_free(x_strings *s);
 
 /* ---- exec_distinct.c ---- */

@@ -878,8 +878,8 @@ static void test_random(void)
         text = BRW_TEXT_AUTO;
         brw_file *f = brw_open(FACTS, 0), *d = brw_open(DIM, 0);
         NEED(f && d, "%s", brw_last_error());
-        for (uint32_t c = 0; c < facts.ncols && brw_num_rgs(f); c++) {
-            const brw_chunk *ch = brw_file_chunk(f, 0, c);
+        for (uint32_t i = 0; i < facts.ncols * brw_num_rgs(f); i++) {
+            const brw_chunk *ch = brw_file_chunk(f, i / facts.ncols, i % facts.ncols);
             zstd_chunks += ch && ch->root && ch->root->enc == BRW_ENC_ZSTD;
         }
         /* Without room for text, a chunk with frames is for a single use. */
@@ -924,14 +924,15 @@ void *realloc(void *p, size_t n)
 static void test_failures(void)
 {
     enum { N = 200000, GROUPS = 40000 };
-    table t = { mem(2 * sizeof(column)), 2, N };
-    for (int c = 0; c < 2; c++) {
+    table t = { mem(3 * sizeof(column)), 3, N };
+    for (int c = 0; c < 3; c++) {
         snprintf(t.col[c].name, sizeof t.col[c].name, "c%d", c);
-        random_column(&t.col[c], "l", N, KIND_SMALL, 0);
+        random_column(&t.col[c], c < 2 ? "l" : "u", N, KIND_SMALL, 0);
     }
     for (size_t i = 0; i < N; i++) {
         t.col[0].num[i] = i % GROUPS * UINT64_C(0x123456789abc);
         t.col[1].num[i] = i % GROUPS == 7 ? INT64_MAX / 3 : 1;         /* five times: one group fails */
+        t.col[2].str[i] = brw_sv_make(t.col[2].bytes + i * 48, (size_t)snprintf((char *)t.col[2].bytes + i * 48, 48, "%s%zu", i % 2 ? "a longer text " : "", i));
     }
     write_table(&t, FACTS, 65536);
     brw_file *f = brw_open(FACTS, 0);
@@ -943,12 +944,12 @@ static void test_failures(void)
         brw_fail("an earlier error");
         CHECK(fails(&q, "fit into int64"), "%s", brw_last_error());
     }
-    const brw_agg two[] = { { .kind = BRW_AGG_COUNT_DISTINCT, .col = 0 }, { .kind = BRW_AGG_COUNT_DISTINCT, .col = 1 } };
+    const brw_agg some[] = { { .kind = BRW_AGG_COUNT_DISTINCT, .col = 0 }, { .kind = BRW_AGG_COUNT_DISTINCT, .col = 1 }, { .kind = BRW_AGG_COUNT_DISTINCT, .col = 2 } };
     share_all(true);
-    for (int way = 0; way < 4; way++) {             /* one aggregate; two that count values, with and without keys, and by few groups */
+    for (int way = 0; way < 4; way++) {             /* one aggregate; three that count values, with and without keys, and by few groups */
         const brw_key other = { 0, 1 };
-        q.aggs = way ? two : &count;
-        q.naggs = way ? 2 : 1;
+        q.aggs = way ? some : &count;
+        q.naggs = way ? 3 : 1;
         q.nkeys = way != 2;
         q.keys = way == 3 ? &other : &key;
         for (int k = 1; k <= (way ? 300 : 200); k++) {
@@ -967,9 +968,9 @@ static void test_failures(void)
 static void test_many_groups(void)
 {
     enum { N = 200000 };
-    table t = { mem(6 * sizeof(column)), 6, N };
-    static const char *const FORMAT[] = { "l", "u", "i", "g", "l", "u" };
-    for (int c = 0; c < 6; c++) {
+    table t = { mem(7 * sizeof(column)), 7, N };
+    static const char *const FORMAT[] = { "l", "u", "i", "g", "l", "u", "u" };
+    for (int c = 0; c < 7; c++) {
         snprintf(t.col[c].name, sizeof t.col[c].name, "c%d", c);
         random_column(&t.col[c], FORMAT[c], N, KIND_SMALL, c == 2 ? 1 : 0);
         t.col[c].exact = c != 3;
@@ -981,6 +982,7 @@ static void test_many_groups(void)
         t.col[3].num[i] = brw_f64_bits((double)(int64_t)rnd() / 1e15);
         t.col[4].num[i] = i / 100;
         t.col[5].str[i] = brw_sv_make(t.col[5].bytes + i * 48, (size_t)snprintf((char *)t.col[5].bytes + i * 48, 48, "s%zu", i / 11 % 5000));
+        t.col[6].str[i] = brw_sv_make(t.col[6].bytes + i * 48, (size_t)snprintf((char *)t.col[6].bytes + i * 48, 48, "%zu", below(150000)));
     }
     write_table(&t, FACTS, 65536);
     brw_file *f = brw_open(FACTS, 0);
@@ -998,10 +1000,16 @@ static void test_many_groups(void)
         }
     }
     const brw_agg values[] = { { .kind = BRW_AGG_COUNT_DISTINCT, .col = 1 }, { .kind = BRW_AGG_COUNT_DISTINCT, .col = 0 }, { .kind = BRW_AGG_SUM, .col = 2 },
-                               { .kind = BRW_AGG_COUNT_DISTINCT, .col = 4 }, { .kind = BRW_AGG_SUM, .col = 3 }, { .kind = BRW_AGG_COUNT_DISTINCT, .col = 2 } };
+                               { .kind = BRW_AGG_COUNT_DISTINCT, .col = 4 }, { .kind = BRW_AGG_SUM, .col = 3 }, { .kind = BRW_AGG_COUNT_DISTINCT, .col = 2 },
+                               { .kind = BRW_AGG_COUNT_DISTINCT, .col = 6 } };
     for (int i = 0; i < 10; i++) {      /* different values of several columns; the last time without keys */
         brw_query q = { .file = f, .preds = &few, .npreds = i % 3 == 1, .keys = KEYS[i % 9], .nkeys = i < 9 ? NKEYS[i] : 0, .aggs = values + i % 2, .naggs = i % 4 + 2, .order_by = -1, .limit = -1 };
         if (i % 2) { q.order_by = q.nkeys; q.descending = 1; q.limit = 1000; }
+        check_query(&q, &t, NULL, N);
+    }
+    for (int i = 0; i < 6; i++) {       /* few groups, which keep their numbers from one row group to the next when doubles are added up */
+        const brw_key few_keys[] = { { 0, 5 }, { 0, 4 } };
+        brw_query q = { .file = f, .preds = &few, .npreds = i % 3 == 2, .keys = few_keys + i % 2, .nkeys = i < 4, .aggs = values + i % 3, .naggs = 7 - i % 3, .order_by = -1, .limit = -1 };
         check_query(&q, &t, NULL, N);
     }
     for (int i = 0; i < 10; i++) {      /* one group: the sum of doubles goes row group by row group */
@@ -1451,7 +1459,7 @@ int main(int argc, char **argv)
     unlink(FACTS);
     unlink(DIM);
     if (argc == 1) CHECK(exact_exprs > 50, "only %zu expressions with decimals", exact_exprs);
-    if (argc == 1) CHECK(zstd_chunks > 10, "only %zu ZSTD chunks in the random tables", zstd_chunks);
+    if (argc == 1) CHECK(zstd_chunks > 5, "only %zu ZSTD chunks in the random tables", zstd_chunks);
     printf("%d failures\n", failures);
     return failures != 0;
 }

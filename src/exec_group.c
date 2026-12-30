@@ -21,11 +21,6 @@ bool brw_x_resize(void *array, size_t n, size_t size)
 
 /* ---- strings ---- */
 
-static inline uint64_t fold(uint64_t a, uint64_t b)
-{
-    unsigned __int128 m = (unsigned __int128)a * b;
-    return (uint64_t)m ^ (uint64_t)(m >> 64);
-}
 static inline uint64_t load64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
 /* 16 bytes for each multiplication. Of dictionaries with long strings, most of the time goes here. */
@@ -36,14 +31,14 @@ uint64_t brw_x_hash(const brw_sv *v)
     if (v->len <= 12) {
         uint64_t part[2];
         memcpy(part, v, sizeof part);           /* the length and the bytes, zeros behind them */
-        return fold(part[0] ^ A, part[1] ^ B);
+        return brw_x_fold(part[0] ^ A, part[1] ^ B);
     }
     if (brw_x_is_null(v)) return NULL_HASH;
     const uint8_t *p = v->ptr;
     size_t n = v->len, i = 0;
-    for (; i + 16 < n; i += 16) h = fold(load64(p + i) ^ A, load64(p + i + 8) ^ h);
-    if (n < 16) return fold(fold(load64(p) ^ A, load64(p + n - 8) ^ h), B);
-    return fold(fold(load64(p + n - 16) ^ A, load64(p + n - 8) ^ h), B);
+    for (; i + 16 < n; i += 16) h = brw_x_fold(load64(p + i) ^ A, load64(p + i + 8) ^ h);
+    if (n < 16) return brw_x_fold(brw_x_fold(load64(p) ^ A, load64(p + n - 8) ^ h), B);
+    return brw_x_fold(brw_x_fold(load64(p + n - 16) ^ A, load64(p + n - 8) ^ h), B);
 }
 
 static int strings_grow(x_strings *s)
@@ -71,6 +66,7 @@ static int add_string(x_worker *w, x_strings *s, const brw_sv *v, uint64_t h, bo
         if (!copy) return -1;
         memcpy(copy, v->ptr, v->len);
         kept.ptr = copy;
+        s->copied = true;
     }
     s->sv[s->n] = kept;
     s->hash[s->n++] = h;
@@ -105,6 +101,16 @@ void brw_x_strings_free(x_strings *s)
     free(s->sv);
     free(s->hash);
     free(s->table);
+    *s = (x_strings){ 0 };
+}
+
+/* Forget the strings. */
+void brw_x_strings_clear(x_strings *s)
+{
+    if (!s->table) return;
+    if (brw_x_too_wide(s->mask + 1, s->n)) { brw_x_strings_free(s); return; }
+    memset(s->table, 0, (s->mask + 1) * 8);
+    s->n = 0;
 }
 
 /* ---- groups ---- */
@@ -121,6 +127,10 @@ static int groups_reserve(x_worker *w, size_t want)
     if (cap >= NONE) return brw_fail("a query with more than 4 billion groups");
     if (!by_string(x) && !brw_x_resize(&g->tok, cap * (size_t)(x->ntok + x->nstr), 8)) return out_of_memory();
     for (int s = 0; s < x->nslots; s++) if (!brw_x_resize(&g->state[s], cap, x->slot[s].size)) return out_of_memory();
+    if (x->ordered && x->ndistinct) {
+        if (!brw_x_resize(&g->local, cap, sizeof *g->local)) return out_of_memory();
+        memset(g->local + g->cap, 0xff, (cap - g->cap) * sizeof *g->local);
+    }
     g->cap = (uint32_t)cap;
     return 0;
 }
@@ -273,11 +283,13 @@ static void forget_maps(x_worker *w)
 static void groups_clear(x_worker *w)
 {
     x_groups *g = &w->g;
-    x_strings *s = &w->s;
     if (g->direct) for (uint32_t i = 0; i < g->n; i++) g->direct[g->tok[i]] = NONE;
-    if (g->table && !g->loose) memset(g->table, 0, (g->mask + 1) * 8);
-    if (s->table) memset(s->table, 0, (s->mask + 1) * 8);
-    g->n = s->n = 0;
+    if (g->table && brw_x_too_wide(g->mask + 1, g->n)) { free(g->table); g->table = NULL; }
+    else if (g->table && !g->loose) memset(g->table, 0, (g->mask + 1) * 8);
+    brw_x_strings_clear(&w->s);
+    if (g->stay) memset(g->local, 0xff, g->n * sizeof *g->local);
+    g->stay = false;
+    g->n = 0;
     g->asked = 0;
     forget_maps(w);
 }
@@ -292,12 +304,11 @@ static void copy_permuted(void *to, const void *from, const uint32_t *order, siz
     else for (size_t i = 0; i < n; i++) t16[i] = f16[order[i]];
 }
 
-/* Move the groups of the worker to a new run, part by part. */
-static int set_aside(x_worker *w)
+/* Copy the groups of the worker to a new run, part by part. */
+static int copy_groups(x_worker *w)
 {
     const x_query *x = w->x;
-    x_groups *g = &w->g;
-    if (g->n == 0) return 0;
+    const x_groups *g = &w->g;
     if (brw_x_tidy(w, 0)) return -1;
     x_run *r = new_run(w, g->n);
     uint64_t *hash = malloc((size_t)g->n * 8);
@@ -324,16 +335,39 @@ static int set_aside(x_worker *w)
     w->best_bytes = w->best_stale = 0;
     r->next = w->runs;
     w->runs = r;
-    if (brw_x_distinct_aside(w, r)) return -1;
+    return 0;
+}
+
+static int set_aside(x_worker *w)
+{
+    if (w->g.n == 0) return 0;
+    if (copy_groups(w) || brw_x_distinct_aside(w, w->runs)) return -1;
     groups_clear(w);
+    return 0;
+}
+
+/* Sums of floats are kept for each row group. With count(distinct), few groups keep their numbers, so that
+ * the pairs of a group and a value can stay too: only the states begin again. A group without rows in the
+ * next row group then has states without values, and to merge these changes nothing. */
+static int end_row_group(x_worker *w)
+{
+    x_groups *g = &w->g;
+    if (w->x->ndistinct == 0 || g->n == 0 || g->loose || 8 * (uint64_t)g->n > w->left) return set_aside(w);
+    if (copy_groups(w)) return -1;
+    brw_x_state_init(w->x, g->state, 0, g->n);
+    memset(g->local, 0xff, g->n * sizeof *g->local);
+    g->stay = true;
+    g->nlocal = 0;
+    g->asked = 0;
     return 0;
 }
 
 static int set_aside_if_large(x_worker *w)
 {
     x_groups *g = &w->g;
-    if (g->n < MANY_GROUPS || g->asked >= GAIN * (uint64_t)g->n) return 0;
-    bool loose = g->asked < g->n + (uint64_t)g->n / 4;
+    uint64_t n = g->stay ? g->nlocal : g->n;
+    if (!brw_x_too_large(n, g->asked, w->x->ndistinct > 0 && !w->x->ordered)) return 0;
+    bool loose = g->asked < n + n / 4;
     if (set_aside(w)) return -1;
     g->loose = loose;
     return 0;
@@ -448,7 +482,7 @@ static int add_key(x_worker *w, int k, const x_raw *raw, size_t n)
     return 0;
 }
 
-static int find_groups(x_worker *w, const x_raw *raw, size_t n, uint32_t *gid)
+static int look_up_groups(x_worker *w, const x_raw *raw, size_t n, uint32_t *gid)
 {
     const x_query *x = w->x;
     w->g.asked += n;
@@ -457,6 +491,14 @@ static int find_groups(x_worker *w, const x_raw *raw, size_t n, uint32_t *gid)
     for (int t = 0; t < x->ntok; t++) memset(w->tok[t], 0, n * 8);
     for (int k = 0; k < x->nkeys; k++) if (add_key(w, k, &raw[k], n)) return -1;
     return find_tokens(w, w->tok, n, gid);
+}
+
+static int find_groups(x_worker *w, const x_raw *raw, size_t n, uint32_t *gid)
+{
+    x_groups *g = &w->g;
+    if (look_up_groups(w, raw, n, gid)) return -1;
+    if (g->stay) for (size_t i = 0; i < n; i++) if (g->local[gid[i]] == NONE) g->local[gid[i]] = g->nlocal++;
+    return 0;
 }
 
 /* ---- reading keys ---- */
@@ -720,6 +762,7 @@ void brw_x_group_free(x_worker *w)
     for (int s = 0; w->g.state && s < w->x->nslots; s++) free(w->g.state[s]);
     for (x_run *r = w->runs; r; r = r->next) brw_heap_free(&r->best);
     free(w->g.tok);
+    free(w->g.local);
     free(w->g.table);
     brw_x_strings_free(&w->s);
 }
@@ -752,7 +795,7 @@ int brw_x_group(x_worker *w)
     if (begin_groups(w) || brw_x_agg_open(w, &any) || find_segments(w, w->runs_of)) return -1;
     any |= x->ndistinct > 0;
     if (w->segs ? group_segments(w, any) : brw_x_walk(w, begin_groups, group_rows)) return -1;
-    return x->ordered ? set_aside(w) : 0;
+    return x->ordered ? end_row_group(w) : 0;
 }
 
 /* ---- the merge ---- */

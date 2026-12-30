@@ -118,6 +118,20 @@ BANKED(count_rows, uint64_t, void, ONE)
 BANKED(sum_ints, uint64_t, uint64_t, BITS)
 BANKED(sum_doubles, double, uint64_t, DOUBLE)
 
+/* The same sums as sum_doubles gives with the numbers that the groups have in this row group. */
+static void sum_doubles_locally(const x_groups *g, double *state, const uint32_t *gid, const uint64_t *v, size_t n)
+{
+    double sum[MOST_BANKED] = { 0 };
+    uint32_t local[VEC];
+    if (!use_banks(gid, n, g->nlocal)) {
+        for (size_t i = 0; i < n; i++) state[gid[i]] += brw_bits_f64(v[i]);
+        return;
+    }
+    for (size_t i = 0; i < n; i++) { local[i] = g->local[gid[i]]; sum[local[i]] = state[gid[i]]; }
+    sum_doubles(sum, local, v, n, g->nlocal);
+    for (size_t i = 0; i < n; i++) state[gid[i]] = sum[local[i]];
+}
+
 static void add_to_groups(int op, void *state, const uint32_t *gid, const uint64_t *v, size_t n, uint32_t groups)
 {
     int64_t *m = state;
@@ -443,7 +457,8 @@ static int update_numbers(x_worker *w, const x_input *in, const x_vec *v, const 
             have_key = true;
             from = key;
         }
-        if (gid) add_to_groups(op, w->g.state[k], gid, from, n, w->g.n);
+        if (gid && op == S_SUMF && w->g.stay) sum_doubles_locally(&w->g, w->g.state[k], gid, from, n);
+        else if (gid) add_to_groups(op, w->g.state[k], gid, from, n, w->g.n);
         else add_to_one(op, w->g.state[k], from, n);
     }
     return 0;
