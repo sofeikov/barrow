@@ -6,6 +6,7 @@ them, and values beyond the calendar of Python can be tested too.
 
 import datetime as dt
 from dataclasses import dataclass, field
+from decimal import Decimal
 
 import numpy as np
 import pyarrow as pa
@@ -22,7 +23,9 @@ TIMES = [
     *[pa.timestamp(u) for u in ("s", "ms", "us", "ns")], pa.timestamp("us", "Asia/Tokyo"), pa.timestamp("ms", "UTC"),
     *[pa.duration(u) for u in ("s", "ms", "us", "ns")],
 ]
-TYPES = st.sampled_from([*INTS, pa.int64(), pa.uint64(), pa.int64()]) | st.sampled_from(FLOATS) | st.sampled_from(TEXTS) | st.sampled_from([pa.bool_(), *TIMES])
+DECIMALS = [pa.decimal128(15, 2), pa.decimal128(38, 6), pa.decimal64(18, 0), pa.decimal32(9, 4), pa.decimal256(40, 20)]
+TYPES = st.sampled_from([*INTS, pa.int64(), pa.uint64(), pa.int64()]) | st.sampled_from(FLOATS) | st.sampled_from(TEXTS) | st.sampled_from([pa.bool_(), *TIMES]) \
+    | st.sampled_from([*DECIMALS, *DECIMALS, pa.null()])
 OPS = {"gt": ">", "ge": ">=", "lt": "<", "le": "<=", "eq": "=", "ne": "<>"}
 
 
@@ -33,11 +36,23 @@ def int_range(t: pa.DataType) -> tuple[int, int]:
     if t in INTS:
         info = np.iinfo(t.to_pandas_dtype())
         return int(info.min), int(info.max)
+    if t in DECIMALS:               # without the point
+        most = min(10**t.precision - 1, (1 << 63) - 1)
+        return -most, most
     return (-(1 << 31), (1 << 31) - 1) if t == pa.date32() else (-(1 << 62), 1 << 62)
 
 
+def decimal(whole: int, t: pa.DataType) -> Decimal:
+    return Decimal(whole).scaleb(-t.scale)
+
+
 def values(t: pa.DataType):
-    """Values as they are stored: bool, int, float, str or bytes."""
+    """Values as they are stored: bool, int, float, str, bytes or Decimal."""
+    if t in DECIMALS:
+        low, high = int_range(t)
+        return (st.integers(-100, 100) | st.integers(low, high) | st.sampled_from([low, high])).map(lambda i: decimal(i, t))
+    if t == pa.null():              # of what it is compared with
+        return st.integers(-2, 2)
     if t == pa.bool_():
         return st.booleans()
     if t in FLOATS:
@@ -53,8 +68,10 @@ def values(t: pa.DataType):
 
 
 def stored(array) -> pa.Array | pa.ChunkedArray:
-    """Dates and times as the integers that they are."""
+    """Dates and times as the integers that they are, and all decimals in the type that every library has."""
     t = array.type
+    if pa.types.is_decimal(t):
+        return array.cast(pa.decimal128(38, t.scale))
     if t in TIMES:
         array = array.cast(pa.int32() if t.bit_width == 32 else pa.int64())
     return array.cast(pa.string()) if t == pa.string_view() else array.cast(pa.binary()) if t == pa.binary_view() else array
@@ -91,7 +108,7 @@ def _wide(rng, t: pa.DataType, n: int) -> pa.Array:
     if rng.random() < 0.7:
         low, high = max(low, -5 * n), min(high, 5 * n)
     v = rng.integers(low, high, n, endpoint=True, dtype=np.uint64 if t == pa.uint64() else np.int64)
-    return pa.array(v.tolist(), t)
+    return pa.array([decimal(i, t) for i in v.tolist()] if t in DECIMALS else v.tolist(), t)
 
 
 @st.composite
@@ -102,6 +119,8 @@ def columns(draw, n: int, types=TYPES, pool=None, shapes=("random", "runs", "sor
     shape, nulls, seed = draw(st.sampled_from(shapes)), draw(st.sampled_from([0, 0, 0.1, 0.9, 1])), draw(st.integers(0, 1 << 16))
     rng = np.random.default_rng(seed)
     mask = rng.random(n) < nulls
+    if t == pa.null():
+        return Column(t, pool, pa.nulls(n))
     if shape == "wide" and t != pa.bool_():
         array = _wide(rng, t, n).take(pa.array(np.arange(n), mask=mask))
     else:

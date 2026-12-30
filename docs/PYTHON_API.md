@@ -47,9 +47,35 @@ f.close()                                            # or `with bw.open(...) as 
 - Aggregates: `count()` (rows), `count("x")` (not null), `sum`, `min`, `max`, `avg`, each of a column name or an expression of `col`, numbers and `+ - * /`. `.alias("name")` names the output; the default is like `sum_x`.
 - Names in a result are unique: a second `sum_x` is called `sum_x_2`.
 - Nulls come last in both directions, and ties go by the keys. Without `order_by` and `limit`, up to 16,384 groups go by their keys, on any number of threads. The order of more groups is not defined.
-- `sum` of integers that does not fit into int64 raises `BarrowError`.
+- `sum` of integers that does not fit into int64 raises `BarrowError`. Sums of [decimals](#decimals) have 128 bits.
 - There is no `or`, no `not`, no `having`, no `offset` and no `count(distinct)`: use [SQL](#sql) for these. There is also no comparison between two columns. `a < x < b`, `and` and `or` raise `TypeError`, because Python would drop a part of them without a word.
 - An expression may keep at most 64 values at once. Only a chain nested to the right gets there: `a - (b - (c - ...))`. More raise `BarrowError`.
+
+## Decimals
+
+A decimal column holds exact numbers, such as amounts of money:
+
+```python
+from decimal import Decimal
+import pyarrow as pa
+
+table = pa.table({"price": pa.array([Decimal("19.99"), Decimal("5.01")], pa.decimal128(15, 2)), "discount": pa.array([Decimal("0.10"), None], pa.decimal128(4, 2))})
+bw.write_table(table, "sales.brw")
+f = bw.open("sales.brw")
+f.query([bw.sum("price"), bw.sum(col("price") * (1 - col("discount")))])      # 25.00 and 17.9910, as decimals
+f.query(bw.count(), col("price") == Decimal("19.99"))                         # 1
+```
+
+- All four Arrow types work: `decimal32`, `decimal64`, `decimal128` and `decimal256`. The type comes back as it was.
+- **A value must fit into 64 bits without its point.** Up to 18 digits always do, before and behind the point together. The precision of the type may be larger: only the values count. A value that is too large stops the write, and the error names its row and column. There can be 0 to 38 digits behind the point.
+- `sum` gives `decimal128(38, s)`, where `s` is the number of digits behind the point. `min` and `max` keep the type of the column. `avg` is a `float64`.
+- An expression with a decimal column is computed exactly, and its result is a `decimal128(38, s)`. A product has the digits behind the point of both sides together: `price * discount` above has four. A sum has as many as the longer side. Zeros at the end of a constant do not count: `Decimal("1.10")` has one digit behind the point. Integer columns, `int`, `Decimal` and `Fraction` may be in it.
+- The whole expression is computed in `float64` when it has a float column, a Python `float`, or a division. So `col("price") * 1.0` is the way to ask for floats. Each decimal then becomes the nearest `float64`. Every constant in it must then be exact as a `float64`: write `col("price") / 1.19`, because `/ Decimal("1.19")` raises `ValueError`.
+- Each step of an exact expression must fit into 64 bits, for each row that counts. Otherwise the query raises `BarrowError`. Example: the product of two prices with 11 digits each. The result can have at most 38 digits behind the point, and the two sides of a `+` or `-` may differ by at most 18 of them. `* 1.0` helps in all these cases.
+- **Compare with a `Decimal` or an `int`.** Python's `19.99` is really 19.989999999999998436805981327779591083526611328125, and no price is equal to that. So `col("price") == 19.99` raises `ValueError`, and the message shows what to write. Floats that are what they seem to be work, such as `2.5`.
+- In a join, both keys need the same number of digits behind the point. An integer has none.
+
+A column of the type `null` has no values at all. `pa.nulls(10)` makes one, and so does a query that selects `NULL`. It can be written and read, every row passes `.is_null()`, and its `sum` is null.
 
 ## SQL
 
@@ -71,7 +97,7 @@ trips.last_scan                                      # the columns, tests=1, and
 - DuckDB finds the variable `trips`. `con.register("trips", trips)` gives it a name of its own on one connection.
 - DuckDB asks for the columns that a query needs, and hands over a part of the filter. barrow tests what it can of that part on the encoded data, and skips row groups. pyarrow tests the rest.
 - barrow tests comparisons of a column with a constant, `IN`, `NOT IN` with up to 100 constants, `IS NULL` and `IS NOT NULL`, all joined by `AND`. `x = 1 OR x = 2` works like `IN`. When a filter has anything else, such as `a = 1 OR b = 2`, pyarrow tests the whole filter on the rows that barrow leaves.
-- DuckDB 2.0 does not hand over everything. These run in DuckDB, on the decoded column: `LIKE '%a%'`, `LIKE 'a%'` and other functions, comparisons of two columns, `>`, `>=`, `<>`, `NOT IN` and `BETWEEN` on floats, a boolean column alone (`WHERE paid`, but `paid = true` is handed over), an integer column with a constant such as `5.5`, durations, and times in nanoseconds. DuckDB rewrites a few functions first, such as `year(t) = 2024`, and hands over the range.
+- DuckDB 2.0 does not hand over everything. These run in DuckDB, on the decoded column: `LIKE '%a%'`, `LIKE 'a%'` and other functions, comparisons of two columns, `>`, `>=`, `<>`, `NOT IN` and `BETWEEN` on floats, a boolean column alone (`WHERE paid`, but `paid = true` is handed over), an integer column with a constant such as `5.5`, a decimal column with a constant that has more digits behind the point, durations, and times in nanoseconds. DuckDB rewrites a few functions first, such as `year(t) = 2024`, and hands over the range.
 - `where` is for such conditions. barrow tests it, and the dataset has only the rows that pass:
 
 ```python
@@ -85,6 +111,7 @@ duckdb.sql("select payment_type, count(*) from long group by all")
 - `last_scan` tells what happened in the last scan: the columns, the number of conditions of DuckDB that barrow tested, and the filter if pyarrow had to test it. A query that names the dataset twice scans it twice, and only the later scan is there.
 - `file` is the open file. `trips.file.num_rows` needs no query, and `trips.file.close()` closes it.
 - The meaning of a filter is the one of DuckDB: `x > 5` finds NaN, and `x IN (0.0)` finds -0.0.
+- DuckDB has decimals of up to 128 bits. A `decimal256` with more digits is a `DECIMAL(38, s)` there, and every value fits. The same holds for `scan_polars`.
 - Timestamps in seconds and milliseconds without a time zone are `TIMESTAMP` in DuckDB, which has microseconds. A time that does not fit, more than about 290,000 years away, raises an error.
 - `count(*)` reads the first column. When that is long text, it takes as long as reading this text.
 - To DuckDB, `x` and `X` are the same name. So a second `x`, and also an `X`, is called `x_1` or `X_1`. A column without a name is called `v` and its number.
@@ -105,7 +132,7 @@ con.execute("select z.borough, count(*) from trips t join zones z on t.pickup_lo
 ## Joins
 
 - Each fact row is paired with every row of the second table that has the same key. Rows without a match are left out, and so are null keys.
-- The keys may be integers of any two types, or text and binary, or two columns of the same kind of time. Both times have a time zone or none has. Which zone does not matter: it changes how a time is shown, not when it is. All other pairs raise `BarrowError`, floats too.
+- The keys may be integers of any two types, decimals with equally many digits behind the point, or text and binary, or two columns of the same kind of time. Both times have a time zone or none has. Which zone does not matter: it changes how a time is shown, not when it is. All other pairs raise `BarrowError`, floats too.
 - The rows of the second table that pass its filter stay in memory during the query. When the facts have a filter as well, and it leaves few rows, only rows that can have a match are kept.
 
 ## Constants
@@ -116,7 +143,7 @@ A constant is converted to the type of the column, and the meaning of the compar
 - `datetime`, `date`, `time`, `timedelta` and their numpy forms go with temporal columns. A `datetime` with microseconds on a column of seconds is handled like 2.5 above.
 - A `datetime` with a time zone needs a column with one, and one without needs a column without. A mix raises `ValueError`.
 - A float32 column is compared by its exact value, so `col("f32") == 0.1` finds nothing, and `col("f32") == np.float32(0.1)` does.
-- What cannot be converted exactly raises an error. Example: `Decimal("0.1")` on a float column.
+- What cannot be converted exactly raises an error. Examples: `Decimal("0.1")` on a float column, and the float `0.1` on a [decimal](#decimals) column.
 
 ## Strings
 

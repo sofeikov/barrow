@@ -182,16 +182,16 @@ def test_expressions(f, trips):
     fare = trips["fare"].to_numpy()
     x = col("fare")
     for e, want in [(x + 1, fare + 1), (1 + x, fare + 1), (x - 1, fare - 1), (1 - x, 1 - fare), (x * 2, fare * 2), (2 * x, fare * 2), (x / 4, fare / 4),
-                    (4 / x, 4 / fare), (-x, -fare), ((x - 1) * (x + 1) / 2 - -x, (fare - 1) * (fare + 1) / 2 + fare), (x + np.float32(0.5), fare + 0.5)]:
+                    (4 / x, 4 / fare), (-x, -fare), (x * np.array(2.5), fare * 2.5), (x * np.longdouble(2.5), fare * 2.5), ((x - 1) * (x + 1) / 2 - -x, (fare - 1) * (fare + 1) / 2 + fare), (x + np.float32(0.5), fare + 0.5)]:
         assert f.query(bw.sum(e)).column(0)[0].as_py() == pytest.approx(want.sum(), rel=1e-12)
         assert f.query(bw.max(e)).column(0)[0].as_py() == want.max()
     with pytest.raises(ValueError, match="not a float64"):
-        x + (2**53 + 1)
-    with pytest.raises(ValueError, match="not a float64"):
+        f.query(bw.sum(x + (2**53 + 1)))
+    with pytest.raises(TypeError, match="columns and numbers"):
         x * "2"
     with pytest.raises(TypeError, match="columns and numbers"):
         x + "a"
-    with pytest.raises(TypeError, match="columns and numbers"):
+    with pytest.raises(TypeError, match="a constant is null"):
         x + None
 
 

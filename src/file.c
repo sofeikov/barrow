@@ -13,6 +13,29 @@
 
 /* ---- types ---- */
 
+/* A decimal is "d:", its digits, a comma, and how many of them are behind the point. Another comma and number are
+ * the bits of a value in memory, which are 128 without them. */
+static int parse_decimal(const char *format, brw_col *out)
+{
+    static const struct { char suffix[5]; uint8_t width, digits; } SIZES[] = { { "", 16, 38 }, { ",32", 4, 9 }, { ",64", 8, 18 }, { ",128", 16, 38 }, { ",256", 32, 76 } };
+    unsigned v[2] = { 0, 0 };
+    const char *p = format + 1;
+    for (int i = 0; i < 2; i++) {
+        if (*p++ != (i ? ',' : ':') || *p < '0' || *p > '9') return -1;
+        for (; *p >= '0' && *p <= '9'; p++) if ((v[i] = v[i] * 10 + (unsigned)(*p - '0')) > 99) return -1;
+    }
+    for (size_t i = 0; i < sizeof SIZES / sizeof *SIZES; i++) {
+        if (strcmp(p, SIZES[i].suffix) != 0) continue;
+        if (v[0] < 1 || v[0] > SIZES[i].digits || v[1] > BRW_MAX_SCALE) return -1;
+        out->cls = BRW_CLS_I64;
+        out->width = SIZES[i].width;
+        out->is_signed = out->is_dec = 1;
+        out->scale = (uint8_t)v[1];
+        return 0;
+    }
+    return -1;
+}
+
 int brw_col_parse(const char *format, brw_col *out)
 {
     static const struct { char format[4]; uint8_t cls, xform, width, is_signed; } TYPES[] = {
@@ -27,7 +50,7 @@ int brw_col_parse(const char *format, brw_col *out)
         { "ttm", BRW_CLS_I64, BRW_XF_NONE, 4, 1 }, { "ttu", BRW_CLS_I64, BRW_XF_NONE, 8, 1 },
         { "ttn", BRW_CLS_I64, BRW_XF_NONE, 8, 1 }, { "tDs", BRW_CLS_I64, BRW_XF_NONE, 8, 1 },
         { "tDm", BRW_CLS_I64, BRW_XF_NONE, 8, 1 }, { "tDu", BRW_CLS_I64, BRW_XF_NONE, 8, 1 },
-        { "tDn", BRW_CLS_I64, BRW_XF_NONE, 8, 1 },
+        { "tDn", BRW_CLS_I64, BRW_XF_NONE, 8, 1 }, { "n", BRW_CLS_I64, BRW_XF_NONE, 0, 0 },
     };
     memset(out, 0, sizeof *out);
     out->format = format;
@@ -38,6 +61,7 @@ int brw_col_parse(const char *format, brw_col *out)
         out->is_signed = 1;
         return 0;
     }
+    if (format[0] == 'd') return parse_decimal(format, out) ? brw_fail("the Arrow type '%s' is not supported", format) : 0;
     for (size_t i = 0; i < sizeof TYPES / sizeof *TYPES; i++) {
         if (strcmp(format, TYPES[i].format) != 0) continue;
         out->cls = TYPES[i].cls;
@@ -45,6 +69,7 @@ int brw_col_parse(const char *format, brw_col *out)
         out->width = TYPES[i].width;
         out->is_signed = TYPES[i].is_signed;
         out->is_bool = format[0] == 'b';
+        out->is_null = format[0] == 'n';
         out->is_utf8 = format[0] == 'u';
         return 0;
     }
@@ -401,7 +426,7 @@ static int open_chunk(const brw_file *f, uint32_t rg, uint32_t col, brw_chunk *c
         c->root = brw_node_open(in.p, (size_t)(in.end - in.p), &c->arena);
         if (!c->root) return -1;
         in.p += c->root->bytes;
-        if (c->root->n != h.n || c->root->cls != pc->col.cls) return brw_fail("the values do not fit the column");
+        if (c->root->n != h.n || c->root->cls != pc->col.cls || pc->col.is_null) return brw_fail("the values do not fit the column");
     }
     return in.p == in.end ? 0 : brw_fail("corrupt chunk: bytes after its end");
 }

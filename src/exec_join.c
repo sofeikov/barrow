@@ -364,6 +364,7 @@ static int list_rows(x_query *x, const uint32_t *id, uint32_t nkeys)
 static bool same_kind(const brw_col *a, const brw_col *b)
 {
     if (a->cls != b->cls || a->cls == BRW_CLS_F64 || a->xform == BRW_XF_F32 || b->xform == BRW_XF_F32) return false;
+    if (a->is_null || b->is_null || a->scale != b->scale) return false;         /* an integer has the scale 0 */
     if (a->cls == BRW_CLS_STR) return true;
     bool ta = a->format[0] == 't', tb = b->format[0] == 't';
     if (!ta && !tb) return a->is_bool == b->is_bool;

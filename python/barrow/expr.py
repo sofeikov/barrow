@@ -4,10 +4,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import _lib
+from .convert import number
 
 
 class Expr:
-    """A number for each row: a column, a constant, or arithmetic on them, computed in float64."""
+    """A number for each row: a column, a constant, or arithmetic on them.
+
+    With a column of decimals it is computed exactly, as long as there is no float in it and no division.
+    Everything else is computed in float64."""
 
     __slots__ = ("steps",)
 
@@ -37,13 +41,7 @@ def _binary(op: int, a, b) -> Expr:
         if isinstance(x, Expr):
             steps += x.steps
             continue
-        try:
-            value = float(x)
-        except (TypeError, ValueError, OverflowError):
-            raise TypeError(f"an expression has columns and numbers, not {x!r}") from None
-        if isinstance(x, str) or (value != x and x == x):
-            raise ValueError(f"{x!r} is not a float64, which expressions are computed in")
-        steps.append((_lib.X_CONST, value))
+        steps.append((_lib.X_CONST, number(x)))
     return Expr((*steps, (op, None)))
 
 

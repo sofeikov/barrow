@@ -140,6 +140,7 @@ static column random_column(const char *format, const char *name, size_t n, int 
 {
     column c = { .name = name, .format = format, .n = n };
     NEED(brw_col_parse(stored(format), &c.type) == 0, "%s", brw_last_error());
+    if (c.type.is_null) nulls = 3;
     if (is_str(&c)) {
         c.str = mem(n * sizeof *c.str);
         c.bytes = mem(n * 48);
@@ -164,6 +165,13 @@ static column random_column(const char *format, const char *name, size_t n, int 
 
 static void put_bit(uint8_t *bits, size_t i, bool on) { if (on) bits[i / 8] |= (uint8_t)(1u << (i % 8)); }
 
+/* A number as Arrow data of w bytes. Decimals may have more than 8. */
+static void put_num(uint8_t *to, size_t w, uint64_t x)
+{
+    const uint64_t words[4] = { x, (int64_t)x < 0 ? ~UINT64_C(0) : 0, (int64_t)x < 0 ? ~UINT64_C(0) : 0, (int64_t)x < 0 ? ~UINT64_C(0) : 0 };
+    memcpy(to, words, w);
+}
+
 static void fill_garbage(uint8_t *p, size_t n) { for (size_t i = 0; i < n; i++) p[i] = (uint8_t)rnd(); }
 
 static void array_free(struct ArrowArray *a)
@@ -184,6 +192,7 @@ static struct ArrowArray *make_array(const column *c, size_t from, size_t n, siz
     bool views = f[0] == 'v', wide = f[0] == 'U' || f[0] == 'Z';
     a->length = (int64_t)n;
     a->offset = (int64_t)offset;
+    if (c->type.is_null) { a->null_count = (int64_t)n; return a; }          /* no buffers at all */
     a->n_buffers = views ? 5 : is_str(c) ? 3 : 2;
     a->buffers = mem((size_t)a->n_buffers * sizeof *a->buffers);
     for (size_t i = 0; i < n; i++) nulls += !is_valid(c, from + i);
@@ -201,7 +210,7 @@ static struct ArrowArray *make_array(const column *c, size_t from, size_t n, siz
         if (w) fill_garbage(data, bytes);
         for (size_t i = 0; i < n; i++) {
             if (!w) put_bit(data, offset + i, is_valid(c, from + i) ? c->num[from + i] & 1 : below(2));
-            else if (is_valid(c, from + i)) memcpy(data + (offset + i) * w, &c->num[from + i], w);
+            else if (is_valid(c, from + i)) put_num(data + (offset + i) * w, w, c->num[from + i]);
         }
         return a;
     }
@@ -409,6 +418,7 @@ static void check_file(const column *cols, size_t ncols, size_t n, uint32_t rg_r
 static const char *const FORMATS[] = {
     "c", "C", "s", "S", "i", "I", "l", "L", "f", "g", "b", "u", "z", "U", "Z", "vu", "vz", "tdD", "tdm", "tts", "ttm", "ttu", "ttn",
     "tss:", "tsm:UTC", "tsu:Europe/London", "tsn:+02:00", "tDs", "tDm", "tDu", "tDn",
+    "d:15,2", "d:38,38", "d:9,4,32", "d:18,0,64", "d:20,3,128", "d:76,10,256", "n",
 };
 #define NFORMATS (sizeof FORMATS / sizeof *FORMATS)
 
@@ -621,7 +631,7 @@ static void test_versions(void)
             if (text == BRW_TEXT_AUTO && i == 1) CHECK(zstd, "%s", is);
             /* Neither a version of the future nor two different ones. */
             for (uint32_t k = 0; k < 3; k++) {
-                uint32_t v[2] = { k == 0 ? 3 : k == 1 ? 3 - want : want, k == 0 ? 3 : k == 1 ? want : 0 };
+                uint32_t v[2] = { k == 0 ? 4 : k == 1 ? 3 - want : want, k == 0 ? 4 : k == 1 ? want : 0 };
                 memcpy(p + 4, &v[0], 4);
                 memcpy(p + size - 8, &v[1], 4);
                 store(p, size);
@@ -629,6 +639,22 @@ static void test_versions(void)
             }
             free(p);
         }
+    }
+    /* A library that knows no decimals must not take them for a damaged file. */
+    static const char *const NEW[] = { "d:15,2", "n", "d:9,2,32" };
+    for (int i = 0; i < 6; i++) {
+        column two[2] = { random_column("u", "s", N, KIND_CONST, 0), random_column(NEW[i % 3], "new", N, KIND_SMALL, 0) };
+        if (i < 3) memcpy(two[0].str, c[1].str, N * sizeof *two[0].str);       /* text for zstd, which alone needs version 2 */
+        write_file(two, 2, i < 3 ? N : 0, &(brw_write_opts){ .rg_rows = 1024, .max_depth = -1, .disable = NO_DICT_OR_FSST, .text = BRW_TEXT_SMALL }, false);
+        check_file(two, 2, i < 3 ? N : 0, 1024, BRW_OPEN_VERIFY);
+        size_t size;
+        uint8_t *p = load(&size);
+        uint32_t front, back;
+        memcpy(&front, p + 4, 4);
+        memcpy(&back, p + size - 8, 4);
+        CHECK(front == 3 && back == 3, "versions %u and %u for '%s'", front, back, NEW[i % 3]);
+        free(p);
+        for (int k = 0; k < 2; k++) column_free(&two[k]);
     }
     /* Without a word on `text`, there is no zstd: not where the options leave it out, and not without options.
      * AUTO takes it for these pairs of long pieces, which come back in many strings. */
@@ -667,7 +693,8 @@ static void test_versions(void)
 static void test_refusals(void)
 {
     unlink(PATH);
-    static const char *const BAD[] = { "n", "e", "w:16", "d:10,2", "+l", "+s", "tiM", "tsx:", "ts", "ts:", "tsu", "", "ll", "td", "v", "vx" };
+    static const char *const BAD[] = { "e", "w:16", "d", "d:", "d:10", "d:10,", "d:,2", "d:10,2,", "d:10,2,16", "d:10,2,1280", "d:10,2 ", "d:0,0",
+                                         "d:39,2", "d:10,2,32", "d:19,2,64", "d:77,2,256", "d:50,39,256", "d:10,-2", "d:-1,2", "d:4294967306,2", "nn", "+l", "+s", "tiM", "tsx:", "ts", "ts:", "tsu", "", "ll", "td", "v", "vx" };
     for (size_t i = 0; i < sizeof BAD / sizeof *BAD; i++) {
         column c = { .name = "odd one", .format = BAD[i] };
         schema s = make_schema(&c, 1);
@@ -695,6 +722,35 @@ static void test_refusals(void)
     s.kids[0].dictionary = &dict;
     CHECK(!brw_writer_open(PATH, &s.root, NULL) && error_has("text"), "dictionary");
     s.kids[0].dictionary = NULL;
+
+    /* Decimals that need more than 64 bits, right at the limit. In the slot of a null they do no harm. */
+    static const char *const WIDE[] = { "d:38,2", "d:76,0,256" };
+    for (int i = 0; i < 16; i++) {
+        enum { ROWS = 1500 };
+        size_t w = i % 2 ? 32 : 16, row = i / 8 ? 1477 : 3;
+        column d = { .name = "money", .format = WIDE[i % 2], .n = ROWS };
+        schema one = make_schema(&d, 1);
+        brw_i128 v = (i / 2 % 2 ? INT64_MAX : INT64_MIN) + (brw_i128)(i / 4 % 2 ? 0 : i / 2 % 2 ? 1 : -1);
+        uint8_t *data = mem(ROWS * w), bits[ROWS / 8 + 1];
+        memcpy(data + row * w, &v, 16);
+        if (w == 32) memset(data + row * w + 16, v < 0 ? 0xff : 0, 16);
+        memset(bits, 0xff, sizeof bits);
+        for (int null = 0; null < 2; null++) {
+            if (null) bits[row / 8] &= (uint8_t)~(1u << (row % 8));
+            struct ArrowArray kid = { .length = ROWS, .null_count = null, .n_buffers = 2, .buffers = (const void *[]){ null ? bits : NULL, data } };
+            struct ArrowArray batch = { .length = ROWS, .n_buffers = 1, .buffers = (const void *[]){ NULL }, .n_children = 1, .children = (struct ArrowArray *[]){ &kid } };
+            brw_writer *t = brw_writer_open(PATH, &one.root, NULL);
+            NEED(t, "%s", brw_last_error());
+            bool fits = brw_writer_write(t, &batch) == 0;
+            CHECK(fits == (null || i / 4 % 2), "%d, null %d: %s", i, null, brw_last_error());
+            char where[40];
+            snprintf(where, sizeof where, "'money': the decimal in row %zu ", row);
+            if (!fits) CHECK(error_has(where) && error_has("18 digits"), "%s", brw_last_error());
+            brw_writer_abort(t);
+        }
+        free(data);
+        schema_free(&one);
+    }
 
     /* Batches that do not fit. Each spoils its file, and the old one stays. */
     column keep = random_column("l", "keep", 10, KIND_SMALL, 0);

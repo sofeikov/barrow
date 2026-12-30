@@ -129,6 +129,15 @@ static void pack_bits(const uint64_t *restrict v, size_t n, uint64_t *restrict o
     }
 }
 
+/* Decimals of 128 and 256 bits: the other words repeat the sign. */
+static void pack_wide(const uint64_t *restrict v, size_t n, size_t words, uint64_t *restrict out)
+{
+    for (size_t i = 0; i < n; i++) {
+        out[i * words] = v[i];
+        for (size_t k = 1; k < words; k++) out[i * words + k] = (uint64_t)((int64_t)v[i] >> 63);
+    }
+}
+
 void brw_num_pack(const brw_col *c, const uint64_t *restrict v, size_t n, void *restrict out)
 {
     switch (c->width) {
@@ -136,6 +145,8 @@ void brw_num_pack(const brw_col *c, const uint64_t *restrict v, size_t n, void *
     case 1: { uint8_t *restrict o = out; for (size_t i = 0; i < n; i++) o[i] = (uint8_t)v[i]; return; }
     case 2: { uint16_t *restrict o = out; for (size_t i = 0; i < n; i++) o[i] = (uint16_t)v[i]; return; }
     case 4: { uint32_t *restrict o = out; for (size_t i = 0; i < n; i++) o[i] = (uint32_t)v[i]; return; }
+    case 16: pack_wide(v, n, 2, out); return;
+    case 32: pack_wide(v, n, 4, out); return;
     default: {
         uint64_t *restrict o = out, flip = c->xform == BRW_XF_U64 ? UINT64_C(1) << 63 : 0;
         for (size_t i = 0; i < n; i++) o[i] = v[i] ^ flip;
@@ -144,13 +155,31 @@ void brw_num_pack(const brw_col *c, const uint64_t *restrict v, size_t n, void *
     }
 }
 
+int brw_arr_null(brw_own *o, size_t n, struct ArrowArray *out)
+{
+    if (brw_arr(o, NULL, n, n, NULL, 0, out)) return -1;
+    out->n_buffers = 0;
+    return 0;
+}
+
 int brw_out_num(brw_own *o, const brw_col *c, const uint64_t *v, const uint64_t *valid, size_t n, struct ArrowArray *out)
 {
     const uint64_t *bits;
     size_t nulls;
+    if (c->is_null) return brw_arr_null(o, n, out);
     void *data = brw_alloc_raw(&o->arena, brw_max(c->width ? n * c->width : brw_words(n) * 8, 1));
     if (!data || brw_copy_valid(o, valid, n, &bits, &nulls)) return -1;
     brw_num_pack(c, v, n, data);
+    return brw_arr(o, bits, nulls, n, (const void *const[]){ data }, 1, out);
+}
+
+int brw_out_i128(brw_own *o, const uint64_t *v, const uint64_t *valid, size_t n, struct ArrowArray *out)
+{
+    const uint64_t *bits;
+    size_t nulls;
+    void *data = brw_alloc_raw(&o->arena, brw_max(n * 16, 1));
+    if (!data || brw_copy_valid(o, valid, n, &bits, &nulls)) return -1;
+    if (n) memcpy(data, v, n * 16);
     return brw_arr(o, bits, nulls, n, (const void *const[]){ data }, 1, out);
 }
 

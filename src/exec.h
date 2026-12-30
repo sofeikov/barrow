@@ -33,13 +33,26 @@ typedef struct {
     bool codes;                 /* read after the filter, as codes where a chunk has a dictionary */
 } x_col;
 
+/* A step of an expression. `up_a` and `up_b` bring the two sides of an exact + or - to one scale:
+ * 1.5 + 0.25 is 15 * 10 + 25 * 1, with two digits behind the point. Elsewhere they are 1. */
+typedef struct {
+    int op, col;                /* BRW_X_*, and the index of an x_col or the scale of DEC */
+    double value;               /* of a constant, in float64 */
+    int64_t i64;                /* of DEC */
+    int64_t up_a, up_b;
+} x_step;
+
 /* What aggregates read: a column or an expression. Those that read the same share it. */
 enum { X_I64, X_F64, X_STR };
 typedef struct {
     int col;                    /* index of an x_col, or -1 */
-    brw_expr *expr;             /* its `col` is the index of an x_col */
+    x_step *expr;
     int nexpr;
     uint8_t form;               /* X_I64: int64 as nodes hold them, X_F64: bits of doubles, X_STR: views */
+    bool is_dec;                /* X_I64: the values are decimals */
+    uint8_t scale;
+    bool checked;               /* an exact expression that may leave int64, as far as the zone maps tell */
+    int64_t min, max;           /* X_I64: no value is outside */
     bool nullable;
     int slot, slots;            /* what is kept of it */
 } x_input;
@@ -57,6 +70,7 @@ typedef struct {
     int value, count;           /* slots; without a count (-1) there always is a value */
     const brw_col *type;        /* of the output */
     bool biased;                /* the values were uint64 ^ 2^63 */
+    bool wide;                  /* a sum of decimals: its value has 128 bits */
 } x_agg;
 
 /* A group key. Numbers are packed into tokens of 64 bits as `value - base`, with one more bit for
@@ -358,6 +372,9 @@ static inline uint64_t brw_x_order(uint64_t bits)
 static inline uint64_t brw_x_unorder(uint64_t key) { return key ^ (uint64_t)((int64_t)key >> 63) >> 1; }
 
 int brw_x_agg_init(x_worker *w);
+/* Decimals, given without their point, as doubles. */
+void brw_x_decimals(const uint64_t *v, size_t n, int scale, double *restrict out);
+
 void brw_x_state_init(const x_query *x, void **state, size_t from, size_t to);
 /* Add the values of src[from .. from + n) to the groups gid[0 .. n) of dst. */
 void brw_x_state_merge(const x_query *x, void **dst, const uint32_t *gid, void *const *src, size_t from, size_t n);

@@ -61,7 +61,7 @@ Each bar is one query, in barrow and in DuckDB, a fast database for such questio
 - **The choices are written down.** The [decision log]([[ root ]]decisions/) has [[ data.decisions | length ]] entries. They give the reason, and often a measurement and the price. Choices that were later taken back are still there.
 
 ::: warning What it is not
-barrow is a proof of concept, written by AI agents in a few days to find out what these ideas are worth. Do not keep your only copy of any data in it. It has no SQL of its own, one join in a query, and no decimal, list or struct columns.
+barrow is a proof of concept, written by AI agents in a few days to find out what these ideas are worth. Do not keep your only copy of any data in it. It has no SQL of its own, one join in a query, and no list or struct columns.
 :::
 
 ## Read it from the ground up

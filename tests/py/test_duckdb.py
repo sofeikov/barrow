@@ -17,7 +17,7 @@ import pyarrow.compute as pc
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from tables import FLOATS, INTS, OPS, RG_ROWS, ROWS, TEXTS, TIMES, columns, int_range, table_of, values
+from tables import DECIMALS, FLOATS, INTS, OPS, RG_ROWS, ROWS, TEXTS, TIMES, columns, int_range, table_of, values
 
 import barrow as bw
 import barrow.duckdb
@@ -58,11 +58,14 @@ def pools(t: pa.DataType):
     return st.integers(max(low, -most), min(high, most)) | st.integers(max(low, -100), min(high, 100))
 
 
+SMALL_DECIMALS = [t for t in DECIMALS if t.bit_width <= 128]        # DuckDB has no larger ones
+
+
 @st.composite
 def tables(draw):
     n, cols = draw(ROWS), []
     for _ in range(draw(st.integers(1, 4))):
-        t = draw(st.sampled_from([*INTS, *FLOATS, *FLOATS, *TEXTS, *TEXTS, pa.bool_(), *TIMES]))
+        t = draw(st.sampled_from([*INTS, *FLOATS, *FLOATS, *TEXTS, *TEXTS, pa.bool_(), *TIMES, *SMALL_DECIMALS, pa.null()]))
         shapes = ("random", "runs", "sorted", "rare") + (() if t in TIMES else ("wide",))
         cols.append(draw(columns(n, st.just(t), draw(st.lists(pools(t), min_size=1, max_size=6)), shapes)))
     return table_of(cols, "c")
@@ -78,7 +81,7 @@ def filters(draw, table: pa.Table, known: dict[str, tuple[str, list[str]]], para
         return f"({draw(filters(table, known, params))}) {kind} ({draw(filters(table, known, params))})"
     x = draw(st.sampled_from(table.column_names))
     t, (name, some) = table.schema.field(x).type, known[x]
-    more = ["0", "-0.0", "nan", "inf", "0.1"] if t in FLOATS else ["1", "100"] if t in INTS else ["", "a"] if t in TEXTS else []
+    more = ["0", "-0.0", "nan", "inf", "0.1"] if t in FLOATS else ["1", "100"] if t in INTS else ["0", "0.01", "-1"] if t in DECIMALS else ["", "a"] if t in TEXTS else []
 
     def constant() -> str:
         params[key := f"p{len(params)}"] = draw(st.sampled_from(some + more))
@@ -97,6 +100,8 @@ def filters(draw, table: pa.Table, known: dict[str, tuple[str, list[str]]], para
         return draw(st.sampled_from([f"starts_with({x}, 'ht')", f"contains({x}, 'é')", f"{x} LIKE '%a%'", f"{x} NOT LIKE 'ht%'", f"length({x}) > 3", f"{x} ILIKE '%A'"]))
     if t in INTS:
         return draw(st.sampled_from([f"{x} > 0.5", f"{x} = 1.5", f"{x} % 2 = 0", f"{x} <> 1e0", f"{x} < 1000", f"{x} IS DISTINCT FROM 1", f"{x}::VARCHAR = '1'"]))
+    if t in DECIMALS:
+        return draw(st.sampled_from([f"{x} > 0.5", f"{x} = 1.00005", f"{x} <> 1e0", f"{x} < 1000", f"{x} IS DISTINCT FROM 1", f"{x} * 2 > 1", f"{x} IN (0, 0.01, 1)"]))
     if t in FLOATS:
         return draw(st.sampled_from([f"isnan({x})", f"{x} < 1", f"{x} = 0", f"{x} IN (0, 1)", f"{x} IS NOT DISTINCT FROM 'nan'"]))
     return f"{x} IS DISTINCT FROM {constant()}"

@@ -5,7 +5,7 @@
 #include "internal.h"
 
 #define MAGIC UINT32_C(0x31575242)   /* "BRW1" */
-#define VERSION 2                    /* the newest: a file with a ZSTD node. All others have 1 */
+#define VERSION 3                    /* the newest: a file with a decimal or null column. One with a ZSTD node has 2, all others 1 */
 #define FILE_HEAD 64                 /* bytes before the first chunk */
 #define CHUNK_ALIGN 64
 

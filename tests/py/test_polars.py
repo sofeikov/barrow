@@ -3,6 +3,7 @@
 import datetime as dt
 import functools
 import operator
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -16,6 +17,7 @@ from polars.testing import assert_frame_equal
 from tables import OPS, RG_ROWS, ROWS, columns, stored, table_of
 
 import barrow as bw
+from barrow.convert import in_128_bits
 from barrow.polars import _split
 
 c = pl.col
@@ -59,7 +61,7 @@ def cases(draw):
     table = table_of([draw(columns(n)) for _ in range(draw(st.integers(1, 4)))], "c")
     # polars has no seconds: it multiplies them by 1,000, and large ones wrap around.
     assume(all(getattr(c.type, "unit", "") != "s" or all(v is None or abs(v) < 1 << 50 for v in stored(c).unique().to_pylist()) for c in table.columns))
-    frame = pl.from_arrow(table)
+    frame = pl.from_arrow(table.cast(pa.schema([(f.name, in_128_bits(f.type)) for f in table.schema])))
     names = draw(st.lists(st.sampled_from(frame.columns), min_size=1, unique=True))
     return table, frame, draw(st.none() | filters(frame)), names, draw(RG_ROWS), draw(st.none() | st.integers(0, 3000))
 
@@ -85,7 +87,7 @@ def pushed(path, where: pl.Expr) -> tuple[int, bool]:
     """How many tests of a filter barrow does, and whether something is left for polars."""
     seen = []
     with bw.open(path) as f:
-        schema = pl.from_arrow(f.schema.empty_table()).schema
+        schema = bw.scan_polars(f).collect_schema()
 
         def source(columns, predicate, n_rows, batch_size):
             seen.append(_split(f, schema, predicate))
@@ -115,6 +117,21 @@ def test_what_barrow_does(tmp_path):
     for where in (c("nan") > 1, c("nan") >= 1, c("i") > c("x"), (c("i") == 1) | (c("i") == 3), c("s").str.contains("a|b"), c("i") * 2 > 3, c("s").str.ends_with("a"), c("x") == np.nan):
         assert pushed(tmp_path / "t.brw", where) == (0, True), where
         assert pushed(tmp_path / "t.brw", where & (c("i") > 1)) == (1, True), where
+
+
+def test_decimals(tmp_path):
+    """polars compares them with integers and decimals exactly, so barrow may do that. With a float it does it itself."""
+    prices = [Decimal("19.98"), Decimal("19.99"), None, Decimal("-0.01")]
+    types = {"a": pa.decimal128(15, 2), "b": pa.decimal256(50, 2), "c": pa.decimal32(9, 2), "d": pa.decimal64(18, 2)}
+    bw.write_table(pa.table({**{x: pa.array(prices, t) for x, t in types.items()}, "none": pa.nulls(4)}), tmp_path / "t.brw")
+    lazy = bw.scan_polars(tmp_path / "t.brw")
+    assert lazy.collect_schema() == {"a": pl.Decimal(15, 2), "b": pl.Decimal(38, 2), "c": pl.Decimal(9, 2), "d": pl.Decimal(18, 2), "none": pl.Null}
+    assert lazy.select(pl.len()).collect().item() == 4 and lazy.collect()["none"].to_list() == [None] * 4
+    for x in types:
+        assert lazy.collect()[x].to_list() == prices
+        for where, rows in ((c(x) == Decimal("19.99"), 1), (c(x) > Decimal("19.985"), 1), (c(x) < 5, 1), (c(x).is_in([Decimal("19.98"), Decimal("-0.01")]), 2), (c(x).is_null(), 1)):
+            assert pushed(tmp_path / "t.brw", where) == (1, False), (x, where)
+            assert lazy.filter(where).collect().height == rows, (x, where)
 
 
 def test_reading(tmp_path):

@@ -189,10 +189,33 @@ int brw_x_agg_init(x_worker *w)
     return w->stack && w->as_double && w->as_double_seen && w->done && w->need ? 0 : -1;
 }
 
+/* Each decimal becomes the nearest double. Up to 2^53, a number has an exact one, so that only the division rounds.
+ * Beyond that, integers are divided, and the lowest bit says whether something is left over. */
+void brw_x_decimals(const uint64_t *v, size_t n, int scale, double *restrict out)
+{
+    const double divisor = brw_pow10[scale];
+    uint64_t large = 0;
+    for (size_t i = 0; i < n; i++) {
+        out[i] = (double)(int64_t)v[i] / divisor;
+        large |= (v[i] + (UINT64_C(1) << 53)) >> 54;
+    }
+    if (!large || scale > 18) return;
+    const uint64_t unit = (uint64_t)divisor;
+    const int up = 65 - __builtin_clzll(unit);         /* so that the quotient has 55 bits or more */
+    for (size_t i = 0; i < n; i++) {
+        if (!((v[i] + (UINT64_C(1) << 53)) >> 54)) continue;
+        bool minus = (int64_t)v[i] < 0;
+        unsigned __int128 x = (unsigned __int128)(minus ? -v[i] : v[i]) << up, q = x / unit;
+        double d = (double)(q | (q * unit != x)) / (double)(UINT64_C(1) << up);
+        out[i] = minus ? -d : d;
+    }
+}
+
 static void to_doubles(const brw_col *type, const uint64_t *v, size_t n, double *out)
 {
     if (type->xform == BRW_XF_F32) for (size_t i = 0; i < n; i++) out[i] = brw_bits_f32(v[i]);
     else if (type->xform == BRW_XF_U64) for (size_t i = 0; i < n; i++) out[i] = (double)(v[i] ^ UINT64_C(1) << 63);
+    else if (type->scale > 0) brw_x_decimals(v, n, type->scale, out);
     else for (size_t i = 0; i < n; i++) out[i] = (double)(int64_t)v[i];
 }
 
@@ -214,27 +237,105 @@ typedef struct {
     double c;
 } operand;
 
-static void combine(int op, const operand *a, const operand *b, double *restrict out, size_t n)
-{
-    const double *x = a->v, *y = b->v;
 #define EACH(EXPR) for (size_t i = 0; i < n; i++) out[i] = EXPR; break
 #define OP(SIGN) \
     if (!x) { EACH(a->c SIGN y[i]); } \
     if (!y) { EACH(x[i] SIGN b->c); } \
     EACH(x[i] SIGN y[i])
+static void combine(int op, const operand *a, const operand *b, double *restrict out, size_t n)
+{
+    const double *x = a->v, *y = b->v;
     switch (op) {
     case BRW_X_ADD: OP(+);
     case BRW_X_SUB: OP(-);
     case BRW_X_MUL: OP(*);
     default: OP(/);
     }
-#undef OP
-#undef EACH
 }
 
 static double combine_constants(int op, double a, double b)
 {
     return op == BRW_X_ADD ? a + b : op == BRW_X_SUB ? a - b : op == BRW_X_MUL ? a * b : a / b;
+}
+
+/* The same for exact expressions. The numbers are int64, and unsigned here, so that a value that nothing depends on
+ * may overflow. */
+typedef struct {
+    const uint64_t *v;
+    uint64_t c;
+} operand64;
+
+/* At most one of the two is a constant. */
+static void combine64(const x_step *e, const operand64 *a, const operand64 *b, uint64_t *restrict out, size_t n)
+{
+    const uint64_t *x = a->v, *y = b->v;
+    uint64_t up_a = (uint64_t)e->up_a, up_b = (uint64_t)e->up_b;
+    if ((x && up_a != 1) || (y && up_b != 1)) {
+        uint64_t sign = e->op == BRW_X_ADD ? 1 : ~UINT64_C(0);
+        for (size_t i = 0; i < n; i++) out[i] = (x ? x[i] : a->c) * up_a + (y ? y[i] : b->c) * up_b * sign;
+        return;
+    }
+    operand64 k = { NULL, x ? b->c * up_b : a->c * up_a };
+    if (!x) a = &k;
+    if (!y) b = &k;
+    switch (e->op) {
+    case BRW_X_ADD: OP(+);
+    case BRW_X_SUB: OP(-);
+    default: OP(*);
+    }
+}
+#undef OP
+#undef EACH
+
+/* The same, and mark the rows that need more than int64. */
+static void combine_checked(const x_step *e, const operand64 *a, const operand64 *b, uint64_t *restrict out, uint8_t *restrict bad, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        int64_t p = (int64_t)(a->v ? a->v[i] : a->c), q = (int64_t)(b->v ? b->v[i] : b->c), r;
+        int over = __builtin_mul_overflow(p, e->up_a, &p);
+        over |= __builtin_mul_overflow(q, e->up_b, &q);
+        over |= e->op == BRW_X_ADD ? __builtin_add_overflow(p, q, &r) : e->op == BRW_X_SUB ? __builtin_sub_overflow(p, q, &r)
+                                                                                           : __builtin_mul_overflow(p, q, &r);
+        out[i] = (uint64_t)r;
+        bad[i] |= (uint8_t)over;
+    }
+}
+
+/* The values of an exact expression, which has a column. `bad` marks the rows that need more than int64. It is not
+ * used when there can be none. */
+static const uint64_t *eval_exact(x_worker *w, const x_input *in, const x_vec *v, uint8_t *bad)
+{
+    operand64 stack[BRW_X_MAX_DEPTH];
+    int top = 0;
+    if (in->checked) memset(bad, 0, v->n);
+    for (int k = 0; k < in->nexpr; k++) {
+        const x_step *e = &in->expr[k];
+        if (e->op == BRW_X_DEC) { stack[top++] = (operand64){ NULL, (uint64_t)e->i64 }; continue; }
+        if (e->op == BRW_X_COL) {
+            const uint64_t *u = brw_x_num(w, e->col, v);
+            if (w->x->col[e->col].type->xform == BRW_XF_U64) {
+                uint64_t *out = (uint64_t *)w->stack + 2 * (size_t)top * VEC;
+                for (size_t i = 0; i < v->n; i++) out[i] = u[i] ^ UINT64_C(1) << 63;
+                for (size_t i = 0; in->checked && i < v->n; i++) bad[i] |= out[i] >> 63;
+                u = out;
+            }
+            stack[top++].v = u;
+            continue;
+        }
+        operand64 *a = &stack[top - 2], *b = &stack[top - 1];
+        uint64_t *out = (uint64_t *)w->stack + 2 * (size_t)(top - 2) * VEC;
+        if (a->v == out) out += VEC;
+        top--;
+        if (!in->checked && !a->v && !b->v) {
+            const uint64_t c = a->c;                /* as a column of one row */
+            combine64(e, &(operand64){ &c, 0 }, b, &a->c, 1);
+            continue;
+        }
+        if (in->checked) combine_checked(e, a, b, out, bad, v->n);
+        else combine64(e, a, b, out, v->n);
+        a->v = out;
+    }
+    return stack[0].v;
 }
 
 /* The values of an expression, whose columns have a root in this row group. NULL on error. */
@@ -243,8 +344,8 @@ static const uint64_t *eval(x_worker *w, const x_input *in, const x_vec *v)
     operand stack[BRW_X_MAX_DEPTH];
     int top = 0;
     for (int k = 0; k < in->nexpr; k++) {
-        const brw_expr *e = &in->expr[k];
-        if (e->op == BRW_X_CONST) { stack[top++] = (operand){ NULL, e->value }; continue; }
+        const x_step *e = &in->expr[k];
+        if (e->op == BRW_X_CONST || e->op == BRW_X_DEC) { stack[top++] = (operand){ NULL, e->value }; continue; }
         if (e->op == BRW_X_COL) {
             stack[top].v = column_doubles(w, e->col, v);
             if (!stack[top++].v) return NULL;
@@ -309,8 +410,11 @@ static int update_numbers(x_worker *w, const x_input *in, const x_vec *v, const 
 {
     const x_query *x = w->x;
     uint64_t dense[VEC], key[VEC];
-    const uint64_t *u = in->col < 0 ? eval(w, in, v) : brw_x_num(w, in->col, v);
+    uint8_t bad[VEC], any = 0;
+    const uint64_t *u = in->col >= 0 ? brw_x_num(w, in->col, v) : in->form == X_I64 ? eval_exact(w, in, v, bad) : eval(w, in, v);
     if (!u) return -1;
+    for (size_t i = 0; in->checked && i < n; i++) any |= bad[some ? some[i] : i];
+    if (any) return brw_fail("an expression with decimals needs more than 18 digits in some row; a float constant in it makes it float64");
     if (in->col >= 0 && x->col[in->col].type->xform == BRW_XF_F32) {
         for (size_t i = 0; i < v->n; i++) dense[i] = brw_f64_bits(brw_bits_f32(u[i]));
         u = dense;

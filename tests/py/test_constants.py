@@ -11,7 +11,7 @@ import pyarrow as pa
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
-from tables import FLOATS, INTS, OPS, condition, int_range, stored
+from tables import DECIMALS, FLOATS, INTS, OPS, condition, decimal, int_range, stored
 
 import barrow as bw
 from barrow import col
@@ -31,15 +31,22 @@ def passing(tmp_path, values: list, t: pa.DataType, where) -> list[int]:
 
 def expected(values: list, op: str, constants: list) -> list[int]:
     # Python refuses to order a NaN and a Decimal.
-    constants = [c if not isinstance(c, Decimal) else Fraction(c) if c.is_finite() else float(c) for c in constants]
-    return [i for i, v in enumerate(values) if v is not None and SQL[op](v, *constants)]
+    def exact(v):
+        return v if not isinstance(v, Decimal) else Fraction(v) if v.is_finite() else float(v)
+    constants = [exact(c) for c in constants]
+    return [i for i, v in enumerate(values) if v is not None and SQL[op](exact(v), *constants)]
+
+
+def as_written(x: float) -> bool:
+    """Whether a float is the number that Python prints for it, or beyond all decimals."""
+    return not math.isfinite(x) or abs(x) >= 1 << 64 or Fraction(x) == Fraction(repr(x))
 
 
 @st.composite
 def numbers(draw):
     """A numeric column, and constants of any numeric type near its values."""
-    t = draw(st.sampled_from([*INTS, pa.bool_(), *FLOATS]))
-    low, high = (0, 1) if t == pa.bool_() else int_range(t) if t in INTS else (-(1 << 70), 1 << 70)
+    t = draw(st.sampled_from([*INTS, pa.bool_(), *FLOATS, *DECIMALS]))
+    low, high = (0, 1) if t == pa.bool_() else int_range(t) if t in INTS + DECIMALS else (-(1 << 70), 1 << 70)
     edge = st.sampled_from([low, high, 0]).flatmap(lambda e: st.integers(e - 3, e + 3))
     if t in FLOATS:
         edge = edge | st.sampled_from([1 << 53, 1 << 24, 1 << 1023, 1 << 1025]).flatmap(lambda e: st.integers(e - 3, e + 3))
@@ -48,6 +55,12 @@ def numbers(draw):
             values = [float(as_float(float(v))) for v in draw(st.lists(edge.filter(lambda v: abs(v) < 1 << 1000), min_size=1, max_size=20))]
         values += [0.5, math.nan, math.inf, -math.inf]
         constant = edge | st.floats() | st.integers(-50, 50).map(lambda i: Fraction(i, 4)) | st.integers(-50, 50).map(lambda i: Decimal(i) / 4)
+    elif t in DECIMALS:
+        values = [decimal(v, t) for v in draw(st.lists(st.integers(-9, 9) | st.sampled_from([low, high]), min_size=1, max_size=20))]
+        # The values and their neighbours, and some that lie between two of them.
+        edge = edge.map(lambda v: decimal(v, t))
+        constant = edge | edge.map(Fraction) | st.fractions() | st.decimals(allow_nan=False) | st.integers() \
+            | (st.floats() | edge.map(float)).filter(as_written) | st.integers(-20, 20).map(lambda i: i / 4)
     else:
         values = draw(st.lists(st.integers(max(low, -9), min(high, 9)) | st.sampled_from([low, high]), min_size=1, max_size=20))
         constant = edge | st.floats() | st.decimals(allow_nan=False) | st.fractions() | edge.map(float) | st.integers(-20, 20).map(lambda i: i / 4)
@@ -60,6 +73,9 @@ def numbers(draw):
 @given(case=numbers())
 @example(case=(pa.int64(), [2, 3], "gt", [2.5]))
 @example(case=(pa.int8(), [127, -128], "lt", [300]))
+@example(case=(pa.decimal128(15, 2), [Decimal("2.50"), Decimal("2.51")], "gt", [2.5]))
+@example(case=(pa.decimal128(15, 2), [Decimal("2.50"), Decimal("2.51")], "ge", [Decimal("2.501")]))
+@example(case=(pa.decimal128(15, 2), [Decimal("2.50"), Decimal("2.51")], "eq", [Decimal("2.501")]))
 @example(case=(pa.uint64(), [0, 2**64 - 1], "ge", [-1]))
 @example(case=(pa.int64(), [2**53, 2**53 + 1], "eq", [float(2**53)]))
 @example(case=(pa.float64(), [2.0**53, 2.0**53 + 2], "gt", [2**53 + 1]))
@@ -136,6 +152,8 @@ def test_scalars_of_other_libraries(tmp_path):
     (pa.timestamp("ms"), np.datetime64("NaT", "s"), ValueError), (pa.timestamp("ms"), np.datetime64(5, "ps"), ValueError),
     (pa.date32(), dt.datetime(2020, 1, 1, tzinfo=UTC), ValueError), (pa.date32(), 5, TypeError),
     (pa.time32("s"), dt.time(1, tzinfo=UTC), ValueError), (pa.time32("s"), dt.timedelta(1), TypeError),
+    (pa.decimal128(15, 2), 19.99, ValueError), (pa.decimal128(15, 2), np.float32(19.99), ValueError), (pa.decimal128(15, 2), "19.99", TypeError),
+    (pa.decimal64(18, 0), 1e-7, ValueError), (pa.decimal128(15, 2), dt.date(2020, 1, 1), TypeError),
     (pa.duration("s"), 5, TypeError), (pa.duration("s"), np.timedelta64("NaT", "s"), ValueError), (pa.int64(), pa.scalar(None, pa.int64()), TypeError),
 ])
 def test_refused(tmp_path, t, constant, error):

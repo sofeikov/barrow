@@ -64,7 +64,8 @@ def check_scan(case, strings, threads):
         scan = f.scan(picked, join(tests), strings=strings, threads=threads)
         same(scan.to_arrow(), want)
         same(pa.table(scan), want)
-        if strings not in ("dict", "auto"):         # polars turns dictionaries into categories
+        # polars turns dictionaries into categories, and has no decimals of 256 bits.
+        if strings not in ("dict", "auto") and not any(pa.types.is_decimal256(t) for t in want.schema.types):
             frame = pl.DataFrame(scan)
             assert frame.shape == (want.num_rows, want.num_columns)
             as_views = frame.to_arrow()

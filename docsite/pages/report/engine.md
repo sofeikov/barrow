@@ -237,7 +237,7 @@ with bw.open("small.brw") as f:
 the sum of column 'n' does not fit into int64
 ```
 
-DuckDB agrees with most of this, but not with all. For the last filter it counts 2 rows, because there NaN is larger than 0.5. For the last sum it returns a number with 128 bits. Both choices can be defended. They are written down, and tests compare the results of barrow with those of DuckDB.
+DuckDB agrees with most of this, but not with all. For the last filter it counts 2 rows, because there NaN is larger than 0.5. For the last sum it returns a number with 128 bits. barrow does that too, but only for decimals. Both choices can be defended. They are written down, and tests compare the results of barrow with those of DuckDB.
 
 ## What a query cannot say
 
