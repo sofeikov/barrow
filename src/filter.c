@@ -141,6 +141,26 @@ static guess guess_test(const brw_zone *z, uint32_t rows, const brw_fpred *fp)
     return g;
 }
 
+/* Take n parts from the start of a list, and return them in the order of their ranks. */
+static int sorted(brw_fwork *w, int *list, int n)
+{
+    int first = *list, *at = &first;
+    if (n == 1) {
+        *list = w->next[first];
+        w->next[first] = -1;
+        return first;
+    }
+    int a = sorted(w, list, n / 2), b = sorted(w, list, n - n / 2);
+    while (a >= 0 && b >= 0) {
+        int *from = w->rank[b] < w->rank[a] ? &b : &a;
+        *at = *from;
+        at = &w->next[*from];
+        *from = *at;
+    }
+    *at = a >= 0 ? a : b;
+    return first;
+}
+
 /* List the parts that decide anything, the most promising first: for AND, those that are quick and leave
  * few rows, and for OR those that are quick and leave many. */
 static guess plan(const brw_filter *f, brw_fwork *w, uint32_t rg, int i)
@@ -152,19 +172,20 @@ static guess plan(const brw_filter *f, brw_fwork *w, uint32_t rg, int i)
     }
     bool any = nd->kind == BRW_OP_OR;
     guess all = { 1, 0 };           /* `share` of the rows that stay undecided */
-    w->first[i] = -1;
+    int n = 0, *end = &w->first[i];
     for (int k = nd->first; k >= 0; k = f->node[k].next) {
         if (w->zone[k] != 1) continue;
         guess g = plan(f, w, rg, k);
         double open = any ? 1 - g.share : g.share;
         w->rank[k] = g.cost / (1.05 - open);
-        int *at = &w->first[i];
-        while (*at >= 0 && w->rank[*at] <= w->rank[k]) at = &w->next[*at];
-        w->next[k] = *at;
-        *at = k;
+        *end = k;
+        end = &w->next[k];
+        n++;
         all.share *= open;
         all.cost += g.cost;
     }
+    *end = -1;
+    if (n > 1) w->first[i] = sorted(w, &w->first[i], n);
     if (any) all.share = 1 - all.share;
     return all;
 }

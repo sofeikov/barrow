@@ -331,6 +331,19 @@ def test_join_reads_what_it_needs(tmp_path):
                 assert f.last_stats.bytes_touched < 0.3 * (sum(d.sizes().values()) + sum(f.sizes().values()))
 
 
+def test_joined_columns_count_once(tmp_path):
+    """Two tests may read one column of the joined table, and barrow chooses which one runs first."""
+    n = 20_000
+    bw.write_table(pa.table({"k": np.arange(n)}), tmp_path / "f.brw")
+    bw.write_table(pa.table({"k": np.arange(n), "s": [f"name {i:06}" for i in range(n)]}), tmp_path / "d.brw")
+    f, d = bw.open(tmp_path / "f.brw"), bw.open(tmp_path / "d.brw")
+    slow, quick, used = col("s").contains("0001"), col("s") > "name 000000", set()
+    for where in (quick, slow & quick, quick & slow, slow | ~quick, ~quick | slow):
+        f.query(bw.count(), join=bw.Join(d, on="k", where=where), threads=1)
+        used.add(f.last_stats.bytes_touched)
+    assert len(used) == 1, used
+
+
 def test_join_key_types(tmp_path):
     """Keys of two integer types are equal when the numbers are, not when their bits are."""
     values = sorted({s * 2**p + d for p in (0, 7, 8, 15, 16, 31, 32, 63, 64) for s in (-1, 1) for d in (-1, 0, 1)})

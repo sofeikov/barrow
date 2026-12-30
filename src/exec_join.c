@@ -40,12 +40,13 @@ typedef struct {
     brw_fwork *work;            /* one for each worker */
 } loader;
 
-/* Open a chunk, and count its bytes at the first use of column `use` of x->dim_use. */
+/* Open a chunk, and count its bytes at the first use of its column. `use` is a place in x->dim_use, which may name a
+ * column twice. The filter decides which place comes first. */
 static const brw_chunk *dim_chunk(x_query *x, uint32_t rg, int use)
 {
     uint8_t *used = x->dim_used + (size_t)rg * (size_t)x->ndim_uses;
     const brw_chunk *c = brw_file_chunk(x->q->dim, rg, x->dim_use[use]);
-    for (int u = 0; u < use; u++) if (x->dim_use[u] == x->dim_use[use] && used[u]) return c;
+    for (int u = 0; u < x->ndim_uses; u++) if (x->dim_use[u] == x->dim_use[use] && used[u]) return c;
     used[use] = 1;
     return c;
 }
