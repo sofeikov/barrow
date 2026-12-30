@@ -158,6 +158,7 @@ def test_conditions_as_keys(data):
     for c, sql in ((col("i") > 5, "i > 5"), (~(col("i") > 5), "NOT i > 5"), ((col("i") > 5) | (col("x") > 0), "i > 5 OR x > 0"), (col("text").contains("é"), "contains(text, 'é')"), (col("i").is_null(), "i IS NULL")):
         got = f.query([bw.count(), bw.sum("x")], group_by=[c])
         assert got.schema.names == ["expr", "count", "sum_x"] and got.schema.types[0] == pa.bool_()
+        assert f.query([bw.count(), bw.sum("x")], group_by=c.alias("k")).rename_columns(got.schema.names) == got
         want = con.sql(f"SELECT {sql} AS k, count(*), sum(x) FROM t GROUP BY 1 ORDER BY 1 NULLS LAST").fetchall()
         assert [(k, n, pytest.approx(s)) for k, n, s in want] == list(zip(*(c.to_pylist() for c in got.columns)))
 

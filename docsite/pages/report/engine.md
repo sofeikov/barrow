@@ -218,6 +218,60 @@ Could the counts of two threads be added at the end? No. If one thread saw ann i
 
 The pairs lie beside the groups, and not in them. The other results of the query, such as a sum of floats, are the same with and without the count. And a query may count several columns, each with a set of its own ([decision 105](/decisions/#n105)).
 
+## Values that are not in the file
+
+"How many trips start in each hour of the day?" The file has the start of each trip, but no column with the hour. So the hour must be calculated for each row, and then the rows are grouped by it.
+
+barrow turns such a value into a list of small steps. A time is stored as the number of milliseconds since 1970. For the hour, two steps are enough:
+
+| Step | 7 January 2019, 08:59 | 12 January 2019, 23:40 |
+|---|---:|---:|
+| take the stored number | 1,546,851,540,000 | 1,547,336,400,000 |
+| divide by 3,600,000 and round down: whole hours since 1970 | 429,680 | 429,815 |
+| divide by 24 and keep the rest: the hour of the day | 8 | 23 |
+
+The steps run on 1,024 rows at a time, and each step goes through all of them before the next one begins. The result is a list of 1,024 numbers in memory. From there on, it is a column like any other: a key, or something to add up.
+
+```python
+from datetime import datetime
+
+import barrow as bw
+import pyarrow as pa
+from barrow import col, when
+
+rides = pa.table({
+    "start": [datetime(2019, 1, 7, 8, 59), datetime(2019, 1, 7, 8, 5),
+              datetime(2019, 1, 12, 23, 40), datetime(2019, 1, 13, 8, 30),
+              datetime(2019, 1, 14, 23, 1)],
+    "riders": [1, 3, 2, 6, 1],
+})
+bw.write_table(rides, "rides.brw")
+
+hour = col("start").hour().alias("hour")
+size = (when(col("riders") == 1, "alone").when(col("riders") <= 4, "some")
+        .otherwise("many").alias("size"))
+with bw.open("rides.brw") as f:
+    print(f.query([bw.count(), bw.max(col("riders") * 10)], group_by=hour).to_pylist())
+    print(f.query(bw.count(), group_by=size).to_pylist())
+```
+
+```text
+[{'hour': 8, 'count': 3, 'max_expr': 60}, {'hour': 23, 'count': 2, 'max_expr': 20}]
+[{'size': 'alone', 'count': 2}, {'size': 'many', 'count': 1}, {'size': 'some', 'count': 2}]
+```
+
+Three ideas make this fast.
+
+**Know the result before you calculate it.** The zone maps hold the smallest and the largest value of each column. From these, barrow finds the smallest and the largest result of every step. An hour is never below 0 or above 23, so it needs 5 bits as a key, and its group is found by its number, without a hash table. The same trick saves tests. A sum of two numbers can be too large for 64 bits, and then the answer would be wrong without a word. But if both are below a million, that cannot happen, and barrow does not look for it ([decision 119](/decisions/#n119)).
+
+**Do not divide.** A processor needs several times longer for a division than for a multiplication. But when the divisor is the same for all rows, one multiplication by a large fixed number and a shift to the right give the same result, to the last digit. Compilers do this for numbers in a program. barrow does it for the numbers in your query.
+
+**Do not calculate what follows from something else.** `sum(x + 1)` is `sum(x)` plus the number of rows. So `x + 1` is never calculated for any row. ClickBench has a query with 90 sums of this kind: `sum(width)`, `sum(width + 1)`, and so on up to 89. barrow adds the column up once ([decision 120](/decisions/#n120)).
+
+What about dates? A year has 365 or 366 days, and a month 28 to 31. There is a formula for it that needs no table. It lets the year begin in March, so that the odd day, 29 February, comes last and disturbs nobody. The calendar repeats after 400 years, or 146,097 days. So a test compares all of these days with the calendar of the operating system.
+
+And errors? If one row needs a number that does not fit into 64 bits, the query stops with an error. But this holds only for rows that count. In `when(x < 100, x * x).otherwise(0)`, the product of a huge `x` is too large, and nobody asked for it. So a value that does not fit is only marked at first. `when` drops the marks of the values that it does not take ([decision 122](/decisions/#n122)).
+
 ## A join in small steps
 
 The taxi file has only a number for the place where a trip began. The names are in a second, small table: `4 Manhattan`, `7 Queens`, `9 Queens`, and so on.
@@ -335,11 +389,9 @@ DuckDB agrees with most of this, but not with all. For the last filter it counts
 
 ## What a query cannot say
 
-The query language of barrow is small. It has filters with "and", "or" and "not", the six aggregates, simple arithmetic inside of them, groups by columns, one join, and an order of the groups with a limit. For rows, there is `f.top`. There is no `HAVING`, no `OFFSET` for groups, no groups by a computed value, and no comparison of two columns. 5 of the 43 queries of ClickBench need something that barrow cannot say, and 4 more run here in a simpler form.
+The query language of barrow is small. It has filters with "and", "or" and "not", the aggregates, values that are calculated for each row, one join, and an order of the groups with a limit. For rows, there is `f.top`. There is no `HAVING`, no `OFFSET` for groups, no condition on a calculated value, no comparison of two columns, and no regular expression.
 
 For all of these, there is [SQL](/report/sql/). `bw.sql` lets barrow do what it can of a query, and DuckDB does the rest.
-
-A second gap is that barrow does not rewrite a query. Q29 asks for 90 sums: `sum(width + 0)`, `sum(width + 1)`, and so on. DuckDB sees that one sum and one count are enough for all of them. barrow adds the column up 90 times. It takes [[ q.adv1.t1.new | ms ]] on one thread, and DuckDB takes [[ q.adv1.t1.native | ms ]].
 
 ## What each idea is worth
 

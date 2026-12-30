@@ -150,6 +150,10 @@ class Condition:
         op = self.steps[-1][1]
         return Condition(self.steps[:-1] if op == _lib.OP_NOT else (*self.steps, (None, _lib.OP_NOT, 1)))
 
+    def alias(self, name: str) -> Expr:
+        """True, false or null for each row, with a name in the result."""
+        return as_value(self).alias(name)
+
     def __bool__(self):
         raise TypeError("a condition is neither true nor false: join conditions with &, | and ~, and write a <= x <= b as x.between(a, b)")
 

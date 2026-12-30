@@ -330,7 +330,7 @@ Not every plan ends in a call of `f.query`. There are three cases, and `bw.expla
 |---|---|---|
 | barrow answers the query | the one above, a join with the zones, or `order by fare desc limit 10` | One call of `f.query`, `f.scan` or `f.top` |
 | barrow makes the groups | `... having count(*) > 5000`, or `sum(fare) / count(*)` | barrow makes a small table with one row for each group, and DuckDB does the last step on it |
-| DuckDB answers the query | `median(fare)`, a group by `hour(pickup)`, a window | DuckDB reads the file as in the first half of this chapter |
+| DuckDB answers the query | `median(fare)`, a window | DuckDB reads the file as in the first half of this chapter |
 
 ```python
 bw.explain("select payment, median(fare) from 'trips.brw' where address like '%Bridge%' group by payment")
@@ -345,14 +345,27 @@ The last line is the condition of the dataset from above. The plan has the `LIKE
 
 One rule keeps this safe: **what barrow does not know, it does not guess.** Every step, every function, and every field in the JSON is either on a list of known things, or the translation stops and DuckDB answers. This works for things that do not exist yet, too. DuckDB leaves out each field that has its normal value. So if a later version adds a new option to a step, a query that uses it has a field that nobody here has seen, and it goes to DuckDB. The worst that can happen is that a query is slower.
 
+### A function that barrow does not have
+
+DuckDB has hundreds of functions, and barrow has a few dozen steps. Take the most frequent streets, in capital letters:
+
+```sql
+select upper(address) as street, count(*) as trips, avg(fare) as fare
+from 'trips.brw' group by street
+```
+
+barrow cannot turn a text into capital letters. But it does not have to. The same address occurs many times, and its capital letters are the same each time. So barrow makes the groups by `address`, and hands these to DuckDB with their counts and sums. DuckDB calculates `upper` once for each address, and puts groups with the same result together: "Main St" and "MAIN ST" become one, their counts are added up, and so are their sums. The average is the sum divided by the count, at the very end. An average of the two averages would be wrong, because one of them may stand for more trips.
+
+This works for each function that always gives the same result for the same input, up to a regular expression. It pays only when the values repeat. With a different address in every row, there would be as many groups as rows, and nothing would be won. So `bw.sql` looks at the dictionaries in the file first. They tell how many different values there are ([decision 126](/decisions/#n126)).
+
 ### Making it look the same
 
-An answer must not depend on who gave it, in its types and names as well. `count(*)` without a name is called `count_star()` in DuckDB. A sum of integers has 128 bits there, and 64 in barrow. To learn the names and types, `bw.sql` runs the query on the empty tables. That takes a fraction of a millisecond, and gives a result with no rows and the right columns. barrow's result is then converted to these.
+An answer must not depend on who gave it, in its types and names as well. `count(*)` without a name is called `count_star()` in DuckDB. A sum of integers has 128 bits there, and 64 in barrow. To learn the names and types, `bw.sql` asks DuckDB for those of the query on the empty tables. That takes a fraction of a millisecond. barrow's result is then converted to these.
 
 The tests run thousands of random queries through `bw.sql`, and compare values, names, types and the order of the rows with those that DuckDB gives for tables of its own. They found, for example, that a column of type `date64` may have a time of the day in it, which DuckDB cuts off. barrow would make a group for each time. Such a column is now on the list of things that DuckDB does.
 
 ::: aside What did not pay
-How many different users are there? As many as there are groups by user. So barrow answers `count(distinct user)` with its groups, and that takes DuckDB 1.3 to 7 times as long. A `count(distinct user)` *for each region* is also a group by region and user, followed by a count of the rows of each region. As a rewritten query, this was slower than DuckDB on eight threads. It took [work in the engine](/report/engine/#how-many-different-ones) to make it fast. A way to compute groups by `minute(time)` from groups by `time` was tried as well, was slower than DuckDB, and is not in there ([decision 102](/decisions/#n102)).
+How many different users are there? As many as there are groups by user. So barrow answers `count(distinct user)` with its groups, and that takes DuckDB 1.3 to 7 times as long. A `count(distinct user)` *for each region* is also a group by region and user, followed by a count of the rows of each region. As a rewritten query, this was slower than DuckDB on eight threads. It took [work in the engine](/report/engine/#how-many-different-ones) to make it fast. A way to compute groups by `minute(time)` from groups by `time` was tried as well, and was slower than DuckDB: there are too many different times ([decision 102](/decisions/#n102)). Now the engine [calculates the minute itself](/report/engine/#values-that-are-not-in-the-file).
 :::
 
 ## What it is worth, and what it costs
@@ -385,7 +398,7 @@ The reason is where the work happens. When barrow runs a query itself, the filte
 | [[ what ]] | [[ time(q, 1, "call") ]] | [[ time(q, 1, "sql") ]] | [[ time(q, 1, "barrow") ]] | [[ time(q, 1, "native") ]] | [[ time(q, 1, "parquet") ]] |
 [% endfor %]
 
-Two things cost something. The first is the plan. DuckDB binds the text, writes the plan as JSON, and runs the query on the empty tables for the names and types. That is 1 to 2 ms when the file was just opened, and you see it in the smallest queries. Q0 is `SELECT count(*)`, without a filter: [[ time("Q0", 1, "sql") ]] with `bw.sql`, and [[ time("Q0", 1, "native") ]] on DuckDB's own file.
+Two things cost something. The first is the plan. DuckDB binds the text, writes the plan as JSON, and tells the names and types of the result. That is 1 to 2 ms when the file was just opened, and you see it in the smallest queries. Q0 is `SELECT count(*)`, without a filter: [[ time("Q0", 1, "sql") ]] with `bw.sql`, and [[ time("Q0", 1, "native") ]] on DuckDB's own file.
 
 The second is the query that DuckDB answers after all. barrow has read its plan for nothing then, and DuckDB plans it again. This takes 2 to 3 ms, and more for a long text. The worst case is Q29 with its 90 sums, `sum(width), sum(width + 1), sum(width + 2)` and so on: [[ time("Q29", 1, "sql") ]], against [[ time("Q29", 1, "barrow") ]] with DuckDB alone. If you know that DuckDB has to do the work, `bw.sql(..., engine="duckdb")` skips the first plan.
 
