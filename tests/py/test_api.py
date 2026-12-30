@@ -180,6 +180,23 @@ def test_query(f, trips, zones):
     assert f.query(bw.count(), join=bw.Join(zones, on="zone")).to_pylist()[0]["count"] == sum({1: 2, 2: 2, 3: 1}.get(z, 0) for z in trips["zone"].to_pylist())
 
 
+def test_count_distinct(f, trips, zones):
+    t = f.query([bw.count_distinct("kind"), bw.count(), bw.count_distinct("tip"), bw.sum("fare")], group_by="zone", order_by=0, descending=True, limit=4)
+    assert t.column_names == ["zone", "count_distinct_kind", "count", "count_distinct_tip", "sum_fare"]
+    want = duckdb.sql("select zone, count(distinct kind), count(*), count(distinct tip) from trips group by zone order by 2 desc, 1 limit 4").fetchall()
+    assert [tuple(r.values())[:4] for r in t.to_pylist()] == want
+    # Floats beside it are added up as without it, whatever the number of threads.
+    for threads in (1, 2, 8):
+        plain, beside = (f.query([*more, bw.sum("fare"), bw.avg("tip")], group_by="kind", threads=threads) for more in ([], [bw.count_distinct("zone")]))
+        assert beside.drop_columns("count_distinct_zone").equals(plain)
+    joined = f.query([bw.count_distinct(col("zone")), bw.count_distinct("tip")], group_by=bw.dim("borough"), join=bw.Join(zones, on=("zone", "zone_id")), order_by="borough")
+    small = zones.scan().to_arrow()     # noqa: F841
+    want = duckdb.sql("select borough, count(distinct t.zone), count(distinct tip) from trips t join small on t.zone = zone_id group by 1 order by 1").fetchall()
+    assert [tuple(r.values()) for r in joined.to_pylist()] == want
+    assert f.query(bw.count_distinct("kind"), col("fare") < -1e9).to_pylist() == [{"count_distinct_kind": 0}]
+    assert f.query(bw.count_distinct("kind"), col("fare") < -1e9, "zone").num_rows == 0
+
+
 def test_names(f, zones):
     """Every column of a result has a name of its own."""
     twice = f.query([bw.sum(col("fare") + 1), bw.sum(col("fare") + 2), bw.min("fare"), bw.min("fare")])
@@ -222,6 +239,7 @@ def test_wrong_requests(f, zones):
         (TypeError, "only text", lambda: f.scan(where=c.contains(1))), (TypeError, "made with col", lambda: f.scan(where=True)),
         (TypeError, "made with col", lambda: f.scan(where=bw.dim("borough") == "EWR")), (TypeError, "not the name", lambda: f.scan([1])),
         (TypeError, "group keys are in the result", lambda: f.query(["zone"])), (TypeError, "name of a column or an expression", lambda: bw.sum(1)),
+        (TypeError, "count_distinct takes a column, not an expression", lambda: bw.count_distinct(c + 1)), (TypeError, "count_distinct takes", lambda: bw.count_distinct(5)),
         (ValueError, "there is no join", lambda: f.query(bw.count(), group_by=[bw.dim("borough")])), (TypeError, "barrow.Join", lambda: f.query(bw.count(), join=zones)),
         (ValueError, "the result has zone, count", lambda: f.query(bw.count(), group_by="zone", order_by="fare")),
         (ValueError, "1 aggregates", lambda: f.query(bw.count(), group_by="zone", order_by=1)), (ValueError, "order_by is -1", lambda: f.query(bw.count(), order_by=-1)),

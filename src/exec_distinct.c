@@ -60,8 +60,8 @@ static int reserve(x_pairs *p, size_t more)
 {
     size_t want = p->loose ? p->n + more : 2 * (p->n + more);
     if (p->set && want <= p->mask + 1) return 0;
+    if (p->n + more >= NONE) return brw_fail("a query with more than 4 billion different values");
     uint64_t size = brw_x_table_size(p->n + more), mask = size - 1;
-    if (p->set) size = brw_max(size, 2 * (p->mask + 1)), mask = size - 1;
     pair *set = calloc(size, sizeof *set);
     if (!set) return out_of_memory();
     if (p->loose) memcpy(set, p->set, p->n * sizeof *set);

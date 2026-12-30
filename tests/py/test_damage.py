@@ -54,6 +54,7 @@ def ways(f, good) -> dict:
         "bounds": query(bw.min("x"), bw.max("price"), bw.min("text"), bw.max("kind")),
         "expression": query(bw.sum(col("price") * (1 - col("raw"))), where=col("text").contains("/12")),
         "groups": query(bw.count(), bw.sum("raw"), group_by=["kind", "x"], order_by=0, limit=50),
+        "values": query(bw.count_distinct("text"), bw.count_distinct("x"), group_by="kind"), "all values": query(bw.count_distinct("kind"), bw.count_distinct("price")),
         "join": joined(f, good, "id"), "joined": joined(good, f, "id"),
         "join few": joined(f, good, "text", few), "joined few": joined(good, f, "text", few),
         "describe": lambda: [f.describe(name) for name in f.column_names],
