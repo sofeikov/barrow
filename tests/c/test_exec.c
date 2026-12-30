@@ -426,7 +426,7 @@ static plan plan_of(const table *t, const brw_expr *e, int n, int32_t col)
         if (x->op == BRW_X_IF) {
             p.none[i] = p.none[a] && p.none[b];
             p.text[i] = p.text[a] || p.text[b];
-            p.fmt[i] = p.none[a] ? p.fmt[b] : p.none[b] || same_format(p.fmt[a], p.fmt[b]) ? p.fmt[a] : NULL;
+            p.fmt[i] = p.none[a] ? p.fmt[b] : p.none[b] || same_format(p.fmt[a], p.fmt[b]) ? p.fmt[a] : p.text[a] ? p.fmt[p.fmt[a] ? a : b] : NULL;
         }
         p.scale[i] = x->op == BRW_X_MUL ? p.scale[a] + p.scale[b] : more;
         p.refused |= x->op == BRW_X_MUL ? p.scale[i] > 38 : !p.none[a] && !p.none[b] && more - less > 18;
@@ -928,6 +928,7 @@ static int random_preds(const table *t, brw_pred *p, constants *k, int tests)
 typedef struct {
     brw_expr e[MOST_STEPS];
     int n, nconds;
+    bool binary;                /* an IF cannot mix text and binary data */
     brw_pred preds[2][MOST_PREDS];
     constants consts[2][3];
 } expression;
@@ -936,14 +937,14 @@ enum { WANT_INT, WANT_NUMBER, WANT_TEXT, WANT_TIME };
 static size_t exact_exprs, float_exprs, text_exprs, time_exprs;       /* of each kind that were made */
 
 /* A column of table t that is of this kind, or -1. */
-static int32_t column_of(const table *t, int want)
+static int32_t column_of(const table *t, int want, bool binary)
 {
     for (int tries = 0; tries < 60; tries++) {
         size_t c = below(t->ncols);
         const column *k = &t->col[c];
         bool number = is_number(k), flt = is_f64(k) || is_f32(k);
         if (number && !flt && !k->exact && below(8)) continue;         /* or most would overflow */
-        if (want == WANT_INT ? number && !flt && !k->type.is_dec : want == WANT_NUMBER ? number : want == WANT_TEXT ? is_str(k) : !number && !is_str(k)) return (int32_t)c;
+        if (want == WANT_INT ? number && !flt && !k->type.is_dec : want == WANT_NUMBER ? number : want == WANT_TEXT ? is_str(k) && (k->format[0] == 'z') == binary : !number && !is_str(k)) return (int32_t)c;
     }
     return -1;
 }
@@ -966,7 +967,7 @@ static void random_if(const table *t, expression *x, int want, int depth)
 static void random_leaf(const table *t, expression *x, int want)
 {
     static uint8_t WORDS[] = "a watermel\xc3\xb3n, \xe2\x82\xac 5 and more";
-    int32_t c = below(5) ? column_of(t, want) : -1;
+    int32_t c = below(5) ? column_of(t, want, x->binary) : -1;
     if (c >= 0) put_step(x, (brw_expr){ .op = BRW_X_COL, .col = c });
     else if (want == WANT_TEXT) put_step(x, (brw_expr){ .op = BRW_X_STR, .str = { WORDS, below(sizeof WORDS) } });
     else if (want == WANT_TIME) { put_step(x, (brw_expr){ .op = BRW_X_DEC, .i64 = (int64_t)below(30000) - 9000 }); put_step(x, (brw_expr){ .op = BRW_X_TYPE, .type = "tdD" }); }
@@ -1008,6 +1009,7 @@ static int random_expr(const table *t, expression *x, bool sum, bool *exact)
     static const int WANT[] = { WANT_INT, WANT_INT, WANT_NUMBER, WANT_NUMBER, WANT_TEXT, WANT_TIME };
     int want = WANT[below(sum ? 4 : 6)];
     x->n = x->nconds = 0;
+    x->binary = below(3) == 0;
     memset(x->consts, 0, sizeof x->consts);
     random_part(t, x, want, 1 + (int)below(3));
     if (want == WANT_INT && !sum && below(6) == 0) put_step(x, (brw_expr){ .op = BRW_X_TYPE, .type = below(2) ? "tdD" : "tsu:" });
@@ -1308,9 +1310,9 @@ static void test_many_groups(void)
 
 static void test_errors(void)
 {
-    static const char *const FORMAT[] = { "l", "u", "tdD", "g", "L" };
-    table t = { mem(5 * sizeof(column)), 5, 5000 };
-    for (int c = 0; c < 5; c++) {
+    static const char *const FORMAT[] = { "l", "u", "tdD", "g", "L", "z" };
+    table t = { mem(6 * sizeof(column)), 6, 5000 };
+    for (int c = 0; c < 6; c++) {
         snprintf(t.col[c].name, sizeof t.col[c].name, "c%d", c);
         random_column(&t.col[c], FORMAT[c], 5000, KIND_SMALL, 0);
     }
@@ -1359,11 +1361,11 @@ static void test_errors(void)
     FAILS((q.dim = f, q.fact_col = 0, q.dim_col = 1), "do not go together");
     FAILS((q.dim = f, q.fact_col = 3, q.dim_col = 3), "do not go together");
     FAILS((q.dim = f, q.fact_col = 0, q.dim_col = 2), "do not go together");
-    FAILS((q.dim = f, q.fact_col = 0, q.dim_col = 5), "column 5");
+    FAILS((q.dim = f, q.fact_col = 0, q.dim_col = 6), "column 6");
     static const struct { brw_agg a; const char *why; } AGG[] = {
         { { .kind = 7, .col = 0 }, "unknown kind" }, { { .kind = -1, .col = 0 }, "unknown kind" }, { { .kind = BRW_AGG_SUM, .col = 1 }, "not a number" },
-        { { .kind = BRW_AGG_AVG, .col = 2 }, "not a number" }, { { .kind = BRW_AGG_MIN, .col = 5 }, "column 5" }, { { .kind = BRW_AGG_SUM, .col = -1 }, "column -1" },
-        { { .kind = BRW_AGG_SUM, .col = 0 }, "fit into int64" }, { { .kind = BRW_AGG_COUNT_DISTINCT, .col = 5 }, "column 5" },
+        { { .kind = BRW_AGG_AVG, .col = 2 }, "not a number" }, { { .kind = BRW_AGG_MIN, .col = 6 }, "column 6" }, { { .kind = BRW_AGG_SUM, .col = -1 }, "column -1" },
+        { { .kind = BRW_AGG_SUM, .col = 0 }, "fit into int64" }, { { .kind = BRW_AGG_COUNT_DISTINCT, .col = 6 }, "column 6" },
     };
     for (size_t i = 0; i < sizeof AGG / sizeof *AGG; i++) FAILS(q.aggs = &AGG[i].a, AGG[i].why);
     static const brw_expr LONELY[] = { { .op = BRW_X_COL }, { .op = BRW_X_ADD } }, TWO[] = { { .op = BRW_X_COL }, { .op = BRW_X_COL, .col = 3 } },
@@ -1387,7 +1389,7 @@ static void test_errors(void)
         { { C(0), { .op = BRW_X_BYTES } }, 2, "only a string" }, { { { .op = BRW_X_CHARS } }, 1, "too few operands" },
         { { C(0), C(0), { .op = BRW_X_IF, .npreds = -1 } }, 3, "wrong number" }, { { C(0), C(0), { .op = BRW_X_IF, .npreds = 1 } }, 3, "wrong number" },
         { { C(0), C(0), { .op = BRW_X_IF, .npreds = 1, .preds = &NINTH } }, 3, "column 9" }, { { C(1), C(0), { .op = BRW_X_IF } }, 3, "a string and a number" },
-        { { C(2), C(0), { .op = BRW_X_IF } }, 3, "of type 'tdD' and one of type 'l'" }, { { C(0), { .op = BRW_X_TYPE } }, 2, "without a type" },
+        { { C(2), C(0), { .op = BRW_X_IF } }, 3, "of type 'tdD' and one of type 'l'" }, { { C(1), C(5), { .op = BRW_X_IF } }, 3, "between text and binary" }, { { C(0), { .op = BRW_X_TYPE } }, 2, "without a type" },
         { { C(0), { .op = BRW_X_TYPE, .type = "L" } }, 2, "cannot become one of type 'L'" }, { { C(0), { .op = BRW_X_TYPE, .type = "u" } }, 2, "cannot become" },
         { { C(0), { .op = BRW_X_TYPE, .type = "f" } }, 2, "cannot become" }, { { C(0), { .op = BRW_X_TYPE, .type = "d:9,2" } }, 2, "cannot become" },
         { { C(0), { .op = BRW_X_TYPE, .type = "what" } }, 2, "not supported" }, { { C(3), { .op = BRW_X_TYPE, .type = "l" } }, 2, "only an integer" },

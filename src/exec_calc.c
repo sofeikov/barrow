@@ -105,8 +105,6 @@ static int add_conditions(planner *p, const brw_pred *in, int n)
 
 static bool same_type(const brw_col *a, const brw_col *b) { return a == b || (a && b && strcmp(a->format, b->format) == 0); }
 
-static bool is_binary(const known *v) { return v->type && strcmp(v->type->format, "z") == 0; }
-
 /* The form and the type of what IF gives. */
 static int plan_choice(planner *p, int i)
 {
@@ -118,7 +116,10 @@ static int plan_choice(planner *p, int i)
     r->is_dec = a->is_dec || b->is_dec;
     p->step[i].form = (uint8_t)(a->none ? g : b->none ? f : f == X_F64 || g == X_F64 ? X_F64 : f);
     if (a->none || b->none) return 0;
-    if (f == X_STR && g == X_STR && is_binary(a) != is_binary(b)) return brw_fail("%s: an IF between text and binary data", p->what);
+    if (f == X_STR && g == X_STR && !r->type) {         /* a constant goes with both types */
+        if (a->type && b->type) return brw_fail("%s: an IF between text and binary data", p->what);
+        r->type = a->type ? a->type : b->type;
+    }
     if ((f == X_STR) != (g == X_STR)) return brw_fail("%s: an IF between a string and a number", p->what);
     if (f != X_STR && !same_type(a->type, b->type) && !(is_number(p, r->a) && is_number(p, r->b)))
         return brw_fail("%s: an IF between a value of type '%s' and one of type '%s'", p->what, a->type ? a->type->format : "l", b->type ? b->type->format : "l");

@@ -138,6 +138,8 @@ def test_when(data):
         assert d.type == table[x.name].type and d.to_pylist() == [v if y else None for v, y in zip(column, chosen)], x
     a, b, d, e = each(data, when(c, day), when(c, 1).when(~c, 2), when(c, when(col("b") == True, 1).otherwise(2)).otherwise(3), when(c, True).otherwise(False))  # noqa: E712
     assert (a.type, b.type, d.type, e.type) == (pa.date32(), pa.int64(), pa.int64(), pa.bool_()) and e.to_pylist() == chosen
+    raw = each(data, when(c, col("raw")).otherwise("a"))[0]             # a constant goes with text and with binary data
+    assert raw.type == pa.binary() and raw.to_pylist() == [b"x" if y else b"a" for y in chosen]
     assert d.to_pylist() == [(1 if x else 2) if y else 3 for x, y in zip(table["b"].to_pylist(), chosen)]
     # An error counts only for the rows that choose it.
     assert data[0].query(bw.sum(when(col("big").between(-10, 10), col("big") * col("big")).otherwise(1))).column(0)[0].as_py() >= N
@@ -145,7 +147,7 @@ def test_when(data):
     for x, error, why in ((when(c, col("text")).otherwise(1), bw.BarrowError, "between a string and a number"), (when(c, col("day")).otherwise(col("us")), bw.BarrowError, "between a value of type"),
                           (when(c, col("s")).otherwise(dt.datetime(2000, 1, 1, 0, 0, 0, 5)), ValueError, "is not a value of type"), (when(c, col("us")).otherwise(dt.datetime(2000, 1, 1, tzinfo=dt.timezone.utc)), ValueError, "time zone"),
                           (when(c, col("day")).otherwise(5), bw.BarrowError, "between a value of type"),
-                          (when(c, col("raw")).otherwise("a"), bw.BarrowError, "between text and binary"), (when(c, col("raw")).otherwise(col("text")), bw.BarrowError, "between text and binary")):
+                          (when(c, col("raw")).otherwise(col("text")), bw.BarrowError, "between text and binary")):
         with pytest.raises(error, match=why):
             f.query(bw.count(), group_by=x)
 
