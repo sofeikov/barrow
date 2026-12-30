@@ -1,4 +1,4 @@
-/* brw_scan, brw_take and the Arrow arrays they make, against plain loops over the data that was
+/* brw_scan, brw_take, brw_top and the Arrow arrays they make, against plain loops over the data that was
  * written. Every array is read as a consumer would read it, with all bounds checked. */
 #include "arrow_parts.h"
 #include "frames.h"
@@ -59,7 +59,7 @@ static uint64_t random_num(const column *c, int kind, size_t i, uint64_t before)
     if (kind == KIND_RARE && below(40)) kind = KIND_CONST;
     uint64_t x = kind == KIND_CONST ? 1 : kind == KIND_WIDE ? rnd() : kind == KIND_SORTED ? i / 3 : below(200) - 100 * c->type.is_signed;
     if (is_float(c) && kind != KIND_WIDE) {
-        double d = kind == KIND_SMALL && below(20) == 0 ? SPECIAL[below(7)] : (double)(int64_t)x / 4;
+        double d = (kind == KIND_SMALL && below(20) == 0) || (kind == KIND_RUNS && below(2)) ? SPECIAL[below(7)] : (double)(int64_t)x / 4;
         float f = (float)d;
         uint32_t low;
         memcpy(&low, &f, 4);
@@ -514,6 +514,21 @@ static void check_scan(const table *t, const request *q, const pred *p, size_t n
     schema.release(&schema);
 }
 
+/* Some conditions, joined now and then. Returns how many entries of p they take. */
+static size_t random_conditions(pred *p, const table *t, bool join)
+{
+    size_t np = 0, tests = below(4);
+    for (int depth = 0; tests > 0; tests--) {
+        random_pred(&p[np++], t->cols, t->ncols);
+        depth++;
+        while (join && below(2) && np < MOST_PREDS - 3) {
+            p[np] = (pred){ .p = random_join(depth) };
+            depth -= p[np++].p.nvals - 1;
+        }
+    }
+    return np;
+}
+
 static void test_scans(void)
 {
     static const size_t SIZES[] = { 1, 63, 1024, 3000, 4096, 5121, 9000, 14336 };
@@ -523,15 +538,7 @@ static void test_scans(void)
         size_t *rows = mem(t.n * sizeof *rows);
         for (int i = 0; i < 24; i++) {
             pred p[MOST_PREDS];
-            size_t np = 0, tests = below(4);
-            for (int depth = 0; tests > 0; tests--) {
-                random_pred(&p[np++], t.cols, t.ncols);
-                depth++;
-                while (i % 2 && below(2) && np < MOST_PREDS - 3) {
-                    p[np] = (pred){ .p = random_join(depth) };
-                    depth -= p[np++].p.nvals - 1;
-                }
-            }
+            size_t np = random_conditions(p, &t, i % 2);
             request q = random_request(&t);
             check_scan(&t, &q, p, np, rows);
         }
@@ -720,6 +727,80 @@ static void test_large_take(void)
     table_free(&t);
 }
 
+/* ---- the first rows ---- */
+
+static struct { const table *t; const brw_order *by; int32_t n; } sorting;
+
+/* By the columns that `sorting` names, and then by the place in the file. */
+static int by_order(const void *a, const void *b)
+{
+    size_t x = *(const size_t *)a, y = *(const size_t *)b;
+    for (int32_t k = 0; k < sorting.n; k++) {
+        const column *c = &sorting.t->cols[sorting.by[k].col];
+        int32_t flags = sorting.by[k].flags;
+        bool p = is_valid(c, x), q = is_valid(c, y);
+        int r;
+        if (!p && !q) continue;
+        if (p != q) return p == !(flags & BRW_ORDER_NULLS_FIRST) ? -1 : 1;
+        if (is_str(c)) {
+            r = brw_sv_cmp(&c->str[x], &c->str[y]);
+        } else if (is_float(c)) {
+            double u = as_double(c, c->num[x]), v = as_double(c, c->num[y]);
+            r = isnan(u) || isnan(v) ? !!isnan(u) - !!isnan(v) : (u > v) - (u < v);
+        } else {
+            uint64_t bias = c->type.xform == BRW_XF_U64 ? UINT64_C(1) << 63 : 0;
+            int64_t u = (int64_t)((uint64_t)as_int(c, c->num[x]) ^ bias), v = (int64_t)((uint64_t)as_int(c, c->num[y]) ^ bias);
+            r = (u > v) - (u < v);
+        }
+        if (r) return (r < 0) != !!(flags & BRW_ORDER_DESC) ? -1 : 1;
+    }
+    return (x > y) - (x < y);
+}
+
+static void check_top(brw_file *f, const table *t, const pred *p, size_t np, size_t *rows)
+{
+    static const int64_t COUNTS[] = { 0, 1, 2, 10, 10, 100, 700, 3000, INT64_MAX };
+    brw_pred preds[MOST_PREDS];
+    brw_order by[3];
+    int32_t nby = (int32_t)below(4);
+    int64_t n = COUNTS[below(9)];
+    int threads = below(2) ? 1 : 4;
+    for (size_t i = 0; i < np; i++) preds[i] = p[i].p;
+    for (int32_t i = 0; i < nby; i++) by[i] = (brw_order){ (int32_t)below(t->ncols), (int32_t)below(4) };
+    size_t all = expected_rows(t, p, np, rows), want = brw_min(all, (size_t)n);
+    sorting.t = t;
+    sorting.by = by;
+    sorting.n = nby;
+    qsort(rows, all, sizeof *rows, by_order);
+    int64_t *got = mem(brw_min((size_t)n, t->n) * sizeof *got), found = brw_top(f, preds, (int32_t)np, by, nby, n, threads, got);
+    CHECK(found == (int64_t)want, "%lld rows and not %zu: %s", (long long)found, want, found < 0 ? brw_last_error() : "");
+    for (size_t i = 0; i < want && found == (int64_t)want; i++) {
+        if ((size_t)got[i] == rows[i]) continue;
+        CHECK(false, "row %zu of %zu is %lld and not %zu; the first of %d orders is by a column of type %s, flags %d", i, want, (long long)got[i], rows[i], nby,
+              nby ? t->cols[by[0].col].format : "none", nby ? by[0].flags : 0);
+        break;
+    }
+    free(got);
+}
+
+static void test_top(void)
+{
+    for (int round = 0; round < 60; round++) {
+        table t = random_table(round % 4 ? 1 + below(6) : NFORMATS, 1 + below(20000), 1024 * (1 + (uint32_t)below(6)));
+        size_t *rows = mem(t.n * sizeof *rows);
+        brw_file *f = open_file();
+        for (int i = 0; i < 30; i++) {
+            pred p[MOST_PREDS];
+            brw_help_ns = i % 2 ? 0 : 100000;      /* for 0, threads share everything */
+            check_top(f, &t, p, random_conditions(p, &t, i % 3 == 0), rows);
+            brw_help_ns = 100000;
+        }
+        brw_close(f);
+        free(rows);
+        table_free(&t);
+    }
+}
+
 static double cpu_time(clockid_t clock)
 {
     struct timespec t;
@@ -779,6 +860,12 @@ static void test_bad_requests(void)
     expect_error(brw_take(f, cols, 2, rows, 1, 0, 1, &a, &s), "column 3");
     expect_error(brw_take(f, cols, 1, rows, 3, 0, 1, &a, &s), "row 5000 is not in the file, which has 5000 rows");
     expect_error(brw_take(f, cols, 1, rows + 3, 1, 0, 1, &a, &s), "row -7");
+    expect_error((int)brw_top(f, NULL, 0, &(brw_order){ 3, 0 }, 1, 2, 1, rows), "column 3; the file has 3 columns");
+    expect_error((int)brw_top(f, NULL, 0, &(brw_order){ 0, 4 }, 1, 2, 1, rows), "flags 4");
+    expect_error((int)brw_top(f, NULL, 0, NULL, -1, 2, 1, rows), "-1 columns");
+    expect_error((int)brw_top(f, NULL, -1, NULL, 0, 2, 1, rows), "-1 predicates");
+    expect_error((int)brw_top(f, NULL, 0, NULL, 0, -2, 1, rows), "the first -2 rows");
+    expect_error((int)brw_top(f, &(brw_pred){ .col = 9, .op = BRW_OP_IS_NULL }, 1, NULL, 0, 0, 1, rows), "column 9");
     brw_close(f);
     table_free(&t);
 
@@ -1219,7 +1306,7 @@ int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } TESTS[] = {
         { "arrow_out", test_arrow_out }, { "huge", test_huge_strings }, { "scans", test_scans }, { "density", test_density },
-        { "lifetimes", test_lifetimes }, { "kept", test_kept }, { "takes", test_takes }, { "large_take", test_large_take }, { "take_help", test_take_help },
+        { "lifetimes", test_lifetimes }, { "kept", test_kept }, { "takes", test_takes }, { "large_take", test_large_take }, { "top", test_top }, { "take_help", test_take_help },
         { "requests", test_bad_requests }, { "damage", test_damage }, { "garbage", test_garbage }, { "frames", test_frames }, { "text_limit", test_text_limit }, { "damaged_frame", test_damaged_frame },
     };
     /* test_scan [name | all] [seed] */

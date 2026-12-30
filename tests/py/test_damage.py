@@ -50,6 +50,8 @@ def ways(f, good) -> dict:
         "filter": lambda: f.scan(["id", "text"], where=col("kind").startswith("c") & (col("price") > 30)).to_arrow(),
         "take": lambda: f.take([N - 1, 0, 9000]),
         "take many": lambda: f.take(np.arange(0, N, 7), ["price", "text"]),
+        "top": lambda: f.top(7, [col("price").desc(), "text"], ["id", "kind"], col("x") < 900),
+        "top text": lambda: f.top(20, "text", ["text"], offset=3),
         "sums": query(bw.sum("id"), bw.sum("raw"), bw.avg("price"), bw.count("kind")),
         "bounds": query(bw.min("x"), bw.max("price"), bw.min("text"), bw.max("kind")),
         "expression": query(bw.sum(col("price") * (1 - col("raw"))), where=col("text").contains("/12")),

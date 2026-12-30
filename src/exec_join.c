@@ -79,7 +79,7 @@ static int passing(const loader *l, uint32_t rg, int worker, uint64_t *mask)
     if (z->nulls == count) return 0;
     if (zones && l->bounded && (z->flags & BRW_ZONE_VALID) && l->fact->xform == l->dim->xform
         && ((int64_t)z->max < l->min || (int64_t)z->min > l->max)) return 0;
-    if (brw_filter_rows(&x->dim_filter, &l->work[worker], rg, zones, test_rows, &(dim_rows){ x, rg }, mask, &left)) return -1;
+    if (brw_filter_rows(&x->dim_filter, &l->work[worker], rg, zones, test_rows, &(dim_rows){ x, rg }, NULL, mask, &left)) return -1;
     if (left == count) brw_set_bits(mask, 0, count);
     return 0;
 }

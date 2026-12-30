@@ -1,0 +1,603 @@
+/* The first rows of a file in a given order.
+ *
+ * A thread that works on a row group keeps the best n rows it has seen. The worst of them is the bound: a
+ * row that does not come before it cannot be in the result. The bound is a condition like any other, "x <= 17",
+ * so blocks are skipped by their smallest and largest value, and the rest is compared while it is packed.
+ * After each row group the threads put their rows together, and the next one starts with the best bound of
+ * all. Row groups go by their zone maps, the most promising first. */
+#include "exec.h"
+
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+
+/* So many bytes of text may be in memory that no row needs any more. */
+#define SPARE_TEXT ((size_t)1 << 20)
+
+/* ---- rows with their keys ---- */
+
+enum { NULLS_BEFORE = 0, VALUE = 1, NULLS_AFTER = 2 };
+
+/* The values of one column to sort by. */
+typedef struct {
+    uint8_t *cls;               /* NULL when the column has no nulls */
+    uint64_t *head;             /* numbers that sort as the result does; for a string its first 8 bytes */
+    brw_sv *text;               /* NULL for numbers */
+} keys;
+
+typedef struct {
+    uint32_t col;
+    const brw_col *type;
+    bool desc, nulls_first, nulls;
+    uint64_t flip;
+} order;
+
+typedef struct {
+    int64_t *row;
+    keys *key;                  /* for each column to sort by */
+    size_t n, room;             /* entry `room` is the bound */
+    bool bounded;
+    brw_heap text;
+    size_t copied, live;        /* bytes of text: in all, and what was in use when it was last counted */
+} best;
+
+typedef struct {
+    best best;
+    brw_fwork filter;
+    uint64_t *near, *mask;      /* rows that may come before the bound, and those that also satisfy the filter */
+    keys fresh;                 /* the first key of a vector */
+    const brw_chunk **chunk;    /* of the columns to sort by */
+    uint32_t rg;
+    uint8_t **bound;            /* the text of the bound */
+    size_t *bound_room;
+    brw_heap heap;
+    uint32_t idx[2 * VEC];
+} worker;
+
+typedef struct {
+    brw_file *f;
+    brw_filter filter;
+    const order *by;
+    int nby;
+    size_t want;
+    uint32_t *rgs;
+    worker *work;
+    pthread_mutex_t lock;
+    best best;                  /* of all threads; under the lock */
+    atomic_bool failed;
+    char error[512];            /* under the lock */
+} top;
+
+static inline uint64_t head_of(const brw_sv *s)
+{
+    uint64_t x;
+    memcpy(&x, brw_sv_data(s), 8);     /* a short one has zeros behind it */
+    return __builtin_bswap64(x);
+}
+
+/* Whether entry i of a comes before entry j of b. No two rows are equal here. */
+static inline bool before(const top *t, const best *a, size_t i, const best *b, size_t j)
+{
+    for (int k = 0; k < t->nby; k++) {
+        const keys *x = &a->key[k], *y = &b->key[k];
+        if (x->cls && x->cls[i] != y->cls[j]) return x->cls[i] < y->cls[j];
+        if (x->head[i] != y->head[j]) return x->head[i] < y->head[j];
+        int c = x->text ? brw_sv_cmp(&x->text[i], &y->text[j]) : 0;
+        if (c) return (c < 0) != t->by[k].desc;
+    }
+    return a->row[i] < b->row[j];
+}
+
+static void put(const top *t, best *to, size_t i, const best *from, size_t j)
+{
+    to->row[i] = from->row[j];
+    for (int k = 0; k < t->nby; k++) {
+        keys *x = &to->key[k];
+        const keys *y = &from->key[k];
+        if (x->cls) x->cls[i] = y->cls[j];
+        x->head[i] = y->head[j];
+        if (x->text) x->text[i] = y->text[j];
+    }
+}
+
+static inline void swap(const top *t, best *b, size_t i, size_t j)
+{
+#define SWAP(T, v) do { T *p = (v), old = p[i]; p[i] = p[j]; p[j] = old; } while (0)
+    SWAP(int64_t, b->row);
+    for (int k = 0; k < t->nby; k++) {
+        keys *x = &b->key[k];
+        if (x->cls) SWAP(uint8_t, x->cls);
+        SWAP(uint64_t, x->head);
+        if (x->text) SWAP(brw_sv, x->text);
+    }
+#undef SWAP
+}
+
+/* Pick one of the entries [lo, hi), put it in its place, those before it on its left and the others on its
+ * right. Returns the place. */
+static size_t split(const top *t, best *b, size_t lo, size_t hi)
+{
+    /* The middle of three that no order of the data can foresee. */
+    size_t n = hi - lo, x = lo + brw_mix(lo ^ hi << 20) % n, y = lo + brw_mix(hi ^ lo << 20) % n, z = lo + n / 2;
+    if (before(t, b, y, b, x)) { size_t s = x; x = y; y = s; }
+    if (before(t, b, z, b, y)) y = before(t, b, z, b, x) ? x : z;
+    size_t last = hi - 1, to = lo;
+    if (y != last) swap(t, b, y, last);
+    for (size_t i = lo; i < last; i++) {
+        if (!before(t, b, i, b, last)) continue;
+        if (i != to) swap(t, b, i, to);
+        to++;
+    }
+    if (to != last) swap(t, b, to, last);
+    return to;
+}
+
+static void sort(const top *t, best *b, size_t lo, size_t hi)
+{
+    while (hi - lo > 1) {
+        size_t m = split(t, b, lo, hi);
+        if (m - lo < hi - m) { sort(t, b, lo, m); lo = m + 1; }
+        else { sort(t, b, m + 1, hi); hi = m; }
+    }
+}
+
+/* Copy the text of entry i, which may lie in memory that goes away. */
+static int keep_text(const top *t, best *b, size_t i)
+{
+    for (int k = 0; k < t->nby; k++) {
+        brw_sv *s = b->key[k].text;
+        if (!s || s[i].len <= 12) continue;
+        uint8_t *copy = brw_heap_get(&b->text, s[i].len);
+        if (!copy) return -1;
+        memcpy(copy, s[i].ptr, s[i].len);
+        s[i].ptr = copy;
+        b->copied += s[i].len;
+    }
+    return 0;
+}
+
+/* Leave the first `want` entries. The last of them is the new bound. */
+static int cut(const top *t, best *b)
+{
+    size_t lo = 0, hi = b->n, last = t->want - 1;
+    if (b->n < t->want) return 0;
+    while (hi - lo > 1) {
+        size_t m = split(t, b, lo, hi);
+        if (m == last) break;
+        if (m < last) lo = m + 1; else hi = m;
+    }
+    b->n = t->want;
+    if (b->copied > SPARE_TEXT + 2 * b->live) {
+        brw_heap old = b->text;
+        int bad = 0;
+        b->text = (brw_heap){ 0 };
+        b->copied = 0;
+        for (size_t i = 0; i < b->n && !bad; i++) bad = keep_text(t, b, i);
+        b->live = b->copied;
+        brw_heap_free(&old);
+        if (bad) return -1;
+    }
+    put(t, b, b->room, b, last);
+    b->bounded = true;
+    return 0;
+}
+
+static int best_init(const top *t, best *b, size_t room, brw_arena *a)
+{
+    b->room = room;
+    b->row = brw_alloc_raw(a, (room + 1) * sizeof *b->row);
+    b->key = brw_alloc(a, brw_max((size_t)t->nby, 1) * sizeof *b->key);
+    if (!b->row || !b->key) return -1;
+    for (int k = 0; k < t->nby; k++) {
+        keys *x = &b->key[k];
+        if (t->by[k].nulls && !(x->cls = brw_alloc_raw(a, room + 1))) return -1;
+        if (t->by[k].type->cls == BRW_CLS_STR && !(x->text = brw_alloc_raw(a, (room + 1) * sizeof *x->text))) return -1;
+        if (!(x->head = brw_alloc_raw(a, (room + 1) * sizeof *x->head))) return -1;
+    }
+    return 0;
+}
+
+/* ---- the bound as a condition ---- */
+
+typedef struct {
+    brw_fpred value;            /* what a value must satisfy */
+    bool nulls;                 /* whether a null may come before the bound */
+} near;
+
+static void all_values(brw_cpred *p, bool every)
+{
+    p->kind = BRW_P_ALL;
+    p->invert = !every;
+}
+
+/* What the first key of a row must be, so that the row may come before the bound. */
+static near near_bound(const top *t, const best *b, uint32_t rg)
+{
+    const order *o = &t->by[0];
+    const keys *x = &b->key[0];
+    size_t at = b->room;
+    near r = { .value = { .col = (int32_t)o->col, .op = BRW_OP_NE } };
+    brw_cpred *p = &r.value.p;
+    int cls = x->cls ? x->cls[at] : VALUE;
+    /* Rows that are equal go by their number. */
+    bool equal = t->nby > 1 || (int64_t)rg * brw_rg_size(t->f) <= b->row[at];
+    p->dom = o->type->cls == BRW_CLS_STR ? BRW_DOM_STR : o->type->cls == BRW_CLS_F64 ? BRW_DOM_F64
+           : o->type->xform == BRW_XF_F32 ? BRW_DOM_F32 : BRW_DOM_I64;
+    r.nulls = cls == VALUE ? o->nulls_first : equal;
+    if (cls != VALUE) { all_values(p, cls == NULLS_AFTER); return r; }
+    uint64_t head = (x->head[at] ^ o->flip) ^ UINT64_C(1) << 63;
+    if (p->dom == BRW_DOM_I64) {
+        int64_t v = (int64_t)head, end = o->desc ? INT64_MAX : INT64_MIN;
+        if (!equal && v == end) { all_values(p, false); return r; }
+        if (!equal) v += o->desc ? 1 : -1;
+        p->kind = BRW_P_RANGE;
+        p->lo = o->desc ? v : INT64_MIN;
+        p->hi = o->desc ? INT64_MAX : v;
+        if (p->lo == INT64_MIN && p->hi == INT64_MAX) all_values(p, true);
+    } else if (p->dom == BRW_DOM_STR) {
+        const brw_sv *s = &x->text[at];
+        if (s->len == 0 && o->desc == equal) { all_values(p, equal); return r; }
+        p->kind = BRW_P_STR;
+        p->op1 = o->desc ? (equal ? BRW_OP_GE : BRW_OP_GT) : (equal ? BRW_OP_LE : BRW_OP_LT);
+        p->str = s;
+    } else {
+        double v = brw_bits_f64(brw_x_unorder(head));
+        p->kind = BRW_P_CMP;
+        if (isnan(v)) {         /* nothing is larger, and only numbers are smaller */
+            if (o->desc != equal) { all_values(p, equal); return r; }
+            p->op1 = BRW_OP_LE;
+            p->c1 = INFINITY;
+            p->invert = o->desc;
+        } else {                /* a NaN satisfies "not x < 5" */
+            p->op1 = equal != o->desc ? BRW_OP_LE : BRW_OP_LT;
+            p->c1 = v;
+            p->invert = o->desc;
+        }
+    }
+    return r;
+}
+
+static bool zone_may(const top *t, const near *r, uint32_t rg)
+{
+    return brw_zone_test(t->f, rg, &r->value) || (r->nulls && brw_file_zone(t->f, rg, t->by[0].col)->nulls);
+}
+
+/* The rows whose first key may come before the bound, in whole blocks. */
+static void near_rows(const brw_chunk *c, const near *r, uint64_t *out)
+{
+    size_t nb = brw_blocks(c->n), nw = brw_words(c->n);
+    memset(out, 0, nb * BRW_BLOCK_WORDS * 8);
+    if (c->root) brw_chunk_mask(c, &r->value, 0, nb, NULL, out);
+    if (!r->nulls) return;
+    if (!c->root) brw_set_bits(out, 0, c->n);
+    if (c->valid) for (size_t i = 0; i < nw; i++) out[i] |= ~c->valid[i];
+    out[nw - 1] &= bm_tail_mask(c->n);
+}
+
+/* ---- the rows of a row group ---- */
+
+/* Rows of a row group: `idx`, or all of `block` when that is NULL. */
+typedef struct { const uint32_t *idx; size_t n, block; } vec;
+
+static inline size_t row_of(const vec *v, size_t i) { return v->idx ? v->idx[i] : v->block * BRW_BLOCK + i; }
+
+static void load(const top *t, worker *w, int k, const vec *v, uint8_t *cls, uint64_t *head, brw_sv *text)
+{
+    const order *o = &t->by[k];
+    const brw_chunk *c = w->chunk[k];
+    const brw_node *nd = c->root;
+    uint8_t null = o->nulls_first ? NULLS_BEFORE : NULLS_AFTER;
+    if (!nd) {
+        memset(cls, null, v->n);
+        memset(head, 0, v->n * sizeof *head);
+        if (text) memset(text, 0, v->n * sizeof *text);
+        return;
+    }
+    if (text) {
+        if (v->idx) brw_str_gather(nd, v->idx, v->n, text, &w->heap);
+        else brw_str_decode(nd, v->block, 1, text, &w->heap);
+        for (size_t i = 0; i < v->n; i++) head[i] = head_of(&text[i]) ^ o->flip;
+    } else {
+        uint64_t flip = o->flip ^ UINT64_C(1) << 63;
+        if (v->idx) brw_num_gather(nd, v->idx, v->n, head);
+        else brw_num_decode(nd, v->block, 1, head);
+        if (o->type->xform == BRW_XF_F32) for (size_t i = 0; i < v->n; i++) head[i] = brw_f64_bits((double)brw_bits_f32(head[i]));
+        if (o->type->xform == BRW_XF_F32 || nd->cls == BRW_CLS_F64)
+            for (size_t i = 0; i < v->n; i++) head[i] = brw_x_order(head[i] == UINT64_C(1) << 63 ? 0 : head[i]);      /* -0 equals 0 */
+        for (size_t i = 0; i < v->n; i++) head[i] ^= flip;
+    }
+    if (!cls) return;
+    memset(cls, VALUE, v->n);
+    for (size_t i = 0; c->valid && i < v->n; i++) {
+        size_t r = row_of(v, i);
+        if (c->valid[r / 64] >> (r % 64) & 1) continue;
+        cls[i] = null;
+        head[i] = 0;
+        if (text) memset(&text[i], 0, sizeof *text);
+    }
+}
+
+/* Offer the rows of v to the best ones. */
+static int offer(const top *t, worker *w, const vec *v)
+{
+    best *b = &w->best;
+    uint32_t idx[VEC];
+    size_t m = 0, first = (size_t)w->rg * brw_rg_size(t->f), n = b->n;
+    vec some = *v;
+    if (t->nby > 0) {
+        const keys *x = &w->fresh;
+        load(t, w, 0, v, x->cls, x->head, x->text);
+        uint64_t worst = b->bounded ? b->key[0].head[b->room] : ~UINT64_C(0);
+        int cls = b->bounded && x->cls ? b->key[0].cls[b->room] : NULLS_AFTER;
+        keys *to = &b->key[0];
+        for (size_t i = 0; i < v->n; i++) {     /* without a branch: the outcome is hard to foresee */
+            to->head[n + m] = x->head[i];
+            idx[m] = (uint32_t)i;
+            m += x->cls ? x->cls[i] < cls || (x->cls[i] == cls && x->head[i] <= worst) : x->head[i] <= worst;
+        }
+        if (m == 0) return 0;
+        for (size_t i = 0; x->cls && i < m; i++) to->cls[n + i] = x->cls[idx[i]];
+        for (size_t i = 0; x->text && i < m; i++) to->text[n + i] = x->text[idx[i]];
+        for (size_t i = 0; i < m; i++) idx[i] = (uint32_t)row_of(v, idx[i]);
+        some = (vec){ .idx = idx, .n = m };
+    }
+    for (size_t i = 0; i < some.n; i++) b->row[n + i] = (int64_t)(first + row_of(&some, i));
+    for (int k = 1; k < t->nby; k++) load(t, w, k, &some, b->key[k].cls ? b->key[k].cls + n : NULL, b->key[k].head + n, b->key[k].text ? b->key[k].text + n : NULL);
+    for (size_t i = n; i < n + some.n; i++) {
+        if (b->bounded && !before(t, b, i, b, b->room)) continue;
+        if (i != b->n) put(t, b, b->n, b, i);
+        if (keep_text(t, b, b->n)) return -1;
+        b->n++;
+    }
+    if (w->heap.cur) brw_heap_free(&w->heap);
+    return b->n >= 2 * t->want ? cut(t, b) : 0;
+}
+
+/* Offer the rows of `mask`, or all when it is NULL. */
+static int walk(const top *t, worker *w, const uint64_t *mask)
+{
+    size_t rows = brw_rg_rows(t->f, w->rg), n = 0;
+    for (size_t b = 0; b < brw_blocks(rows); b++) {
+        size_t len = brw_block_len(rows, b), k = mask ? bm_count(mask + b * BRW_BLOCK_WORDS, len) : len;
+        if (k == 0) continue;
+        if (n && (k == len || n + k > VEC)) {
+            if (offer(t, w, &(vec){ .idx = w->idx, .n = n })) return -1;
+            n = 0;
+        }
+        if (t->nby == 0 && w->best.bounded) return 0;      /* the rows only get worse */
+        if (k == len) {
+            if (offer(t, w, &(vec){ .n = len, .block = b })) return -1;
+            continue;
+        }
+        int64_t at[VEC];
+        bm_nonzero(mask + b * BRW_BLOCK_WORDS, at, len, k);
+        for (size_t i = 0; i < k; i++) w->idx[n + i] = (uint32_t)(b * BRW_BLOCK) + (uint32_t)at[i];
+        n += k;
+    }
+    return n ? offer(t, w, &(vec){ .idx = w->idx, .n = n }) : 0;
+}
+
+static int test_rows(void *ctx, int test, const uint64_t *sel, uint64_t *out)
+{
+    const top *t = ((void **)ctx)[0];
+    const worker *w = ((void **)ctx)[1];
+    const brw_fpred *p = &t->filter.test[test];
+    const brw_chunk *c = brw_file_chunk(t->f, w->rg, (uint32_t)p->col);
+    if (!c) return -1;
+    brw_chunk_mask(c, p, 0, brw_blocks(brw_rg_rows(t->f, w->rg)), sel, out);
+    int bad = brw_chunk_check(t->f, w->rg, (uint32_t)p->col, c);
+    brw_chunk_done(c);
+    return bad;
+}
+
+/* Take the bound of all threads. Its text is copied, since the others go on. */
+static int take_bound(top *t, worker *w)
+{
+    best *b = &w->best;
+    int bad = 0;
+    pthread_mutex_lock(&t->lock);
+    b->bounded = t->best.bounded;
+    if (b->bounded) put(t, b, b->room, &t->best, t->best.room);
+    for (int k = 0; b->bounded && k < t->nby && !bad; k++) {
+        brw_sv *s = b->key[k].text ? &b->key[k].text[b->room] : NULL;
+        if (!s || s->len <= 12) continue;
+        if (s->len > w->bound_room[k]) {
+            free(w->bound[k]);
+            w->bound_room[k] = 2 * (size_t)s->len;
+            w->bound[k] = malloc(w->bound_room[k]);
+            if (!w->bound[k]) { w->bound_room[k] = 0; bad = -1; break; }
+        }
+        memcpy(w->bound[k], s->ptr, s->len);
+        s->ptr = w->bound[k];
+    }
+    pthread_mutex_unlock(&t->lock);
+    return bad ? brw_fail("out of memory") : 0;
+}
+
+/* Put the best rows of a thread to those of all. */
+static int hand_in(top *t, const best *b)
+{
+    best *all = &t->best;
+    int bad = 0;
+    pthread_mutex_lock(&t->lock);
+    for (size_t i = 0; i < b->n && !bad; i++) {
+        if (all->bounded && !before(t, b, i, all, all->room)) continue;
+        put(t, all, all->n, b, i);
+        bad = keep_text(t, all, all->n++);
+        if (!bad && all->n == all->room) bad = cut(t, all);
+    }
+    /* A large result is not cut for every row, since that reads all of it. */
+    if (!bad && all->n >= t->want + (all->bounded ? 1 + t->want / 8 : 0)) bad = cut(t, all);
+    pthread_mutex_unlock(&t->lock);
+    return bad;
+}
+
+/* Whether a condition on this column can be tested while it is packed. */
+static bool quick(const brw_chunk *c) { return !c->root || c->root->cls != BRW_CLS_STR || c->root->enc == BRW_ENC_DICT || c->root->enc == BRW_ENC_CONST; }
+
+static int group(top *t, worker *w)
+{
+    best *b = &w->best;
+    const uint64_t *mask = NULL;
+    uint32_t rows = brw_rg_rows(t->f, w->rg), left;
+    near bound = { .nulls = true };
+    if (take_bound(t, w)) return -1;
+    if (b->bounded && t->nby == 0 && (int64_t)w->rg * brw_rg_size(t->f) > b->row[b->room]) return 0;
+    if (b->bounded && t->nby > 0) {
+        bound = near_bound(t, b, w->rg);
+        if (!zone_may(t, &bound, w->rg)) return 0;
+    }
+    if (!brw_filter_none(&t->filter) && brw_filter_zone(&t->filter, &w->filter, w->rg) == 0) return 0;
+    for (int k = 0; k < t->nby; k++) if (!(w->chunk[k] = brw_file_chunk(t->f, w->rg, t->by[k].col))) return -1;
+    bool every = !b->bounded || (bound.nulls && bound.value.p.kind == BRW_P_ALL && !bound.value.p.invert);
+    if (t->nby > 0 && !every && quick(w->chunk[0])) {
+        near_rows(w->chunk[0], &bound, w->near);
+        if (!bm_any(w->near, rows)) return 0;
+        mask = w->near;
+    }
+    if (!brw_filter_none(&t->filter)) {
+        if (brw_filter_rows(&t->filter, &w->filter, w->rg, true, test_rows, (void *[]){ t, w }, mask, w->mask, &left)) return -1;
+        if (left == 0) return 0;
+        mask = left == rows ? NULL : w->mask;
+    }
+    if (t->nby > 0 && w->fresh.text && w->chunk[0]->root) brw_str_ahead(w->chunk[0]->root, 0, brw_blocks(rows), mask);
+    if (walk(t, w, mask)) return -1;
+    return b->n > t->want && cut(t, b) ? -1 : hand_in(t, b);
+}
+
+static void one_group(top *t, size_t task, int worker_id)
+{
+    worker *w = &t->work[worker_id];
+    if (atomic_load_explicit(&t->failed, memory_order_relaxed)) return;
+    w->rg = t->rgs[task];
+    int bad = group(t, w);
+    for (int k = 0; k < t->nby; k++) {      /* damaged text may also have left out rows */
+        if (!bad && w->chunk[k]) bad = brw_chunk_check(t->f, w->rg, t->by[k].col, w->chunk[k]);
+        brw_chunk_done(w->chunk[k]);
+        w->chunk[k] = NULL;
+    }
+    w->best.n = w->best.copied = w->best.live = 0;
+    if (w->best.text.cur) brw_heap_free(&w->best.text);
+    if (w->heap.cur) brw_heap_free(&w->heap);
+    if (!bad) return;
+    pthread_mutex_lock(&t->lock);
+    if (!atomic_exchange(&t->failed, true)) snprintf(t->error, sizeof t->error, "%s", brw_last_error());
+    pthread_mutex_unlock(&t->lock);
+}
+
+static void next_group(void *ctx, size_t task, int worker) { one_group(ctx, task + 1, worker); }
+
+/* The first row group mostly finds a bound that leaves little to do in the others. So nobody starts on
+ * them before, and other threads only join when it pays. */
+static void all_groups(void *ctx, size_t task, int worker)
+{
+    top *t = ctx;
+    one_group(t, 0, worker);
+    brw_share_late(brw_num_rgs(t->f) - 1, false, next_group, t);
+}
+
+/* ---- the query ---- */
+
+static int choose_order(top *t, const brw_order *in, int32_t n, brw_arena *a)
+{
+    if (n < 0) return brw_fail("%d columns to sort by", n);
+    order *by = brw_alloc(a, brw_max((size_t)n, 1) * sizeof *by);
+    if (!by) return -1;
+    for (int32_t i = 0; i < n; i++) {
+        if (in[i].col < 0 || (uint32_t)in[i].col >= brw_num_cols(t->f))
+            return brw_fail("the order is by column %d; the file has %u columns", in[i].col, brw_num_cols(t->f));
+        if (in[i].flags & ~(BRW_ORDER_DESC | BRW_ORDER_NULLS_FIRST)) return brw_fail("unknown flags %d in the order", in[i].flags);
+        order o = { .col = (uint32_t)in[i].col, .type = brw_file_col(t->f, (uint32_t)in[i].col) };
+        if (o.type->format[0] == 0) return brw_fail("column %u: the footer describes the column wrongly", o.col);
+        o.desc = in[i].flags & BRW_ORDER_DESC;
+        o.nulls_first = in[i].flags & BRW_ORDER_NULLS_FIRST;
+        o.flip = o.desc ? ~UINT64_C(0) : 0;
+        for (uint32_t rg = 0; rg < brw_num_rgs(t->f); rg++) o.nulls |= brw_file_zone(t->f, rg, o.col)->nulls > 0;
+        by[i] = o;
+    }
+    t->by = by;
+    t->nby = n;
+    return 0;
+}
+
+/* A row group, and a number that is small when its best row comes early. */
+typedef struct { uint64_t head; uint32_t cls, rg; } promise;
+
+static int by_promise(const void *a, const void *b)
+{
+    const promise *x = a, *y = b;
+    if (x->cls != y->cls) return x->cls < y->cls ? -1 : 1;
+    if (x->head != y->head) return x->head < y->head ? -1 : 1;
+    return (x->rg > y->rg) - (x->rg < y->rg);
+}
+
+static int order_groups(top *t, brw_arena *a)
+{
+    uint32_t n = brw_num_rgs(t->f);
+    promise *p = brw_alloc_raw(a, n * sizeof *p);
+    t->rgs = brw_alloc_raw(a, n * sizeof *t->rgs);
+    if (!p || !t->rgs) return -1;
+    for (uint32_t rg = 0; rg < n; rg++) {
+        p[rg] = (promise){ .cls = VALUE, .rg = rg };
+        if (t->nby == 0) continue;
+        const order *o = &t->by[0];
+        const brw_zone *z = brw_file_zone(t->f, rg, o->col);
+        uint64_t v = o->desc ? z->max : z->min;
+        bool number = o->type->cls != BRW_CLS_STR, real = o->type->cls == BRW_CLS_F64 || o->type->xform == BRW_XF_F32;
+        if (o->nulls_first && z->nulls) p[rg].cls = NULLS_BEFORE;
+        else if (!(z->flags & BRW_ZONE_VALID) || (o->desc && z->flags & BRW_ZONE_NAN)) p[rg].cls = z->nulls == brw_rg_rows(t->f, rg) ? NULLS_AFTER : VALUE;
+        else p[rg].head = (real ? brw_x_order(v) : v) ^ (number ? UINT64_C(1) << 63 : 0) ^ o->flip;
+    }
+    if (t->nby > 0) qsort(p, n, sizeof *p, by_promise);
+    for (uint32_t i = 0; i < n; i++) t->rgs[i] = p[i].rg;
+    return 0;
+}
+
+static int worker_init(const top *t, worker *w, brw_arena *a)
+{
+    size_t words = brw_blocks(brw_rg_size(t->f)) * BRW_BLOCK_WORDS, nby = brw_max((size_t)t->nby, 1);
+    w->near = brw_alloc_raw(a, words * 8);
+    w->mask = brw_alloc_raw(a, words * 8);
+    w->chunk = brw_alloc(a, nby * sizeof *w->chunk);
+    w->bound = brw_alloc(a, nby * sizeof *w->bound);
+    w->bound_room = brw_alloc(a, nby * sizeof *w->bound_room);
+    if (!w->near || !w->mask || !w->chunk || !w->bound || !w->bound_room || brw_filter_work(&t->filter, &w->filter, a)) return -1;
+    if (best_init(t, &w->best, brw_min(2 * t->want, brw_rg_size(t->f)) + VEC, a)) return -1;
+    if (t->nby == 0) return 0;
+    if (t->by[0].nulls && !(w->fresh.cls = brw_alloc_raw(a, VEC))) return -1;
+    if (t->by[0].type->cls == BRW_CLS_STR && !(w->fresh.text = brw_alloc_raw(a, VEC * sizeof *w->fresh.text))) return -1;
+    return (w->fresh.head = brw_alloc_raw(a, VEC * sizeof *w->fresh.head)) ? 0 : -1;
+}
+
+static int run(top *t, const brw_pred *preds, int32_t npreds, const brw_order *by, int32_t nby, int nthreads, brw_arena *a)
+{
+    int nworkers = brw_workers(nthreads);
+    if (npreds < 0) return brw_fail("%d predicates", npreds);
+    if (brw_filter_compile(&t->filter, t->f, preds, npreds, a) || choose_order(t, by, nby, a)) return -1;
+    if (t->want == 0) return 0;
+    t->work = brw_alloc(a, (size_t)nworkers * sizeof *t->work);
+    if (!t->work || order_groups(t, a) || best_init(t, &t->best, brw_min(2 * t->want, brw_num_rows(t->f)), a)) return -1;
+    for (int i = 0; i < nworkers; i++) if (worker_init(t, &t->work[i], a)) return -1;
+    brw_parallel(nthreads, 1, all_groups, t);
+    for (int i = 0; i < nworkers; i++)
+        for (int k = 0; k < t->nby; k++) free(t->work[i].bound[k]);
+    if (atomic_load(&t->failed)) return brw_fail("%s", t->error);
+    if (t->best.n > t->want && cut(t, &t->best)) return -1;
+    sort(t, &t->best, 0, t->best.n);
+    return 0;
+}
+
+int64_t brw_top(brw_file *f, const brw_pred *preds, int32_t npreds, const brw_order *by, int32_t nby, int64_t n, int nthreads, int64_t *rows)
+{
+    if (n < 0) return brw_fail("the first %lld rows", (long long)n);
+    brw_arena a = { NULL };
+    top t = { .f = f, .want = brw_min((size_t)n, brw_num_rows(f)) };
+    pthread_mutex_init(&t.lock, NULL);
+    int bad = run(&t, preds, npreds, by, nby, nthreads, &a);
+    int64_t found = bad ? -1 : (int64_t)t.best.n;
+    if (found > 0) memcpy(rows, t.best.row, (size_t)found * sizeof *rows);
+    if (t.best.text.cur) brw_heap_free(&t.best.text);
+    pthread_mutex_destroy(&t.lock);
+    brw_arena_free(&a);
+    return found;
+}

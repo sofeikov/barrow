@@ -138,6 +138,26 @@ class Column(Expr):
     def is_null(self) -> Condition: return self._test(_lib.OP_IS_NULL)
     def not_null(self) -> Condition: return self._test(_lib.OP_NOT_NULL)
 
+    def asc(self, *, nulls: str = "last") -> "Order":
+        """For File.top: the smallest value first, and nulls 'last' or 'first'."""
+        return Order(self.name, False, nulls)
+
+    def desc(self, *, nulls: str = "last") -> "Order":
+        """For File.top: the largest value first, and nulls 'last' or 'first'."""
+        return Order(self.name, True, nulls)
+
+
+@dataclass(frozen=True)
+class Order:
+    """A column to sort by."""
+    name: str
+    descending: bool = False
+    nulls: str = "last"
+
+    def __post_init__(self):
+        if self.nulls not in ("first", "last"):
+            raise ValueError(f"nulls is {self.nulls!r}; it can be first, last")
+
     def __repr__(self):
         return f"col({self.name!r})"
 

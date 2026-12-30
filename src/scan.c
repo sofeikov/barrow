@@ -621,7 +621,7 @@ static int filter(const scan *s, slot *t, int worker)
     uint32_t left;
     t->rows = (picked){ .n = n, .m = n };
     if (brw_filter_none(&s->filter)) return 0;
-    if (slot_memory(s, t) || brw_filter_rows(&s->filter, &s->work[worker], t->rg, true, test_rows, &(group_rows){ s, t->rg }, t->mask, &left)) return -1;
+    if (slot_memory(s, t) || brw_filter_rows(&s->filter, &s->work[worker], t->rg, true, test_rows, &(group_rows){ s, t->rg }, NULL, t->mask, &left)) return -1;
     t->rows.m = left;
     if (left == 0 || left == n) return 0;
     t->rows.mask = t->mask;

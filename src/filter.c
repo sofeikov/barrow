@@ -232,15 +232,20 @@ static int rows_of(const run *r, int i, const uint64_t *sel, uint64_t *out)
     return 0;
 }
 
-int brw_filter_rows(const brw_filter *f, brw_fwork *w, uint32_t rg, bool zones, brw_test_rows *test, void *ctx, uint64_t *mask, uint32_t *left)
+int brw_filter_rows(const brw_filter *f, brw_fwork *w, uint32_t rg, bool zones, brw_test_rows *test, void *ctx, const uint64_t *sel, uint64_t *mask,
+                    uint32_t *left)
 {
     uint32_t rows = brw_rg_rows(f->file, rg);
     run r = { f, w, test, ctx, rows, brw_words(rows), brw_blocks(rows) * BRW_BLOCK_WORDS };
     int zone = zone_of(f, w, rg, zones, 0);
     *left = zone == 2 ? rows : 0;
+    if (zone == 2 && sel) {
+        memcpy(mask, sel, r.whole * 8);
+        *left = (uint32_t)bm_count(sel, rows);
+    }
     if (zone != 1) return 0;
     plan(f, w, rg, 0);
-    if (rows_of(&r, 0, NULL, mask)) return -1;
+    if (rows_of(&r, 0, sel, mask)) return -1;
     *left = (uint32_t)bm_count(mask, rows);
     return 0;
 }

@@ -168,7 +168,7 @@ int brw_x_filter(x_worker *w)
     if (x->pre) return known_rows(w);
     w->is_full = w->full != NULL;
     if (heap_reset(w) || (w->is_full && decode_all(w))) return -1;
-    if (brw_filter_rows(&x->filter, &w->filter, w->rg, !(x->q->flags & BRW_Q_NO_ZONEMAP), test_rows, w, w->mask, &w->left)) return -1;
+    if (brw_filter_rows(&x->filter, &w->filter, w->rg, !(x->q->flags & BRW_Q_NO_ZONEMAP), test_rows, w, NULL, w->mask, &w->left)) return -1;
     w->all = w->left == w->rows;
     w->passed += w->left;
     return 0;
