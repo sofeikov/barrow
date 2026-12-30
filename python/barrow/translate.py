@@ -8,10 +8,11 @@ What this module does not know raises Unknown, and the query goes to DuckDB. Thi
 field of the plan. The plan leaves out fields that have their default value, so a new field of a later DuckDB is noticed.
 """
 
+import ctypes
 import json
 import os
-import threading
 from collections import Counter
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -62,13 +63,13 @@ def explain(text: str, tables: dict | None = None, **more) -> str:
         return f"barrow makes the groups, and DuckDB does the rest: {rest}" if rest else "barrow answers it."
 
 
-class _Connections(threading.local):
-    """Those of one thread: `plans` has empty tables and never sees a row, and `runs` answers what barrow does not."""
+class _Connections:
+    """Those of one query at a time: `plans` has empty tables and never sees a row, and `runs` answers what barrow does not."""
 
     def __init__(self):
         self.empty, self.threads, self._runs = {}, 0, None
-        self.plans = duckdb.connect()
-        self.plans.execute("SET threads = 1; SET python_enable_replacements = false")
+        self.plans = duckdb.connect(config={"threads": 1, "async_threads": 1})
+        self.plans.execute("SET python_enable_replacements = false")
         others = [x for x, in self.plans.execute("SELECT name FROM duckdb_optimizers()").fetchall() if x not in ("expression_rewriter", "cte_inlining")]
         self.plans.execute(f"SET disabled_optimizers = '{','.join(others)}'")      # these two make a plan simpler, and the others make it faster
 
@@ -82,7 +83,22 @@ class _Connections(threading.local):
         return self._runs
 
 
-_connections = _Connections()
+# A query takes the last one that another query gave back, or a new one. So threads that ask one after another share it, and a query
+# inside of another one, such as in a generator that is a table, has its own.
+_free: list[_Connections] = []
+_KEEP = 8
+
+
+def _forget() -> None:
+    """In the child of a fork, the databases have lost their threads, and closing one waits for them forever. So they are never closed."""
+    for x in _free:
+        for connection in filter(None, (x.plans, x._runs)):
+            ctypes.pythonapi.Py_IncRef(ctypes.py_object(connection))
+    _free.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget)
 
 
 class _Query:
@@ -93,20 +109,31 @@ class _Query:
         self.answer: Rows | Groups | None = None
         self.where: dict[str, Condition] = {}       # what is known about the rows that the query needs from each table
         self.reads: Counter = Counter()             # how often it reads each table
-        self.tables = self._tables({**(tables or {}), **more})
+        try:
+            self.on = _free.pop()
+        except IndexError:
+            self.on = _Connections()
+        try:
+            self.tables = self._tables({**(tables or {}), **more})
+        except BaseException as error:
+            self.__exit__(type(error))
+            raise
 
     def __enter__(self): return self
 
-    def __exit__(self, *error):
+    def __exit__(self, error, *_):
         for file in self.opened:
             file.close()
+        if len(_free) < _KEEP and (error is None or issubclass(error, Exception)):      # Ctrl-C may have stopped it anywhere
+            _free.append(self.on)
 
     def _tables(self, given: dict) -> dict[str, Any]:
-        statements = duckdb.extract_statements(self.text)
+        statements = self.on.plans.extract_statements(self.text)
         if [s.type for s in statements] != [duckdb.StatementType.SELECT]:
             raise ValueError("sql takes one SELECT; for other statements use a connection of DuckDB, with bw.dataset for the tables")
         if ".brw" in self.text:
-            given = {**{name: name for name in _connections.plans.get_table_names(self.text) if name.endswith(".brw") and name not in given}, **given}
+            known = set(map(_folded, given))
+            given = {**{name: name for name in self._names() if name.endswith(".brw") and _folded(name) not in known}, **given}
         out = {}
         for name, x in given.items():
             if _folded(name) in map(_folded, out):
@@ -117,10 +144,21 @@ class _Query:
             out[name] = Dataset(x, threads=self.threads) if isinstance(x, File) else x
         return out
 
+    def _names(self) -> set[str]:
+        """The names of tables in the text."""
+        (text,), = self.on.plans.execute("SELECT json_serialize_sql(?::VARCHAR)", [self.text]).fetchall()
+        tree = json.loads(text)
+        if tree["error"]:           # get_table_names knows more kinds of queries, but it needs the columns for some, such as USING
+            return self.on.plans.get_table_names(self.text)
+        names = {x["table_name"] for x in _dicts(tree) if x.get("type") == "BASE_TABLE"}
+        return names - {x["key"] for d in _dicts(tree) if "cte_map" in d for x in d["cte_map"]["map"]}
+
     # ---- barrow ----
 
     def translate(self) -> None:
         """Set `answer`, or raise Unknown."""
+        if any(x in self.text.lower() for x in ("current_setting", "getvariable", "txid_current")):
+            raise Unknown("a function that depends on the connection")
         for name, x in self.tables.items():
             if not isinstance(x, Dataset):
                 raise Unknown(f"{name} is not a barrow file")
@@ -129,20 +167,20 @@ class _Query:
         try:
             self._declare()
             plan = self._plan()
-            self._count(plan)
+            self.reads.update(x.get("function_data", {}).get("table") for x in _dicts(plan) if x.get("type") == "LOGICAL_GET")
             self.answer = _Translation(self).node(plan)
             if isinstance(self.answer, Rows):
                 self._check_rows(self.answer)
             else:
                 self.answer.arguments = self._arguments(self.answer)
                 self.above()
-        except (LookupError, TypeError, ValueError, AttributeError, RecursionError, duckdb.Error) as why:   # a plan of a form that is not known here
+        except (LookupError, TypeError, ValueError, ArithmeticError, AttributeError, RecursionError, duckdb.Error) as why:      # a plan of a form that is not known here
             raise Unknown(f"{type(why).__name__}: {why}") from why
 
     def run_barrow(self) -> pa.Table:
         self.translate()
         try:
-            shape = _connections.plans.sql(self.text).to_arrow_table().schema       # the names and types that DuckDB gives
+            shape = self.on.plans.sql(self.text).to_arrow_table().schema       # the names and types that DuckDB gives
             columns = self._run_rows(self.answer) if isinstance(self.answer, Rows) else self._run_groups(self.answer)
             return pa.Table.from_arrays([c if c.type == t else c.cast(t) for c, t in zip(columns, shape.types, strict=True)], schema=shape)
         except (BarrowError, TypeError, ValueError, OverflowError, pa.ArrowException, duckdb.Error) as why:     # such as a sum beyond 64 bits
@@ -150,7 +188,7 @@ class _Query:
 
     def _declare(self) -> None:
         """Make an empty table for each file. They stay, so the next query on the same file finds them."""
-        plans, empty = _connections.plans, _connections.empty
+        plans, empty = self.on.plans, self.on.empty
         for name, d in self.tables.items():
             if empty.get(_folded(name)) != (name, d.schema):
                 plans.register("_columns", d.schema.empty_table())
@@ -159,22 +197,15 @@ class _Query:
                 empty[_folded(name)] = name, d.schema
 
     def _plan(self) -> dict:
-        (text,), = _connections.plans.execute("SELECT json_serialize_plan(?::VARCHAR, skip_default := true, optimize := true)", [self.text]).fetchall()
-        answer = json.loads(text)
+        (text,), = self.on.plans.execute("SELECT json_serialize_plan(?::VARCHAR, skip_default := true, optimize := true)", [self.text]).fetchall()
+        try:
+            answer = json.loads(text)
+        except json.JSONDecodeError:
+            raise Unknown("a constant that JSON does not have, such as NaN") from None
         if answer["error"]:
             raise Unknown(answer.get("error_message", "an error in the plan"))
         plan, = answer["plans"]
         return plan
-
-    def _count(self, node) -> None:
-        if isinstance(node, dict):
-            if node.get("type") == "LOGICAL_GET":
-                self.reads[node.get("function_data", {}).get("table")] += 1
-            node = node.values()
-        elif not isinstance(node, list):
-            return
-        for x in node:
-            self._count(x)
 
     def _check_rows(self, r: "Rows") -> None:
         if r.rest:
@@ -195,18 +226,25 @@ class _Query:
         r = g.rows
         if r.rest or len(r.tables) > 1 and not r.on:
             raise Unknown(r.rest or "a join without a column on each side that must be equal")
-        sides = {x.side for a in g.aggs for x in _refs(a)}
+        keys, aggs = (g.keys, g.aggs) if g.distinct is None else ([g.distinct], [])
+        if g.limit is not None and not (g.aggs or g.orders or g.having):
+            raise Unknown("the first different values")         # DuckDB stops when it has them
+        if r.on:            # the key is never null
+            aggs = [Call("count_star", a.type, []) if a.op == "count" and _column(a.args[0]) in r.on else a for a in aggs]
+        sides = {x.side for a in aggs for x in _refs(a)}
         if len(sides) > 1:
             raise Unknown("aggregates of columns of both tables")
         files = [self.tables[name].file for name in r.tables]
         # The rows of `fact` are read one by one. With nothing to add up, that is the larger table.
         fact = min(sides) if sides else max(range(len(files)), key=lambda side: files[side].num_rows)
-        args = dict(file=files[fact], select=[_aggregate(a).alias(f"a{i}") for i, a in enumerate(g.aggs)], where=r.where.get(fact), threads=self.threads,
-                    group_by=[k.name if k.side == fact else expr.dim(k.name) for k in g.keys])
+        if len(files) > 1 and files[1 - fact].num_rows > max(1_000_000, 10 * files[fact].num_rows) and any(k.side != fact for k in keys):
+            raise Unknown("aggregates of a small table by groups of a large one")       # the large one would have to stay in memory
+        args = dict(file=files[fact], select=[_aggregate(a).alias(f"a{i}") for i, a in enumerate(aggs)], where=r.where.get(fact), threads=self.threads,
+                    group_by=[k.name if k.side == fact else expr.dim(k.name) for k in keys])
         if r.on:
             a, b = r.on if r.on[0].side == fact else r.on[::-1]
             args["join"] = Join(files[b.side], (a.name, b.name), r.where.get(b.side))
-        order = _native_order(g)
+        order = None if g.distinct else _native_order(g)
         if order:
             (by, down, _), = order
             args |= dict(order_by=by.name if by.side == "a" else _distinct([k.name for k in g.keys])[by.name], descending=down)
@@ -217,10 +255,12 @@ class _Query:
     def _run_groups(self, g: "Groups") -> list[pa.ChunkedArray]:
         args = dict(g.arguments)
         found = args.pop("file").query(**args)
+        if g.distinct:
+            found = pa.table({"a0": [found.num_rows - found.column(0).null_count]})
         rest = self.above()
         if rest is None:
-            return [found.column(c.name + len(g.keys) * (c.side == "a")).slice(g.offset) for c in g.cols]
-        runs = _connections.runs(self.threads)
+            return [found.column(c.name + len(g.keys) * (c.side == "a")).slice(g.offset, g.limit) for c in g.cols]
+        runs = self.on.runs(self.threads)
         names = [f"k{i}" for i in range(len(g.keys))] + [f"a{i}" for i in range(len(g.aggs))]
         runs.register("groups", pa.table([c.cast(_shown_type(c.type)) for c in found.columns], names))
         try:
@@ -254,7 +294,7 @@ class _Query:
     @contextmanager
     def duckdb(self, hints: dict[str, Condition]):
         """The query as a relation of DuckDB. Nothing has run yet."""
-        runs = _connections.runs(self.threads)
+        runs = self.on.runs(self.threads)
         try:
             for name, x in self.tables.items():
                 runs.register(name, Dataset(x.file, hints[name], threads=self.threads) if name in hints else x)
@@ -296,6 +336,18 @@ class Hidden(NamedTuple):
     why: str
 
 
+def _dicts(tree) -> Iterator[dict]:
+    """All objects in a tree of JSON, however deep it is."""
+    todo = [tree]
+    while todo:
+        x = todo.pop()
+        if isinstance(x, dict):
+            yield x
+            todo += x.values()
+        elif isinstance(x, list):
+            todo += x
+
+
 def _only(node: dict, *known: str, what: str | None = None) -> None:
     """Raise Unknown if a field says something that is not known here. `what` names a part of a node, which has no type."""
     known += () if what else ("type", "children", "expression_class", "alias", "query_location", "query_location_length")
@@ -306,8 +358,10 @@ def _only(node: dict, *known: str, what: str | None = None) -> None:
 
 def _type(t: dict) -> str:
     """The name of a type, as SQL has it."""
+    _only(t, "id", "type_info", what="a type")
     info = t.get("type_info")
     if t["id"] == "DECIMAL":
+        _only(info, "type", "width", "scale", what="a decimal")
         return f"DECIMAL({info['width']},{info.get('scale', 0)})"
     if info:                            # such as a collation, which changes what is equal
         raise Unknown(f"the type {t['id']} with {info.get('type', 'details')}")
@@ -316,8 +370,7 @@ def _type(t: dict) -> str:
 
 _COMPARE = {"COMPARE_EQUAL": "=", "COMPARE_NOTEQUAL": "<>", "COMPARE_LESSTHAN": "<", "COMPARE_GREATERTHAN": ">",
             "COMPARE_LESSTHANOREQUALTO": "<=", "COMPARE_GREATERTHANOREQUALTO": ">="}
-_OTHERS = {"COMPARE_DISTINCT_FROM", "COMPARE_NOT_DISTINCT_FROM", "COMPARE_IN", "CONJUNCTION_AND", "CONJUNCTION_OR",
-           "OPERATOR_NOT", "OPERATOR_IS_NULL", "OPERATOR_IS_NOT_NULL", "OPERATOR_COALESCE"}
+_OTHERS = {"COMPARE_DISTINCT_FROM", "COMPARE_NOT_DISTINCT_FROM", "COMPARE_IN", "OPERATOR_NOT", "OPERATOR_IS_NULL", "OPERATOR_IS_NOT_NULL", "OPERATOR_COALESCE"}
 _FUNCTION = ("qname", "return_type", "arguments", "has_serialize", "positional_arguments", "is_operator")
 
 
@@ -329,15 +382,19 @@ def _bind(e: dict, env: list):
         x = env[e.get("index", 0)]
         if isinstance(x, Hidden):
             raise Unknown(x.why)
+        if _type(e["return_type"]) != x.type:
+            raise Unknown("a column of another type")
         return x
     if kind == "VALUE_CONSTANT":
         _only(e, "value")
+        _only(e["value"], "type", "is_null", "value", what="a constant")
         t = _type(e["value"]["type"])
         return Const(None if e["value"]["is_null"] else _value(e["value"]["value"], t), t)
     if kind == "OPERATOR_CAST":
         _only(e, *_FUNCTION, "function_data")
         if e["function_data"].get("try_cast"):
             raise Unknown("TRY_CAST")
+        _only(e["function_data"], what="a cast")
         return Call("cast", _type(e["return_type"]), [_bind(x, env) for x in e["children"]])
     if kind == "BOUND_FUNCTION":
         *schema, name = e["qname"]["path"]
@@ -351,18 +408,33 @@ def _bind(e: dict, env: list):
     if kind == "COMPARE_BETWEEN":
         _only(e, *_FUNCTION, "function_data")
         ends, (x, low, high) = e["function_data"], [_bind(x, env) for x in e["children"]]
+        _only(ends, "lower_inclusive", "upper_inclusive", what="BETWEEN")
         return Call("CONJUNCTION_AND", "BOOLEAN", [Call(">=" if ends["lower_inclusive"] else ">", "BOOLEAN", [x, low]),
                                                    Call("<=" if ends["upper_inclusive"] else "<", "BOOLEAN", [x, high])])
+    if kind in ("CONJUNCTION_AND", "CONJUNCTION_OR"):       # a chain of thousands is as many levels deep
+        parts, todo = [], [e]
+        while todo:
+            x = todo.pop()
+            if x["type"] == kind:
+                _only(x, *_FUNCTION)
+                todo += reversed(x["children"])
+            else:
+                parts.append(_bind(x, env))
+        return Call(kind, "BOOLEAN", parts)
     if kind in _COMPARE or kind in _OTHERS:
         _only(e, *_FUNCTION)
         return Call(_COMPARE.get(kind, kind), _type(e.get("return_type", {"id": "BOOLEAN"})), [_bind(x, env) for x in e["children"]])
-    raise Unknown(kind)
+    raise Unknown({"CASE_EXPR": "CASE"}.get(kind, kind))
 
 
 def _refs(e) -> list[Ref]:
     if isinstance(e, Ref):
         return [e]
     return [x for a in e.args for x in _refs(a)] if isinstance(e, Call) else []
+
+
+def _size(e) -> int:
+    return 1 + sum(map(_size, e.args)) if isinstance(e, Call) else 1
 
 
 _INTS = {f"{'U' * (not low)}{name}": (-low << bits - 1, (1 << bits - low) - 1)
@@ -388,15 +460,15 @@ def _value(v, t: str):
         return v
     if t in _FLOATS and type(v) in (int, float):
         return float(v)
-    if type(v) is int:
-        if t.startswith("DECIMAL("):
-            return Decimal(f"{v}e-{_decimal(t)[1]}")
-        if t == "DATE":
-            return _EPOCH.date() + timedelta(v)
-        if t == "TIMESTAMP":
-            return _EPOCH + timedelta(microseconds=v)
-        if t == "TIMESTAMP WITH TIME ZONE":
-            return _EPOCH.replace(tzinfo=timezone.utc) + timedelta(microseconds=v)
+    if type(v) is int and t.startswith("DECIMAL("):
+        return Decimal(f"{v}e-{_decimal(t)[1]}")
+    if type(v) is int and t in ("DATE", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE"):
+        try:
+            if t == "DATE":
+                return _EPOCH.date() + timedelta(v)
+            return _EPOCH.replace(tzinfo=None if t == "TIMESTAMP" else timezone.utc) + timedelta(microseconds=v)
+        except OverflowError:
+            raise Unknown("a time outside of the years 1 to 9999") from None
     raise Unknown(f"a constant of type {t}")
 
 
@@ -512,7 +584,8 @@ def _aggregate(a: Call) -> expr.Agg:
             raise Unknown(f"{a.op} of exact arithmetic without a decimal column")
         return make(_number(e, True))
     if t != "DOUBLE":                   # DuckDB stops when an integer does not fit its type, and a FLOAT has 24 bits
-        raise Unknown(f"{a.op} of arithmetic on {t}")
+        what = "a constant" if isinstance(e, Const) else f"a cast to {t}" if e.op == "cast" else f"arithmetic on {t}" if e.op in ("+", "-", "*", "//", "%") else _shown(e.op)
+        raise Unknown(f"{a.op} of {what}")
     return make(_number(e, False))
 
 
@@ -523,7 +596,7 @@ def _number(e, exact: bool) -> Expr | float | Decimal:
     if isinstance(e, Const) and e.value is not None:
         return e.value
     if isinstance(e, Call):
-        if e.op == "cast" and exact and _decimal(e.type) and _decimal(e.args[0].type) and _decimal(e.args[0].type)[1] <= _decimal(e.type)[1]:
+        if e.op == "cast" and exact and _keeps(e.args[0].type, e.type):
             return _number(e.args[0], exact)
         if (e.type.startswith("DECIMAL(") and e.op in ("+", "-", "*") if exact else e.type == "DOUBLE" and e.op in ("+", "-", "*", "/")):
             a, *b = (_number(x, exact) for x in e.args)
@@ -590,7 +663,12 @@ class Groups:
     orders: list[tuple[Any, bool, str]] = field(default_factory=list)       # expression, descending, "FIRST" or "LAST" for nulls
     limit: int | None = None
     offset: int = 0
+    distinct: Ref | None = None                 # the one aggregate is count(DISTINCT this), and there are no keys
     arguments: dict | None = None
+
+    @property
+    def cut(self) -> bool:
+        return self.limit is not None or self.offset > 0
 
 
 class _Translation:
@@ -607,18 +685,19 @@ class _Translation:
 
     def logical_get(self, n) -> Rows:
         _only(n, "table_index", "returned_types", "names", "projection_ids", "qname", "has_serialize", "function_data", "column_indexes", "table_filters_by_projection")
+        _only(n["function_data"], "catalog", "schema", "table", "qualified_name", what="a table")
         name = n["function_data"].get("table")
         if n["qname"]["path"] != ["seq_scan"] or name not in self.query.tables:
             raise Unknown("a table that is not one of the files")
         side, data = len(self.tables), self.query.tables[name]
         self.tables.append(name)
-        cols = []
+        cols, types = [], data.schema.types
         for c in n["column_indexes"]:
             _only(c, "index", what="a column")
             i = c.get("index", 0)
             if i >= len(n["names"]):
                 cols.append(Hidden("the number of a row"))
-            elif (t := data.schema.types[i]) == pa.date64() or pa.types.is_duration(t):
+            elif (t := types[i]) == pa.date64() or pa.types.is_duration(t):
                 # A date64 may have a time of the day, which DuckDB drops. Its durations have months, days and the rest apart.
                 cols.append(Hidden(f"a column of type {t}"))
             else:
@@ -654,7 +733,7 @@ class _Translation:
         _only(n, "expressions", "projection_map")
         r = self.node(child)
         if isinstance(r, Groups):
-            if r.orders or r.limit is not None:
+            if r.orders or r.cut:
                 raise Unknown("a condition on sorted groups")
             r.having += [_bind(e, r.cols) for e in n["expressions"]]
         else:
@@ -680,7 +759,10 @@ class _Translation:
         cols = []
         for e in n["expressions"]:
             try:
-                cols.append(_bind(e, r.cols))
+                x = _bind(e, r.cols)
+                if _size(x) > 1000:         # each step of a chain of subqueries may multiply it
+                    raise Unknown("a very long expression")
+                cols.append(x)
             except Unknown as why:
                 cols.append(Hidden(str(why)))
         r.cols = cols
@@ -699,16 +781,22 @@ class _Translation:
         keys = n.get("groups", [])
         if n.get("grouping_sets") and n["grouping_sets"] != [list(range(len(keys)))]:
             raise Unknown("GROUPING SETS")
-        aggs = []
+        aggs, distinct = [], None
         for e in n.get("expressions", []):
             *schema, name = e["qname"]["path"]
             if schema != ["system", "main"] or name not in ("count_star", "count", "sum", "avg", "min", "max"):
                 raise Unknown(f"the aggregate {name}")
-            if e.get("aggregate_type") == "DISTINCT" and name in ("count", "sum", "avg"):
-                raise Unknown(f"{name}(DISTINCT)")
+            if e["type"] != "BOUND_AGGREGATE" or e.get("aggregate_type") not in ("NON_DISTINCT", "DISTINCT"):
+                raise Unknown(f"{e['type']} of type {e.get('aggregate_type')}")
             _only(e, *_FUNCTION, "aggregate_type")
             aggs.append(Call(name, _type(e["return_type"]), [_bind(x, r.cols) for x in e["children"]]))
-        return self._groups(r, [_bind(e, r.cols) for e in keys], aggs)
+            if e["aggregate_type"] == "DISTINCT" and name not in ("min", "max"):
+                distinct = _column(aggs[-1].args[0])
+                if name != "count" or keys or len(n["expressions"]) > 1 or distinct is None:
+                    raise Unknown(f"{name}(DISTINCT){' by groups' * bool(keys)}")
+        g = self._groups(r, [_bind(e, r.cols) for e in keys], aggs)
+        g.distinct = distinct
+        return g
 
     def _groups(self, r: Rows | Groups, given: list, aggs: list[Call]) -> Groups:
         """Groups by the keys that are columns. A key that is made of others, such as x - 1 next to x, is computed later."""
@@ -717,6 +805,8 @@ class _Translation:
         keys = list(dict.fromkeys(k for k in given if isinstance(k, Ref)))
         if given and not keys or any(x not in keys for k in given for x in _refs(k)):
             raise Unknown("a computed key")
+        if any(x.type in _FLOATS for k in given if isinstance(k, Call) for x in _refs(k)):
+            raise Unknown("a key computed from a float")        # 0.0 and -0.0 are one group of x, and two of 1 / x
 
         def later(e):
             if isinstance(e, Ref):
@@ -732,7 +822,7 @@ class _Translation:
         r = self.node(child)
         if isinstance(r, Rows):
             raise Unknown("sorted rows")
-        if r.orders or r.limit is not None:
+        if r.orders or r.cut:
             raise Unknown("groups that are sorted twice")
         for o in n["orders"]:
             _only(o, "type", "null_order", "expression", what="an order")
@@ -745,14 +835,17 @@ class _Translation:
         r = self.node(child)
         if isinstance(r, Rows):
             raise Unknown("the first rows")
-        if r.limit is not None:
+        if r.cut:
             raise Unknown("a limit of a limit")
         limit, offset = (self._constant(n.get(x)) for x in ("limit_val", "offset_val"))
         r.limit, r.offset = limit, offset or 0
         return r
 
     def _constant(self, x: dict | None) -> int | None:
-        if not x or x["type"] == "UNSET":
+        if not x:
+            return None
+        _only(x, "type", "constant_integer", "constant_percentage", what="a limit")
+        if x["type"] == "UNSET":
             return None
         if x["type"] != "CONSTANT_VALUE":
             raise Unknown("a computed limit")

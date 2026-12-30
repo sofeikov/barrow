@@ -3,11 +3,16 @@
 import datetime as dt
 import functools
 import math
+import os
 import random
+import subprocess
+import sys
 import threading
 from decimal import Decimal
+from pathlib import Path
 
 import duckdb
+import numpy as np
 import pyarrow as pa
 import pytest
 from hypothesis import given, settings
@@ -120,6 +125,9 @@ BARROW = [
     "SELECT t.g, max(z.w) FROM trips t, zones z WHERE z.k = t.k GROUP BY t.g",
     "WITH a AS (SELECT k * 2 AS twice, g, y FROM trips WHERE y > 1) SELECT g, count(*) FROM a WHERE y < 3 GROUP BY g",
     "FROM trips SELECT g, count(*) GROUP BY g",
+    "SELECT count(DISTINCT k) FROM trips",
+    "SELECT count(DISTINCT z.name) AS n FROM trips t JOIN zones z ON t.k = z.k WHERE t.y > 1 ORDER BY n LIMIT 5",
+    "SELECT z.name, count(t.k), count(z.k) FROM trips t JOIN zones z ON t.k = z.k GROUP BY z.name",         # the key is never null
 ]
 BOTH = [
     "SELECT g, count(*) AS n FROM trips GROUP BY g HAVING n > 100 AND min(k) = 0",
@@ -128,10 +136,21 @@ BOTH = [
     "SELECT k, k - 1, 'x', count(*) FROM trips GROUP BY 1, 2, 3 ORDER BY 1",
     "SELECT max(ts) - min(ts) IS NULL, max(k) - min(k), sum(y) > 1 AND min(b) IS NOT NULL FROM trips",
     "SELECT g FROM trips GROUP BY g HAVING g IN ('p', 'q') OR g IS NULL",
+    "SELECT count(DISTINCT x) + 1, count(DISTINCT x) > 5 FROM trips WHERE k > 1 HAVING count(DISTINCT x) > 2",
     "SELECT sum(d) * 1.1, sum(d) - min(d), -sum(d), sum(s) * 1.5, sum(k) // 3, count(*) % 7, sum(y)::float, max(name) || 'x', upper(min(g)) FROM trips",
 ]
 DUCKDB = {
-    "SELECT count(DISTINCT k) FROM trips": "count(DISTINCT)",
+    "SELECT median(k) FROM trips": "the aggregate median",
+    "SELECT g, count(DISTINCT k) FROM trips GROUP BY g": "count(DISTINCT) by groups",
+    "SELECT count(DISTINCT k), sum(k) FROM trips": "count(DISTINCT)",
+    "SELECT sum(DISTINCT k) FROM trips": "sum(DISTINCT)",
+    "SELECT DISTINCT g FROM trips LIMIT 10": "the first different values",
+    "SELECT sum(strlen(name)), sum(k) FROM trips": "sum of strlen",
+    "SELECT g, CASE WHEN k > 1 THEN 1 END AS c, count(*) FROM trips GROUP BY 1, 2": "CASE",
+    "SELECT x, 1 / x, count(*) FROM trips GROUP BY 1, 2": "a key computed from a float",
+    "SELECT g, n FROM (SELECT g, count(*) AS n FROM trips GROUP BY g ORDER BY g OFFSET 2) LIMIT 2": "a limit of a limit",
+    "SELECT count(*) FROM trips WHERE ts::date = '9999-12-31'": "a time outside of the years 1 to 9999",
+    "SELECT count(*) FROM trips WHERE k < current_setting('threads')::int * 0 + 4": "depends on the connection",
     "SELECT k % 3, count(*) FROM trips GROUP BY 1": "a computed key",
     "SELECT count(*) FROM trips WHERE x > y": "> of two columns",
     "SELECT count(*) FROM trips WHERE k % 3 = 1": "= of an expression",
@@ -160,7 +179,7 @@ DUCKDB = {
     "SELECT count(*) FROM trips UNION ALL SELECT count(*) FROM zones": "UNION",
     "SELECT DISTINCT ON (g) g, g || 'x' FROM trips": "DISTINCT ON",
     "SELECT 1": "DUMMY SCAN",
-    "SELECT count(*) FROM trips WHERE x = 'nan'": "JSONDecodeError",
+    "SELECT count(*) FROM trips WHERE x = 'nan'": "a constant that JSON does not have",
     "SELECT count(*) FROM trips TABLESAMPLE 100%": "SAMPLE",
 }
 
@@ -184,15 +203,15 @@ def test_condition_for_duckdb(both):
         both.agree(text, False)
         said = bw.explain(text, both.files)
         return said.split("barrow tests the WHERE of ")[1][:-1].split(", ") if "barrow tests" in said else []
-    assert tested("SELECT count(DISTINCT k) FROM trips WHERE name LIKE '%a%'") == ["trips"]
-    assert tested("SELECT count(DISTINCT k) FROM trips WHERE name LIKE '%a%' AND k % 2 = 1") == ["trips"]
-    assert tested("SELECT count(DISTINCT k) FROM trips WHERE name LIKE '%a%' OR k % 2 = 1") == []
-    assert tested("SELECT count(DISTINCT k) FROM trips WHERE k = 1") == []            # DuckDB hands this over itself
+    assert tested("SELECT median(k) FROM trips WHERE name LIKE '%a%'") == ["trips"]
+    assert tested("SELECT median(k) FROM trips WHERE name LIKE '%a%' AND k % 2 = 1") == ["trips"]
+    assert tested("SELECT median(k) FROM trips WHERE name LIKE '%a%' OR k % 2 = 1") == []
+    assert tested("SELECT median(k) FROM trips WHERE k = 1") == []            # DuckDB hands this over itself
     assert tested("SELECT t.g, z.w FROM trips t JOIN zones z ON t.k = z.k WHERE t.name LIKE 'a%' AND z.name LIKE '%1'") == ["trips"]
     assert tested("SELECT t.g, z.w FROM trips t LEFT JOIN (FROM zones WHERE name LIKE 'n%') z ON t.k = z.k WHERE t.x > 1") == ["zones"]
     # The other reader of the same table needs all rows.
     for text in ("SELECT count(*) FROM (FROM trips WHERE name LIKE 'a%') a JOIN trips b ON a.k = b.k AND a.g = b.g", "SELECT g FROM trips WHERE name LIKE 'a%' UNION ALL SELECT g FROM trips",
-                 "SELECT count(DISTINCT g) FROM trips WHERE name LIKE 'a%' AND k > (SELECT avg(k) FROM trips)", "WITH a AS MATERIALIZED (FROM trips) SELECT count(DISTINCT g) FROM a WHERE name LIKE 'a%' AND k > (SELECT avg(k) FROM a)",
+                 "SELECT mode(g) FROM trips WHERE name LIKE 'a%' AND k > (SELECT avg(k) FROM trips)", "WITH a AS MATERIALIZED (FROM trips) SELECT count(DISTINCT g) FROM a WHERE name LIKE 'a%' AND k > (SELECT avg(k) FROM a)",
                  "SELECT count(*) FROM (FROM trips LIMIT 50) WHERE name LIKE 'a%'"):
         assert tested(text) == [], text
 
@@ -204,7 +223,7 @@ def test_no_rows(both, tmp_path):
     empty = Both(tmp_path, trips(0, 1))
     for data, where in ((both, "WHERE k = 99"), (both, "WHERE k = 99 AND y > 1"), (empty, "")):
         for text in ("SELECT count(*), count(k), sum(k), sum(y), sum(d), avg(k), avg(d), min(name), max(ts), min(b), max(x) FROM trips {}", "SELECT g, count(*) FROM trips {} GROUP BY g", "SELECT * FROM trips {}",
-                     "SELECT coalesce(sum(k), 0) + 1 FROM trips {}", "SELECT DISTINCT tz FROM trips {}", "SELECT count(*) FROM trips t JOIN zones z ON t.k = z.k {}"):
+                     "SELECT coalesce(sum(k), 0) + 1 FROM trips {}", "SELECT DISTINCT tz FROM trips {}", "SELECT count(DISTINCT k) FROM trips {}", "SELECT count(*) FROM trips t JOIN zones z ON t.k = z.k {}"):
             text = text.format(where.replace("WHERE k", "WHERE t.k") if "zones" in text else where)
             assert data.way(text) in ("barrow", "both")
             data.agree(text, False)
@@ -222,7 +241,8 @@ def test_large_sums(both):
 def test_types_and_names(both):
     """Each column alone: as it is, as a key, and in every aggregate that it has."""
     for x, (t, _, _) in COLUMNS.items():
-        for text in (f"SELECT {x} FROM trips", f"SELECT {x.upper()} AS \"New Name\", count(*) FROM trips GROUP BY 1", f"SELECT count({x}), min({x}), max({x}) FROM trips", f"SELECT DISTINCT {x} FROM trips ORDER BY {x} DESC"):
+        for text in (f"SELECT {x} FROM trips", f"SELECT {x.upper()} AS \"New Name\", count(*) FROM trips GROUP BY 1", f"SELECT count({x}), min({x}), max({x}) FROM trips", f"SELECT DISTINCT {x} FROM trips ORDER BY {x} DESC",
+                     f"SELECT count(DISTINCT {x}) FROM trips", f"SELECT count(DISTINCT {x}) FROM trips LIMIT 0", f"SELECT count(DISTINCT {x}) FROM trips OFFSET 1"):
             assert both.way(text) == "barrow", bw.explain(text, both.files)
             both.agree(text, "ORDER BY" in text or "GROUP BY" not in text)
         if x in NUMBERS:
@@ -345,6 +365,13 @@ def joined(r: random.Random) -> str:
 
 def statement(r: random.Random) -> str:
     """A SELECT. One with a LIMIT has a full order, so that its rows are defined."""
+    text = simple(r)
+    if "ORDER BY" in text and r.random() < 0.2:
+        return f"SELECT * FROM ({text}{r.choice([' OFFSET 1', '']) if 'LIMIT' not in text else ''}) LIMIT {r.randint(0, 4)}{r.choice(['', ' OFFSET 1'])}"
+    return text
+
+
+def simple(r: random.Random) -> str:
     where, kind = f" WHERE {condition(r)}" if r.random() < 0.75 else "", r.random()
     if kind < 0.12:
         return joined(r)
@@ -357,7 +384,7 @@ def statement(r: random.Random) -> str:
     text = f"SELECT {', '.join(keys + aggs)} FROM trips{where}" if kind < 0.9 else f"WITH a AS (SELECT * FROM trips{where}) SELECT {', '.join(keys + aggs)} FROM a"
     having = r.choice([" HAVING count(*) > 100", " HAVING min(k) = 0 AND count(*) > 5", " HAVING sum(y) > 1"]) if r.random() < 0.25 else ""
     if not keys:
-        return text + having
+        return f"SELECT count(DISTINCT {r.choice(list(COLUMNS))}) FROM trips{where}{having}" if r.random() < 0.2 else text + having
     places = [str(i + 1) for i in range(len(keys))]
     text += f" GROUP BY {', '.join(places)}{having}"
     if r.random() < 0.6:
@@ -425,7 +452,7 @@ def test_tables(both, tmp_path):
 def test_a_table_with_a_condition(both):
     """bw.dataset(file, where) has only these rows, whoever answers."""
     some = bw.dataset(both.files["trips"], where=col("name").contains("a"))
-    for select, way in (("count(*), sum(k)", "barrow"), ("count(DISTINCT k)", "DuckDB"), ("sum(k) / count(*)", "barrow makes")):
+    for select, way in (("count(*), sum(k)", "barrow"), ("median(k)", "DuckDB"), ("sum(k) / count(*)", "barrow makes")):
         for where in ("", " AND y > 1", " AND g LIKE 'p%'", " AND k % 2 = 0"):
             text = f"SELECT {select} FROM trips WHERE true{where}"
             assert bw.explain(text, trips=some).startswith(way if where != " AND k % 2 = 0" else "DuckDB")
@@ -504,31 +531,167 @@ def test_threads(both):
 
 
 def test_a_plan_with_news(both, monkeypatch):
-    """A later DuckDB may write something new into a plan. Then it answers the query itself."""
+    """A later DuckDB may write something new into a plan, at any place. Then it answers the query itself."""
     plan = barrow.translate._Query._plan
-    text = "SELECT g, sum(y + 1) AS n FROM trips WHERE k > 1 GROUP BY g HAVING count(*) > 5 ORDER BY g LIMIT 3"
+    text = "SELECT g, sum(y + 1) AS n, sum(d) FROM trips WHERE k > 1 AND y BETWEEN 0 AND 3 AND s::int < 4 GROUP BY g HAVING count(*) > 5 ORDER BY g LIMIT 3"
     assert both.way(text) == "both"
 
-    def nodes(x):
-        if isinstance(x, dict) and "type" in x and not isinstance(x["type"], dict):
-            yield x
-        for y in x.values() if isinstance(x, dict) else x if isinstance(x, list) else ():
-            yield from nodes(y)
-    count = len(list(nodes(both.files and plan_of(both, text))))
-    assert count > 15
-    seen = 0
-    for i in range(count):
+    def places(x, path=()):
+        if isinstance(x, dict):
+            yield path, x
+        for name, y in x.items() if isinstance(x, dict) else enumerate(x) if isinstance(x, list) else ():
+            yield from places(y, (*path, name))
+    paths = [path for path, _ in places(plan_of(both, text))]
+    for path in paths:
         def changed(self):
             tree = plan(self)
-            list(nodes(tree))[i]["something_new"] = "yes"
+            dict(places(tree))[path]["something_new"] = "yes"
             return tree
         monkeypatch.setattr(barrow.translate._Query, "_plan", changed)
-        seen += both.way(text) == "duckdb"
+        # The name of a function is compared as a whole, and nothing depends on the types that it was declared with.
+        # The type of a column counts if the query reads the column.
+        expected = {"both"} if {"arguments", "qname", "qualified_name"} & set(path) else {"both", "duckdb"} if "returned_types" in path else {"duckdb"}
+        assert both.way(text) in expected, path
         both.agree(text)
-    assert seen >= count - 6, seen           # the fields of a type are not looked at
+    assert len(paths) > 100
 
 
 def plan_of(both, text):
     with barrow.translate._Query(text, both.files, {}, 0) as query:
         query._declare()
         return query._plan()
+
+
+def test_documentation(tmp_path, monkeypatch):
+    """The examples in the part "SQL" of docs/PYTHON_API.md, and the table that says who answers."""
+    monkeypatch.chdir(tmp_path)
+    n, rng = 3000, np.random.default_rng(2)
+    bw.write_table(pa.table({"payment_type": ["Cash", "Credit"] * (n // 2), "pickup_location_id": rng.integers(1, 4, n), "trip_distance": rng.random(n) * 40,
+                             "fare_amount": rng.integers(0, 90, n) / 4, "extra": rng.random(n) - 0.5}), "trips.brw")
+    bw.write_table(pa.table({"zone_id": [1, 2, 3], "borough": ["Bronx", "Queens", "Queens"]}), "zones.brw")
+    part = (Path(__file__).parents[2] / "docs" / "PYTHON_API.md").read_text().split("\n## SQL\n")[1].split("\n### ")[0]
+    code = part.split("```python\n")[1].split("```")[0]
+    names = {"bw": bw}
+    exec(code.replace("bw.sql(", "first = bw.sql(", 1).replace("\nbw.sql(", "\nsecond = bw.sql("), names)
+    con = duckdb.connect()
+    for name in ("trips", "zones"):
+        con.register("source", bw.open(f"{name}.brw").scan().to_arrow())
+        con.execute(f"CREATE TABLE {name} AS FROM source")
+    one, two = code.split('"')[1], code.split('"""')[1]
+    assert sorted(map(str, names["first"].to_pylist())) == sorted(map(str, con.sql(one.replace("'trips.brw'", "trips")).to_arrow_table().to_pylist())) and names["first"].num_rows == 2
+    assert names["second"].equals(con.sql(two).to_arrow_table()) and names["second"].num_rows == 2
+    assert bw.explain(one) == "barrow answers it." in part
+    assert bw.explain(two, trips="trips.brw", zones="zones.brw").startswith("barrow makes the groups, and DuckDB does the rest: SELECT ")
+    assert "`select median(extra) from trips`" in part
+    assert bw.explain("select median(extra) from trips", trips="trips.brw").startswith("DuckDB answers it. barrow does not do this: ")
+
+
+# ---- found by reviews ----
+
+def test_far_times(both):
+    for x, values in {"da": ["infinity", "-infinity", "10000-01-01", "0044-03-15 (BC)"], "ts": ["infinity", "12000-01-01"], "tz": ["-infinity", "infinity"]}.items():
+        for value in values:
+            for op in ("<", ">=", "<>"):
+                both.agree(f"SELECT count(*) FROM trips WHERE {x} {op} '{value}'")
+
+
+def test_a_cast_that_fails(both):
+    """A cast to a narrower type is a check. DuckDB stops there, and so does bw.sql."""
+    for text in ("SELECT sum(d::DECIMAL(4,2)) FROM trips", "SELECT avg(d::DECIMAL(4,2)) FROM trips", "SELECT sum(d * s::DECIMAL(3,0)) FROM trips", "SELECT sum(i::SMALLINT) FROM trips"):
+        with pytest.raises(duckdb.ConversionException):
+            bw.sql(text, both.files)
+
+
+def test_two_zeros(tmp_path):
+    """0.0 and -0.0 are one group, but 1 / x of them differs."""
+    data = Both(tmp_path, pa.table({"x": [0.0, -0.0, 0.0, 2.0]}))
+    for text in ("SELECT x, 1 / x AS v, count(*) FROM trips GROUP BY 1, 2", "SELECT DISTINCT x, x::VARCHAR FROM trips"):
+        got, want = bw.sql(text, data.files), data.con.sql(text).to_arrow_table()
+        assert sorted(map(str, got.to_pylist())) == sorted(map(str, want.to_pylist())) and got.num_rows == 3
+    assert data.agree("SELECT count(DISTINCT x) FROM trips")[0].to_pylist() == [2]
+
+
+def test_paths_in_any_query(tmp_path, monkeypatch):
+    """DuckDB cannot bind some queries before it knows the columns. The names of the files must be found without that."""
+    monkeypatch.chdir(tmp_path)
+    con = duckdb.connect()
+    for name, k in (("a", [1, 2, 2, 3]), ("b", [2, 3, 3])):
+        table = pa.table({"k": k, "v": range(len(k))})
+        bw.write_table(table, f"{name}.brw")
+        con.register("source", table)
+        con.execute(f"CREATE TABLE {name} AS FROM source")
+    for text in ("SELECT k, count(*) FROM 'a.brw' JOIN 'b.brw' USING (k) GROUP BY k ORDER BY k", "SELECT k FROM 'a.brw' SEMI JOIN 'b.brw' USING (k) ORDER BY k", "SELECT columns('k') FROM 'a.brw' ORDER BY 1",
+                 "SELECT count(*) FROM (SELECT k FROM 'a.brw') NATURAL JOIN (SELECT k FROM 'b.brw')", "SELECT * FROM (UNPIVOT 'a.brw' ON k, v) ORDER BY ALL", "SELECT * FROM (PIVOT 'a.brw' ON k IN (1, 2) USING count(*)) ORDER BY ALL",
+                 "WITH \"c.brw\" AS (FROM 'a.brw') SELECT count(*) FROM \"c.brw\" WHERE k IN (SELECT k FROM 'b.brw')", "SELECT (SELECT max(k) FROM 'b.brw') + min(k) AS n FROM 'a.brw'"):
+        assert bw.sql(text).equals(con.sql(text.replace("'a.brw'", "a").replace("'b.brw'", "b")).to_arrow_table()), text
+    # a text that only looks like a path, and names in another case
+    assert bw.sql("SELECT k FROM a JOIN b USING (k) WHERE 'x.brw' <> '' GROUP BY k ORDER BY k", a="a.brw", b="b.brw")[0].to_pylist() == [2, 3]
+    assert bw.sql("SELECT count(*) FROM 'A.brw'", {"a.brw": "a.brw"})[0].to_pylist() == [4]
+    with pytest.raises(bw.BarrowError, match="missing.brw: No such file"):
+        bw.sql("SELECT count(*) FROM 'missing.brw'")
+
+
+def test_a_small_table_by_groups_of_a_large_one(tmp_path):
+    """barrow would hold the large one in memory. DuckDB answers then, but not when only the key is counted."""
+    n = 1_100_000
+    bw.write_table(pa.table({"k": np.arange(n) % 9, "g": np.arange(n) % 5}), tmp_path / "large.brw")
+    bw.write_table(pa.table({"k": range(8), "w": range(8)}), tmp_path / "small.brw")
+    files = {x: tmp_path / f"{x}.brw" for x in ("large", "small")}
+    text = "SELECT l.g, count(s.{}) AS n FROM large l JOIN small s ON l.k = s.k GROUP BY l.g ORDER BY l.g"
+    assert bw.explain(text.format("w"), files).startswith("DuckDB answers it. barrow does not do this: aggregates of a small table by groups of a large one")
+    assert bw.explain(text.format("k"), files) == "barrow answers it."
+    assert bw.sql(text.format("w"), files) == bw.sql(text.format("k"), files) == bw.sql(text.format("k"), files, engine="duckdb")
+
+
+def test_long_queries(both):
+    """A chain of OR is as deep as it is long, and each step of a chain of subqueries may triple an expression."""
+    pairs = " OR ".join(f"(k = {i % 12} AND s = {i})" for i in range(1000))
+    assert both.way(f"SELECT count(*) FROM trips WHERE {pairs}") == "barrow"
+    # DuckDB itself ends the process on some systems, so the judge gets the same condition in another form.
+    assert bw.sql(f"SELECT count(*) FROM trips WHERE {pairs}", both.files)[0][0].as_py() == both.con.sql("SELECT count(*) FROM trips WHERE s BETWEEN 0 AND 999 AND k = s % 12").fetchall()[0][0]
+    steps = ["c0 AS (SELECT g, sum(y) AS s FROM trips GROUP BY g)"] + [f"c{i} AS (SELECT g, s - s * s / 100 AS s FROM c{i - 1})" for i in range(1, 12)]
+    text = f"WITH {', '.join(steps)} SELECT g, s FROM c11 ORDER BY g"
+    assert "a very long expression" in bw.explain(text, both.files)
+    both.agree(text)
+
+
+def test_a_query_inside_of_another(both):
+    """A generator that is a table asks for a query of its own."""
+    schema = pa.schema([("n", pa.int64())])
+
+    def rows():
+        for g in "pq":
+            yield pa.record_batch([bw.sql(f"SELECT median(k)::BIGINT AS n FROM trips WHERE g = '{g}'", both.files)["n"].combine_chunks()], schema=schema)
+    assert bw.sql("SELECT count(*) AS n FROM o", o=pa.RecordBatchReader.from_batches(schema, rows()))["n"].to_pylist() == [2]
+
+
+def test_threads_share_connections(both):
+    """A thread that asks after another one takes its connections, and does not start databases of its own."""
+    bw.sql("SELECT median(k) FROM trips", both.files)
+    before = len(barrow.translate._free)
+    for _ in range(5):
+        worker = threading.Thread(target=bw.sql, args=("SELECT median(k) FROM trips", both.files))
+        worker.start()
+        worker.join()
+    assert len(barrow.translate._free) == before
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_fork(both):
+    """The databases have no threads in the child of a fork. It must make new ones, and it must be able to end."""
+    code = f"""if True:
+        import multiprocessing, os, sys, warnings
+        warnings.simplefilter("ignore")
+        import barrow as bw
+        files = {{"trips": {both.files["trips"].path!r}}}
+        ask = lambda *_: bw.sql("SELECT median(k), count(*) FROM trips", files).num_rows
+        ask()
+        def work(i): return ask()
+        with multiprocessing.get_context("fork").Pool(2) as pool:
+            assert pool.map(work, range(4)) == [1] * 4
+        child = os.fork()
+        if not child:
+            sys.exit(ask())
+        print(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))"""
+    run = subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": str(Path(bw.__file__).parents[1])}, capture_output=True, text=True, timeout=60)
+    assert run.stdout == "1\n", run.stderr
