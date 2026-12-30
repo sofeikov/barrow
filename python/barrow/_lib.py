@@ -109,6 +109,10 @@ class Query(C.Structure):           # brw_query
     ]
 
 
+class Order(C.Structure):           # brw_order
+    _fields_ = [("col", C.c_int32), ("flags", C.c_int32)]
+
+
 class QueryStats(C.Structure):      # brw_query_stats
     _fields_ = [
         ("rows_scanned", C.c_uint64), ("rows_passed", C.c_uint64), ("rgs_total", C.c_uint64),
@@ -130,6 +134,7 @@ MAX_NESTED = 100
 STR_VIEW, STR_UTF8, STR_DICT, STR_AUTO = range(4)
 AGG_COUNT_STAR, AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_AVG, AGG_COUNT_DISTINCT = range(7)
 X_COL, X_CONST, X_ADD, X_SUB, X_MUL, X_DIV, X_DEC = range(7)
+ORDER_DESC, ORDER_NULLS_FIRST = 1, 2
 Q_NO_ZONEMAP, Q_NO_PUSHDOWN, Q_NO_LATE, Q_NO_DICT_GROUP = 1, 2, 4, 8
 
 
@@ -200,6 +205,7 @@ _FUNCTIONS = {
     "brw_verify": (C.c_int, _status, [_file]),
     "brw_scan": (C.c_int, _status, [_file, _i32s, C.c_int32, C.POINTER(Pred), C.c_int32, C.c_int, C.c_int, C.POINTER(ArrowArrayStream)]),
     "brw_take": (C.c_int, _status, [_file, _i32s, C.c_int32, _i64s, C.c_size_t, C.c_int, C.c_int, C.POINTER(ArrowArray), C.POINTER(ArrowSchema)]),
+    "brw_top": (C.c_int64, _status, [_file, C.POINTER(Pred), C.c_int32, C.POINTER(Order), C.c_int32, C.c_int64, C.c_int, _i64s]),
     "brw_query_run": (C.c_int, _status, [C.POINTER(Query), C.POINTER(ArrowArray), C.POINTER(ArrowSchema), C.POINTER(QueryStats)]),
 }
 

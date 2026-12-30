@@ -8,6 +8,7 @@
  *   file.c      footer, column chunks, validity, reader;  writer.c  Arrow input, writer
  *   format.h    the fixed records that both use
  *   scan.c      Arrow output, take, streams
+ *   top.c       the first rows in a given order
  *   exec.c      queries
  *
  * Values inside a node have one of three classes. Every integer type is widened to int64 before it
@@ -355,6 +356,9 @@ void brw_num_test(const brw_cpred *p, const uint64_t *v, size_t n, uint64_t *wor
 brw_i128 brw_num_sum(const brw_node *nd, size_t b0, size_t nb);
 /* Smallest and largest int64 of these blocks, from stored bounds where possible. I64 only. */
 void brw_num_bounds(const brw_node *nd, size_t b0, size_t nb, int64_t *min, int64_t *max);
+/* The bits of up to four values of block b, for a guess at the smallest and the largest one: both are among them, but
+ * for a dictionary, runs or a sparse node of doubles with both signs. Returns how many, or 0 for raw doubles. */
+int brw_num_ends(const brw_node *nd, size_t b, uint64_t end[4]);
 
 /* Codes of a dictionary (the I64 node nd->kid[0]) as uint16. */
 void brw_codes_decode(const brw_node *codes, size_t b0, size_t nb, uint16_t *out);
@@ -510,9 +514,9 @@ static inline bool brw_filter_none(const brw_filter *f) { return f->node[0].firs
 int brw_filter_zone(const brw_filter *f, brw_fwork *w, uint32_t rg);
 /* The rows that satisfy test number `test`, for whole row groups, with `sel` as in brw_num_mask. Returns 0, or -1 on error. */
 typedef int brw_test_rows(void *ctx, int test, const uint64_t *sel, uint64_t *words);
-/* How many rows of a row group satisfy the filter, and which, in whole blocks. When all or none do, `mask` may be left as it was.
- * `zones`: whether to use the zone maps. */
-int brw_filter_rows(const brw_filter *f, brw_fwork *w, uint32_t rg, bool zones, brw_test_rows *test, void *ctx, uint64_t *mask,
+/* How many rows of a row group satisfy the filter, and which, in whole blocks. `sel`: only these rows count, or all when it is NULL.
+ * When all rows of the row group or none are left, `mask` may be left as it was. `zones`: whether to use the zone maps. */
+int brw_filter_rows(const brw_filter *f, brw_fwork *w, uint32_t rg, bool zones, brw_test_rows *test, void *ctx, const uint64_t *sel, uint64_t *mask,
                     uint32_t *left);
 
 /* ---- node_num.c / util.c: bit helpers ---- */

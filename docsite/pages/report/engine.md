@@ -122,7 +122,58 @@ This makes such a query bearable, not fast. On one thread Q32 takes [[ q.cb32.t1
 
 Most of these queries end with `ORDER BY c DESC LIMIT 10`. Nobody reads two million groups. To sort all of them for ten would be a waste. The groups are put together in parts, as above. In each part, barrow keeps the ten best groups seen so far. It compares each new group with the worst of the ten. Nearly all groups lose this one comparison and are gone. At the end, the best ten of all parts are the result.
 
-A query of barrow can sort groups only by a result or a key, and it never sorts plain rows. Without `order_by` and `limit`, up to 16,384 groups come out sorted by their keys, and the order of more groups is not defined.
+A query of barrow can sort groups only by a result or a key. Without `order_by` and `limit`, up to 16,384 groups come out sorted by their keys, and the order of more groups is not defined.
+
+## The first rows in an order
+
+"Which three trips were the dearest?" There are no groups here. The question asks for rows, but only for three of them. To sort a million trips by their fare for that would again be a waste. The trick with the worst of the best helps here too, and barrow can do more with it, because it knows the smallest and the largest value of each row group.
+
+Take three row groups, whose largest fares are 52, 310 and 95:
+
+| Step | What barrow does | The best three so far |
+|---|---|---|
+| 1 | It begins where the largest fare is, in the second row group. There it takes the blocks with the largest fares first | 310, 120, **88** |
+| 2 | The worst of the three is 88. So from now on, a trip must cost more than 88 to matter. The third row group may have such trips, because its largest fare is 95. barrow asks for `fare > 88` there, and finds one | 310, 120, **95** |
+| 3 | Now a trip must cost 95 or more. A fare of exactly 95 would do here, because this row group comes earlier in the file, and of two equal fares the earlier one wins. But the largest fare of the first row group is 52, so barrow does not read it | 310, 120, **95** |
+
+The last of the best rows is the **bound**. Look at step 2: the bound has become a condition like any other. So everything from [chapter 6](/report/filters/) works for it. Blocks of 1,024 rows are skipped by their own smallest and largest value, and the others are compared while they are packed. If the query has a `where` too, barrow now tests that only for the rows that are better than the bound. A long search in text then runs over a few rows and not over a million.
+
+<figure class="widget">
+<div data-widget="toprows"></div>
+<figcaption>The dearest trips of a small file, one row group after the other. Each bar goes from the smallest to the largest fare of a block, and the dashed line is the bound. Click “Next row group”, and see how much is never read. Then try a larger limit, and fares that lie in the file in another order. The fares are made up, and a block has 32 rows here.</figcaption>
+</figure>
+
+At the end, barrow knows the numbers of three rows, and nothing else about them. Only now it reads the other columns, and only for these three rows ([chapter 9](/report/rows/)).
+
+```python
+import barrow as bw
+import numpy as np
+import pyarrow as pa
+from barrow import col
+
+rng = np.random.default_rng(4)
+n = 1_000_000
+trips = pa.table({
+    "fare": np.round(rng.gamma(2, 6, n) + 3, 2),
+    "city": rng.choice(["Lima", "Oslo", "Rome"], n),
+})
+bw.write_table(trips, "trips.brw")
+with bw.open("trips.brw") as f:
+    dear = f.top(3, col("fare").desc(), ["fare", "city"],
+                 col("city") != "Rome")
+for row in dear.to_pylist():
+    print(row)
+```
+
+```text
+{'fare': 97.29, 'city': 'Oslo'}
+{'fare': 93.74, 'city': 'Oslo'}
+{'fare': 91.91, 'city': 'Oslo'}
+```
+
+What about several threads? Each one looks at a row group of its own and has its own best three. When it is done with the row group, it puts them to those of the others, and takes the best bound of all for the next one. Why does the earlier one of two equal fares win? Without such a rule, the result would depend on which thread is faster ([decision 111](/decisions/#n111)).
+
+This has a limit. Text that is not in a dictionary must be decompressed before it can be compared. A sort by such a column reads the text of all rows that pass the filter, unless the bounds of a row group rule it out.
 
 ## How many different ones?
 
@@ -284,7 +335,7 @@ DuckDB agrees with most of this, but not with all. For the last filter it counts
 
 ## What a query cannot say
 
-The query language of barrow is small. It has filters with "and", "or" and "not", the six aggregates, simple arithmetic inside of them, groups by columns, one join, and an order of the groups with a limit. It has no `HAVING`, no `OFFSET`, no groups by a computed value, no comparison of two columns, and no sorting of plain rows. 9 of the 43 queries of ClickBench need something that barrow cannot say, and 4 more run here in a simpler form.
+The query language of barrow is small. It has filters with "and", "or" and "not", the six aggregates, simple arithmetic inside of them, groups by columns, one join, and an order of the groups with a limit. For rows, there is `f.top`. There is no `HAVING`, no `OFFSET` for groups, no groups by a computed value, and no comparison of two columns. 5 of the 43 queries of ClickBench need something that barrow cannot say, and 4 more run here in a simpler form.
 
 For all of these, there is [SQL](/report/sql/). `bw.sql` lets barrow do what it can of a query, and DuckDB does the rest.
 

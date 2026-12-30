@@ -133,6 +133,15 @@ BARROW = [
     "SELECT count(DISTINCT k), sum(k), count(DISTINCT k::BIGINT), min(DISTINCT x) FROM trips",
     "SELECT z.name, count(DISTINCT t.g) FROM trips t JOIN zones z ON t.k = z.k GROUP BY z.name",
     "SELECT t.g, count(DISTINCT z.k), max(z.w) FROM trips t JOIN zones z ON t.k = z.k GROUP BY t.g",
+    "SELECT k FROM trips ORDER BY k LIMIT 3",
+    "SELECT k AS n, x, name FROM trips WHERE name LIKE '%a%' ORDER BY x DESC NULLS FIRST, name, 1 DESC LIMIT 7 OFFSET 2",
+    "SELECT da, s FROM trips ORDER BY s::BIGINT DESC, da::TIMESTAMP LIMIT 5",
+    "SELECT name FROM (SELECT * FROM trips WHERE y > 1) ORDER BY name DESC LIMIT 0",
+    "SELECT ts FROM trips WHERE g = 'zz' ORDER BY k, ts LIMIT 5",
+    "SELECT * FROM (SELECT g, k FROM trips ORDER BY ALL LIMIT 1000000)",
+    "FROM zones LIMIT 100",
+    "SELECT k, name FROM trips LIMIT 700",                      # the first rows of the file, in both
+    "SELECT k, name FROM trips WHERE y > 1 LIMIT 900 OFFSET 20",
 ]
 BOTH = [
     "SELECT g, count(*) AS n FROM trips GROUP BY g HAVING n > 100 AND min(k) = 0",
@@ -168,8 +177,15 @@ DUCKDB = {
     "SELECT count(*) FROM trips WHERE name ILIKE 'a%'": "ILIKE",
     "SELECT count(*) FROM trips WHERE name = 'A' COLLATE NOCASE": "collation|VARCHAR",
     "SELECT k + 1 FROM trips": "computed columns",
-    "SELECT k FROM trips ORDER BY k LIMIT 3": "sorted rows",
-    "SELECT k FROM trips LIMIT 3": "the first rows",
+    "SELECT k FROM trips ORDER BY k": "sorted rows without a limit",
+    "SELECT k FROM zones OFFSET 3": "an offset without a limit",
+    "SELECT k FROM trips ORDER BY k + 1, k LIMIT 3": "rows that are sorted by a computed column",
+    "SELECT t.k FROM trips t JOIN zones z ON t.k = z.k ORDER BY 1 LIMIT 3": "the rows of a join",
+    "SELECT count(*) FROM (FROM trips LIMIT 3)": "groups of sorted or limited rows",
+    "SELECT k FROM (SELECT k, y FROM trips ORDER BY y, k LIMIT 50) WHERE k > 3 ORDER BY k": "a condition on sorted or limited rows",
+    "SELECT k, y FROM (SELECT k, y FROM trips ORDER BY y, k LIMIT 50) ORDER BY k, y LIMIT 3": "another order for sorted or limited rows",
+    "SELECT k FROM (SELECT k FROM trips ORDER BY k LIMIT 50) LIMIT 3 OFFSET 2": "a limit of a limit",
+    "SELECT count(*) FROM trips t JOIN (SELECT k FROM zones ORDER BY k LIMIT 3) z ON t.k = z.k": "a join of sorted or limited rows",
     "SELECT sum(k * s) FROM trips": "sum of arithmetic on INTEGER",          # DuckDB stops at an int32 that overflows
     "SELECT sum(s * 1.5) FROM trips": "exact arithmetic without a decimal column",
     "SELECT sum(f + 1) FROM trips": "an aggregate of cast",                 # of a FLOAT, which has 24 bits
@@ -273,7 +289,8 @@ def test_every_type(tmp_path):
     con.register("source", bw.dataset(file))        # DuckDB alone, on the same types
     con.execute("CREATE TABLE t AS FROM source")
     for x, t in zip(source.column_names, types):
-        for text in (f"SELECT {x} FROM t", f"SELECT {x}, count(*) FROM t GROUP BY {x} ORDER BY {x}", f"SELECT min({x}), max({x}), count({x}) FROM t", f"SELECT {x}, count(*) + 1 FROM t GROUP BY {x} HAVING count(*) > 1 ORDER BY {x} DESC NULLS FIRST"):
+        for text in (f"SELECT {x} FROM t", f"SELECT {x}, count(*) FROM t GROUP BY {x} ORDER BY {x}", f"SELECT min({x}), max({x}), count({x}) FROM t", f"SELECT {x}, count(*) + 1 FROM t GROUP BY {x} HAVING count(*) > 1 ORDER BY {x} DESC NULLS FIRST",
+                     f"SELECT {x}, c3 FROM t ORDER BY {x} DESC, c3 LIMIT 500"):
             way = "auto" if bw.explain(text, t=file).startswith("DuckDB") else "barrow"
             got, want = bw.sql(text, t=file, engine=way), con.sql(text).to_arrow_table()
             assert got.equals(want), (t, text, got, want)
@@ -382,8 +399,17 @@ def statement(r: random.Random) -> str:
     return text
 
 
+def first_rows(r: random.Random, where: str) -> str:
+    """The order is by all columns that are shown, so rows that are equal in it look the same."""
+    shown = r.sample(list(COLUMNS), r.randint(1, 3))
+    orders = [f"{x}{r.choice(['', '', ' DESC'])}{r.choice(['', '', ' NULLS FIRST'])}" for x in r.sample(shown, len(shown))]
+    return f"SELECT {', '.join(shown)} FROM trips{where} ORDER BY {', '.join(orders)} LIMIT {r.choice([0, 1, 5, 50, 1500, 30_000])}{r.choice(['', '', ' OFFSET 3', ' OFFSET 2000'])}"
+
+
 def simple(r: random.Random) -> str:
     where, kind = f" WHERE {condition(r)}" if r.random() < 0.75 else "", r.random()
+    if r.random() < 0.15:
+        return first_rows(r, where)
     if kind < 0.12:
         return joined(r)
     if kind < 0.25:

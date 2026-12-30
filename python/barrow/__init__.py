@@ -49,8 +49,8 @@ def sql(text: str, tables: dict | None = None, *, threads: int = 0, engine: str 
 
 
 def explain(text: str, tables: dict | None = None, **more) -> str:
-    """Who answers a query of `sql`, and what keeps barrow from it. Nothing runs. Only a sum of integers that needs more
-    than 64 bits can still change the answer."""
+    """Who answers a query of `sql`, and what keeps barrow from it. Nothing runs. Two things can still change the
+    answer: a sum of integers that needs more than 64 bits, and more than 2 GB of text in one part of a column."""
     from .translate import explain
     return explain(text, tables, **more)
 

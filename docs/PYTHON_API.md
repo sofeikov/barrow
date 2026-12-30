@@ -22,6 +22,7 @@ polars.DataFrame(f.scan(["fare_amount"]))            # polars reads the stream i
 duckdb.sql("select sum(fare_amount) from s")         # DuckDB finds the variable `s`
 
 f.take([5, 1_000_000, 17], ["fare_amount"])          # rows by number, in that order: pyarrow Table
+f.top(10, col("fare_amount").desc(), ["fare_amount", "extra"], col("extra") > 0)     # the ten dearest trips: pyarrow Table
 
 f.query(
     select=[bw.count(), bw.avg("tip_amount"), bw.sum(col("fare_amount") * (1 - col("extra")))],
@@ -40,6 +41,25 @@ bw.dataset("trips.brw")                              # a table for a connection 
 f.close()                                            # or `with bw.open(...) as f`; results stay valid
 ```
 
+## The first rows
+
+`f.top(n, order_by, columns, where)` gives the first `n` rows in an order. It is `select columns … where … order by … limit n` in SQL:
+
+```python
+f.top(10, "fare_amount")                                                  # the ten smallest fares, with all columns
+f.top(10, col("fare_amount").desc(), ["fare_amount"], offset=20)          # places 21 to 30, from the largest
+f.top(10, ["payment_type", col("extra").desc(nulls="first")])             # by payment type, and then by extra
+f.top(10, where=col("fare_amount") > 100)                                 # without an order: the first ten in the file
+```
+
+- `order_by` is a column or a list of them. A name or `col("x")` puts the smallest value first. `.desc()` puts the largest first. Nulls come last in both cases, and first with `nulls="first"`.
+- Rows that are equal in all these columns stay in the order of the file. So the result is always the same, on any number of threads.
+- A NaN is the largest number, `0.0` equals `-0.0`, and text sorts by its bytes. DuckDB has the same rules.
+- barrow skips row groups and blocks whose smallest and largest value show that they cannot be among the first `n`. It reads the other columns only for the rows of the result.
+- Text with many different values has no dictionary. To sort by it, barrow must decompress it for all rows that pass the filter, except where the bounds of a row group rule it out. Without a filter, this can take longer than in DuckDB.
+- The rows that it keeps in memory grow with `n + offset` and not with the file. The parts of the columns that it reads stay open, as after a query. For the rows of the result, that is one part of every output column in each row group that has such a row. So with all columns of a wide file it can be a lot: ten rows of ClickBench from two row groups leave 118 MB with 105 columns, and 0.2 MB with one. See [Threads and memory](#threads-and-memory).
+- The last step sorts these rows on one thread. So for a sorted result of 100,000 rows or more, DuckDB can be faster on many threads.
+
 ## Queries
 
 - Group keys from the joined table are written `bw.dim("borough")`.
@@ -53,7 +73,7 @@ f.close()                                            # or `with bw.open(...) as 
 - Names in a result are unique: a second `sum_x` is called `sum_x_2`.
 - Nulls come last in both directions, and ties go by the keys. Without `order_by` and `limit`, up to 16,384 groups go by their keys, on any number of threads. The order of more groups is not defined.
 - `sum` of integers that does not fit into int64 raises `BarrowError`. Sums of [decimals](#decimals) have 128 bits.
-- There is no `having` and no `offset`: use [SQL](#sql) for these. There is also no comparison between two columns.
+- `query` has no `having` and no `offset`: use [SQL](#sql) for these. There is also no comparison between two columns.
 - An expression may keep at most 64 values at once. Only a chain nested to the right gets there: `a - (b - (c - ...))`. More raise `BarrowError`.
 
 ## Decimals
@@ -106,10 +126,10 @@ DuckDB reads the text and makes a plan of it. barrow's own engine answers as muc
 | barrow makes the groups, and DuckDB works on them | the second one, for its `having` | `barrow makes the groups, and DuckDB does the rest: SELECT …` |
 | DuckDB answers the query, over `bw.dataset` | `select median(extra) from trips` | `DuckDB answers it. barrow does not do this: …` |
 
-- **The result is the one of DuckDB in all three cases**: values, names, types, and the order that `order by` asks for. Sums and averages of floats can differ in the last digits, because the two add in another order. Without `order by`, and among equal rows, the order can differ too.
-- **barrow answers** groups by plain columns, `distinct`, the aggregates `count`, `sum`, `avg`, `min` and `max`, also of a calculation such as `sum(fare * (1 - tax))`, `count(distinct x)` of plain columns, one join on one key, and plain rows without `order by`. Subqueries and `with` are fine, as long as the whole is one of these.
+- **The result is the one of DuckDB in all three cases**: values, names, types, and the order that `order by` asks for. Sums and averages of floats can differ in the last digits, because the two add in another order. Without `order by`, and among equal rows, the order can differ too. So with a `limit`, the two may also keep other rows, where several are equal in the `order by` or where there is none. barrow keeps those that come first in the file.
+- **barrow answers** groups by plain columns, `distinct`, the aggregates `count`, `sum`, `avg`, `min` and `max`, also of a calculation such as `sum(fare * (1 - tax))`, `count(distinct x)` of plain columns, one join on one key, plain rows, and the first rows with `limit`, with or without an `order by` of plain columns. Subqueries and `with` are fine, as long as the whole is one of these.
 - **DuckDB works on the groups** for `having`, for calculations on aggregates such as `sum(a) / count(*)`, and for an `order by` with several keys.
-- **DuckDB answers the rest**: `median`, `sum(distinct x)`, groups by a calculated value, `case`, windows, sorted rows, `union`, outer joins, more than one join. When such a query reads a file once, barrow still tests the whole `where` that it knows, with `like '%a%'`, `like 'a%'` and `>` on floats. DuckDB alone would not hand these over.
+- **DuckDB answers the rest**: `median`, `sum(distinct x)`, groups by a calculated value, `case`, windows, `union`, rows with a calculated column, rows of a join without groups, sorted rows without a `limit` or with more than 100,000 (those of the `offset` count), outer joins, more than one join. When such a query reads a file once, barrow still tests the whole `where` that it knows, with `like '%a%'`, `like 'a%'` and `>` on floats. DuckDB alone would not hand these over.
 - `tables` can also be a dict: `bw.sql(text, {"trips": f})`. A name in quotes that ends in `.brw` is a path. It needs no entry.
 - A table can be a `bw.dataset` with a condition. A table of pyarrow, polars or pandas works too, and then DuckDB answers the query. Python variables are not looked up.
 - `threads` is for both engines. 0 takes all performance cores in barrow, and all cores in DuckDB.
@@ -191,12 +211,12 @@ A constant is converted to the type of the column, and the meaning of the compar
 
 ## Strings
 
-`scan(..., strings=...)` and `take(..., strings=...)` choose how text columns are handed over.
+`scan(..., strings=...)`, `take(..., strings=...)` and `top(..., strings=...)` choose how text columns are handed over.
 
 | `strings` | Arrow type | |
 | --- | --- | --- |
 | `"view"` | `string_view` | mostly the fastest, and the default when polars, DuckDB or pyarrow read a scan |
-| `"utf8"` | `string` | the default of `to_arrow()` and `take()`, because pyarrow 27 cannot sort or filter views |
+| `"utf8"` | `string` | the default of `to_arrow()`, `take()` and `top()`, because pyarrow 27 cannot sort or filter views |
 | `"dict"` | `dictionary<uint32, string>` | each batch has a dictionary of its own |
 | `"auto"` | either | `"dict"` for columns that take at most 2 bytes for each row in every row group, `"view"` for the others. `bw.dataset` uses it |
 
@@ -313,7 +333,7 @@ For a file that is not in memory the difference is mostly small, because barrow 
 - `threads=0`, the default, takes all performance cores on macOS, and elsewhere all processors that the system shows. A query never uses more threads than that.
 - Threads share row groups, and those without one help inside of others. So a file with a single row group gains, too. Only sums of floats are added by one thread for each row group, so that no result depends on `threads`.
 - A `File` may be used by several Python threads at once. `last_stats` then belongs to the query that ended last.
-- A `File` keeps the chunks that `query`, `take` and filters opened, with their dictionaries decompressed. So later queries on the same columns are faster. This memory may be several times the size of these chunks in the file. It has a limit only for rows of long text that are compressed with zstd: a `File` keeps 256 MB of their text, and decompresses the rest again for each query. Example: the queries of `bench/queries.py` leave 0.45 GB for three files of 0.48 GB with `text="auto"`, and up to twice as much with the default. `f.drop_cache()` or `f.close()` gives it back. While a stream, or a result of `scan` or `take`, is alive, `f.drop_cache()` keeps the memory, and the next call after that frees it. Until then, dropped text counts for the 256 MB, so less of other text is kept.
+- A `File` keeps the chunks that `query`, `top`, `take` and filters opened, with their dictionaries decompressed. So later queries on the same columns are faster. This memory may be several times the size of these chunks in the file. It has a limit only for rows of long text that are compressed with zstd: a `File` keeps 256 MB of their text, and decompresses the rest again for each query. Example: the queries of `bench/queries.py` leave 0.45 GB for three files of 0.48 GB with `text="auto"`, and up to twice as much with the default. `f.drop_cache()` or `f.close()` gives it back. While a stream, or a result of `scan` or `take`, is alive, `f.drop_cache()` keeps the memory, and the next call after that frees it. Until then, dropped text counts for the 256 MB, so less of other text is kept.
 - A scan does not keep what it reads, except for the columns of its filter. So a loop over a large file needs little memory.
 - Results and streams stay valid after `f.drop_cache()` and `f.close()`.
 - After a `fork`, the child can use the same `File`, also when threads of the parent were reading.

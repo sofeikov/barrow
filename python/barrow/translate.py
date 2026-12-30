@@ -1,8 +1,8 @@
 """SQL over barrow files. DuckDB reads the text, and barrow answers what it can.
 
 DuckDB binds and simplifies the query over empty tables with the columns of the files, and gives its plan as JSON. If
-File.query or File.scan can do that plan, barrow does it. DuckDB may still do what is above the groups, such as HAVING.
-If not, DuckDB answers the query over bw.dataset.
+File.query, File.scan or File.top can do that plan, barrow does it. DuckDB may still do what is above the groups, such
+as HAVING. If not, DuckDB answers the query over bw.dataset.
 
 What this module does not know raises Unknown, and the query goes to DuckDB. This holds for each function, type and
 field of the plan. The plan leaves out fields that have their default value, so a new field of a later DuckDB is noticed.
@@ -28,6 +28,10 @@ from .duckdb import Dataset
 from .duckdb import _shown as _shown_type
 from .expr import Column, Condition, Expr, Join, all_of, any_of
 from .file import File, _distinct, open
+
+
+# File.top sorts its result on one thread. With more rows, DuckDB is faster on several.
+_MOST_SORTED = 100_000
 
 
 class Unknown(Exception):
@@ -218,11 +222,22 @@ class _Query:
             raise Unknown("the rows of a join")
         if not r.cols or not all(isinstance(c, Ref) for c in r.cols):
             raise Unknown("computed columns")
+        if any(_column(e) is None for e, _, _ in r.orders):
+            raise Unknown("rows that are sorted by a computed column")
+        if r.limit is None and (r.orders or r.offset):
+            raise Unknown("sorted rows without a limit" if r.orders else "an offset without a limit")
+        if r.orders and min(r.limit + r.offset, self.tables[r.tables[0]].file.num_rows) > _MOST_SORTED:
+            raise Unknown(f"more than {_MOST_SORTED:,} sorted rows")
 
     def _run_rows(self, r: "Rows") -> list[pa.ChunkedArray]:
         name, = r.tables
         names = [c.name for c in r.cols]
-        found = self.tables[name].file.scan(dict.fromkeys(names), r.where.get(0), threads=self.threads).to_arrow()
+        file, where = self.tables[name].file, r.where.get(0)
+        if r.limit is None or not r.orders and not r.offset and r.limit >= file.num_rows:
+            found = file.scan(dict.fromkeys(names), where, threads=self.threads).to_arrow()
+        else:
+            orders = [expr.Order(_column(e).name, down, nulls.lower()) for e, down, nulls in r.orders]
+            found = file.top(r.limit, orders, dict.fromkeys(names), where, offset=r.offset, threads=self.threads)
         return [found[x] for x in names]
 
     def _check_groups(self, g: "Groups") -> None:
@@ -669,7 +684,19 @@ def _text(e) -> str:
 # ---- the plan ----
 
 @dataclass
-class Rows:
+class _Sorted:
+    """An order, and how many rows are left in it."""
+    orders: list[tuple[Any, bool, str]] = field(default_factory=list, kw_only=True)     # expression, descending, "FIRST" or "LAST" for nulls
+    limit: int | None = field(default=None, kw_only=True)
+    offset: int = field(default=0, kw_only=True)
+
+    @property
+    def cut(self) -> bool:
+        return self.limit is not None or self.offset > 0
+
+
+@dataclass
+class Rows(_Sorted):
     """Rows of a table, or of two that are joined."""
     tables: list[str]
     cols: list                                  # expressions on the columns of the files
@@ -679,23 +706,16 @@ class Rows:
 
 
 @dataclass
-class Groups:
+class Groups(_Sorted):
     """What File.query gives, and what happens to it."""
     rows: Rows
     keys: list[Ref]
     aggs: list[Call]
     cols: list                                  # expressions on the keys and the aggregates, like those that follow
     having: list = field(default_factory=list)
-    orders: list[tuple[Any, bool, str]] = field(default_factory=list)       # expression, descending, "FIRST" or "LAST" for nulls
-    limit: int | None = None
-    offset: int = 0
     computed: list[Call] = field(default_factory=list)      # the keys that are made of others
     distinct: Ref | None = None                 # the one aggregate is count(DISTINCT this), and there are no keys: then this is a key
     arguments: dict | None = None
-
-    @property
-    def cut(self) -> bool:
-        return self.limit is not None or self.offset > 0
 
 
 class _Translation:
@@ -759,14 +779,15 @@ class _Translation:
     def _joined(self, a: Rows | Groups, b: Rows | Groups) -> Rows:
         if not (isinstance(a, Rows) and isinstance(b, Rows)) or len(a.tables) + len(b.tables) > 2:
             raise Unknown("a join of more than two files, or of groups")
+        _unsorted(a, "a join of")
+        _unsorted(b, "a join of")
         return Rows([*a.tables, *b.tables], [*a.cols, *b.cols], None, {**a.where, **b.where}, a.rest or b.rest)
 
     def logical_filter(self, n, child) -> Rows | Groups:
         _only(n, "expressions", "projection_map")
         r = self.node(child)
+        _unsorted(r, "a condition on")
         if isinstance(r, Groups):
-            if r.orders or r.cut:
-                raise Unknown("a condition on sorted groups")
             r.having += [_bind(e, r.cols) for e in n["expressions"]]
         else:
             for e in n["expressions"]:
@@ -836,6 +857,7 @@ class _Translation:
         """Groups by the keys that are columns. A key that is made of others, such as x - 1 next to x, is computed later."""
         if isinstance(r, Groups):
             raise Unknown("groups of groups")
+        _unsorted(r, "groups of")
         keys = list(dict.fromkeys(k for k in given if isinstance(k, Ref)))
         if given and not keys or any(x not in keys for k in given for x in _refs(k)):
             raise Unknown("a computed key")
@@ -850,24 +872,19 @@ class _Translation:
         out = [later(k) for k in given]
         return Groups(r, keys, aggs, [*out, *(Ref("a", i, a.type) for i, a in enumerate(aggs))], computed=[k for k in out if isinstance(k, Call)])
 
-    def logical_order_by(self, n, child) -> Groups:
+    def logical_order_by(self, n, child) -> Rows | Groups:
         _only(n, "orders", "projection_map")
         r = self.node(child)
-        if isinstance(r, Rows):
-            raise Unknown("sorted rows")
-        if r.orders or r.cut:
-            raise Unknown("groups that are sorted twice")
+        _unsorted(r, "another order for")
         for o in n["orders"]:
             _only(o, "type", "null_order", "expression", what="an order")
             down, nulls = {"ASCENDING": False, "DESCENDING": True}[o["type"]], {"NULLS FIRST": "FIRST", "NULLS LAST": "LAST"}[o["null_order"]]
             r.orders.append((_bind(o["expression"], r.cols), down, nulls))
         return self._select(r, n.get("projection_map"))
 
-    def logical_limit(self, n, child) -> Groups:
+    def logical_limit(self, n, child) -> Rows | Groups:
         _only(n, "limit_val", "offset_val")
         r = self.node(child)
-        if isinstance(r, Rows):
-            raise Unknown("the first rows")
         if r.cut:
             raise Unknown("a limit of a limit")
         limit, offset = (self._constant(n.get(x)) for x in ("limit_val", "offset_val"))
@@ -888,6 +905,11 @@ class _Translation:
         if columns:
             r.cols = [r.cols[i] for i in columns]
         return r
+
+
+def _unsorted(r: Rows | Groups, what: str) -> None:
+    if r.orders or r.cut:
+        raise Unknown(f"{what} sorted or limited {'rows' if isinstance(r, Rows) else 'groups'}")
 
 
 def _native_order(g: Groups) -> list | None:

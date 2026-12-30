@@ -1,6 +1,7 @@
-"""An open barrow file: scan, take and query."""
+"""An open barrow file: scan, top, take and query."""
 
 import ctypes as C
+import operator
 import os
 from array import array
 from collections.abc import Iterable
@@ -13,7 +14,7 @@ import pyarrow as pa
 from . import _lib
 from ._lib import ArrowArray, ArrowArrayStream, ArrowSchema, BarrowError, lib
 from .convert import Type, as_decimal, as_double, make_preds, parse_type
-from .expr import Agg, Column, Condition, Dim, Expr, Join
+from .expr import Agg, Column, Condition, Dim, Expr, Join, Order
 
 _STRINGS = {"view": _lib.STR_VIEW, "utf8": _lib.STR_UTF8, "dict": _lib.STR_DICT, "auto": _lib.STR_AUTO}
 
@@ -107,6 +108,33 @@ class File:
             _mode(strings)
         return Scan(self, self._indexes(columns), self._preds(where), strings, threads)
 
+    def top(self, n: int, order_by: Iterable[str | Column | Order] | str | Column | Order = (), columns: Iterable[str] | None = None,
+            where: Condition | None = None, *, offset: int = 0, strings: str = "utf8", threads: int = 0) -> pa.Table:
+        """The first `n` of the rows that satisfy `where`, sorted by `order_by`: the given columns of them, or all.
+
+            f.top(10, col("fare").desc(), ["fare", "city"], col("city") != "Paris")
+
+        order_by   columns to sort by, the first one first. "fare" and col("fare") put the smallest value first and nulls
+                   last. For another order there are col("fare").desc() and .asc(), both with nulls="first" or "last".
+                   Rows that are equal in all of them stay in the order of the file. Without any, these are the first
+                   rows of the file
+        offset     leaves out so many rows before the first one
+        threads    0 takes all performance cores
+
+        This reads only the parts of the file that may hold one of these rows, and the other columns only for them. Text
+        sorts by its bytes, and a NaN is the largest number.
+        """
+        file, mode = self._handle(), _mode(strings)
+        orders = [self._order(o) for o in ([order_by] if isinstance(order_by, (str, Expr, Order)) else order_by)]
+        cols, preds = self._indexes(columns), self._preds(where)
+        offset = _limit(offset, "offset")
+        numbers = np.empty(min(_limit(n) + offset, self.num_rows), np.int64)
+        found = lib.brw_top(file, *preds, (_lib.Order * len(orders))(*orders), len(orders), len(numbers), threads, _row_numbers(numbers)[0])
+        rows, count = _row_numbers(numbers[offset:found])
+        out, schema = ArrowArray(), ArrowSchema()
+        lib.brw_take(file, *cols, rows, count, mode, threads, out, schema)
+        return pa.Table.from_batches([_import(out, schema)])
+
     def take(self, rows, columns: Iterable[str] | None = None, *, strings: str = "utf8", threads: int = 0) -> pa.Table:
         """The rows with the given numbers, from 0, in that order. Numbers may repeat."""
         numbers, n = _row_numbers(rows)
@@ -171,6 +199,11 @@ class File:
             return None, -1
         indexes = [self._column(_name(c))[0] for c in ([columns] if isinstance(columns, (str, Column)) else columns)]
         return (C.c_int32 * len(indexes))(*indexes), len(indexes)
+
+    def _order(self, order) -> _lib.Order:
+        order = order if isinstance(order, Order) else Order(_name(order))
+        flags = order.descending * _lib.ORDER_DESC | (order.nulls == "first") * _lib.ORDER_NULLS_FIRST
+        return _lib.Order(self._column(order.name)[0], flags)
 
     def _preds(self, where: Condition | None):
         if where is not None and not isinstance(where, Condition):
@@ -303,9 +336,10 @@ def _mode(strings: str) -> int:
     return _STRINGS[strings]
 
 
-def _limit(limit: int) -> int:
+def _limit(limit: int, name: str = "limit") -> int:
+    limit = operator.index(limit)       # an integer of numpy may be too small for a sum
     if limit < 0:
-        raise ValueError(f"the limit is {limit}")
+        raise ValueError(f"the {name} is {limit}")
     return min(limit, (1 << 63) - 1)
 
 

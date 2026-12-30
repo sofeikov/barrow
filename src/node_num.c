@@ -1690,3 +1690,27 @@ void brw_num_bounds(const brw_node *nd, size_t b0, size_t nb, int64_t *min, int6
     *min = r.min;
     *max = r.max;
 }
+
+int brw_num_ends(const brw_node *nd, size_t b, uint64_t end[4])
+{
+    bounds r;
+    int n = 0;
+    if (nd->cls == BRW_CLS_F64 && nd->enc == BRW_ENC_RAW) return 0;
+    if (nd->enc != BRW_ENC_DECIMAL) {
+        r = bounds_in(nd, b, 1);
+    } else if (nd->u.dec.modes[b] == DEC_MODE_RAW) {
+        uint64_t v[BRW_BLOCK];
+        decode(nd, b, 1, 8, v);
+        r = bounds_of(v, brw_block_len(nd->n, b));
+    } else {
+        const dec_col *c = &nd->u.dec;
+        size_t e = c->exc_ends[b], count = c->exc_ends[b + 1] - e;
+        end[n++] = brw_f64_bits(decimal_value(c->bases[b], c->modes[b], c->scales[b]));
+        end[n++] = brw_f64_bits(decimal_value(c->q_maxs[b], c->modes[b], c->scales[b]));
+        if (!count) return n;
+        r = bounds_of(c->exc_bits + e, count);
+    }
+    end[n++] = (uint64_t)r.min;
+    end[n++] = (uint64_t)r.max;
+    return n;
+}

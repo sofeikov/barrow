@@ -6,7 +6,7 @@ Writes recorded/code.json:
 
 commit    the version that was counted
 files     lines of each file of the core and of the Python layer
-groups    lines of the parts: core, engine (the files exec*), kernels, zstd, python, tests_c, tests_py, bench
+groups    lines of the parts: core, engine (the files exec* and top.c), kernels, zstd, python, tests_c, tests_py, bench
 tests     `default` and `long`: the Python tests of `make test-py` and those that only `make test-long` runs, in all and by
           file; `programs`: the C tests, each a program of its own"""
 
@@ -17,7 +17,7 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-GROUPS = {"core": ["src/*.c", "src/*.h"], "engine": ["src/exec*"], "kernels": ["src/kernels/*.[ch]"], "zstd": ["src/zstd/**/*.[ch]"],
+GROUPS = {"core": ["src/*.c", "src/*.h"], "engine": ["src/exec*", "src/top.c"], "kernels": ["src/kernels/*.[ch]"], "zstd": ["src/zstd/**/*.[ch]"],
           "python": ["python/barrow/*.py"], "tests_c": ["tests/c/*.c"], "tests_py": ["tests/py/*.py"], "bench": ["bench/*.py"]}
 
 

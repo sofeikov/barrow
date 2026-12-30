@@ -162,6 +162,32 @@ def test_take(f, trips):
         f.take([2**64])
 
 
+def test_top(f, trips):
+    con = duckdb.connect()
+    con.register("trips", trips)
+
+    def want(order, where="true", n=5, offset=0):
+        return con.sql(f"select id from trips where {where} order by {order}, id limit {n} offset {offset}").to_arrow_table()["id"].to_pylist()
+    dear = f.top(5, col("fare").desc(), ["id", "fare"], col("kind") == "cash")
+    assert dear.column_names == ["id", "fare"] and dear["id"].to_pylist() == want("fare desc", "kind = 'cash'")
+    assert dear["fare"].to_pylist() == sorted(dear["fare"].to_pylist(), reverse=True)
+    for order, sql in (("tip", "tip"), (col("tip"), "tip"), (col("tip").asc(nulls="first"), "tip nulls first"), (["kind", col("tip").desc()], "kind, tip desc"),
+                       ((col("zone").desc(nulls="first"), "at"), 'zone desc nulls first, "at"'), ([], "id"), ((), "id")):
+        for n, offset in ((5, 0), (1, 7), (2000, 0), (20_000, 9_990), (0, 0), (3, 10_000)):
+            got = f.top(n, order, ["id"], offset=offset)
+            assert got["id"].to_pylist() == want(sql, n=n, offset=offset), (order, n, offset)
+    assert f.top(3).equals(trips.slice(0, 3).combine_chunks()) and f.top(0).schema == trips.schema
+    assert f.top(3, where=col("zone") == 5)["id"].to_pylist() == want("id", "zone = 5", 3)
+    assert f.top(2, "id", "kind", strings="dict").schema.field("kind").type == pa.dictionary(pa.uint32(), pa.string())
+    assert f.top(10**30, "id", ["id"], offset=10**30).num_rows == 0
+    assert f.top(np.uint8(200), "id", ["id"], offset=100)["id"].to_pylist() == list(range(100, 300))
+    assert [repr(o) for o in (col("id"), col("id").asc(), col("id").desc(nulls="first"))] == ["col('id')", "col('id').asc()", "col('id').desc(nulls='first')"]
+    for wrong, error in ((lambda: f.top(-1), "the limit is -1"), (lambda: f.top(1, offset=-1), "the offset is -1"), (lambda: col("id").desc(nulls="none"), "nulls is 'none'"),
+                         (lambda: f.top(1, "none"), "no column 'none'"), (lambda: f.top(1, [5]), "5 is not the name of a column"), (lambda: f.top(1, col("id") + 1), "is not the name of a column")):
+        with pytest.raises((ValueError, TypeError, bw.BarrowError), match=error):
+            wrong()
+
+
 def test_query(f, trips, zones):
     t = f.query(
         select=[bw.count(), bw.avg("tip"), bw.sum(col("fare") * (1 - col("tip") / 100)).alias("net"), bw.count("tip")],
@@ -339,6 +365,8 @@ def test_threads(f, trips):
                 wrong.append("take")
             if not f.query([bw.sum("fare"), bw.count()], where=col("kind") == "cash", group_by="zone", order_by="zone", threads=seed % 3).equals(want):
                 wrong.append("query")
+            if f.top(9, col("id").desc(), ["id"], threads=seed % 3)["id"].to_pylist() != list(range(9_999, 9_990, -1)):
+                wrong.append("top")
             if f.scan(["id"], col("id") < 100, threads=2).to_arrow().num_rows != 100:
                 wrong.append("scan")
     threads = [threading.Thread(target=work, args=(i,)) for i in range(8)]
