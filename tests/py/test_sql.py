@@ -136,6 +136,7 @@ BOTH = [
     "SELECT k, k - 1, 'x', count(*) FROM trips GROUP BY 1, 2, 3 ORDER BY 1",
     "SELECT max(ts) - min(ts) IS NULL, max(k) - min(k), sum(y) > 1 AND min(b) IS NOT NULL FROM trips",
     "SELECT g FROM trips GROUP BY g HAVING g IN ('p', 'q') OR g IS NULL",
+    "SELECT x, f, count(*) FROM trips GROUP BY x, f HAVING x > 0 AND f < 2.5 OR f IN (0, 1) OR x IS NULL",
     "SELECT count(DISTINCT x) + 1, count(DISTINCT x) > 5 FROM trips WHERE k > 1 HAVING count(DISTINCT x) > 2",
     "SELECT sum(d) * 1.1, sum(d) - min(d), -sum(d), sum(s) * 1.5, sum(k) // 3, count(*) % 7, sum(y)::float, max(name) || 'x', upper(min(g)) FROM trips",
 ]
@@ -147,7 +148,9 @@ DUCKDB = {
     "SELECT DISTINCT g FROM trips LIMIT 10": "the first different values",
     "SELECT sum(strlen(name)), sum(k) FROM trips": "sum of strlen",
     "SELECT g, CASE WHEN k > 1 THEN 1 END AS c, count(*) FROM trips GROUP BY 1, 2": "CASE",
-    "SELECT x, 1 / x, count(*) FROM trips GROUP BY 1, 2": "a key computed from a float",
+    "SELECT x, 1 / x, count(*) FROM trips GROUP BY 1, 2": "a calculation on a key of floats",
+    "SELECT x::VARCHAR, count(*) FROM trips GROUP BY x": "a calculation on a key of floats",
+    "SELECT g, k, count(*) FROM trips GROUP BY g, k, k * 2": "a computed key that the result does not show",
     "SELECT g, n FROM (SELECT g, count(*) AS n FROM trips GROUP BY g ORDER BY g OFFSET 2) LIMIT 2": "a limit of a limit",
     "SELECT count(*) FROM trips WHERE ts::date = '9999-12-31'": "a time outside of the years 1 to 9999",
     "SELECT count(*) FROM trips WHERE k < current_setting('threads')::int * 0 + 4": "depends on the connection",
@@ -609,6 +612,18 @@ def test_two_zeros(tmp_path):
         got, want = bw.sql(text, data.files), data.con.sql(text).to_arrow_table()
         assert sorted(map(str, got.to_pylist())) == sorted(map(str, want.to_pylist())) and got.num_rows == 3
     assert data.agree("SELECT count(DISTINCT x) FROM trips")[0].to_pylist() == [2]
+    data = Both(tmp_path, pa.table({"x": [-0.0, -0.0, 2.0]}))
+    for text in ("SELECT 1 / x AS v, count(*) FROM trips GROUP BY x ORDER BY v", "SELECT count(*) FROM trips GROUP BY x HAVING 1 / x < 0", "SELECT x::VARCHAR AS v FROM (SELECT DISTINCT x FROM trips) ORDER BY v",
+                 "SELECT count(*) FROM trips GROUP BY x ORDER BY 1 / x", "SELECT count(*) FROM trips GROUP BY x HAVING x >= 0 ORDER BY 1"):
+        data.agree(text)
+
+
+def test_keys_that_nobody_sees(both):
+    """A computed key that is not in the result still makes groups, or an error."""
+    for text in ("SELECT g, count(*) FROM trips GROUP BY g, random()", "SELECT g FROM (SELECT DISTINCT g, uuid() AS u FROM trips)"):
+        assert bw.sql(text, both.files).num_rows == 5000
+    with pytest.raises(duckdb.ConversionException):
+        bw.sql("SELECT i FROM trips GROUP BY i, i::TINYINT", both.files)
 
 
 def test_paths_in_any_query(tmp_path, monkeypatch):
@@ -624,6 +639,10 @@ def test_paths_in_any_query(tmp_path, monkeypatch):
                  "SELECT count(*) FROM (SELECT k FROM 'a.brw') NATURAL JOIN (SELECT k FROM 'b.brw')", "SELECT * FROM (UNPIVOT 'a.brw' ON k, v) ORDER BY ALL", "SELECT * FROM (PIVOT 'a.brw' ON k IN (1, 2) USING count(*)) ORDER BY ALL",
                  "WITH \"c.brw\" AS (FROM 'a.brw') SELECT count(*) FROM \"c.brw\" WHERE k IN (SELECT k FROM 'b.brw')", "SELECT (SELECT max(k) FROM 'b.brw') + min(k) AS n FROM 'a.brw'"):
         assert bw.sql(text).equals(con.sql(text.replace("'a.brw'", "a").replace("'b.brw'", "b")).to_arrow_table()), text
+    # a name in WITH hides the file only where it holds
+    assert bw.sql("""WITH "a.brw" AS (FROM "a.brw" WHERE k > 1) SELECT count(*) FROM "a.brw" """)[0].to_pylist() == [3]
+    assert bw.sql("""SELECT k, (WITH "a.brw" AS (SELECT 7 AS z) SELECT z FROM "a.brw") AS z FROM "a.brw" JOIN "b.brw" USING (k) GROUP BY k ORDER BY k""").to_pydict() == {"k": [2, 3], "z": [7, 7]}
+    assert bw.sql("""WITH "New.brw" AS (SELECT 1 AS k) SELECT count(*) FROM "new.brw" JOIN "a.brw" USING (k)""")[0].to_pylist() == [1]
     # a text that only looks like a path, and names in another case
     assert bw.sql("SELECT k FROM a JOIN b USING (k) WHERE 'x.brw' <> '' GROUP BY k ORDER BY k", a="a.brw", b="b.brw")[0].to_pylist() == [2, 3]
     assert bw.sql("SELECT count(*) FROM 'A.brw'", {"a.brw": "a.brw"})[0].to_pylist() == [4]
@@ -649,6 +668,9 @@ def test_long_queries(both):
     assert both.way(f"SELECT count(*) FROM trips WHERE {pairs}") == "barrow"
     # DuckDB itself ends the process on some systems, so the judge gets the same condition in another form.
     assert bw.sql(f"SELECT count(*) FROM trips WHERE {pairs}", both.files)[0][0].as_py() == both.con.sql("SELECT count(*) FROM trips WHERE s BETWEEN 0 AND 999 AND k = s % 12").fetchall()[0][0]
+    text = f"SELECT k, count(*) FROM trips GROUP BY k HAVING {' OR '.join(f'(k = {i % 12} AND count(*) > {i})' for i in range(2500))} ORDER BY k"
+    assert "very long expressions" in bw.explain(text, both.files)
+    assert bw.sql(text, both.files)["k"].to_pylist() == both.con.sql("SELECT k FROM trips WHERE k IS NOT NULL GROUP BY k HAVING count(*) > k ORDER BY k").to_arrow_table()["k"].to_pylist()
     steps = ["c0 AS (SELECT g, sum(y) AS s FROM trips GROUP BY g)"] + [f"c{i} AS (SELECT g, s - s * s / 100 AS s FROM c{i - 1})" for i in range(1, 12)]
     text = f"WITH {', '.join(steps)} SELECT g, s FROM c11 ORDER BY g"
     assert "a very long expression" in bw.explain(text, both.files)
@@ -674,6 +696,10 @@ def test_threads_share_connections(both):
         worker.start()
         worker.join()
     assert len(barrow.translate._free) == before
+    # nor does the pool keep the empty tables of all files that it has ever seen
+    for i in range(250):
+        bw.sql("SELECT 1", {f"t{i}": both.files["zones"]})
+    assert sum(len(x.empty) for x in barrow.translate._free) <= 100 * len(barrow.translate._free)
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")

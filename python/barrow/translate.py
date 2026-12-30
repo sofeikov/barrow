@@ -75,7 +75,7 @@ class _Connections:
 
     def runs(self, threads: int):
         if self._runs is None:
-            self._runs = duckdb.connect()
+            self._runs = duckdb.connect(config={"async_threads": 4})         # not 40: those would wait in every connection of the pool
             self._runs.execute("SET python_enable_replacements = false")     # or DuckDB would look for tables in the variables of this module
         if threads != self.threads:
             self._runs.execute(f"SET threads = {int(threads)}" if threads else "RESET threads")
@@ -124,7 +124,8 @@ class _Query:
     def __exit__(self, error, *_):
         for file in self.opened:
             file.close()
-        if len(_free) < _KEEP and (error is None or issubclass(error, Exception)):      # Ctrl-C may have stopped it anywhere
+        # Ctrl-C may have stopped it anywhere, and the empty tables of very many files would take memory for good
+        if len(_free) < _KEEP and len(self.on.empty) <= 100 and (error is None or issubclass(error, Exception)):
             _free.append(self.on)
 
     def _tables(self, given: dict) -> dict[str, Any]:
@@ -145,13 +146,15 @@ class _Query:
         return out
 
     def _names(self) -> set[str]:
-        """The names of tables in the text."""
-        (text,), = self.on.plans.execute("SELECT json_serialize_sql(?::VARCHAR)", [self.text]).fetchall()
-        tree = json.loads(text)
-        if tree["error"]:           # get_table_names knows more kinds of queries, but it needs the columns for some, such as USING
+        """The names of tables in the text, and maybe names of files that it does not read."""
+        try:
             return self.on.plans.get_table_names(self.text)
+        except duckdb.Error:        # this needs the columns for some queries, such as those with USING
+            (text,), = self.on.plans.execute("SELECT json_serialize_sql(?::VARCHAR)", [self.text]).fetchall()
+        tree = json.loads(text)
+        defined = {_folded(x["key"]) for d in _dicts(tree) if "cte_map" in d for x in d["cte_map"]["map"]}      # WITH: these may not be files
         names = {x["table_name"] for x in _dicts(tree) if x.get("type") == "BASE_TABLE"}
-        return names - {x["key"] for d in _dicts(tree) if "cte_map" in d for x in d["cte_map"]["map"]}
+        return {x for x in names if _folded(x) not in defined or os.path.exists(x)}
 
     # ---- barrow ----
 
@@ -172,6 +175,7 @@ class _Query:
             if isinstance(self.answer, Rows):
                 self._check_rows(self.answer)
             else:
+                self._check_groups(self.answer)
                 self.answer.arguments = self._arguments(self.answer)
                 self.above()
         except (LookupError, TypeError, ValueError, ArithmeticError, AttributeError, RecursionError, duckdb.Error) as why:      # a plan of a form that is not known here
@@ -220,6 +224,15 @@ class _Query:
         names = [c.name for c in r.cols]
         found = self.tables[name].file.scan(dict.fromkeys(names), r.where.get(0), threads=self.threads).to_arrow()
         return [found[x] for x in names]
+
+    def _check_groups(self, g: "Groups") -> None:
+        above = [*g.cols, *g.having, *(e for e, _, _ in g.orders)]
+        if any(not any(_has(e, k) for e in above) for k in g.computed):         # nobody would see that it is random(), or a cast that fails
+            raise Unknown("a computed key that the result does not show")
+        if any(_sign_matters(e) for e in above):
+            raise Unknown("a calculation on a key of floats")
+        if sum(map(_size, above)) > 5000:       # DuckDB would hand the condition to the scan of the groups, and that fails if it is very deep
+            raise Unknown("very long expressions on the groups")
 
     def _arguments(self, g: "Groups") -> dict:
         """Those of File.query, and `file`."""
@@ -435,6 +448,19 @@ def _refs(e) -> list[Ref]:
 
 def _size(e) -> int:
     return 1 + sum(map(_size, e.args)) if isinstance(e, Call) else 1
+
+
+def _has(e, part) -> bool:
+    return e == part or isinstance(e, Call) and any(_has(a, part) for a in e.args)
+
+
+def _sign_matters(e) -> bool:
+    """Whether an expression on groups may differ for 0.0 and -0.0. They are one group, and barrow's key is 0.0 then, but DuckDB's is the first."""
+    if not isinstance(e, Call):
+        return False
+    compares = e.op in _TURNED or e.op.startswith(("COMPARE_", "OPERATOR_IS_"))
+    keys = [x for x in (_column(a) if compares else a for a in e.args) if isinstance(x, Ref) and x.side == "k" and x.type in _FLOATS]
+    return bool(keys) and not compares or any(_sign_matters(a) for a in e.args if not (compares and _column(a) is not None))
 
 
 _INTS = {f"{'U' * (not low)}{name}": (-low << bits - 1, (1 << bits - low) - 1)
@@ -663,6 +689,7 @@ class Groups:
     orders: list[tuple[Any, bool, str]] = field(default_factory=list)       # expression, descending, "FIRST" or "LAST" for nulls
     limit: int | None = None
     offset: int = 0
+    computed: list[Call] = field(default_factory=list)      # the keys that are made of others
     distinct: Ref | None = None                 # the one aggregate is count(DISTINCT this), and there are no keys
     arguments: dict | None = None
 
@@ -805,8 +832,6 @@ class _Translation:
         keys = list(dict.fromkeys(k for k in given if isinstance(k, Ref)))
         if given and not keys or any(x not in keys for k in given for x in _refs(k)):
             raise Unknown("a computed key")
-        if any(x.type in _FLOATS for k in given if isinstance(k, Call) for x in _refs(k)):
-            raise Unknown("a key computed from a float")        # 0.0 and -0.0 are one group of x, and two of 1 / x
 
         def later(e):
             if isinstance(e, Ref):
@@ -815,7 +840,8 @@ class _Translation:
                 raise Unknown(e.why)
             return e if isinstance(e, Const) else Call(e.op, e.type, [later(a) for a in e.args])
 
-        return Groups(r, keys, aggs, [*map(later, given), *(Ref("a", i, a.type) for i, a in enumerate(aggs))])
+        out = [later(k) for k in given]
+        return Groups(r, keys, aggs, [*out, *(Ref("a", i, a.type) for i, a in enumerate(aggs))], computed=[k for k in out if isinstance(k, Call)])
 
     def logical_order_by(self, n, child) -> Groups:
         _only(n, "orders", "projection_map")
