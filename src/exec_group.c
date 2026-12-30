@@ -290,7 +290,7 @@ static void groups_clear(x_worker *w)
     if (g->stay) memset(g->local, 0xff, g->n * sizeof *g->local);
     g->stay = false;
     g->n = 0;
-    g->asked = 0;
+    g->use = (x_use){ 0 };
     forget_maps(w);
 }
 
@@ -348,17 +348,19 @@ static int set_aside(x_worker *w)
 
 /* Sums of floats are kept for each row group. With count(distinct), few groups keep their numbers, so that
  * the pairs of a group and a value can stay too: only the states begin again. A group without rows in the
- * next row group then has states without values, and to merge these changes nothing. */
+ * next row group then has states without values, and to merge these changes nothing. But each run has a copy of
+ * all groups, so they do not stay when most of them had no rows, as in a file that is sorted by the key. */
 static int end_row_group(x_worker *w)
 {
     x_groups *g = &w->g;
-    if (w->x->ndistinct == 0 || g->n == 0 || g->loose || 8 * (uint64_t)g->n > w->left) return set_aside(w);
+    bool few = 8 * (uint64_t)g->n <= w->left && !(g->stay && 2 * (uint64_t)g->nlocal < g->n);
+    if (w->x->ndistinct == 0 || g->n == 0 || g->loose || !few) return set_aside(w);
     if (copy_groups(w)) return -1;
     brw_x_state_init(w->x, g->state, 0, g->n);
     memset(g->local, 0xff, g->n * sizeof *g->local);
     g->stay = true;
     g->nlocal = 0;
-    g->asked = 0;
+    g->use = (x_use){ 0 };
     return 0;
 }
 
@@ -366,10 +368,10 @@ static int set_aside_if_large(x_worker *w)
 {
     x_groups *g = &w->g;
     uint64_t n = g->stay ? g->nlocal : g->n;
-    if (!brw_x_too_large(n, g->asked, w->x->ndistinct > 0 && !w->x->ordered)) return 0;
-    bool loose = g->asked < n + n / 4;
+    if (!brw_x_seldom(&g->use, n, w->x->ndistinct > 0 && !w->x->ordered)) return 0;
+    g->nloose = brw_x_all_new(&g->use, n) ? g->nloose + 1 : 0;
     if (set_aside(w)) return -1;
-    g->loose = loose;
+    g->loose = g->nloose % LOOSE_RUNS != 0;
     return 0;
 }
 
@@ -485,7 +487,7 @@ static int add_key(x_worker *w, int k, const x_raw *raw, size_t n)
 static int look_up_groups(x_worker *w, const x_raw *raw, size_t n, uint32_t *gid)
 {
     const x_query *x = w->x;
-    w->g.asked += n;
+    w->g.use.asked += n;
     if (by_string(x)) return brw_x_number_strings(w, &w->s, 0, &raw[0], n, gid) || follow_strings(w) ? -1 : 0;
     if (x->nkeys == 1 && raw[0].code) return look_up_all(w, NULL, 0, raw[0].code, n, gid);
     for (int t = 0; t < x->ntok; t++) memset(w->tok[t], 0, n * 8);
@@ -497,7 +499,12 @@ static int find_groups(x_worker *w, const x_raw *raw, size_t n, uint32_t *gid)
 {
     x_groups *g = &w->g;
     if (look_up_groups(w, raw, n, gid)) return -1;
-    if (g->stay) for (size_t i = 0; i < n; i++) if (g->local[gid[i]] == NONE) g->local[gid[i]] = g->nlocal++;
+    if (!g->stay) return 0;
+    for (size_t i = 0; i < n; i++) {
+        if (g->local[gid[i]] != NONE) continue;
+        if (g->nlocal < MOST_BANKED) g->group[g->nlocal] = gid[i];
+        g->local[gid[i]] = g->nlocal++;
+    }
     return 0;
 }
 
@@ -770,6 +777,7 @@ void brw_x_group_free(x_worker *w)
 static int begin_groups(x_worker *w)
 {
     w->rg_runs = 0;
+    w->g.nloose = 0;            /* what happens in a row group depends on nothing before it */
     if (end_loose(w) || brw_x_open_keys(w) || set_aside_if_large(w) || brw_x_distinct_begin(w)) return -1;
     return w->x->join_col >= 0 ? brw_x_join_begin(w) : 0;
 }

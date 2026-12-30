@@ -30,8 +30,9 @@ struct pair_run {
     uint32_t n;
     bool loose;                 /* a pair may be there more than once */
     const x_run *of;            /* what `group` counts in; NULL for the groups that the worker has now, or without keys */
-    uint64_t *x;                /* of strings the hash */
-    brw_sv *sv;                 /* and the strings, or NULL */
+    uint64_t *x;                /* of strings the numbers in `s`, or when the worker forgot these, the hashes */
+    const x_strings *s;
+    brw_sv *sv;                 /* the strings that go with the hashes */
     uint32_t *group;
     pair_run *next;
     uint32_t at[PARTS + 1];
@@ -41,10 +42,11 @@ struct x_pairs {
     pair *set;                  /* a hash table, or when `loose` a list */
     uint64_t mask;
     uint32_t n;
-    uint64_t asked;             /* pairs looked up since it was empty */
+    x_use use;
     bool loose;
-    x_strings s;                /* the strings that were seen, and maybe some more */
-    uint64_t strings;           /* looked up in it since it was empty */
+    uint32_t nloose;            /* runs like that, one after the other */
+    x_strings s;                /* the strings that were seen */
+    x_use text;                 /* of `s` */
     pair_run *runs;
     uint64_t aside, most;       /* pairs in the runs without `of`, and how many there may be */
 };
@@ -85,7 +87,7 @@ static int add(x_pairs *p, const uint64_t *x, const uint32_t *group, size_t n)
 {
     uint64_t at[VEC];
     if (reserve(p, n)) return -1;
-    p->asked += n;
+    p->use.asked += n;
     if (p->loose) {
         for (size_t i = 0; i < n; i++) p->set[p->n + i] = (pair){ x[i], group[i] + 1, 0 };
         p->n += (uint32_t)n;
@@ -117,15 +119,15 @@ static void free_run(pair_run *r)
     free(r);
 }
 
-static pair_run *new_run(size_t n, bool text)
+static pair_run *new_run(size_t n, bool strings)
 {
     pair_run *r = calloc(1, sizeof *r);
     if (!r) return NULL;
     n = brw_max(n, 1);
     r->x = malloc(n * sizeof *r->x);
-    r->sv = text ? malloc(n * sizeof *r->sv) : NULL;
+    r->sv = strings ? malloc(n * sizeof *r->sv) : NULL;
     r->group = malloc(n * sizeof *r->group);
-    if (r->x && r->group && (r->sv || !text)) return r;
+    if (r->x && r->group && (r->sv || !strings)) return r;
     free_run(r);
     return NULL;
 }
@@ -143,16 +145,23 @@ static void find_parts(const x_worker *w, const x_pairs *p, bool text, const pai
 
 static int compact(const x_worker *w, x_pairs *p);
 
-/* No pair of the worker has a number of a string now. Forget the strings if there are many that seldom come back.
- * But a worker copies each string at most once, so it does not forget those that it had to copy. */
-static void forget_strings(x_worker *w, int d)
+/* The set is empty now. Forget the strings if there are many that seldom come back, so the runs need them instead of
+ * their numbers. But a worker copies each string at most once, so it does not forget those that it had to copy. */
+static int forget_strings(x_worker *w, int d)
 {
     x_pairs *p = &w->pairs[d];
-    const x_reader *r = &w->reader[w->x->nkeys + d];
-    if (p->s.copied || !brw_x_too_large(p->s.n, p->strings, true)) return;
+    const x_reader *reader = &w->reader[w->x->nkeys + d];
+    if (p->s.copied || !brw_x_seldom(&p->text, p->s.n, true)) return 0;
+    for (pair_run *r = p->runs; r; r = r->next) {
+        if (!r->s) continue;
+        if (!(r->sv = malloc(brw_max(r->n, 1) * sizeof *r->sv))) return out_of_memory();
+        for (uint32_t i = 0; i < r->n; i++) { r->sv[i] = r->s->sv[r->x[i]]; r->x[i] = r->s->hash[r->x[i]]; }
+        r->s = NULL;
+    }
     brw_x_strings_clear(&p->s);
-    p->strings = 0;
-    if (r->size) memset(r->map, 0xff, ((size_t)r->size + 1) * sizeof *r->map);
+    p->text = (x_use){ 0 };
+    if (reader->size) memset(reader->map, 0xff, ((size_t)reader->size + 1) * sizeof *reader->map);
+    return 0;
 }
 
 /* Move the pairs of the worker to a new run, part by part. */
@@ -163,7 +172,7 @@ static int set_aside(x_worker *w, int d)
     uint32_t n = 0, groups = x->nkeys ? w->g.n : 0, next[PARTS];
     if (p->n == 0) return 0;
     bool text = x->key[x->nkeys + d].str >= 0;
-    pair_run *r = new_run(p->n, text);
+    pair_run *r = new_run(p->n, false);
     uint8_t *part = malloc(p->n);
     uint64_t *of_group = groups && groups <= p->n ? malloc((size_t)groups * 8) : NULL;     /* or each is computed when it is needed */
     if (!r || !part) {
@@ -181,13 +190,13 @@ static int set_aside(x_worker *w, int d)
     for (int k = 0; k < PARTS; k++) { next[k] = r->at[k]; r->at[k + 1] += r->at[k]; }
     for (uint32_t i = 0; i < n; i++) {
         uint32_t to = next[part[i]]++;
-        r->x[to] = text ? p->s.hash[list[i].x] : list[i].x;
-        if (text) r->sv[to] = p->s.sv[list[i].x];
+        r->x[to] = list[i].x;
         r->group[to] = list[i].group - 1;
     }
     free(part);
     free(of_group);
     r->n = n;
+    r->s = text ? &p->s : NULL;
     r->loose = p->loose || w->g.loose;
     r->next = p->runs;
     p->runs = r;
@@ -196,18 +205,18 @@ static int set_aside(x_worker *w, int d)
     else if (brw_x_too_wide(p->mask + 1, n)) { free(p->set); p->set = NULL; }
     else memset(p->set, 0, (p->mask + 1) * sizeof *p->set);
     p->n = 0;
-    p->asked = 0;
-    if (text) forget_strings(w, d);
-    return p->aside >= brw_max(p->most, text ? MANY_ASIDE / 2 : MANY_ASIDE) ? compact(w, p) : 0;
+    p->use = (x_use){ 0 };
+    if (text && forget_strings(w, d)) return -1;
+    return p->aside >= brw_max(p->most, p->runs->sv ? MANY_ASIDE / 2 : MANY_ASIDE) ? compact(w, p) : 0;
 }
 
 static int set_aside_if_large(x_worker *w, int d)
 {
     x_pairs *p = &w->pairs[d];
-    if (!brw_x_too_large(p->n, p->asked, true)) return 0;
-    bool loose = p->asked < p->n + (uint64_t)p->n / 4;
+    if (!brw_x_seldom(&p->use, p->n, true)) return 0;
+    p->nloose = brw_x_all_new(&p->use, p->n) ? p->nloose + 1 : 0;
     if (set_aside(w, d)) return -1;
-    p->loose = loose;
+    p->loose = p->nloose % LOOSE_RUNS != 0;
     return 0;
 }
 
@@ -232,8 +241,9 @@ size_t brw_x_distinct_pairs(const x_worker *w)
 /* ---- merging runs ---- */
 
 /* Put pairs [from, from + n) of a run into a set, and note in `fresh` which of them were not there. `number` has the
- * last numbers of the groups, or is NULL when they stay as they are. */
-static size_t add_run(pair *set, uint64_t mask, const pair_run *r, size_t from, size_t n, const uint32_t *number, uint16_t *fresh)
+ * last numbers of the groups, or is NULL when they stay as they are. Strings are compared, unless all runs have
+ * numbers of the same ones: then `s` is NULL. */
+static size_t add_run(pair *set, uint64_t mask, const pair_run *r, size_t from, size_t n, const uint32_t *number, const x_strings *s, uint16_t *fresh)
 {
     const uint64_t *x = r->x + from;
     const brw_sv *sv = r->sv ? r->sv + from : NULL;
@@ -242,15 +252,17 @@ static size_t add_run(pair *set, uint64_t mask, const pair_run *r, size_t from, 
     uint32_t to[VEC];
     size_t m = 0;
     for (size_t i = 0; i < n; i++) to[i] = number ? number[group[i]] : group[i];
-    for (size_t i = 0; i < n; i++) h[i] = hash_pair(x[i], to[i]);
+    if (s) for (size_t i = 0; i < n; i++) { __builtin_prefetch(&s->hash[x[i]]); __builtin_prefetch(&s->sv[x[i]]); }
+    for (size_t i = 0; i < n; i++) h[i] = hash_pair(s ? s->hash[x[i]] : x[i], to[i]);
     if (2 * mask >= LARGE_TABLE) for (size_t i = 0; i < n; i++) __builtin_prefetch(&set[h[i] & mask]);
     for (size_t i = 0; i < n; i++) {
-        const pair e = { sv ? (uint64_t)(uintptr_t)&sv[i] : x[i], to[i] + 1, sv ? (uint32_t)(h[i] >> 32) : 0 };
+        const brw_sv *v = s ? &s->sv[x[i]] : sv ? &sv[i] : NULL;
+        const pair e = { v ? (uint64_t)(uintptr_t)v : x[i], to[i] + 1, v ? (uint32_t)(h[i] >> 32) : 0 };
         uint64_t at = h[i] & mask;
         for (; set[at].group; at = (at + 1) & mask) {
             const pair *have = &set[at];
             if (have->group != e.group || have->tag != e.tag) continue;
-            if (sv ? brw_sv_eq((const brw_sv *)(uintptr_t)have->x, &sv[i]) : have->x == e.x) break;
+            if (v ? brw_sv_eq((const brw_sv *)(uintptr_t)have->x, v) : have->x == e.x) break;
         }
         if (set[at].group) continue;
         set[at] = e;
@@ -275,7 +287,9 @@ static pair *empty_set(pair **set, size_t *cap, size_t n)
 /* Merge the runs of a worker whose groups are those it has now, unless that saves less than a quarter. */
 static int compact(const x_worker *w, x_pairs *p)
 {
-    pair_run *r = p->aside < NONE ? new_run(p->aside, p->runs->sv) : NULL;
+    bool strings = false;               /* some runs have them, and others may have numbers */
+    for (const pair_run *q = p->runs; q && !q->of; q = q->next) strings |= q->sv != NULL;
+    pair_run *r = p->aside < NONE ? new_run(p->aside, strings) : NULL;
     pair *set = NULL;
     size_t cap = 0, seen = 0;
     if (!r) { p->most = 2 * p->aside; return 0; }           /* it only saves memory */
@@ -287,10 +301,11 @@ static int compact(const x_worker *w, x_pairs *p)
             for (size_t at = q->at[k], n; at < q->at[k + 1]; at += n) {
                 uint16_t fresh[VEC];
                 n = brw_min(VEC, q->at[k + 1] - at);
-                size_t m = add_run(set, brw_x_table_size(total) - 1, q, at, n, NULL, fresh);
+                size_t m = add_run(set, brw_x_table_size(total) - 1, q, at, n, NULL, strings ? q->s : NULL, fresh);
                 for (size_t i = 0; i < m; i++, r->n++) {
-                    r->x[r->n] = q->x[at + fresh[i]];
-                    if (r->sv) r->sv[r->n] = q->sv[at + fresh[i]];
+                    uint64_t v = q->x[at + fresh[i]];
+                    r->x[r->n] = strings && q->s ? q->s->hash[v] : v;
+                    if (strings) r->sv[r->n] = q->s ? q->s->sv[v] : q->sv[at + fresh[i]];
                     r->group[r->n] = q->group[at + fresh[i]];
                 }
             }
@@ -300,6 +315,7 @@ static int compact(const x_worker *w, x_pairs *p)
         if (k == SAMPLE - 1 && 4 * (uint64_t)r->n > 3 * (uint64_t)seen) { free(set); free_run(r); p->most = 2 * p->aside; return 0; }
     }
     free(set);
+    r->s = strings ? NULL : p->runs->s;
     r->loose = w->g.loose;              /* two numbers may stand for one group */
     while (p->runs && !p->runs->of) {
         pair_run *q = p->runs;
@@ -355,7 +371,7 @@ static int count_part(const counting *j, size_t task, int worker)
         for (size_t at = run->at[p0], end = run->at[p1], n; at < end; at += n) {
             uint16_t fresh[VEC];
             n = brw_min(VEC, end - at);
-            size_t m = merged ? n : add_run(set, brw_x_table_size(total) - 1, run, at, n, number, fresh);
+            size_t m = merged ? n : add_run(set, brw_x_table_size(total) - 1, run, at, n, number, run->s, fresh);
             for (size_t i = 0; i < m; i++) {
                 uint32_t g = run->group[at + (merged ? i : fresh[i])];
                 g = number ? number[g] : g;
@@ -496,7 +512,7 @@ int brw_x_distinct(x_worker *w, const x_vec *v, const uint32_t *gid)
         if (set_aside_if_large(w, d)) return -1;
         brw_x_read_key(w, k, v, NULL, &raw);
         if (key->str >= 0) {
-            p->strings += v->n;
+            p->text.asked += v->n;
             if (brw_x_number_strings(w, &p->s, k, &raw, v->n, number)) return -1;
             for (size_t i = 0; i < v->n; i++) val[i] = number[i];
         } else {

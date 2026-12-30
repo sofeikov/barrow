@@ -6,7 +6,6 @@
  * only if neighbours are often in the same group. */
 #define BANKS 8
 #define FEW 32
-#define MOST_BANKED 256
 
 /* ---- state ---- */
 
@@ -121,15 +120,16 @@ BANKED(sum_doubles, double, uint64_t, DOUBLE)
 /* The same sums as sum_doubles gives with the numbers that the groups have in this row group. */
 static void sum_doubles_locally(const x_groups *g, double *state, const uint32_t *gid, const uint64_t *v, size_t n)
 {
-    double sum[MOST_BANKED] = { 0 };
+    double sum[MOST_BANKED];
     uint32_t local[VEC];
     if (!use_banks(gid, n, g->nlocal)) {
         for (size_t i = 0; i < n; i++) state[gid[i]] += brw_bits_f64(v[i]);
         return;
     }
-    for (size_t i = 0; i < n; i++) { local[i] = g->local[gid[i]]; sum[local[i]] = state[gid[i]]; }
+    for (size_t i = 0; i < n; i++) local[i] = g->local[gid[i]];
+    for (uint32_t k = 0; k < g->nlocal; k++) sum[k] = state[g->group[k]];
     sum_doubles(sum, local, v, n, g->nlocal);
-    for (size_t i = 0; i < n; i++) state[gid[i]] = sum[local[i]];
+    for (uint32_t k = 0; k < g->nlocal; k++) state[g->group[k]] = sum[k];
 }
 
 static void add_to_groups(int op, void *state, const uint32_t *gid, const uint64_t *v, size_t n, uint32_t groups)
