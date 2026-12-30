@@ -6,7 +6,6 @@
  * only if neighbours are often in the same group. */
 #define BANKS 8
 #define FEW 32
-#define MOST_BANKED 256
 
 /* ---- state ---- */
 
@@ -117,6 +116,21 @@ static bool use_banks(const uint32_t *gid, size_t n, uint32_t groups)
 BANKED(count_rows, uint64_t, void, ONE)
 BANKED(sum_ints, uint64_t, uint64_t, BITS)
 BANKED(sum_doubles, double, uint64_t, DOUBLE)
+
+/* The same sums as sum_doubles gives with the numbers that the groups have in this row group. */
+static void sum_doubles_locally(const x_groups *g, double *state, const uint32_t *gid, const uint64_t *v, size_t n)
+{
+    double sum[MOST_BANKED];
+    uint32_t local[VEC];
+    if (!use_banks(gid, n, g->nlocal)) {
+        for (size_t i = 0; i < n; i++) state[gid[i]] += brw_bits_f64(v[i]);
+        return;
+    }
+    for (size_t i = 0; i < n; i++) local[i] = g->local[gid[i]];
+    for (uint32_t k = 0; k < g->nlocal; k++) sum[k] = state[g->group[k]];
+    sum_doubles(sum, local, v, n, g->nlocal);
+    for (uint32_t k = 0; k < g->nlocal; k++) state[g->group[k]] = sum[k];
+}
 
 static void add_to_groups(int op, void *state, const uint32_t *gid, const uint64_t *v, size_t n, uint32_t groups)
 {
@@ -443,7 +457,8 @@ static int update_numbers(x_worker *w, const x_input *in, const x_vec *v, const 
             have_key = true;
             from = key;
         }
-        if (gid) add_to_groups(op, w->g.state[k], gid, from, n, w->g.n);
+        if (gid && op == S_SUMF && w->g.stay) sum_doubles_locally(&w->g, w->g.state[k], gid, from, n);
+        else if (gid) add_to_groups(op, w->g.state[k], gid, from, n, w->g.n);
         else add_to_one(op, w->g.state[k], from, n);
     }
     return 0;
@@ -477,7 +492,7 @@ int brw_x_update(x_worker *w, const x_vec *v, const uint32_t *gid)
         if (w->need[i] == NEED_COUNT) continue;
         if (in->form == X_STR ? update_strings(w, in, v, g, some, n) : update_numbers(w, in, v, g, some, n)) return -1;
     }
-    return 0;
+    return x->ndistinct ? brw_x_distinct(w, v, gid) : 0;
 }
 
 /* Open what the slots that are not done read. */
@@ -584,6 +599,7 @@ static int give_state(x_worker *w)
 static int begin_scalar(x_worker *w)
 {
     brw_x_state_init(w->x, w->g.state, 0, 1);
+    if (w->x->ndistinct && (brw_x_open_keys(w) || brw_x_distinct_begin(w))) return -1;
     return w->x->join_col >= 0 ? brw_x_join_begin(w) : 0;
 }
 
@@ -606,5 +622,5 @@ int brw_x_scalar(x_worker *w)
     memset(w->done, 0, (size_t)w->x->nslots);
     if (begin_scalar(w) || (!join && shortcuts(w)) || brw_x_agg_open(w, &any)) return -1;
     if (give_state(w)) return -1;       /* what is settled without a walk */
-    return any || join ? brw_x_walk(w, begin_scalar, add_rows) : 0;
+    return any || join || w->x->ndistinct ? brw_x_walk(w, begin_scalar, add_rows) : 0;
 }

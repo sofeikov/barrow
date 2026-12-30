@@ -15,7 +15,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 from helper import share_all
-from oracle import SWITCHES, Aggregate, Case, Key
+from oracle import SWITCHES, Aggregate, Case, Key, count_distinct
 from tables import DECIMALS, FLOATS, INTS, TEXTS, TIMES, Column, Test, as_python, condition, decimal, int_range, join, join_some, stored, stored_table, table_of
 from test_streams import same
 
@@ -164,9 +164,11 @@ def expression(rng, numeric: list[str], depth: int = 2):
 
 
 def an_aggregate(rng, fact: list[Column]) -> Aggregate:
-    kind = pick(rng, ["star", "count", "sum", "min", "max", "avg", "min", "max"])
+    kind = pick(rng, ["star", "count", "sum", "min", "max", "avg", "min", "max", "distinct", "distinct"])
     if kind == "star":
         return Aggregate(kind, None, bw.count())
+    if kind == "distinct":
+        return count_distinct(fact, rng.integers(len(fact)))
     if rng.random() < 0.2:
         e, sql = expression(rng, [f"c{i}" for i, c in enumerate(fact) if c.type in INTS + FLOATS])
         if isinstance(e, bw.Expr) and not isinstance(e, bw.Column):

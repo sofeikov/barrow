@@ -49,10 +49,11 @@ f.close()                                            # or `with bw.open(...) as 
 - `|` between equalities of one column makes a list: `(x == 1) | (x == 2)` is `x.isin([1, 2])`. `&` and `|` may be nested 100 deep, and `a | b | c` is not nested.
 - `query(..., zonemap=False, pushdown=False, late=False, dict_group=False)` turns off one idea at a time, to measure what it is worth.
 - Aggregates: `count()` (rows), `count("x")` (not null), `sum`, `min`, `max`, `avg`, each of a column name or an expression of `col`, numbers and `+ - * /`. `.alias("name")` names the output; the default is like `sum_x`.
+- `count_distinct("x")` is the number of different values of a column in each group, as `count(distinct x)` in SQL. It takes a column of any type, but no expression. A null is not counted, NaN is one value, and `0.0` and `-0.0` are the same one. A query may count several columns.
 - Names in a result are unique: a second `sum_x` is called `sum_x_2`.
 - Nulls come last in both directions, and ties go by the keys. Without `order_by` and `limit`, up to 16,384 groups go by their keys, on any number of threads. The order of more groups is not defined.
 - `sum` of integers that does not fit into int64 raises `BarrowError`. Sums of [decimals](#decimals) have 128 bits.
-- There is no `having`, no `offset` and no `count(distinct)`: use [SQL](#sql) for these. There is also no comparison between two columns.
+- There is no `having` and no `offset`: use [SQL](#sql) for these. There is also no comparison between two columns.
 - An expression may keep at most 64 values at once. Only a chain nested to the right gets there: `a - (b - (c - ...))`. More raise `BarrowError`.
 
 ## Decimals
@@ -106,9 +107,9 @@ DuckDB reads the text and makes a plan of it. barrow's own engine answers as muc
 | DuckDB answers the query, over `bw.dataset` | `select median(extra) from trips` | `DuckDB answers it. barrow does not do this: …` |
 
 - **The result is the one of DuckDB in all three cases**: values, names, types, and the order that `order by` asks for. Sums and averages of floats can differ in the last digits, because the two add in another order. Without `order by`, and among equal rows, the order can differ too.
-- **barrow answers** groups by plain columns, `distinct`, the aggregates `count`, `sum`, `avg`, `min` and `max`, also of a calculation such as `sum(fare * (1 - tax))`, one `count(distinct x)` of the whole table, one join on one key, and plain rows without `order by`. Subqueries and `with` are fine, as long as the whole is one of these.
+- **barrow answers** groups by plain columns, `distinct`, the aggregates `count`, `sum`, `avg`, `min` and `max`, also of a calculation such as `sum(fare * (1 - tax))`, `count(distinct x)` of plain columns, one join on one key, and plain rows without `order by`. Subqueries and `with` are fine, as long as the whole is one of these.
 - **DuckDB works on the groups** for `having`, for calculations on aggregates such as `sum(a) / count(*)`, and for an `order by` with several keys.
-- **DuckDB answers the rest**: `median`, `count(distinct x)` by groups, groups by a calculated value, `case`, windows, sorted rows, `union`, outer joins, more than one join. When such a query reads a file once, barrow still tests the whole `where` that it knows, with `like '%a%'`, `like 'a%'` and `>` on floats. DuckDB alone would not hand these over.
+- **DuckDB answers the rest**: `median`, `sum(distinct x)`, groups by a calculated value, `case`, windows, sorted rows, `union`, outer joins, more than one join. When such a query reads a file once, barrow still tests the whole `where` that it knows, with `like '%a%'`, `like 'a%'` and `>` on floats. DuckDB alone would not hand these over.
 - `tables` can also be a dict: `bw.sql(text, {"trips": f})`. A name in quotes that ends in `.brw` is a path. It needs no entry.
 - A table can be a `bw.dataset` with a condition. A table of pyarrow, polars or pandas works too, and then DuckDB answers the query. Python variables are not looked up.
 - `threads` is for both engines. 0 takes all performance cores in barrow, and all cores in DuckDB.

@@ -87,11 +87,17 @@ def expressions(draw, cols: list[Column], depth: int = 3):
     return {"+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b, "/": lambda: a / b}[op](), f"({x} {op} {y})"
 
 
+def count_distinct(cols: list[Column], i: int) -> Aggregate:
+    return Aggregate("count", f"DISTINCT c{i}{'::BIGINT' * (cols[i].type == pa.null())}", bw.count_distinct(f"c{i}"))
+
+
 @st.composite
 def aggregates(draw, cols: list[Column]):
-    kind = draw(st.sampled_from(["star", "count", "sum", "min", "max", "avg"]))
+    kind = draw(st.sampled_from(["star", "count", "sum", "min", "max", "avg", "distinct"]))
     if kind == "star":
         return Aggregate(kind, None, bw.count())
+    if kind == "distinct":
+        return count_distinct(cols, draw(st.sampled_from(range(len(cols)))))
     if draw(st.integers(0, 3)) == 0:
         e, sql = draw(expressions(cols))
         if isinstance(e, bw.Expr) and not isinstance(e, bw.Column):

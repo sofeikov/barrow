@@ -330,7 +330,7 @@ Not every plan ends in a call of `f.query`. There are three cases, and `bw.expla
 |---|---|---|
 | barrow answers the query | the one above, or a join with the zones | One call of `f.query` or `f.scan` |
 | barrow makes the groups | `... having count(*) > 5000`, or `sum(fare) / count(*)` | barrow makes a small table with one row for each group, and DuckDB does the last step on it |
-| DuckDB answers the query | `median(fare)`, a `count(distinct zone)` for each payment, a window | DuckDB reads the file as in the first half of this chapter |
+| DuckDB answers the query | `median(fare)`, a group by `hour(pickup)`, a window | DuckDB reads the file as in the first half of this chapter |
 
 ```python
 bw.explain("select payment, median(fare) from 'trips.brw' where address like '%Bridge%' group by payment")
@@ -352,16 +352,16 @@ An answer must not depend on who gave it, in its types and names as well. `count
 The tests run thousands of random queries through `bw.sql`, and compare values, names, types and the order of the rows with those that DuckDB gives for tables of its own. They found, for example, that a column of type `date64` may have a time of the day in it, which DuckDB cuts off. barrow would make a group for each time. Such a column is now on the list of things that DuckDB does.
 
 ::: aside What did not pay
-How many different users are there? As many as there are groups by user. So barrow answers `count(distinct user)` with its groups, and that takes DuckDB 1.3 to 7 times as long. A `count(distinct user)` *for each region* is also a group by region and user, followed by a count of the rows of each region. This was tried, and on eight threads it was slower than DuckDB for the queries of ClickBench, so it is not in there. So was a way to compute groups by `minute(time)` from groups by `time` ([decision 102](/decisions/#n102)).
+How many different users are there? As many as there are groups by user. So barrow answers `count(distinct user)` with its groups, and that takes DuckDB 1.3 to 7 times as long. A `count(distinct user)` *for each region* is also a group by region and user, followed by a count of the rows of each region. As a rewritten query, this was slower than DuckDB on eight threads. It took [work in the engine](/report/engine/#how-many-different-ones) to make it fast. A way to compute groups by `minute(time)` from groups by `time` was tried as well, was slower than DuckDB, and is not in there ([decision 102](/decisions/#n102)).
 :::
 
 ## What it is worth, and what it costs
 
-ClickBench is a public list of 43 queries on the log of a web site. All 43 run, and a test compares the rows with those from the Parquet files. In `bw.sql`, barrow answers 25 of them alone, makes the groups for 2 more, and leaves 16 to DuckDB. The figure compares the times on a barrow file with those of DuckDB on its own format, and on Parquet with zstd compression. The files were written with `text="[[ data.sql.run.text ]]"`[% if data.sql.run.text != "fast" %], an earlier default[% endif %][% if not data.sql.run.checksums %], and barrow did not compare checksums in this run[% endif %].
+ClickBench is a public list of 43 queries on the log of a web site. All 43 run, and a test compares the rows with those from the Parquet files. In `bw.sql`, barrow answers 31 of them alone, makes the groups for 2 more, and leaves 10 to DuckDB. The figure compares the times on a barrow file with those of DuckDB on its own format, and on Parquet with zstd compression. The files were written with `text="[[ data.sql.run.text ]]"`[% if data.sql.run.text != "fast" %], an earlier default[% endif %][% if not data.sql.run.checksums %], and barrow did not compare checksums in this run[% endif %].
 
 <figure class="widget">
 <div data-widget="sqltimes"></div>
-<figcaption>All 43 ClickBench queries as SQL. Each column is one query. Above 1x it is faster on the barrow file, below 1x on the other. Switch between <code>bw.sql</code> and DuckDB alone to see what barrow's engine adds. Click a column, or use the arrow keys, to read the query and to see who answers it. An [[ data.run.machine.cpu ]], fastest of four rounds, files in memory.</figcaption>
+<figcaption>All 43 ClickBench queries as SQL. Each column is one query. Above 1x it is faster on the barrow file, below 1x on the other. Switch between <code>bw.sql</code> and DuckDB alone to see what barrow's engine adds. Click a column, or use the arrow keys, to read the query and to see who answers it. An [[ data.run.machine.cpu ]], fastest of five runs with four rounds each, files in memory.</figcaption>
 </figure>
 
 | 43 ClickBench queries, on a barrow file | 1 thread | 8 threads |

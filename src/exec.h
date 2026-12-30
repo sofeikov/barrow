@@ -5,6 +5,7 @@
  *   exec_join.c   the dimension table
  *   exec_agg.c    aggregates
  *   exec_group.c  group keys, groups, and the merge of what the workers found
+ *   exec_distinct.c  the different values of a column in each group
  *
  * One worker takes one row group at a time. It finds the rows that satisfy the predicates and walks
  * over them in vectors of up to 1,024. For each vector it finds the group of every row, a small
@@ -21,6 +22,23 @@
 #define NONE UINT32_MAX         /* no group, no row, or not looked up yet */
 #define BRW_X_MAX_DEPTH 64      /* values that an expression may keep at once */
 #define PARTS 256               /* groups are cut by their hash into so many parts */
+/* A worker with so many groups sets them aside, unless each has had GAIN rows or more. If they had
+ * less than 5/4 rows, the next rows of the row group become groups without a look: see LOOSE_RUNS.
+ * The same holds for pairs of a group and a value. */
+#define MANY_GROUPS 32768
+#define GAIN 4
+/* Of values that are drawn from C different ones, about n * n / 2C came back when n were seen. With
+ * count(distinct), a table stays while that says that C is at most this many, though it saves little yet. */
+#define SMALL_ENOUGH 262144
+/* Of so many runs, one looks for equal groups or pairs, and the others do not while nearly all of them are new. A large
+ * row group may change in the middle. */
+#define LOOSE_RUNS 4
+/* Up to so many groups, floats are added up in several banks: see exec_agg.c. */
+#define MOST_BANKED 256
+/* Prefetch from this many places in a hash table on: 2 MB. */
+#define LARGE_TABLE (1u << 18)
+/* Runs with so few groups in all are merged at once. */
+#define FEW_GROUPS 8192
 
 /* ---- a query, checked and made ready ---- */
 
@@ -58,11 +76,11 @@ typedef struct {
 } x_input;
 
 /* What is kept for each group. Several aggregates may use one slot. */
-enum { S_ROWS, S_COUNT, S_SUM64, S_SUM128, S_SUMF, S_MIN, S_MAX, S_MINS, S_MAXS };
+enum { S_ROWS, S_COUNT, S_SUM64, S_SUM128, S_SUMF, S_MIN, S_MAX, S_MINS, S_MAXS, S_DISTINCT };
 typedef struct {
     uint8_t op;
     uint8_t size;               /* 8 or 16 bytes */
-    int input;                  /* -1 for S_ROWS */
+    int input;                  /* -1 for S_ROWS and S_DISTINCT */
 } x_slot;
 
 typedef struct {
@@ -114,6 +132,7 @@ typedef struct {
 } x_pre;
 
 typedef struct x_worker x_worker;
+typedef struct x_pairs x_pairs;
 
 typedef struct {
     const brw_query *q;
@@ -136,11 +155,12 @@ typedef struct {
     x_input *input;
     int ninputs, depth;         /* most values an expression keeps at once */
     x_slot *slot;
-    int nslots;
+    int nslots;                 /* behind them are those of count(distinct), which are known after the merge */
     bool count_rows;            /* slot 0 is S_ROWS */
     x_agg *agg;
-    x_key *key;
-    int nkeys, naggs;
+    x_key *key;                 /* and behind them the columns whose different values are counted, which are read
+                                 * in the same way. Numbers have tokens of their own there */
+    int nkeys, ndistinct, naggs;
     int ntok, nstr;             /* tokens for numbers, and for strings */
     uint8_t tok_bits;           /* bits in use, when there is one token */
     bool direct;                /* the only token is small enough to index an array */
@@ -163,6 +183,12 @@ typedef struct {
 
 /* ---- groups ---- */
 
+/* How often the entries of a table come back. */
+typedef struct {
+    uint64_t asked;             /* entries looked up since the table was empty */
+    uint64_t first, back;       /* see brw_x_seldom: how many entries there were then, and how often one had come back */
+} x_use;
+
 /* Groups by number. Tokens lie side by side for each group; each slot has an array of its own. */
 typedef struct {
     uint32_t n, cap;
@@ -170,13 +196,20 @@ typedef struct {
     void **state;
     uint64_t *table, mask;      /* high half of the hash, and the group's number + 1; 0 is free */
     uint32_t *direct;           /* token -> group */
-    uint64_t asked;             /* keys looked up since it was empty */
+    x_use use;
     bool loose;                 /* several groups may have the same key, and `table` is empty */
+    uint32_t nloose;            /* runs like that, one after the other */
+    /* Groups that stay when a row group ends, although floats are added up: see end_row_group. How floats are added
+     * depends on the number of groups, so it must be the number in this row group, whatever the worker had before. */
+    bool stay;
+    uint32_t nlocal, *local;    /* groups with rows in this row group, and the number of each among them, or NONE */
+    uint32_t group[MOST_BANKED];        /* the first of these groups */
 } x_groups;
 
-/* The strings that a worker has seen as keys. */
+/* The strings that a worker has seen as keys, or as values of a count(distinct). */
 typedef struct {
     uint32_t n, cap;
+    bool copied;                /* some of them, because their bytes fade */
     brw_sv *sv;
     uint64_t *hash;
     uint64_t *table, mask;      /* as in x_groups */
@@ -198,6 +231,9 @@ struct x_run {
     uint64_t order;             /* row group, then its runs one after the other */
     bool loose;                 /* as in x_groups */
     brw_heap best;              /* as in x_worker */
+    /* Only for count(distinct): where each group of the worker is in the run, and where each group of the run is
+     * in its merged part. In the end, `number` has the numbers that groups have in the result of the merge. */
+    uint32_t *number, *merged;
     x_run *next;
     uint32_t at[PARTS + 1];
 };
@@ -220,6 +256,52 @@ typedef struct {
     const uint16_t *null;       /* those that are null. Codes for a map and views say so themselves. */
     size_t nnull;
 } x_raw;
+
+/* Give the array that `array` points to room for n elements. */
+bool brw_x_resize(void *array, size_t n, size_t size);
+/* The places of a hash table for n entries. */
+static inline uint64_t brw_x_table_size(size_t n)
+{
+    uint64_t size = 1024;
+    while (size < 2 * n) size *= 2;
+    return size;
+}
+
+/* Whether a table has many entries, and saves little work. */
+static inline bool brw_x_many(const x_use *u, uint64_t n) { return n >= MANY_GROUPS && u->asked < GAIN * n; }
+/* Whether its values may be drawn from few: see SMALL_ENOUGH. */
+static inline bool brw_x_from_few(const x_use *u, uint64_t n) { return n < SMALL_ENOUGH && u->asked - n >= n * n / (2 * SMALL_ENOUGH); }
+/* Whether a table of pairs or strings is set aside. Of values that are drawn from few, twice as many entries make it four
+ * times as many that came back. When it is only twice as many, they come back soon or never, and to wait does not pay. */
+static inline bool brw_x_seldom(x_use *u, uint64_t n)
+{
+    if (!brw_x_many(u, n)) return false;
+    if (!brw_x_from_few(u, n)) return true;
+    uint64_t back = u->asked - n;
+    if (u->first == 0) { u->first = n; u->back = back; }
+    return n >= 2 * u->first && 2 * back * u->first < 3 * u->back * n;
+}
+/* Whether nearly every entry was new. */
+static inline bool brw_x_all_new(const x_use *u, uint64_t n) { return u->asked < n + n / 4; }
+/* Whether a table of so many places is far too large for n entries. To clear it for each run would take longer than the rest. */
+static inline bool brw_x_too_wide(uint64_t places, size_t n) { return places > 4 * brw_x_table_size(n); }
+
+/* Both halves of the product of 128 bits. Every bit of a and b changes the low bits as well as the high ones. */
+static inline uint64_t brw_x_fold(uint64_t a, uint64_t b)
+{
+    unsigned __int128 m = (unsigned __int128)a * b;
+    return (uint64_t)m ^ (uint64_t)(m >> 64);
+}
+static inline uint64_t brw_x_hash_step(uint64_t h, uint64_t x)
+{
+    h = (h ^ x) * UINT64_C(0x9e3779b97f4a7c15);
+    return h ^ h >> 32;
+}
+static inline uint64_t brw_x_hash_end(uint64_t h)
+{
+    h *= UINT64_C(0xd6e8feb86659fd93);
+    return h ^ h >> 32;
+}
 
 #define NULL_VIEW ((brw_sv){ .len = UINT32_MAX })        /* marks null, or that there was no value yet */
 static inline bool brw_x_is_null(const brw_sv *v) { return v->len == UINT32_MAX && !v->ptr; }
@@ -300,7 +382,8 @@ struct x_worker {
 
     x_groups g;
     x_strings s;
-    x_reader *reader;           /* this and the next three for each key */
+    x_pairs *pairs;             /* for each count(distinct) */
+    x_reader *reader;           /* this and the next three for each of x->key */
     x_raw *raw;
     uint32_t **code;
     uint16_t **null;
@@ -397,5 +480,32 @@ int brw_x_group(x_worker *w);                            /* a row group */
  * used again. The number of tasks is known before the first call. */
 int brw_x_merge(x_query *x, int (*begin)(x_query *x, size_t ntasks, void *ctx),
                 int (*take)(x_query *x, size_t task, const x_part *p, void *ctx), void *ctx);
+
+/* How to read each of x->key in this row group. */
+int brw_x_open_keys(x_worker *w);
+void brw_x_read_key(x_worker *w, int k, const x_vec *v, const uint32_t *dim_row, x_raw *raw);
+/* The numbers of n strings of key k in the table `s`, which gets those that are new. */
+int brw_x_number_strings(x_worker *w, x_strings *s, int k, const x_raw *raw, size_t n, uint32_t *out);
+/* Numbers that are equal exactly when the values are the same: 0 and -0 are, and so are all NaNs. */
+void brw_x_same_numbers(const brw_col *type, const uint64_t *restrict v, size_t n, uint64_t *restrict out);
+/* A hash of the keys of a group, which is the same for every worker. */
+uint64_t brw_x_hash_group(const x_worker *w, uint32_t g);
+void brw_x_strings_clear(x_strings *s);
+void brw_x_strings_free(x_strings *s);
+
+/* ---- exec_distinct.c ---- */
+
+int brw_x_distinct_init(x_worker *w);
+void brw_x_distinct_free(x_worker *w);
+int brw_x_distinct_begin(x_worker *w);                   /* a row group */
+/* Note the values of the rows of v. gid as for brw_x_update. */
+int brw_x_distinct(x_worker *w, const x_vec *v, const uint32_t *gid);
+/* The groups of the worker become the run r, or end without keys: then r is NULL. */
+int brw_x_distinct_aside(x_worker *w, const x_run *r);
+/* How many pairs of a group and a value the worker did not set aside yet. */
+size_t brw_x_distinct_pairs(const x_worker *w);
+/* After every worker set aside what it has, and the groups have their last numbers, of which there are n: how many
+ * different values each group has. count[d] is the array for the count(distinct) with number d. */
+int brw_x_distinct_count(x_query *x, uint32_t n, uint64_t **count);
 
 #endif

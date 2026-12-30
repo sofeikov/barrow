@@ -97,6 +97,12 @@ static int add_preds(x_query *x)
     return 0;
 }
 
+static void read_as_key(x_query *x, int c)
+{
+    if (x->q->flags & BRW_Q_NO_DICT_GROUP) x->col[c].values = true;
+    else x->col[c].codes = true;
+}
+
 /* ---- aggregates ---- */
 
 /* A decimal column makes an expression exact, and anything that is a float makes it float64. */
@@ -324,6 +330,21 @@ static const brw_col *agg_type(x_query *x, const x_input *in, int kind, const br
     return in->is_dec ? decimal_type(x, in->scale) : &own[in->form == X_F64];
 }
 
+/* Which of the columns whose different values are counted the aggregate reads, or -1. */
+static int add_distinct(x_query *x, int i)
+{
+    const brw_agg *a = &x->q->aggs[i];
+    if (a->expr) return brw_fail("aggregate %d: the different values of a column can be counted, but not those of an expression", i);
+    int c = use_column(x, a->col, "an aggregate on");
+    if (c < 0) return -1;
+    x_key *key = &x->key[x->nkeys];
+    for (int d = 0; d < x->ndistinct; d++) if (key[d].col == c) return d;
+    const x_col *col = &x->col[c];
+    key[x->ndistinct] = (x_key){ .col = c, .type = col->type, .nullable = col->nullable, .str = col->type->cls == BRW_CLS_STR ? 0 : -1, .bits = 64 };
+    read_as_key(x, c);
+    return x->ndistinct++;
+}
+
 static int add_aggs(x_query *x)
 {
     static const char *const TYPE[] = { "l", "g" };
@@ -339,7 +360,12 @@ static int add_aggs(x_query *x)
     x->count_rows = q->nkeys == 0;
     for (int i = 0; i < q->naggs; i++) {
         int kind = x->agg[i].kind = q->aggs[i].kind;
-        if (kind < BRW_AGG_COUNT_STAR || kind > BRW_AGG_AVG) return brw_fail("aggregate %d: unknown kind %d", i, kind);
+        if (kind < BRW_AGG_COUNT_STAR || kind > BRW_AGG_COUNT_DISTINCT) return brw_fail("aggregate %d: unknown kind %d", i, kind);
+        if (kind == BRW_AGG_COUNT_DISTINCT) {
+            if ((input[i] = add_distinct(x, i)) < 0) return -1;
+            x->agg[i].type = &own[0];
+            continue;
+        }
         if (kind != BRW_AGG_COUNT_STAR && (input[i] = add_input(x, i)) < 0) return -1;
         x->count_rows |= needs_rows(x, i, &x->input[input[i]]);
         const x_input *in = &x->input[input[i]];
@@ -352,11 +378,14 @@ static int add_aggs(x_query *x)
     for (int k = 0; k < x->ninputs; k++) {
         x_input *in = &x->input[k];
         in->slot = x->nslots;
-        for (int i = 0; i < q->naggs; i++) if (x->agg[i].kind != BRW_AGG_COUNT_STAR && input[i] == k) add_slots(x, i, k);
+        for (int i = 0; i < q->naggs; i++)
+            if (x->agg[i].kind != BRW_AGG_COUNT_STAR && x->agg[i].kind != BRW_AGG_COUNT_DISTINCT && input[i] == k) add_slots(x, i, k);
         bool read = in->slots > 0;
         if (in->col >= 0) x->col[in->col].values |= read;
         for (int i = 0; i < in->nexpr; i++) if (in->expr[i].op == BRW_X_COL) x->col[in->expr[i].col].values |= read;
     }
+    for (int d = 0; d < x->ndistinct; d++) x->slot[x->nslots + d] = (x_slot){ S_DISTINCT, 8, -1 };
+    for (int i = 0; i < q->naggs; i++) if (x->agg[i].kind == BRW_AGG_COUNT_DISTINCT) x->agg[i].value = x->nslots + input[i];
     return 0;
 }
 
@@ -391,8 +420,7 @@ static int add_keys(x_query *x)
 {
     const brw_query *q = x->q;
     uint8_t *used = brw_alloc(&x->arena, 2 * (size_t)x->nkeys);
-    x->key = brw_alloc(&x->arena, (size_t)x->nkeys * sizeof *x->key);
-    if (!used || !x->key) return -1;
+    if (!used) return -1;
     for (int k = 0; k < x->nkeys; k++) {
         x_key *key = &x->key[k];
         key->dim = q->keys[k].dim != 0;
@@ -400,8 +428,7 @@ static int add_keys(x_query *x)
         key->col = key->dim ? -1 : use_column(x, q->keys[k].col, "a key on");
         key->type = brw_file_col(key->dim ? q->dim : q->file, (uint32_t)q->keys[k].col);
         key->nullable = key->dim ? x->dim.null[k] != NULL : x->col[key->col].nullable;
-        if (!key->dim && (q->flags & BRW_Q_NO_DICT_GROUP)) x->col[key->col].values = true;
-        else if (!key->dim) x->col[key->col].codes = true;
+        if (!key->dim) read_as_key(x, key->col);
         if (key->type->cls == BRW_CLS_STR) { key->str = x->nstr++; continue; }
         int64_t mn = 0, mx = 0;
         if (is_float(key->type)) key->bits = key->type->cls == BRW_CLS_F64 ? 64 : 32;
@@ -426,7 +453,8 @@ static int compile(x_query *x)
     x->join_col = -1;
     for (int i = 0; i < q->naggs; i++) if (q->aggs[i].expr && q->aggs[i].nexpr > 0) most += (size_t)q->aggs[i].nexpr;
     x->col = brw_alloc(&x->arena, most * sizeof *x->col);
-    if (!x->col || add_preds(x)) return -1;
+    x->key = brw_alloc(&x->arena, ((size_t)q->nkeys + (size_t)q->naggs) * sizeof *x->key);
+    if (!x->col || !x->key || add_preds(x)) return -1;
     if (q->dim) {
         if ((x->join_col = use_column(x, q->fact_col, "a join on")) < 0 || brw_x_dim_load(x)) return -1;
         x->col[x->join_col].codes = true;
@@ -466,13 +494,15 @@ static uint64_t float_to_node(const brw_col *type, double v)
     return bits;
 }
 
+static bool is_count(int op) { return op == S_ROWS || op == S_COUNT || op == S_DISTINCT; }
+
 static bool agg_cell(const x_query *x, const x_agg *a, const x_part *p, size_t g, uint64_t v[2], brw_sv *s)
 {
     const void *state = p->state[a->value];
     int op = x->slot[a->value].op;
     brw_i128 sum;
     if (op == S_MINS || op == S_MAXS) { *s = ((const brw_sv *)state)[g]; return !brw_x_is_null(s); }
-    if (op == S_ROWS || op == S_COUNT) { *v = ((const uint64_t *)state)[g]; return true; }
+    if (is_count(op)) { *v = ((const uint64_t *)state)[g]; return true; }
     uint64_t count = a->count >= 0 ? ((const uint64_t *)p->state[a->count])[g] : 1;
     if (count == 0) return false;
     if (op == S_SUMF) {
@@ -606,7 +636,7 @@ static void set_order(const result *r, size_t task, int i, int o, size_t from, s
     uint64_t v[2] = { 0 };
     brw_sv s;
     int slot = o < x->nkeys ? -1 : x->agg[o - x->nkeys].value;
-    if (slot >= 0 && (x->slot[slot].op == S_ROWS || x->slot[slot].op == S_COUNT)) {
+    if (slot >= 0 && is_count(x->slot[slot].op)) {
         const uint64_t *count = (const uint64_t *)p->state[slot] + from;
         for (size_t g = 0; g < n; g++) { e[g].key[i] = count[g] ^ flip; e[g].null[i] = 0; }
         return;
@@ -683,16 +713,17 @@ static void merge_sort(const result *r, ref *v, ref *tmp, size_t n)
 static int copy_groups(const x_query *x, const x_part *p, size_t n, found *f)
 {
     size_t ntok = (size_t)x->ntok, nstr = (size_t)x->nstr;
+    int nslots = x->nslots + x->ndistinct;
     x_part c = { .n = (uint32_t)n };
     c.tok = brw_alloc_raw(&f->arena, n * ntok * 8);
     c.str = brw_alloc_raw(&f->arena, n * nstr * sizeof *c.str);
-    c.state = brw_alloc_raw(&f->arena, (size_t)x->nslots * sizeof *c.state);
+    c.state = brw_alloc_raw(&f->arena, (size_t)nslots * sizeof *c.state);
     if (!c.tok || !c.str || !c.state) return -1;
     for (size_t i = 0; i < n; i++) {
         if (ntok) memcpy(c.tok + i * ntok, p->tok + f->ref[i].g * ntok, ntok * 8);
         if (nstr) memcpy(c.str + i * nstr, p->str + f->ref[i].g * nstr, nstr * sizeof *c.str);
     }
-    for (int s = 0; s < x->nslots; s++) {
+    for (int s = 0; s < nslots; s++) {
         size_t size = x->slot[s].size;
         if (!(c.state[s] = brw_alloc_raw(&f->arena, n * size))) return -1;
         for (size_t i = 0; i < n; i++) memcpy((uint8_t *)c.state[s] + i * size, (const uint8_t *)p->state[s] + f->ref[i].g * size, size);
@@ -873,12 +904,13 @@ static int alloc_totals(x_query *x)
 /* Without keys: add up the totals, one after the other. */
 static int merge_scalars(x_query *x, result *r)
 {
-    x_part p = { .n = 1, .state = brw_alloc(&x->arena, (size_t)x->nslots * sizeof(void *)) };
+    x_part p = { .n = 1, .state = brw_alloc(&x->arena, (size_t)(x->nslots + x->ndistinct) * sizeof(void *)) };
     uint32_t *first = brw_alloc(&x->arena, x->ntotals * sizeof *first);
     if (!p.state || !first || begin_result(x, 1, r)) return -1;
     for (int s = 0; s < x->nslots; s++) if (!(p.state[s] = brw_alloc_raw(&x->arena, x->slot[s].size))) return -1;
     brw_x_state_init(x, p.state, 0, 1);
     brw_x_state_merge(x, p.state, first, x->total, 0, x->ntotals);
+    if (x->ndistinct && brw_x_distinct_count(x, 1, (uint64_t **)(p.state + x->nslots))) return -1;
     return keep_groups(x, 0, &p, r);
 }
 
@@ -887,6 +919,7 @@ static int merge_scalars(x_query *x, result *r)
 static void free_worker(x_worker *w)
 {
     brw_x_group_free(w);
+    brw_x_distinct_free(w);
     brw_heap_free(&w->heap);
     brw_heap_free(&w->keep);
     brw_heap_free(&w->best);
@@ -900,7 +933,7 @@ static x_worker *new_worker(x_query *x, int number)
     if (!w) { brw_fail("out of memory"); return NULL; }
     w->x = x;
     w->number = number;
-    if (brw_x_scan_init(w) == 0 && brw_x_agg_init(w) == 0 && brw_x_group_init(w) == 0) return w;
+    if (brw_x_scan_init(w) == 0 && brw_x_agg_init(w) == 0 && brw_x_group_init(w) == 0 && brw_x_distinct_init(w) == 0) return w;
     free_worker(w);
     return NULL;
 }
@@ -952,7 +985,7 @@ int brw_x_walk(x_worker *w, int (*begin)(x_worker *), int (*walk)(x_worker *))
     /* A row that is read alone takes longer than one of a whole block. */
     walk_job j = { w, begin, walk, w->end, w->sparse ? brw_piece * VEC / 8 : brw_piece };
     /* Each thread has groups of its own, and most keys may be in every piece. */
-    brw_share_late((j.end + j.step - 1) / j.step, w->x->nkeys > 0, walk_piece, &j);
+    brw_share_late((j.end + j.step - 1) / j.step, w->x->nkeys + w->x->ndistinct > 0, walk_piece, &j);
     return atomic_load(&w->x->failed) ? -1 : 0;
 }
 

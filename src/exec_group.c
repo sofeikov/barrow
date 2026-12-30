@@ -6,32 +6,11 @@
  * the cache. */
 #include "exec.h"
 
-/* A worker with so many groups sets them aside, unless each has had GAIN rows or more. If they had
- * less than 5/4 rows, every further row of the row group becomes a group, without a look. */
-#define MANY_GROUPS 32768
-#define GAIN 4
-/* Prefetch from this many places in a hash table on: 2 MB. */
-#define LARGE_TABLE (1u << 18)
-/* Runs with so few groups in all are merged at once. */
-#define FEW_GROUPS 8192
-
 #define NULL_HASH UINT64_C(0x8f3a5d9c1b7e2461)
-
-static inline uint64_t hash_step(uint64_t h, uint64_t x)
-{
-    h = (h ^ x) * UINT64_C(0x9e3779b97f4a7c15);
-    return h ^ h >> 32;
-}
-static inline uint64_t hash_end(uint64_t h)
-{
-    h *= UINT64_C(0xd6e8feb86659fd93);
-    return h ^ h >> 32;
-}
 
 static int out_of_memory(void) { return brw_fail("out of memory for the groups of a query"); }
 
-/* Give the array that `array` points to room for n elements. */
-static bool resize(void *array, size_t n, size_t size)
+bool brw_x_resize(void *array, size_t n, size_t size)
 {
     void *p;
     memcpy(&p, array, sizeof p);
@@ -40,20 +19,8 @@ static bool resize(void *array, size_t n, size_t size)
     return p != NULL;
 }
 
-static uint64_t table_size(size_t n)
-{
-    uint64_t size = 1024;
-    while (size < 2 * n) size *= 2;
-    return size;
-}
-
 /* ---- strings ---- */
 
-static inline uint64_t fold(uint64_t a, uint64_t b)
-{
-    unsigned __int128 m = (unsigned __int128)a * b;
-    return (uint64_t)m ^ (uint64_t)(m >> 64);
-}
 static inline uint64_t load64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
 /* 16 bytes for each multiplication. Of dictionaries with long strings, most of the time goes here. */
@@ -64,21 +31,21 @@ uint64_t brw_x_hash(const brw_sv *v)
     if (v->len <= 12) {
         uint64_t part[2];
         memcpy(part, v, sizeof part);           /* the length and the bytes, zeros behind them */
-        return fold(part[0] ^ A, part[1] ^ B);
+        return brw_x_fold(part[0] ^ A, part[1] ^ B);
     }
     if (brw_x_is_null(v)) return NULL_HASH;
     const uint8_t *p = v->ptr;
     size_t n = v->len, i = 0;
-    for (; i + 16 < n; i += 16) h = fold(load64(p + i) ^ A, load64(p + i + 8) ^ h);
-    if (n < 16) return fold(fold(load64(p) ^ A, load64(p + n - 8) ^ h), B);
-    return fold(fold(load64(p + n - 16) ^ A, load64(p + n - 8) ^ h), B);
+    for (; i + 16 < n; i += 16) h = brw_x_fold(load64(p + i) ^ A, load64(p + i + 8) ^ h);
+    if (n < 16) return brw_x_fold(brw_x_fold(load64(p) ^ A, load64(p + n - 8) ^ h), B);
+    return brw_x_fold(brw_x_fold(load64(p + n - 16) ^ A, load64(p + n - 8) ^ h), B);
 }
 
 static int strings_grow(x_strings *s)
 {
     uint32_t cap = s->cap ? 2 * s->cap : 1024;
-    uint64_t size = table_size(cap), *table = calloc(size, 8);
-    if (!table || !resize(&s->sv, cap, sizeof *s->sv) || !resize(&s->hash, cap, 8)) { free(table); return out_of_memory(); }
+    uint64_t size = brw_x_table_size(cap), *table = calloc(size, 8);
+    if (!table || !brw_x_resize(&s->sv, cap, sizeof *s->sv) || !brw_x_resize(&s->hash, cap, 8)) { free(table); return out_of_memory(); }
     free(s->table);
     s->table = table;
     s->mask = size - 1;
@@ -91,15 +58,15 @@ static int strings_grow(x_strings *s)
     return 0;
 }
 
-static int add_string(x_worker *w, const brw_sv *v, uint64_t h, bool fades)
+static int add_string(x_worker *w, x_strings *s, const brw_sv *v, uint64_t h, bool fades)
 {
-    x_strings *s = &w->s;
     brw_sv kept = *v;
     if (fades && v->len > 12 && !brw_x_is_null(v)) {
         uint8_t *copy = brw_heap_get(&w->keep, v->len);
         if (!copy) return -1;
         memcpy(copy, v->ptr, v->len);
         kept.ptr = copy;
+        s->copied = true;
     }
     s->sv[s->n] = kept;
     s->hash[s->n++] = h;
@@ -108,9 +75,8 @@ static int add_string(x_worker *w, const brw_sv *v, uint64_t h, bool fades)
 
 /* The numbers of up to VEC strings. `fades`: their bytes go away with the vector, so those of a
  * new one are copied. */
-static int find_strings(x_worker *w, const brw_sv *v, size_t n, bool fades, uint32_t *number)
+static int find_strings(x_worker *w, x_strings *s, const brw_sv *v, size_t n, bool fades, uint32_t *number)
 {
-    x_strings *s = &w->s;
     uint64_t h[VEC];
     while (s->n + n > s->cap) if (strings_grow(s)) return -1;
     for (size_t i = 0; i < n; i++) brw_x_prefetch(&v[i]);
@@ -125,9 +91,26 @@ static int find_strings(x_worker *w, const brw_sv *v, size_t n, bool fades, uint
         number[i] = e ? (uint32_t)e - 1 : s->n;
         if (e) continue;
         s->table[at] = brw_x_entry(h[i], s->n);
-        if (add_string(w, &v[i], h[i], fades)) return -1;
+        if (add_string(w, s, &v[i], h[i], fades)) return -1;
     }
     return 0;
+}
+
+void brw_x_strings_free(x_strings *s)
+{
+    free(s->sv);
+    free(s->hash);
+    free(s->table);
+    *s = (x_strings){ 0 };
+}
+
+/* Forget the strings. */
+void brw_x_strings_clear(x_strings *s)
+{
+    if (!s->table) return;
+    if (brw_x_too_wide(s->mask + 1, s->n)) { brw_x_strings_free(s); return; }
+    memset(s->table, 0, (s->mask + 1) * 8);
+    s->n = 0;
 }
 
 /* ---- groups ---- */
@@ -142,8 +125,12 @@ static int groups_reserve(x_worker *w, size_t want)
     if (want <= g->cap) return 0;
     size_t cap = brw_max(brw_max(2 * (size_t)g->cap, want), 1024);
     if (cap >= NONE) return brw_fail("a query with more than 4 billion groups");
-    if (!by_string(x) && !resize(&g->tok, cap * (size_t)(x->ntok + x->nstr), 8)) return out_of_memory();
-    for (int s = 0; s < x->nslots; s++) if (!resize(&g->state[s], cap, x->slot[s].size)) return out_of_memory();
+    if (!by_string(x) && !brw_x_resize(&g->tok, cap * (size_t)(x->ntok + x->nstr), 8)) return out_of_memory();
+    for (int s = 0; s < x->nslots; s++) if (!brw_x_resize(&g->state[s], cap, x->slot[s].size)) return out_of_memory();
+    if (x->ordered && x->ndistinct) {
+        if (!brw_x_resize(&g->local, cap, sizeof *g->local)) return out_of_memory();
+        memset(g->local + g->cap, 0xff, (cap - g->cap) * sizeof *g->local);
+    }
     g->cap = (uint32_t)cap;
     return 0;
 }
@@ -151,8 +138,8 @@ static int groups_reserve(x_worker *w, size_t want)
 static inline uint64_t hash_tokens(const uint64_t *tok, int width)
 {
     uint64_t h = 0;
-    for (int t = 0; t < width; t++) h = hash_step(h, tok[t]);
-    return hash_end(h);
+    for (int t = 0; t < width; t++) h = brw_x_hash_step(h, tok[t]);
+    return brw_x_hash_end(h);
 }
 
 static int table_reserve(x_worker *w, size_t want)
@@ -160,7 +147,7 @@ static int table_reserve(x_worker *w, size_t want)
     x_groups *g = &w->g;
     int width = w->x->ntok + w->x->nstr;
     if (g->table && 2 * want <= g->mask + 1) return 0;
-    uint64_t size = table_size(want), *table = calloc(size, 8);
+    uint64_t size = brw_x_table_size(want), *table = calloc(size, 8);
     if (!table) return out_of_memory();
     free(g->table);
     g->table = table;
@@ -177,8 +164,8 @@ static inline __attribute__((always_inline)) void probe(x_groups *g, uint64_t *c
 {
     uint64_t h[VEC], *table = g->table, mask = g->mask;
     for (size_t i = 0; i < n; i++) h[i] = 0;
-    for (int t = 0; t < width; t++) for (size_t i = 0; i < n; i++) h[i] = hash_step(h[i], tok[t][i]);
-    for (size_t i = 0; i < n; i++) h[i] = hash_end(h[i]);
+    for (int t = 0; t < width; t++) for (size_t i = 0; i < n; i++) h[i] = brw_x_hash_step(h[i], tok[t][i]);
+    for (size_t i = 0; i < n; i++) h[i] = brw_x_hash_end(h[i]);
     if (mask >= LARGE_TABLE) for (size_t i = 0; i < n; i++) __builtin_prefetch(&table[h[i] & mask]);
     for (size_t i = 0; i < n; i++) {
         uint64_t at = h[i] & mask;
@@ -255,15 +242,15 @@ static int follow_strings(x_worker *w)
 
 /* ---- setting groups aside ---- */
 
-static uint64_t hash_group(const x_worker *w, uint32_t g)
+uint64_t brw_x_hash_group(const x_worker *w, uint32_t g)
 {
     const x_query *x = w->x;
-    if (by_string(x)) return hash_end(hash_step(0, w->s.hash[g]));
+    if (by_string(x)) return brw_x_hash_end(brw_x_hash_step(0, w->s.hash[g]));
     const uint64_t *tok = w->g.tok + (size_t)g * (size_t)(x->ntok + x->nstr);
     uint64_t h = 0;
-    for (int t = 0; t < x->ntok; t++) h = hash_step(h, tok[t]);
-    for (int s = 0; s < x->nstr; s++) h = hash_step(h, w->s.hash[tok[x->ntok + s]]);
-    return hash_end(h);
+    for (int t = 0; t < x->ntok; t++) h = brw_x_hash_step(h, tok[t]);
+    for (int s = 0; s < x->nstr; s++) h = brw_x_hash_step(h, w->s.hash[tok[x->ntok + s]]);
+    return brw_x_hash_end(h);
 }
 
 static x_run *new_run(x_worker *w, uint32_t n)
@@ -279,7 +266,10 @@ static x_run *new_run(x_worker *w, uint32_t n)
     if (!r->hash || !r->p.tok || !r->p.str || !r->p.state) return NULL;
     for (int s = 0; s < x->nslots; s++)
         if (!(r->p.state[s] = brw_alloc_raw(&w->arena, (size_t)n * x->slot[s].size))) return NULL;
-    return r;
+    if (x->ndistinct == 0) return r;
+    r->number = brw_alloc_raw(&w->arena, (size_t)n * sizeof *r->number);
+    r->merged = brw_alloc_raw(&w->arena, (size_t)n * sizeof *r->merged);
+    return r->number && r->merged ? r : NULL;
 }
 
 static void forget_maps(x_worker *w)
@@ -293,12 +283,14 @@ static void forget_maps(x_worker *w)
 static void groups_clear(x_worker *w)
 {
     x_groups *g = &w->g;
-    x_strings *s = &w->s;
     if (g->direct) for (uint32_t i = 0; i < g->n; i++) g->direct[g->tok[i]] = NONE;
-    if (g->table && !g->loose) memset(g->table, 0, (g->mask + 1) * 8);
-    if (s->table) memset(s->table, 0, (s->mask + 1) * 8);
-    g->n = s->n = 0;
-    g->asked = 0;
+    if (g->table && brw_x_too_wide(g->mask + 1, g->n)) { free(g->table); g->table = NULL; }
+    else if (g->table && !g->loose) memset(g->table, 0, (g->mask + 1) * 8);
+    brw_x_strings_clear(&w->s);
+    if (g->stay) memset(g->local, 0xff, g->n * sizeof *g->local);
+    g->stay = false;
+    g->n = 0;
+    g->use = (x_use){ 0 };
     forget_maps(w);
 }
 
@@ -312,18 +304,17 @@ static void copy_permuted(void *to, const void *from, const uint32_t *order, siz
     else for (size_t i = 0; i < n; i++) t16[i] = f16[order[i]];
 }
 
-/* Move the groups of the worker to a new run, part by part. */
-static int set_aside(x_worker *w)
+/* Copy the groups of the worker to a new run, part by part. */
+static int copy_groups(x_worker *w)
 {
     const x_query *x = w->x;
-    x_groups *g = &w->g;
-    if (g->n == 0) return 0;
+    const x_groups *g = &w->g;
     if (brw_x_tidy(w, 0)) return -1;
     x_run *r = new_run(w, g->n);
     uint64_t *hash = malloc((size_t)g->n * 8);
     uint32_t *order = malloc((size_t)g->n * sizeof *order), next[PARTS];
     if (!r || !hash || !order) { free(hash); free(order); return out_of_memory(); }
-    for (uint32_t i = 0; i < g->n; i++) { hash[i] = hash_group(w, i); r->at[(hash[i] >> 56) + 1]++; }
+    for (uint32_t i = 0; i < g->n; i++) { hash[i] = brw_x_hash_group(w, i); r->at[(hash[i] >> 56) + 1]++; }
     for (int p = 0; p < PARTS; p++) { next[p] = r->at[p]; r->at[p + 1] += r->at[p]; }
     for (uint32_t i = 0; i < g->n; i++) order[next[hash[i] >> 56]++] = i;
     copy_permuted(r->hash, hash, order, g->n, 8);
@@ -334,6 +325,7 @@ static int set_aside(x_worker *w)
         for (size_t s = 0; s < nstr; s++) r->p.str[i * nstr + s] = w->s.sv[tok[ntok + s]];
     }
     for (int s = 0; s < x->nslots; s++) copy_permuted(r->p.state[s], g->state[s], order, g->n, x->slot[s].size);
+    for (uint32_t i = 0; r->number && i < g->n; i++) r->number[order[i]] = i;
     free(hash);
     free(order);
     r->loose = g->loose;
@@ -343,17 +335,45 @@ static int set_aside(x_worker *w)
     w->best_bytes = w->best_stale = 0;
     r->next = w->runs;
     w->runs = r;
+    return 0;
+}
+
+static int set_aside(x_worker *w)
+{
+    if (w->g.n == 0) return 0;
+    if (copy_groups(w) || brw_x_distinct_aside(w, w->runs)) return -1;
     groups_clear(w);
+    return 0;
+}
+
+/* Sums of floats are kept for each row group. With count(distinct), few groups keep their numbers, so that
+ * the pairs of a group and a value can stay too: only the states begin again. A group without rows in the
+ * next row group then has states without values, and to merge these changes nothing. But each run has a copy of
+ * all groups, so they do not stay when most of them had no rows, as in a file that is sorted by the key. */
+static int end_row_group(x_worker *w)
+{
+    x_groups *g = &w->g;
+    bool few = 8 * (uint64_t)g->n <= w->left && !(g->stay && 2 * (uint64_t)g->nlocal < g->n);
+    if (w->x->ndistinct == 0 || g->n == 0 || g->loose || !few) return set_aside(w);
+    if (copy_groups(w)) return -1;
+    brw_x_state_init(w->x, g->state, 0, g->n);
+    memset(g->local, 0xff, g->n * sizeof *g->local);
+    g->stay = true;
+    g->nlocal = 0;
+    g->use = (x_use){ 0 };
     return 0;
 }
 
 static int set_aside_if_large(x_worker *w)
 {
     x_groups *g = &w->g;
-    if (g->n < MANY_GROUPS || g->asked >= GAIN * (uint64_t)g->n) return 0;
-    bool loose = g->asked < g->n + (uint64_t)g->n / 4;
+    uint64_t n = g->stay ? g->nlocal : g->n;
+    if (!brw_x_many(&g->use, n)) return 0;
+    /* Pairs that go with the groups wait for their last numbers, so equal ones pile up until the end. */
+    if (w->x->ndistinct && !w->x->ordered && brw_x_from_few(&g->use, n)) return 0;
+    g->nloose = brw_x_all_new(&g->use, n) ? g->nloose + 1 : 0;
     if (set_aside(w)) return -1;
-    g->loose = loose;
+    g->loose = g->nloose % LOOSE_RUNS != 0;
     return 0;
 }
 
@@ -370,7 +390,7 @@ static int end_loose(x_worker *w)
 
 static inline uint64_t low_bits(unsigned n) { return n >= 64 ? ~UINT64_C(0) : (UINT64_C(1) << n) - 1; }
 
-/* 0 and -0 are one group, and so are all NaNs. */
+/* 0 and -0 are one number, and so are all NaNs. */
 static inline uint64_t one_f64(uint64_t bits)
 {
     if ((bits & INT64_MAX) > UINT64_C(0x7ff0000000000000)) return UINT64_C(0x7ff8000000000000);
@@ -380,6 +400,13 @@ static inline uint64_t one_f32(uint64_t bits)
 {
     if ((bits & 0x7fffffff) > 0x7f800000) return 0x7fc00000;
     return bits == 0x80000000 ? 0 : bits;
+}
+
+void brw_x_same_numbers(const brw_col *type, const uint64_t *restrict v, size_t n, uint64_t *restrict out)
+{
+    if (type->cls == BRW_CLS_F64) for (size_t i = 0; i < n; i++) out[i] = one_f64(v[i]);
+    else if (type->xform == BRW_XF_F32) for (size_t i = 0; i < n; i++) out[i] = one_f32(v[i]);
+    else memcpy(out, v, n * 8);
 }
 
 /* Add the numbers v to their place in the tokens, which is zero. */
@@ -400,7 +427,7 @@ static inline void put_null(const x_key *k, uint64_t *const *tok, size_t i)
 
 /* What entries of a dictionary stand for: numbers of strings, or groups when the key is the only
  * one and a number. */
-static int look_up(x_worker *w, int k, const uint32_t *code, size_t n, uint32_t *out)
+static int look_up(x_worker *w, x_strings *s, int k, const uint32_t *code, size_t n, uint32_t *out)
 {
     const x_key *key = &w->x->key[k];
     const x_reader *r = &w->reader[k];
@@ -408,7 +435,7 @@ static int look_up(x_worker *w, int k, const uint32_t *code, size_t n, uint32_t 
     if (key->str >= 0) {
         brw_sv v[VEC];
         for (size_t i = 0; i < n; i++) v[i] = IS_NULL(code[i]) ? NULL_VIEW : r->sv[code[i]];
-        return find_strings(w, v, n, false, out);
+        return find_strings(w, s, v, n, false, out);
     }
     uint64_t v[VEC];
     for (int t = 0; t < w->x->ntok; t++) memset(w->tok[t], 0, n * 8);
@@ -420,23 +447,23 @@ static int look_up(x_worker *w, int k, const uint32_t *code, size_t n, uint32_t 
 }
 
 /* The same for the entries of n rows, by the map of the reader. */
-static int look_up_all(x_worker *w, int k, const uint32_t *code, size_t n, uint32_t *out)
+static int look_up_all(x_worker *w, x_strings *s, int k, const uint32_t *code, size_t n, uint32_t *out)
 {
     uint32_t *map = w->reader[k].map, missing = 0, some[VEC], found[VEC];
     for (size_t i = 0; i < n; i++) { out[i] = map[code[i]]; missing |= out[i] == NONE; }
     if (!missing) return 0;
     size_t m = 0;
     for (size_t i = 0; i < n; i++) if (map[code[i]] == NONE) { some[m++] = code[i]; map[code[i]] = 0; }
-    if (look_up(w, k, some, m, found)) return -1;
+    if (look_up(w, s, k, some, m, found)) return -1;
     for (size_t i = 0; i < m; i++) map[some[i]] = found[i];
     for (size_t i = 0; i < n; i++) out[i] = map[code[i]];
     return 0;
 }
 
-static int number_strings(x_worker *w, int k, const x_raw *raw, size_t n, uint32_t *out)
+int brw_x_number_strings(x_worker *w, x_strings *s, int k, const x_raw *raw, size_t n, uint32_t *out)
 {
-    if (raw->code) return look_up_all(w, k, raw->code, n, out);
-    return find_strings(w, raw->sv, n, brw_x_str_fades(w, w->x->key[k].col), out);
+    if (raw->code) return look_up_all(w, s, k, raw->code, n, out);
+    return find_strings(w, s, raw->sv, n, brw_x_str_fades(w, w->x->key[k].col), out);
 }
 
 /* Set the tokens of key k. */
@@ -447,7 +474,7 @@ static int add_key(x_worker *w, int k, const x_raw *raw, size_t n)
     if (key->str >= 0) {
         uint32_t number[VEC];
         uint64_t *tok = w->tok[w->x->ntok + key->str];
-        if (number_strings(w, k, raw, n, number)) return -1;
+        if (brw_x_number_strings(w, &w->s, k, raw, n, number)) return -1;
         for (size_t i = 0; i < n; i++) tok[i] = number[i];
         return 0;
     }
@@ -459,30 +486,42 @@ static int add_key(x_worker *w, int k, const x_raw *raw, size_t n)
     return 0;
 }
 
-static int find_groups(x_worker *w, const x_raw *raw, size_t n, uint32_t *gid)
+static int look_up_groups(x_worker *w, const x_raw *raw, size_t n, uint32_t *gid)
 {
     const x_query *x = w->x;
-    w->g.asked += n;
-    if (by_string(x)) return number_strings(w, 0, &raw[0], n, gid) || follow_strings(w) ? -1 : 0;
-    if (x->nkeys == 1 && raw[0].code) return look_up_all(w, 0, raw[0].code, n, gid);
+    w->g.use.asked += n;
+    if (by_string(x)) return brw_x_number_strings(w, &w->s, 0, &raw[0], n, gid) || follow_strings(w) ? -1 : 0;
+    if (x->nkeys == 1 && raw[0].code) return look_up_all(w, NULL, 0, raw[0].code, n, gid);
     for (int t = 0; t < x->ntok; t++) memset(w->tok[t], 0, n * 8);
     for (int k = 0; k < x->nkeys; k++) if (add_key(w, k, &raw[k], n)) return -1;
     return find_tokens(w, w->tok, n, gid);
 }
 
+static int find_groups(x_worker *w, const x_raw *raw, size_t n, uint32_t *gid)
+{
+    x_groups *g = &w->g;
+    if (look_up_groups(w, raw, n, gid)) return -1;
+    if (!g->stay) return 0;
+    for (size_t i = 0; i < n; i++) {
+        if (g->local[gid[i]] != NONE) continue;
+        if (g->nlocal < MOST_BANKED) g->group[g->nlocal] = gid[i];
+        g->local[gid[i]] = g->nlocal++;
+    }
+    return 0;
+}
+
 /* ---- reading keys ---- */
 
 /* A map is used for strings and for a single key. */
-static inline bool has_map(const x_query *x, const x_key *k) { return k->str >= 0 || x->nkeys == 1; }
+static inline bool has_map(const x_query *x, const x_key *k) { return k->str >= 0 || (x->nkeys == 1 && k == x->key); }
 
-/* How to read each key in this row group. */
-static int open_keys(x_worker *w)
+int brw_x_open_keys(x_worker *w)
 {
     static const uint8_t YES[1] = { 1 };
     static const uint64_t ZERO[1];
     static const brw_sv EMPTY[1];
     const x_query *x = w->x;
-    for (int k = 0; k < x->nkeys; k++) {
+    for (int k = 0; k < x->nkeys + x->ndistinct; k++) {
         x_reader *r = &w->reader[k];
         if (x->key[k].dim) continue;
         const brw_chunk *c = brw_x_chunk(w, x->key[k].col);
@@ -498,7 +537,7 @@ static int open_keys(x_worker *w)
     return 0;
 }
 
-static void read_key(x_worker *w, int k, const x_vec *v, const uint32_t *dim_row, x_raw *raw)
+void brw_x_read_key(x_worker *w, int k, const x_vec *v, const uint32_t *dim_row, x_raw *raw)
 {
     const x_key *key = &w->x->key[k];
     const x_reader *r = &w->reader[k];
@@ -523,7 +562,7 @@ static void read_key(x_worker *w, int k, const x_vec *v, const uint32_t *dim_row
 static int group_vector(x_worker *w, const x_vec *v, const uint32_t *dim_row)
 {
     if (set_aside_if_large(w)) return -1;
-    for (int k = 0; k < w->x->nkeys; k++) read_key(w, k, v, dim_row, &w->raw[k]);
+    for (int k = 0; k < w->x->nkeys; k++) brw_x_read_key(w, k, v, dim_row, &w->raw[k]);
     return find_groups(w, w->raw, v->n, w->gid) || brw_x_update(w, v, w->gid) ? -1 : 0;
 }
 
@@ -690,11 +729,11 @@ static int group_segments(x_worker *w, bool any)
 int brw_x_group_init(x_worker *w)
 {
     const x_query *x = w->x;
-    size_t nk = (size_t)x->nkeys, width = (size_t)(x->ntok + x->nstr);
-    w->reader = brw_alloc(&w->arena, nk * sizeof *w->reader);
-    w->raw = brw_alloc(&w->arena, nk * sizeof *w->raw);
-    w->code = brw_alloc(&w->arena, nk * sizeof *w->code);
-    w->null = brw_alloc(&w->arena, nk * sizeof *w->null);
+    size_t nk = (size_t)x->nkeys, read = nk + (size_t)x->ndistinct, width = (size_t)(x->ntok + x->nstr);
+    w->reader = brw_alloc(&w->arena, read * sizeof *w->reader);
+    w->raw = brw_alloc(&w->arena, read * sizeof *w->raw);
+    w->code = brw_alloc(&w->arena, read * sizeof *w->code);
+    w->null = brw_alloc(&w->arena, read * sizeof *w->null);
     w->tok = brw_alloc(&w->arena, width * sizeof *w->tok);
     w->runs_of = brw_alloc(&w->arena, nk * sizeof(runs));
     w->seg_val = brw_alloc(&w->arena, nk * sizeof *w->seg_val);
@@ -703,9 +742,8 @@ int brw_x_group_init(x_worker *w)
     w->g.state = brw_alloc(&w->arena, brw_max((size_t)x->nslots, 1) * sizeof *w->g.state);
     if (!w->reader || !w->raw || !w->code || !w->null || !w->tok || !w->runs_of || !w->seg_val || !w->run_val || !w->run_end || !w->g.state)
         return -1;
-    if (nk == 0) return groups_reserve(w, 1);
     for (size_t t = 0; t < width; t++) if (!(w->tok[t] = brw_alloc_raw(&w->arena, VEC * 8))) return -1;
-    for (int k = 0; k < x->nkeys; k++) {
+    for (int k = 0; k < x->nkeys + x->ndistinct; k++) {
         const x_key *key = &x->key[k];
         x_reader *r = &w->reader[k];
         size_t entries = key->dim ? brw_max(x->dim.n, 1) : BRW_MAX_DICT;
@@ -719,6 +757,7 @@ int brw_x_group_init(x_worker *w)
         r->sv = x->dim.str[k];
         r->null = x->dim.null[k];
     }
+    if (nk == 0) return groups_reserve(w, 1);
     forget_maps(w);
     if (!x->direct) return 0;
     size_t size = (size_t)1 << x->tok_bits;
@@ -732,16 +771,16 @@ void brw_x_group_free(x_worker *w)
     for (int s = 0; w->g.state && s < w->x->nslots; s++) free(w->g.state[s]);
     for (x_run *r = w->runs; r; r = r->next) brw_heap_free(&r->best);
     free(w->g.tok);
+    free(w->g.local);
     free(w->g.table);
-    free(w->s.sv);
-    free(w->s.hash);
-    free(w->s.table);
+    brw_x_strings_free(&w->s);
 }
 
 static int begin_groups(x_worker *w)
 {
     w->rg_runs = 0;
-    if (end_loose(w) || open_keys(w) || set_aside_if_large(w)) return -1;
+    w->g.nloose = 0;            /* what happens in a row group depends on nothing before it */
+    if (end_loose(w) || brw_x_open_keys(w) || set_aside_if_large(w) || brw_x_distinct_begin(w)) return -1;
     return w->x->join_col >= 0 ? brw_x_join_begin(w) : 0;
 }
 
@@ -764,8 +803,9 @@ int brw_x_group(x_worker *w)
     bool any;
     memset(w->done, 0, (size_t)x->nslots);
     if (begin_groups(w) || brw_x_agg_open(w, &any) || find_segments(w, w->runs_of)) return -1;
+    any |= x->ndistinct > 0;
     if (w->segs ? group_segments(w, any) : brw_x_walk(w, begin_groups, group_rows)) return -1;
-    return x->ordered ? set_aside(w) : 0;
+    return x->ordered ? end_row_group(w) : 0;
 }
 
 /* ---- the merge ---- */
@@ -776,30 +816,33 @@ typedef struct {
     uint64_t *hash, *table;
     size_t cap, table_cap;
     void **slice;               /* states of a single run */
+    x_part held;                /* with count(distinct): the merged groups */
 } scratch;
 
 typedef struct {
     x_query *x;
     x_run **run;
     size_t nruns, ntasks;
-    scratch *mem;               /* of each worker */
+    scratch *mem;               /* of each worker, or with count(distinct) of each task */
+    uint32_t *base;             /* with count(distinct): the number of the first group of each task */
+    uint64_t **count;           /* and the counts of all groups for each of them */
     int (*take)(x_query *, size_t, const x_part *, void *);
     void *ctx;
 } merge;
 
 static int scratch_reserve(const x_query *x, scratch *m, size_t n)
 {
-    uint64_t size = table_size(n);
+    uint64_t size = brw_x_table_size(n);
     if (n > m->cap) {
         size_t cap = n + n / 4;
-        bool ok = resize(&m->hash, cap, 8) && resize(&m->p.tok, cap * (size_t)x->ntok + 1, 8)
-               && resize(&m->p.str, cap * (size_t)x->nstr + 1, sizeof(brw_sv));
-        for (int s = 0; ok && s < x->nslots; s++) ok = resize(&m->p.state[s], cap, x->slot[s].size);
+        bool ok = brw_x_resize(&m->hash, cap, 8) && brw_x_resize(&m->p.tok, cap * (size_t)x->ntok + 1, 8)
+               && brw_x_resize(&m->p.str, cap * (size_t)x->nstr + 1, sizeof(brw_sv));
+        for (int s = 0; ok && s < x->nslots; s++) ok = brw_x_resize(&m->p.state[s], cap, x->slot[s].size);
         if (!ok) return out_of_memory();
         m->cap = cap;
     }
     if (size > m->table_cap) {
-        if (!resize(&m->table, size, 8)) return out_of_memory();
+        if (!brw_x_resize(&m->table, size, 8)) return out_of_memory();
         m->table_cap = size;
     }
     memset(m->table, 0, size * 8);
@@ -852,10 +895,36 @@ static void place(const x_query *x, scratch *m, uint64_t mask, const x_run *r, s
     }
 }
 
+static void scratch_free(const x_query *x, scratch *m)
+{
+    for (int s = 0; m->p.state && s < x->nslots; s++) free(m->p.state[s]);
+    free(m->p.tok);
+    free(m->p.str);
+    free(m->hash);
+    free(m->table);
+    *m = (scratch){ 0 };
+}
+
+/* The groups of a task are merged. With count(distinct) they wait until the values are counted. */
+static int give(merge *j, size_t task, scratch *m, const x_part *p)
+{
+    if (j->x->ndistinct == 0) return j->take(j->x, task, p, j->ctx);
+    if (p->state != m->slice) memcpy(m->slice, p->state, (size_t)j->x->nslots * sizeof *m->slice);
+    m->held = *p;
+    m->held.state = m->slice;
+    free(m->hash);              /* every task has some at the same time */
+    free(m->table);
+    m->hash = m->table = NULL;
+    m->cap = m->table_cap = 0;
+    return 0;
+}
+
+static inline size_t first_part(const merge *j, size_t task) { return task * PARTS / j->ntasks; }
+
 static int merge_parts(merge *j, size_t task, scratch *m)
 {
     x_query *x = j->x;
-    size_t p0 = task * PARTS / j->ntasks, p1 = (task + 1) * PARTS / j->ntasks, total = 0, filled = 0;
+    size_t p0 = first_part(j, task), p1 = first_part(j, task + 1), total = 0, filled = 0;
     const x_run *last = NULL;
     for (size_t r = 0; r < j->nruns; r++) {
         size_t n = j->run[r]->at[p1] - j->run[r]->at[p0];
@@ -867,29 +936,68 @@ static int merge_parts(merge *j, size_t task, scratch *m)
         size_t at = last->at[p0];
         x_part one = { (uint32_t)total, last->p.tok + at * (size_t)x->ntok, last->p.str + at * (size_t)x->nstr, m->slice };
         for (int s = 0; s < x->nslots; s++) m->slice[s] = (uint8_t *)last->p.state[s] + at * x->slot[s].size;
-        return j->take(x, task, &one, j->ctx);
+        for (uint32_t i = 0; last->merged && i < one.n; i++) last->merged[at + i] = i;
+        return give(j, task, m, &one);
     }
     if (total >= NONE) return brw_fail("a query with more than 4 billion groups");
     if (scratch_reserve(x, m, total)) return -1;
-    uint64_t mask = table_size(total) - 1;
+    uint64_t mask = brw_x_table_size(total) - 1;
     for (size_t r = 0; r < j->nruns; r++) {
         const x_run *run = j->run[r];
         for (size_t at = run->at[p0], end = run->at[p1], n; at < end; at += n) {
             uint32_t gid[VEC], before = m->p.n;
             n = brw_min(VEC, end - at);
             place(x, m, mask, run, at, n, gid);
+            if (run->merged) memcpy(run->merged + at, gid, n * sizeof *gid);
             brw_x_state_init(x, m->p.state, before, m->p.n);
             brw_x_state_merge(x, m->p.state, gid, run->p.state, at, n);
         }
     }
-    return j->take(x, task, &m->p, j->ctx);
+    return give(j, task, m, &m->p);
 }
 
 static void merge_task(void *ctx, size_t task, int worker)
 {
     merge *j = ctx;
     if (atomic_load_explicit(&j->x->failed, memory_order_relaxed)) return;
-    if (merge_parts(j, task, &j->mem[worker])) brw_x_fail(j->x);
+    if (merge_parts(j, task, &j->mem[j->x->ndistinct ? task : (size_t)worker])) brw_x_fail(j->x);
+}
+
+/* Set the last number of each group of a run. */
+static void number_groups(void *ctx, size_t run, int worker)
+{
+    const merge *j = ctx;
+    x_run *r = j->run[run];
+    for (size_t t = 0; t < j->ntasks; t++)
+        for (uint32_t i = r->at[first_part(j, t)]; i < r->at[first_part(j, t + 1)]; i++) r->merged[i] += j->base[t];
+    for (uint32_t i = 0; i < r->p.n; i++) r->number[i] = r->merged[r->number[i]];
+}
+
+static void take_held(void *ctx, size_t task, int worker)
+{
+    const merge *j = ctx;
+    x_query *x = j->x;
+    scratch *m = &j->mem[task];
+    if (m->held.n == 0 || atomic_load_explicit(&x->failed, memory_order_relaxed)) return;
+    for (int d = 0; d < x->ndistinct; d++) m->slice[x->nslots + d] = j->count[d] + j->base[task];
+    if (j->take(x, task, &m->held, j->ctx)) brw_x_fail(x);
+    scratch_free(x, m);
+}
+
+/* All groups are merged: count the values of each, and hand the groups on. */
+static int count_distinct(merge *j)
+{
+    x_query *x = j->x;
+    size_t n = 0;
+    j->base = brw_alloc_raw(&x->arena, j->ntasks * sizeof *j->base);
+    j->count = brw_alloc(&x->arena, (size_t)x->ndistinct * sizeof *j->count);
+    if (!j->base || !j->count) return -1;
+    for (size_t t = 0; t < j->ntasks; t++) { j->base[t] = (uint32_t)n; n += j->mem[t].held.n; }
+    if (n >= NONE) return brw_fail("a query with more than 4 billion groups");
+    brw_parallel(n >= FEW_GROUPS ? x->nthreads : 1, j->nruns, number_groups, j);
+    if (brw_x_distinct_count(x, (uint32_t)n, j->count)) return -1;
+    brw_parallel(x->nthreads, j->ntasks, take_held, j);
+    return 0;
 }
 
 static int by_order(const void *a, const void *b)
@@ -910,7 +1018,7 @@ static int collect_runs(merge *j, size_t *groups)
     x_query *x = j->x;
     size_t n = 0;
     *groups = 0;
-    for (int i = 0; i < x->nworkers; i++) if (x->worker[i]) n += x->worker[i]->g.n;
+    for (int i = 0; i < x->nworkers; i++) if (x->worker[i]) n += x->worker[i]->g.n + brw_x_distinct_pairs(x->worker[i]);
     brw_parallel(n >= FEW_GROUPS ? x->nthreads : 1, (size_t)x->nworkers, end_worker, x);
     if (atomic_load(&x->failed)) return -1;
     n = 0;
@@ -928,21 +1036,16 @@ int brw_x_merge(x_query *x, int (*begin)(x_query *, size_t, void *), int (*take)
     size_t groups;
     if (collect_runs(&j, &groups)) return -1;
     if (groups >= FEW_GROUPS) while (j.ntasks < PARTS && groups / j.ntasks > FEW_GROUPS / 2) j.ntasks *= 2;
-    j.mem = brw_alloc(&x->arena, (size_t)x->nworkers * sizeof *j.mem);
+    size_t nmem = x->ndistinct ? j.ntasks : (size_t)x->nworkers, nslots = (size_t)(x->nslots + x->ndistinct);
+    j.mem = brw_alloc(&x->arena, nmem * sizeof *j.mem);
     if (!j.mem || begin(x, j.ntasks, ctx)) return -1;
-    for (int i = 0; i < x->nworkers; i++) {
-        j.mem[i].p.state = brw_alloc(&x->arena, ((size_t)x->nslots + 1) * sizeof(void *));
-        j.mem[i].slice = brw_alloc(&x->arena, ((size_t)x->nslots + 1) * sizeof(void *));
+    for (size_t i = 0; i < nmem; i++) {
+        j.mem[i].p.state = brw_alloc(&x->arena, (nslots + 1) * sizeof(void *));
+        j.mem[i].slice = brw_alloc(&x->arena, (nslots + 1) * sizeof(void *));
         if (!j.mem[i].p.state || !j.mem[i].slice) return -1;
     }
     brw_parallel(x->nthreads, j.ntasks, merge_task, &j);
-    for (int i = 0; i < x->nworkers; i++) {
-        scratch *m = &j.mem[i];
-        for (int s = 0; s < x->nslots; s++) free(m->p.state[s]);
-        free(m->p.tok);
-        free(m->p.str);
-        free(m->hash);
-        free(m->table);
-    }
-    return atomic_load(&x->failed) ? -1 : 0;
+    bool bad = atomic_load(&x->failed) || (x->ndistinct && count_distinct(&j));
+    for (size_t i = 0; i < nmem; i++) scratch_free(x, &j.mem[i]);
+    return bad || atomic_load(&x->failed) ? -1 : 0;
 }

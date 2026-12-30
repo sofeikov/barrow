@@ -600,11 +600,11 @@ def _aggregate(a: Call) -> expr.Agg:
     x, t = _column(e), e.type
     if a.op in ("sum", "avg") and t not in _INTS and t not in _FLOATS and not t.startswith("DECIMAL("):
         raise Unknown(f"{a.op} of {t}")
-    make = {"count": expr.count, "sum": expr.sum, "avg": expr.avg, "min": expr.min, "max": expr.max}[a.op]
+    make = {"count": expr.count, "count_distinct": expr.count_distinct, "sum": expr.sum, "avg": expr.avg, "min": expr.min, "max": expr.max}[a.op]
     if x is not None:
         return make(Column(x.name))
     if a.op not in ("sum", "avg"):
-        raise Unknown(f"{a.op} of an expression")
+        raise Unknown(f"{'count(DISTINCT)' if a.op == 'count_distinct' else a.op} of an expression")
     if t.startswith("DECIMAL("):        # barrow is exact too, but only when one of the columns is a decimal
         if not any(r.type.startswith("DECIMAL(") for r in _refs(e)):
             raise Unknown(f"{a.op} of exact arithmetic without a decimal column")
@@ -690,7 +690,7 @@ class Groups:
     limit: int | None = None
     offset: int = 0
     computed: list[Call] = field(default_factory=list)      # the keys that are made of others
-    distinct: Ref | None = None                 # the one aggregate is count(DISTINCT this), and there are no keys
+    distinct: Ref | None = None                 # the one aggregate is count(DISTINCT this), and there are no keys: then this is a key
     arguments: dict | None = None
 
     @property
@@ -743,8 +743,13 @@ class _Translation:
         on = _column(_bind(c["left"], a.cols)), _column(_bind(c["right"], b.cols))
         if c["comparison"] != "COMPARE_EQUAL" or None in on:
             raise Unknown("a join on something other than equal columns")
-        r.on = on
+        r.on = self._keys(on)
         return r
+
+    def _keys(self, on):
+        if any(x.type in _FLOATS for x in on):
+            raise Unknown("a join on floats")
+        return on
 
     def logical_cross_product(self, n, left, right) -> Rows:
         """FROM a, b. A filter above it may say which columns are equal."""
@@ -770,7 +775,7 @@ class _Translation:
                     if len(r.tables) > 1 and not r.on and isinstance(e, Call) and e.op == "=":
                         on = _column(e.args[0]), _column(e.args[1])
                         if None not in on and on[0].side != on[1].side:
-                            r.on = on
+                            r.on = self._keys(on)
                             continue
                     side, c = _condition(e)
                     r.where[side] = r.where[side] & c if side in r.where else c
@@ -816,11 +821,13 @@ class _Translation:
             if e["type"] != "BOUND_AGGREGATE" or e.get("aggregate_type") not in ("NON_DISTINCT", "DISTINCT"):
                 raise Unknown(f"{e['type']} of type {e.get('aggregate_type')}")
             _only(e, *_FUNCTION, "aggregate_type")
-            aggs.append(Call(name, _type(e["return_type"]), [_bind(x, r.cols) for x in e["children"]]))
             if e["aggregate_type"] == "DISTINCT" and name not in ("min", "max"):
-                distinct = _column(aggs[-1].args[0])
-                if name != "count" or keys or len(n["expressions"]) > 1 or distinct is None:
-                    raise Unknown(f"{name}(DISTINCT){' by groups' * bool(keys)}")
+                if name != "count":
+                    raise Unknown(f"{name}(DISTINCT)")
+                name = "count_distinct"
+            aggs.append(Call(name, _type(e["return_type"]), [_bind(x, r.cols) for x in e["children"]]))
+        if not keys and len(aggs) == 1 and aggs[0].op == "count_distinct":
+            distinct = _column(aggs[0].args[0])
         g = self._groups(r, [_bind(e, r.cols) for e in keys], aggs)
         g.distinct = distinct
         return g

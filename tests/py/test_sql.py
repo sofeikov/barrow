@@ -128,6 +128,11 @@ BARROW = [
     "SELECT count(DISTINCT k) FROM trips",
     "SELECT count(DISTINCT z.name) AS n FROM trips t JOIN zones z ON t.k = z.k WHERE t.y > 1 ORDER BY n LIMIT 5",
     "SELECT z.name, count(t.k), count(z.k) FROM trips t JOIN zones z ON t.k = z.k GROUP BY z.name",         # the key is never null
+    "SELECT g, count(DISTINCT k) FROM trips GROUP BY g",
+    "SELECT g, count(DISTINCT x), count(DISTINCT name), sum(x), min(name), count(DISTINCT x) FROM trips GROUP BY g ORDER BY 2 DESC, 1 LIMIT 3",
+    "SELECT count(DISTINCT k), sum(k), count(DISTINCT k::BIGINT), min(DISTINCT x) FROM trips",
+    "SELECT z.name, count(DISTINCT t.g) FROM trips t JOIN zones z ON t.k = z.k GROUP BY z.name",
+    "SELECT t.g, count(DISTINCT z.k), max(z.w) FROM trips t JOIN zones z ON t.k = z.k GROUP BY t.g",
 ]
 BOTH = [
     "SELECT g, count(*) AS n FROM trips GROUP BY g HAVING n > 100 AND min(k) = 0",
@@ -138,12 +143,13 @@ BOTH = [
     "SELECT g FROM trips GROUP BY g HAVING g IN ('p', 'q') OR g IS NULL",
     "SELECT x, f, count(*) FROM trips GROUP BY x, f HAVING x > 0 AND f < 2.5 OR f IN (0, 1) OR x IS NULL",
     "SELECT count(DISTINCT x) + 1, count(DISTINCT x) > 5 FROM trips WHERE k > 1 HAVING count(DISTINCT x) > 2",
+    "SELECT g, count(*) / count(DISTINCT name) FROM trips GROUP BY g HAVING count(DISTINCT k) > 2 ORDER BY 2, 1",
     "SELECT sum(d) * 1.1, sum(d) - min(d), -sum(d), sum(s) * 1.5, sum(k) // 3, count(*) % 7, sum(y)::float, max(name) || 'x', upper(min(g)) FROM trips",
 ]
 DUCKDB = {
     "SELECT median(k) FROM trips": "the aggregate median",
-    "SELECT g, count(DISTINCT k) FROM trips GROUP BY g": "count(DISTINCT) by groups",
-    "SELECT count(DISTINCT k), sum(k) FROM trips": "count(DISTINCT)",
+    "SELECT count(DISTINCT k % 3) FROM trips": "count(DISTINCT) of an expression",
+    "SELECT count(DISTINCT t.g), count(DISTINCT z.name) FROM trips t JOIN zones z ON t.k = z.k": "columns of both tables",
     "SELECT sum(DISTINCT k) FROM trips": "sum(DISTINCT)",
     "SELECT DISTINCT g FROM trips LIMIT 10": "the first different values",
     "SELECT sum(strlen(name)), sum(k) FROM trips": "sum of strlen",
@@ -175,6 +181,8 @@ DUCKDB = {
     "SELECT count(*) FROM trips t JOIN zones z ON t.k = z.k AND t.name = z.name": "a join on several columns",
     "SELECT count(*) FROM trips t, zones z": "a join without a column on each side",
     "SELECT count(*) FROM trips t JOIN zones z ON t.k > z.k": "a join",
+    "SELECT count(*) FROM trips t JOIN zones z ON t.f = z.w": "a join on floats",
+    "SELECT t.g, count(*) FROM trips t, zones z WHERE t.k = z.w GROUP BY t.g": "a join",
     "SELECT sum(t.y), max(z.w) FROM trips t JOIN zones z ON t.k = z.k": "columns of both tables",
     "SELECT count(*) FROM trips t JOIN trips v ON t.k = v.k JOIN zones z ON z.k = t.k": "a join of more than two files",
     "SELECT count(*) FROM trips WHERE k IN (SELECT k FROM zones)": "a join",
@@ -324,7 +332,7 @@ def test_keys_with_one_name(both):
 
 # ---- random queries ----
 
-ABOVE = ["count(*)", "count({a})", "sum({n})", "avg({n})", "min({a})", "max({a})", "count(DISTINCT {a})", "sum(s + {c})", "sum(y * {c})", "sum(y * (1 - y / 4))", "sum(d * (1 - d4))", "sum(d * 2)", "sum(k * s)", "sum(y / x)",
+ABOVE = ["count(*)", "count({a})", "sum({n})", "avg({n})", "min({a})", "max({a})", "count(DISTINCT {a})", "count(DISTINCT {a})", "count(DISTINCT {a})", "count(DISTINCT {a}) * 2 + count(DISTINCT {n})", "sum(s + {c})", "sum(y * {c})", "sum(y * (1 - y / 4))", "sum(d * (1 - d4))", "sum(d * 2)", "sum(k * s)", "sum(y / x)",
          "count(1)", "avg(y + 1)", "count(*) + 1", "sum(k) / count(*)", "round(avg(y), 1)", "max(k) - min(k)", "sum(CASE WHEN k > 3 THEN 1 ELSE 0 END)", "count(*) FILTER (WHERE k > 3)", "min(y) IS NULL", "sum(k)::int", "sum(s) * 1.5",
          "sum(s * 1.5)", "sum(d) * 1.1", "sum(d) / count(*)", "sum(d) - min(d)", "round(sum(d), 1)", "coalesce(sum({n}), 0)", "sum(d * s)", "avg(d * 2)", "sum(d + d4)", "abs(min(i))", "sum(d - 1.25)", "greatest(max(k), 3)",
          "sum(x) > 2 AND count(*) > 1", "count(*) % 7", "sum(k) // 3", "-sum(d)", "sum(-y)", "sum(y)::float", "max(ts)::date", "sum(s::double)", "min(k::bigint)", "CAST(avg(k) AS INTEGER)", "max(name) || 'x'", "upper(min(g))"]
@@ -359,7 +367,7 @@ def aggregate(r: random.Random, i: int) -> str:
 
 def joined(r: random.Random) -> str:
     keys = r.choice([["z.name"], ["t.g"], ["z.name", "t.g"], []])
-    aggs = [r.choice(["count(*)", "sum(t.y)", "min(t.da)", "max(z.w)", "sum(t.k)", "avg(t.s)"]) for _ in range(2)]
+    aggs = [r.choice(["count(*)", "sum(t.y)", "min(t.da)", "max(z.w)", "sum(t.k)", "avg(t.s)", "count(DISTINCT t.name)", "count(DISTINCT z.name)"]) for _ in range(2)]
     where = r.choice(["", " WHERE t.y > 1", " WHERE z.name <> 'n1' AND t.s < 100", " WHERE z.w > 2.0", " WHERE t.y > z.w", " WHERE t.name LIKE '%a%' OR t.k = 3"])
     text = f"SELECT {', '.join(keys + aggs)} FROM trips t {r.choice(['JOIN', 'INNER JOIN', 'LEFT JOIN'])} zones z ON t.k = z.k{where}"
     places = ", ".join(str(i + 1) for i in range(len(keys)))

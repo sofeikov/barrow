@@ -113,7 +113,7 @@ Such a query is hard for every engine, and the usual reason is memory. The proce
 So barrow does not let a table grow that large, when it sees that the groups do not repeat:
 
 - A thread, which is one of the workers that share a query, looks back when it has 32,768 groups. If a group has fewer than four rows on average, the table saves little work. The thread puts it aside and starts with an empty one. A table with 32,768 groups needs 0.5 MB for its boxes.
-- If there were hardly any repeated keys at all, the thread stops looking. It takes each further row of the row group as a group of its own.
+- If there were hardly any repeated keys at all, the thread stops looking for a while. It takes about 100,000 further rows of the row group as groups of their own, and then it looks again.
 - Now one key can be in several of the tables that were put aside, and these groups must be joined at the end. So each table is sorted into 256 parts by the first bits of the hash. The same key always has the same hash, so it is always in the same part. At the end each part is put together alone. Of 2,000,000 groups, a part has about 8,000, and they fit into the cache.
 
 This makes such a query bearable, not fast. On one thread Q32 takes [[ q.cb32.t1.new | ms ]] in barrow and [[ q.cb32.t1.native | ms ]] in DuckDB from its own file. Compare this with a query that has few groups. `taxi2` has [[ data.engine.groups.taxi2.rows | n ]] rows, seven times as many. It puts them into [[ data.engine.groups.taxi2.groups ]] groups, and takes only [[ q.taxi2.t1.new | ms ]] in barrow. (These files were written with `text="[[ data.run.text ]]"`, and barrow compares the checksum of all data that it reads.)
@@ -123,6 +123,49 @@ This makes such a query bearable, not fast. On one thread Q32 takes [[ q.cb32.t1
 Most of these queries end with `ORDER BY c DESC LIMIT 10`. Nobody reads two million groups. To sort all of them for ten would be a waste. The groups are put together in parts, as above. In each part, barrow keeps the ten best groups seen so far. It compares each new group with the worst of the ten. Nearly all groups lose this one comparison and are gone. At the end, the best ten of all parts are the result.
 
 A query of barrow can sort groups only by a result or a key, and it never sorts plain rows. Without `order_by` and `limit`, up to 16,384 groups come out sorted by their keys, and the order of more groups is not defined.
+
+## How many different ones?
+
+"How many different users came from each region?" In SQL this is `count(distinct user)`. A count of rows needs one number for each group. This one needs a memory: a user who comes back must not be counted again.
+
+So beside its groups, barrow keeps a set of pairs. A pair is the number of a group, and a value. Take these five rows, grouped by the city:
+
+| Row | City | Group | User | Pair | New? |
+|---|---|---:|---|---|---|
+| 1 | Lima | 0 | ann | (0, ann) | yes |
+| 2 | Oslo | 1 | bob | (1, bob) | yes |
+| 3 | Lima | 0 | ann | (0, ann) | no |
+| 4 | Lima | 0 | bob | (0, bob) | yes |
+| 5 | Oslo | 1 | bob | (1, bob) | no |
+
+Three pairs are left. Two of them have group 0, so Lima had two different users, and Oslo had one. The set is a hash table of its own, and a pair has 16 bytes in it. A text is a number there too, as in a key.
+
+A hash table puts each pair at a place that is computed from its bits. That has a trap. The floats 1.0, 2.0 and 3.0 differ only in their first bits, and the last bits are all zero. A simple formula sends thousands of such numbers to the same few places, and then each search is long. It took 100 times longer in the first version. Now the formula multiplies to 128 bits and folds the two halves together, so that every bit of the value changes the place.
+
+```python
+import barrow as bw
+import pyarrow as pa
+
+visits = pa.table({
+    "city": ["Lima", "Oslo", "Lima", "Lima", "Oslo"],
+    "user": ["ann", "bob", "ann", "bob", "bob"],
+})
+bw.write_table(visits, "visits.brw")
+with bw.open("visits.brw") as f:
+    result = f.query([bw.count(), bw.count_distinct("user")],
+                     group_by="city")
+for row in result.to_pylist():
+    print(row)
+```
+
+```text
+{'city': 'Lima', 'count': 3, 'count_distinct_user': 2}
+{'city': 'Oslo', 'count': 2, 'count_distinct_user': 1}
+```
+
+Could the counts of two threads be added at the end? No. If one thread saw ann in Lima and another one did too, 1 + 1 would be wrong. So the threads must bring their pairs together, and not their counts. There can be millions of pairs, and the same trick as above keeps them in the cache. A thread puts a large set aside, sorted into 256 parts by a hash of the city and the user. The same pair is in the same part for every thread. So each part is put together alone, and each pair that is left adds one to its group.
+
+The pairs lie beside the groups, and not in them. The other results of the query, such as a sum of floats, are the same with and without the count. And a query may count several columns, each with a set of its own ([decision 105](/decisions/#n105)).
 
 ## A join in small steps
 
@@ -241,7 +284,7 @@ DuckDB agrees with most of this, but not with all. For the last filter it counts
 
 ## What a query cannot say
 
-The query language of barrow is small. It has filters with "and", "or" and "not", the five aggregates, simple arithmetic inside of them, groups by columns, one join, and an order of the groups with a limit. It has no `HAVING`, no `OFFSET`, no `count(DISTINCT …)`, no groups by a computed value, no comparison of two columns, and no sorting of plain rows. 17 of the 43 queries of ClickBench need something that barrow cannot say, and 4 more run here in a simpler form.
+The query language of barrow is small. It has filters with "and", "or" and "not", the six aggregates, simple arithmetic inside of them, groups by columns, one join, and an order of the groups with a limit. It has no `HAVING`, no `OFFSET`, no groups by a computed value, no comparison of two columns, and no sorting of plain rows. 9 of the 43 queries of ClickBench need something that barrow cannot say, and 4 more run here in a simpler form.
 
 For all of these, there is [SQL](/report/sql/). `bw.sql` lets barrow do what it can of a query, and DuckDB does the rest.
 
