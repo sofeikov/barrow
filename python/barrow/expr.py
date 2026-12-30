@@ -85,14 +85,12 @@ def any_of(conditions: list[Condition]) -> Condition:
 
 
 def _joined(op: int, conditions: list[Condition]) -> Condition:
-    if len(conditions) == 1:
-        return conditions[0]
     steps, n = [], 0
     for c in conditions:
         _, last, count = c.steps[-1]        # a & b & c is one AND of three
         steps += c.steps[:-1] if last == op else c.steps
         n += count if last == op else 1
-    return Condition((*steps, (None, op, n)))
+    return Condition(tuple(steps) if n == 1 else (*steps, (None, op, n)))
 
 
 class Column(Expr):

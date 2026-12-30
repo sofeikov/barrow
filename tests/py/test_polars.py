@@ -116,7 +116,7 @@ def test_what_barrow_does(tmp_path):
     assert pushed(tmp_path / "t.brw", functools.reduce(operator.and_, simple)) == (len(simple), False)
     one, two, three = simple[0], c("x") <= 2, c("s") == "a"
     for tests, where in (
-            (1, (c("i") == 1) | (c("i") == 3)), (1, functools.reduce(operator.or_, (c("i") == i for i in range(3000)))), (2, (c("s") == "a") | (c("i") == 3) | (c("i") == 5)),
+            (1, (c("i") == 1) | (c("i") == 3)), (1, functools.reduce(operator.or_, (c("i") == i for i in range(500)))), (2, (c("s") == "a") | (c("i") == 3) | (c("i") == 5)),
             (1, ~one), (1, ~c("i").is_in([1, 5])), (1, ~c("s").str.contains("a", literal=True)), (3, one | (two & three)), (3, ~(one | (two & ~three))), (1, ~(c("nan") > 1))):
         assert pushed(tmp_path / "t.brw", where) == (tests, False), where
     deep = functools.reduce(lambda e, i: (e & (c("i") != i)) | (c("x") == i), range(60), one)

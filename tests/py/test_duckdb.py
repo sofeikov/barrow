@@ -108,27 +108,33 @@ def filters(draw, table: pa.Table, known: dict[str, tuple[str, list[str]]], para
 
 
 @st.composite
-def queries(draw, table: pa.Table, known) -> tuple[str, dict]:
+def queries(draw, table: pa.Table, known) -> tuple[str, str, dict]:
+    """A query, a LIMIT that may follow it, and its constants."""
     params: dict = {}
     where = draw(st.just("") | filters(table, known, params).map("WHERE {}".format))
     names = draw(st.lists(st.sampled_from(table.column_names), min_size=1, unique=True))
     # As text, NaN is equal to itself, and -0.0 is not 0.0.
     what = draw(st.sampled_from([", ".join(f"{x}::VARCHAR" for x in names)] * 2 + ["count(*)", "1"]))
-    return f"SELECT {what} FROM {{}} {where} {draw(st.sampled_from(['', '', '', 'LIMIT 3', 'LIMIT 2000 OFFSET 5']))}", params
+    return f"SELECT {what} FROM {{}} {where}", draw(st.sampled_from(["", "", "", "LIMIT 3", "LIMIT 2000 OFFSET 5"])), params
 
 
-def check(tmp_path_factory, table: pa.Table, rg_rows: int, threads: int, data):
-    con, _ = connect(tmp_path_factory.getbasetemp() / "d.brw", table, rg_rows, threads)
+def check(tmp_path_factory, table: pa.Table, rg_rows: int, threads: int, data, whole: bool):
+    """`whole`: barrow has to test all that DuckDB hands over."""
+    con, bridge = connect(tmp_path_factory.getbasetemp() / "d.brw", table, rg_rows, threads)
     known = {}
     for x, kind, *_ in con.execute("DESCRIBE own").fetchall():
         known[x] = kind, [v for v, in con.execute(f"SELECT DISTINCT {x}::VARCHAR FROM (SELECT {x} FROM own WHERE {x} IS NOT NULL LIMIT 200) ORDER BY 1 LIMIT 5").fetchall()]
     for _ in range(3):
-        agree(con, *data.draw(queries(table, known)))
+        sql, limit, params = data.draw(queries(table, known))
+        # DuckDB may look up the constants of a long list with a hash join. That mixes the rows, of any dataset.
+        joins = "Join" in con.execute("EXPLAIN " + sql.format("bridge"), params).fetchall()[0][1]
+        agree(con, f"{sql} {'ORDER BY ALL' if joins else ''} {limit}", params)
+        assert not whole or bridge.last_scan is None or bridge.last_scan.rest is None, bridge.last_scan
     con.close()
 
 
 def random(examples):
-    return settings(max_examples=examples, deadline=None)(given(table=tables(), rg_rows=RG_ROWS, threads=st.sampled_from([1, 4]), data=st.data())(check))
+    return settings(max_examples=examples, deadline=None)(given(table=tables(), rg_rows=RG_ROWS, threads=st.sampled_from([1, 4]), data=st.data(), whole=st.just(True))(check))
 
 
 test_filters = random(100)
@@ -145,7 +151,7 @@ def partly(examples):
     def check_partly(tmp_path_factory, known, table, rg_rows, threads, data):
         with pytest.MonkeyPatch.context() as patch:
             knows(patch, *known)
-            check(tmp_path_factory, table, rg_rows, threads, data)
+            check(tmp_path_factory, table, rg_rows, threads, data, whole=False)
     names = st.lists(st.sampled_from(sorted(bw.duckdb._COMPARE)), max_size=4, unique=True)
     return settings(max_examples=examples, deadline=None)(given(known=names, table=tables(), rg_rows=RG_ROWS, threads=st.sampled_from([1, 4]), data=st.data())(check_partly))
 
@@ -175,7 +181,7 @@ def sample(tmp_path_factory):
 @pytest.mark.parametrize("tests, where", [
     *[(1, w) for w in (
         "i = 1", "i <> 1", "1 < i", "i + 1 = 2", "i::BIGINT = 1", "i IN (1, 5)", "i = 1 OR i = 3", "i IN (1, 2) OR i = 3", "i IS NULL", "i IS NOT NULL", "NOT (i = 1)",
-        "x = 1", "x < 2", "x <= 2", "x IN (1, 7)", "x IN (0, 1)", "x = 1 OR x = 0", "g = 0.1", "g IN (0.1, 1)", "s = 'a'", "s <> ''", "s > 'a'", "s IN ('a', 'b')", "s IS NULL", "b = 'a'::BLOB", "b >= '\\x00'::BLOB",
+        "x = 1", "x < 2", "x <= 2", "x IN (1, 7)", "x IN (0, 1)", "x IN (0.0)", "x = 1 OR x = 0", "g = 0.1", "g IN (0.1, 1)", "s = 'a'", "s <> ''", "s > 'a'", "s IN ('a', 'b')", "s IS NULL", "b = 'a'::BLOB", "b >= '\\x00'::BLOB",
         "o = true", "d = DATE '2020-01-01'", "us > TIMESTAMP '2019-01-01'", "ms = TIMESTAMP '2020-01-01'", "ms > TIMESTAMP '2019-12-31 23:59:59.9995'", "ms < '2020-01-02'", "ms > TIMESTAMP_MS '2019-01-01'",
         "sec >= DATE '2020-01-01'", "sec <> TIMESTAMP '2020-01-01 00:00:00.5'", "sec IN (TIMESTAMP '2020-01-01', TIMESTAMP '2020-01-01 00:00:00.5')", "z = TIMESTAMPTZ '2020-01-01 00:00:00+00'", "h > TIME '04:00:00'")],
     *[(1, w) for w in ("i NOT IN (1, 5)", f"i NOT IN {tuple(range(3, 200))}", "NOT (i IN (1, 2, 3))", "s NOT IN ('a', 'b')", "sec NOT IN (TIMESTAMP '2020-01-01', TIMESTAMP '2020-01-01 00:00:00.5')")],
@@ -224,13 +230,14 @@ def test_expressions(tmp_path):
     whole = [
         (1, x > 5.0), (1, x != 1.0), (1, x == np.nan), (1, big), (1, pc.field("t") == pa.scalar(START, pa.timestamp("ms"))), (1, ~big), (1, ~(x > 5.0)), (1, ~~(x <= 5.0)), (1, ~(x == np.nan)), (1, ~(x != np.nan)),
         (1, i.is_valid()), (1, ~i.is_valid()), (1, ~i.is_null()), (2, big | (x < 5.0)), (2, ~(big | (x < 5.0))), (2, ~(big & (x < 5.0))), (3, ~(big & ~((x < 5.0) | (s == "a")))),
+        (0, pc.scalar(True)), (0, pc.scalar(False)), (1, big | pc.scalar(False)), (1, big | pc.scalar(True)), (1, ~(big & pc.scalar(True))), (0, ~(pc.scalar(False) | pc.scalar(False))),
         # Not null but false when i is null, so ~ of it is true.
         (2, listed), (2, ~listed), (3, ~listed & (x < 5.0)), (4, ~(listed | (x < 5.0) | s.is_null())), (3, ~(listed & big)),
     ]
     part = [
         (0, x.isin([1.0, np.nan])), (0, x.is_null(nan_is_null=True)), (0, i > 1), (0, pc.less(pc.scalar(int32(1)), i)), (0, ~i.isin([1])), (0, i.isin([1, None])), (0, i + 1 > 2), (0, i > x), (0, pc.starts_with(s, "a")),
         (1, big & (i > x)), (0, big | (i > x)), (0, ~(big & (i > x))), (0, ~(big | (i > x))), (2, (big & (i > x)) | (s == "b")), (1, ~big & ~(i > x)),
-        (0, i == pa.scalar(None, pa.int32())), (0, i.cast(pa.string()) == "1"), (0, pc.scalar(True)), (0, pc.scalar(False)),
+        (0, i == pa.scalar(None, pa.int32())), (0, i.cast(pa.string()) == "1"), (0, pc.scalar(pa.scalar(None, pa.bool_()))), (1, big & pc.scalar(pa.scalar(None, pa.bool_()))),
     ]
     for all_of_it, cases in ((True, whole), (False, part)):
         for tests, e in cases:

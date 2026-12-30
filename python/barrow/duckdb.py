@@ -102,6 +102,8 @@ class Dataset(pyarrow.dataset.Dataset):
                 inner, whole = self._condition(inner, depth + 1, valid)
                 if whole:
                     return ~inner, True
+            case pa.BooleanArray() as constant if not constant.null_count:      # an AND of nothing is true, and an OR of nothing false
+                return Condition(((None, _lib.OP_AND if constant[0].as_py() else _lib.OP_OR, 0),)), True
             case ["is_valid", str(x)]:
                 return _test(x, _lib.OP_NOT_NULL), True
             case ["is_null", str(x), options] if not options[0]["nan_is_null"].as_py():
@@ -112,7 +114,7 @@ class Dataset(pyarrow.dataset.Dataset):
                     found = _test(x, _lib.OP_IN, values)
                     return found if x == valid else found & _test(x, _lib.OP_NOT_NULL), True       # false for a null
             case ["if_else", ["is_valid", str(x)], inner, pa.Array() as other] if other.null_count:
-                # x IN (...), written so that a null gives null. A zero is not in the list, but before it: x = 0 OR ...
+                # x IN (...), written so that a null gives null. A zero is not in the list, but before it: x = 0 OR ... Without others, x = 0 OR false.
                 match self._condition(inner, depth + 1, x):
                     case Condition(steps=((y, _lib.OP_EQ | _lib.OP_IN, _),)) as found, True if x == y:
                         return found, True
