@@ -20,11 +20,10 @@ static int check_column(const brw_file *f, int32_t col, const char *what)
     return 0;
 }
 
-/* The index of a column of the fact table in x->col, or -1. */
-static int use_column(x_query *x, int32_t col, const char *what)
+int brw_x_use_column(x_query *x, int32_t col, const char *what)
 {
     if (check_column(x->f, col, what)) return -1;
-    for (int c = 0; c < x->ncols; c++) if (x->col[c].col == (uint32_t)col) return c;
+    for (int c = 0; c < x->ncols; c++) if (!x->col[c].calc && x->col[c].col == (uint32_t)col) return c;
     x_col *c = &x->col[x->ncols];
     c->col = (uint32_t)col;
     c->type = brw_file_col(x->f, (uint32_t)col);
@@ -32,14 +31,13 @@ static int use_column(x_query *x, int32_t col, const char *what)
     return x->ncols++;
 }
 
-static bool is_number(const brw_col *c) { return c->is_dec || (c->format[1] == 0 && strchr("cCsSiIlLfgbn", c->format[0])); }
-static bool is_float(const brw_col *c) { return c->cls == BRW_CLS_F64 || c->xform == BRW_XF_F32; }
-
-bool brw_x_int_range(const x_query *x, uint32_t col, int64_t *min, int64_t *max)
+bool brw_x_int_range(const x_query *x, int c, int64_t *min, int64_t *max)
 {
     bool any = false;
+    const x_calc *calc = x->col[c].calc;
+    if (calc) { *min = calc->min; *max = calc->max; return true; }
     for (uint32_t i = 0; i < x->nrgs; i++) {
-        const brw_zone *z = brw_file_zone(x->f, x->rgs[i], col);
+        const brw_zone *z = brw_file_zone(x->f, x->rgs[i], x->col[c].col);
         if (!(z->flags & BRW_ZONE_VALID)) continue;
         int64_t mn = (int64_t)z->min, mx = (int64_t)z->max;
         *min = any && *min < mn ? *min : mn;
@@ -47,6 +45,20 @@ bool brw_x_int_range(const x_query *x, uint32_t col, int64_t *min, int64_t *max)
         any = true;
     }
     return any;
+}
+
+const brw_col *brw_x_type(x_query *x, const char *format)
+{
+    brw_col *t = brw_alloc(&x->arena, sizeof *t);
+    return t && brw_col_parse(format, t) == 0 ? t : NULL;
+}
+
+const brw_col *brw_x_decimal(x_query *x, int scale)
+{
+    char *format = brw_alloc(&x->arena, 8);
+    if (!format) return NULL;
+    snprintf(format, 8, "d:38,%d", scale);
+    return brw_x_type(x, format);
 }
 
 /* ---- checking the query ---- */
@@ -66,6 +78,8 @@ static int check_shape(const brw_query *q)
     if (!q->dim && q->ndim_preds) return brw_fail("predicates on a second table, but there is no join");
     for (int i = 0; i < q->nkeys; i++) {
         if (q->keys[i].dim && !q->dim) return brw_fail("key %d is in a second table, but there is no join", i);
+        if (q->keys[i].dim && q->keys[i].expr) return brw_fail("key %d: values are calculated only from columns of the first table", i);
+        if (q->keys[i].expr) continue;
         if (check_column(q->keys[i].dim ? q->dim : q->file, q->keys[i].col, "a key on")) return -1;
     }
     if (q->dim && (check_column(q->file, q->fact_col, "a join on") || check_column(q->dim, q->dim_col, "a join on"))) return -1;
@@ -93,148 +107,30 @@ static int add_preds(x_query *x)
     if (brw_filter_compile(&x->filter, x->f, q->preds, q->npreds, &x->arena) || choose_rgs(x)) return -1;
     x->test_col = brw_alloc(&x->arena, (size_t)x->filter.ntests * sizeof *x->test_col);
     if (!x->test_col) return -1;
-    for (int i = 0; i < x->filter.ntests; i++) if ((x->test_col[i] = use_column(x, x->filter.test[i].col, "a predicate on")) < 0) return -1;
+    for (int i = 0; i < x->filter.ntests; i++) if ((x->test_col[i] = brw_x_use_column(x, x->filter.test[i].col, "a predicate on")) < 0) return -1;
     return 0;
 }
 
 static void read_as_key(x_query *x, int c)
 {
-    if (x->q->flags & BRW_Q_NO_DICT_GROUP) x->col[c].values = true;
+    if (x->col[c].calc) brw_x_use_values(x, c);
+    else if (x->q->flags & BRW_Q_NO_DICT_GROUP) x->col[c].values = true;
     else x->col[c].codes = true;
 }
 
 /* ---- aggregates ---- */
 
-/* A decimal column makes an expression exact, and anything that is a float makes it float64. */
-static bool is_exact(const x_query *x, const x_input *in)
+/* The value that an aggregate or a key reads. */
+static int read_value(x_query *x, int32_t col, const brw_expr *e, int n, const char *kind, int i, x_value *out)
 {
-    bool decimals = false;
-    for (int i = 0; i < in->nexpr; i++) {
-        const x_step *e = &in->expr[i];
-        if (e->op == BRW_X_DIV || e->op == BRW_X_CONST) return false;
-        if (e->op != BRW_X_COL) continue;
-        if (is_float(x->col[e->col].type)) return false;
-        decimals |= x->col[e->col].type->is_dec;
-    }
-    return decimals;
-}
-
-/* The smallest and the largest value that a part of an expression can have, without its point. */
-typedef struct {
-    brw_i128 min, max;
-    int scale;
-} range;
-
-static void widen_range(range *r, brw_i128 v) { r->min = v < r->min ? v : r->min; r->max = v > r->max ? v : r->max; }
-
-/* Note when the range leaves int64, and go on with what is left of it. */
-static void clamp_range(x_input *in, range *r)
-{
-    if (r->min >= INT64_MIN && r->max <= INT64_MAX) return;
-    in->checked = true;
-    r->min = r->min < INT64_MIN ? INT64_MIN : r->min > INT64_MAX ? INT64_MAX : r->min;
-    r->max = r->max > INT64_MAX ? INT64_MAX : r->max < INT64_MIN ? INT64_MIN : r->max;
-}
-
-#define WAY_OUT "a float constant in it makes it float64"
-
-/* Multiply by 10^digits. */
-static int raise_range(x_input *in, range *r, int digits, int64_t *factor)
-{
-    *factor = 1;
-    if (digits > 18) return brw_fail("an expression adds numbers with %d and %d digits behind the point, which are too far apart; " WAY_OUT, r->scale, r->scale + digits);
-    for (int i = 0; i < digits; i++) *factor *= 10;
-    r->min *= *factor;
-    r->max *= *factor;
-    r->scale += digits;
-    clamp_range(in, r);
+    char what[32];
+    snprintf(what, sizeof what, "%s %d", kind, i);
+    if (e) return brw_x_calc(x, e, n, what, out);
+    snprintf(what, sizeof what, "%s on", kind);
+    int c = brw_x_use_column(x, col, what);
+    if (c < 0) return -1;
+    *out = (x_value){ .col = c, .factor = 1, .type = x->col[c].type };
     return 0;
-}
-
-/* Find the scale of each step of an exact expression, and whether every value on the way fits into int64. */
-static int plan_exact(const x_query *x, x_input *in)
-{
-    range s[BRW_X_MAX_DEPTH];
-    int top = 0;
-    in->form = X_I64;
-    in->is_dec = true;
-    for (int i = 0; i < in->nexpr; i++) {
-        x_step *e = &in->expr[i];
-        if (e->op == BRW_X_DEC) { s[top++] = (range){ e->i64, e->i64, e->col }; continue; }
-        if (e->op == BRW_X_COL) {
-            const brw_col *type = x->col[e->col].type;
-            brw_i128 bias = type->xform == BRW_XF_U64 ? (brw_i128)1 << 63 : 0;
-            int64_t mn = 0, mx = 0;
-            brw_x_int_range(x, x->col[e->col].col, &mn, &mx);
-            s[top] = (range){ mn + bias, mx + bias, type->scale };
-            clamp_range(in, &s[top++]);
-            continue;
-        }
-        range *a = &s[top - 2], *b = &s[top - 1], r;
-        if (e->op == BRW_X_MUL) {
-            r = (range){ a->min * b->min, a->min * b->min, a->scale + b->scale };
-            widen_range(&r, a->min * b->max);
-            widen_range(&r, a->max * b->min);
-            widen_range(&r, a->max * b->max);
-            if (r.scale > BRW_MAX_SCALE) return brw_fail("an expression has %d digits behind the point, and there can be %d; " WAY_OUT, r.scale, BRW_MAX_SCALE);
-        } else {
-            int scale = a->scale > b->scale ? a->scale : b->scale;
-            if (raise_range(in, a, scale - a->scale, &e->up_a) || raise_range(in, b, scale - b->scale, &e->up_b)) return -1;
-            r = e->op == BRW_X_ADD ? (range){ a->min + b->min, a->max + b->max, a->scale } : (range){ a->min - b->max, a->max - b->min, a->scale };
-        }
-        clamp_range(in, &r);
-        *a = r;
-        top--;
-    }
-    in->min = (int64_t)s[0].min;
-    in->max = (int64_t)s[0].max;
-    in->scale = (uint8_t)s[0].scale;
-    return 0;
-}
-
-/* Check an expression, and copy it with its columns as indexes in x->col. */
-static int add_expression(x_query *x, const brw_agg *a, x_input *in)
-{
-    int depth = 0;
-    in->expr = brw_alloc_raw(&x->arena, (size_t)a->nexpr * sizeof *in->expr);
-    if (!in->expr) return -1;
-    in->nexpr = a->nexpr;
-    in->form = X_F64;
-    for (int i = 0; i < a->nexpr; i++) {
-        const brw_expr *given = &a->expr[i];
-        x_step *e = &in->expr[i];
-        *e = (x_step){ .op = given->op, .up_a = 1, .up_b = 1 };
-        if (e->op < BRW_X_COL || e->op > BRW_X_DEC) return brw_fail("an expression with the unknown operation %d", e->op);
-        bool joins = e->op >= BRW_X_ADD && e->op <= BRW_X_DIV;
-        if (joins && depth < 2) return brw_fail("an expression with too few operands at step %d", i);
-        depth += joins ? -1 : 1;
-        if (depth > BRW_X_MAX_DEPTH) return brw_fail("an expression that keeps more than %d values at once", BRW_X_MAX_DEPTH);
-        x->depth = (int)brw_max((size_t)x->depth, (size_t)depth);
-        if (e->op == BRW_X_CONST) e->value = given->value;
-        if (e->op == BRW_X_DEC) {
-            if (given->col < 0 || given->col > BRW_MAX_SCALE) return brw_fail("a constant with %d digits behind the point; there can be 0 to %d", given->col, BRW_MAX_SCALE);
-            e->col = given->col;
-            e->i64 = given->i64;
-            brw_x_decimals(&(uint64_t){ (uint64_t)e->i64 }, 1, e->col, &e->value);
-        }
-        if (e->op != BRW_X_COL) continue;
-        if ((e->col = use_column(x, given->col, "an expression on")) < 0) return -1;
-        const x_col *c = &x->col[e->col];
-        in->nullable |= c->nullable;
-        if (!is_number(c->type)) return brw_fail("column '%s' of type '%s' is not a number, as an expression needs", c->type->name, c->type->format);
-    }
-    if (depth != 1) return brw_fail("an expression that leaves %d values and not one", depth);
-    return is_exact(x, in) ? plan_exact(x, in) : 0;
-}
-
-static bool same_input(const x_input *a, const x_input *b)
-{
-    if (a->col != b->col || a->nexpr != b->nexpr) return false;
-    for (int i = 0; i < a->nexpr; i++) {
-        const x_step *p = &a->expr[i], *q = &b->expr[i];
-        if (p->op != q->op || p->col != q->col || p->i64 != q->i64 || brw_f64_bits(p->value) != brw_f64_bits(q->value)) return false;
-    }
-    return true;
 }
 
 /* The index of what the aggregate reads in x->input, or -1. */
@@ -242,23 +138,22 @@ static int add_input(x_query *x, int i)
 {
     static const char *const NAME[] = { "COUNT(*)", "COUNT", "SUM", "MIN", "MAX", "AVG" };
     const brw_agg *a = &x->q->aggs[i];
-    x_input in = { .col = -1 };
-    if (a->expr) {
-        if (a->nexpr <= 0) return brw_fail("aggregate %d: an expression without steps", i);
-        if (add_expression(x, a, &in)) return -1;
-    } else {
-        if ((in.col = use_column(x, a->col, "an aggregate on")) < 0) return -1;
-        const x_col *c = &x->col[in.col];
-        in.nullable = c->nullable;
-        in.form = c->type->cls == BRW_CLS_STR ? X_STR : is_float(c->type) ? X_F64 : X_I64;
-        in.is_dec = c->type->is_dec;
-        in.scale = c->type->scale;
-        if (in.form == X_I64) brw_x_int_range(x, c->col, &in.min, &in.max);
-        if ((a->kind == BRW_AGG_SUM || a->kind == BRW_AGG_AVG) && !is_number(c->type))
-            return brw_fail("%s of column '%s' of type '%s', which is not a number", NAME[a->kind], c->type->name, c->type->format);
+    x_agg *out = &x->agg[i];
+    x_value v;
+    if (read_value(x, a->col, a->expr, a->nexpr, "aggregate", i, &v)) return -1;
+    if ((a->kind == BRW_AGG_SUM || a->kind == BRW_AGG_AVG) && !brw_x_is_number(v.type)) {
+        if (a->expr) return brw_fail("%s of a calculated value of type '%s', which is not a number", NAME[a->kind], v.type->format);
+        return brw_fail("%s of column '%s' of type '%s', which is not a number", NAME[a->kind], v.type->name, v.type->format);
     }
-    for (int k = 0; k < x->ninputs; k++) if (same_input(&x->input[k], &in)) return k;
-    x->input[x->ninputs] = in;
+    out->type = v.type;
+    out->factor = v.factor;
+    out->offset = v.offset;
+    out->scale = v.type->scale;
+    const x_col *c = &x->col[v.col];
+    for (int k = 0; k < x->ninputs; k++) if (x->input[k].col == v.col) return k;
+    x_input *in = &x->input[x->ninputs];
+    *in = (x_input){ .col = v.col, .nullable = c->nullable, .form = c->type->cls == BRW_CLS_STR ? X_STR : brw_x_is_float(c->type) ? X_F64 : X_I64 };
+    if (in->form == X_I64) brw_x_int_range(x, v.col, &in->min, &in->max);
     return x->ninputs++;
 }
 
@@ -283,12 +178,13 @@ static int add_slot(x_query *x, int input, int op)
     return x->nslots++;
 }
 
-static int value_op(const x_query *x, const x_input *in, int kind)
+static bool is_biased(const x_query *x, const x_input *in) { return x->col[in->col].type->xform == BRW_XF_U64; }
+
+/* `minus`: the output is larger when the value is smaller. */
+static int value_op(const x_query *x, const x_input *in, int kind, bool minus)
 {
-    if (kind == BRW_AGG_MIN) return in->form == X_STR ? S_MINS : S_MIN;
-    if (kind == BRW_AGG_MAX) return in->form == X_STR ? S_MAXS : S_MAX;
-    bool biased = in->col >= 0 && x->col[in->col].type->xform == BRW_XF_U64;
-    return in->form == X_F64 ? S_SUMF : sum_fits(x, in) && !biased ? S_SUM64 : S_SUM128;
+    if (kind == BRW_AGG_MIN || kind == BRW_AGG_MAX) return ((kind == BRW_AGG_MIN) != minus ? S_MIN : S_MAX) + (in->form == X_STR ? S_MINS - S_MIN : 0);
+    return in->form == X_F64 ? S_SUMF : sum_fits(x, in) && !is_biased(x, in) ? S_SUM64 : S_SUM128;
 }
 
 /* The slots of one aggregate. An aggregate of a column without nulls needs no count of its own:
@@ -299,80 +195,65 @@ static void add_slots(x_query *x, int i, int input)
     const x_input *in = &x->input[input];
     int rows = in->nullable ? -2 : 0;               /* -2: a slot of its own */
     if (a->kind == BRW_AGG_COUNT) { a->value = rows ? add_slot(x, input, S_COUNT) : 0; return; }
-    a->biased = in->col >= 0 && x->col[in->col].type->xform == BRW_XF_U64 && in->form == X_I64;
-    a->value = add_slot(x, input, value_op(x, in, a->kind));
+    a->biased = is_biased(x, in);
+    a->value = add_slot(x, input, value_op(x, in, a->kind, a->factor < 0));
     a->count = rows ? add_slot(x, input, S_COUNT) : x->count_rows ? 0 : -1;
 }
 
 static bool needs_rows(const x_query *x, int i, const x_input *in)
 {
-    int kind = x->agg[i].kind;
-    if (x->nkeys == 0 || kind == BRW_AGG_COUNT_STAR) return true;
+    const x_agg *a = &x->agg[i];
+    if (x->nkeys == 0 || a->kind == BRW_AGG_COUNT_STAR) return true;
     if (in->nullable) return false;
-    bool u64 = in->col >= 0 && x->col[in->col].type->xform == BRW_XF_U64;
-    return kind == BRW_AGG_COUNT || kind == BRW_AGG_AVG || (kind == BRW_AGG_SUM && u64);
+    return a->kind == BRW_AGG_COUNT || a->kind == BRW_AGG_AVG || (a->kind == BRW_AGG_SUM && (is_biased(x, in) || a->offset != 0));
 }
 
-/* decimal(38, scale), or NULL */
-static const brw_col *decimal_type(x_query *x, int scale)
+/* The type of the output, of an aggregate of values of the type `v`. */
+static const brw_col *agg_type(x_query *x, const brw_col *v, int kind)
 {
-    struct { brw_col type; char format[8]; } *t = brw_alloc(&x->arena, sizeof *t);
-    if (!t) return NULL;
-    snprintf(t->format, sizeof t->format, "d:38,%d", scale);
-    return brw_col_parse(t->format, &t->type) ? NULL : &t->type;
-}
-
-/* The type of an aggregate of values. `own` are int64 and float64. */
-static const brw_col *agg_type(x_query *x, const x_input *in, int kind, const brw_col *own)
-{
-    if (kind == BRW_AGG_AVG) return &own[1];
-    if (kind != BRW_AGG_SUM && in->col >= 0) return x->col[in->col].type;
-    return in->is_dec ? decimal_type(x, in->scale) : &own[in->form == X_F64];
+    if (kind == BRW_AGG_MIN || kind == BRW_AGG_MAX) return v;
+    if (kind == BRW_AGG_SUM && v->is_dec) return brw_x_decimal(x, v->scale);
+    return brw_x_type(x, kind == BRW_AGG_AVG || (kind == BRW_AGG_SUM && brw_x_is_float(v)) ? "g" : "l");
 }
 
 /* Which of the columns whose different values are counted the aggregate reads, or -1. */
 static int add_distinct(x_query *x, int i)
 {
     const brw_agg *a = &x->q->aggs[i];
-    if (a->expr) return brw_fail("aggregate %d: the different values of a column can be counted, but not those of an expression", i);
-    int c = use_column(x, a->col, "an aggregate on");
-    if (c < 0) return -1;
+    x_value v;
+    if (read_value(x, a->col, a->expr, a->nexpr, "aggregate", i, &v)) return -1;
     x_key *key = &x->key[x->nkeys];
-    for (int d = 0; d < x->ndistinct; d++) if (key[d].col == c) return d;
-    const x_col *col = &x->col[c];
-    key[x->ndistinct] = (x_key){ .col = c, .type = col->type, .nullable = col->nullable, .str = col->type->cls == BRW_CLS_STR ? 0 : -1, .bits = 64 };
-    read_as_key(x, c);
+    for (int d = 0; d < x->ndistinct; d++) if (key[d].col == v.col) return d;       /* as many as of x + 1 */
+    const x_col *col = &x->col[v.col];
+    key[x->ndistinct] = (x_key){ .col = v.col, .type = col->type, .nullable = col->nullable, .str = col->type->cls == BRW_CLS_STR ? 0 : -1, .bits = 64 };
+    read_as_key(x, v.col);
     return x->ndistinct++;
 }
 
 static int add_aggs(x_query *x)
 {
-    static const char *const TYPE[] = { "l", "g" };
     const brw_query *q = x->q;
     size_t n = (size_t)q->naggs;
-    brw_col *own = brw_alloc(&x->arena, 2 * sizeof *own);
     int *input = brw_alloc(&x->arena, n * sizeof *input);
     x->input = brw_alloc(&x->arena, n * sizeof *x->input);
     x->agg = brw_alloc(&x->arena, n * sizeof *x->agg);
     x->slot = brw_alloc(&x->arena, (1 + 2 * n) * sizeof *x->slot);
-    if (!own || !input || !x->input || !x->agg || !x->slot || brw_col_parse(TYPE[0], &own[0]) || brw_col_parse(TYPE[1], &own[1])) return -1;
+    if (!input || !x->input || !x->agg || !x->slot) return -1;
     x->naggs = q->naggs;
     x->count_rows = q->nkeys == 0;
     for (int i = 0; i < q->naggs; i++) {
         int kind = x->agg[i].kind = q->aggs[i].kind;
         if (kind < BRW_AGG_COUNT_STAR || kind > BRW_AGG_COUNT_DISTINCT) return brw_fail("aggregate %d: unknown kind %d", i, kind);
         if (kind == BRW_AGG_COUNT_DISTINCT) {
-            if ((input[i] = add_distinct(x, i)) < 0) return -1;
-            x->agg[i].type = &own[0];
+            if ((input[i] = add_distinct(x, i)) < 0 || !(x->agg[i].type = brw_x_type(x, "l"))) return -1;
             continue;
         }
         if (kind != BRW_AGG_COUNT_STAR && (input[i] = add_input(x, i)) < 0) return -1;
         x->count_rows |= needs_rows(x, i, &x->input[input[i]]);
-        const x_input *in = &x->input[input[i]];
         x->agg[i].count = -1;
-        x->agg[i].type = kind == BRW_AGG_COUNT || kind == BRW_AGG_COUNT_STAR ? &own[0] : agg_type(x, in, kind, own);
-        x->agg[i].wide = kind == BRW_AGG_SUM && in->is_dec;
+        x->agg[i].type = agg_type(x, x->agg[i].type, kind);
         if (!x->agg[i].type) return -1;
+        x->agg[i].wide = kind == BRW_AGG_SUM && x->agg[i].type->is_dec;
     }
     if (x->count_rows) x->slot[x->nslots++] = (x_slot){ S_ROWS, 8, -1 };
     for (int k = 0; k < x->ninputs; k++) {
@@ -380,9 +261,7 @@ static int add_aggs(x_query *x)
         in->slot = x->nslots;
         for (int i = 0; i < q->naggs; i++)
             if (x->agg[i].kind != BRW_AGG_COUNT_STAR && x->agg[i].kind != BRW_AGG_COUNT_DISTINCT && input[i] == k) add_slots(x, i, k);
-        bool read = in->slots > 0;
-        if (in->col >= 0) x->col[in->col].values |= read;
-        for (int i = 0; i < in->nexpr; i++) if (in->expr[i].op == BRW_X_COL) x->col[in->expr[i].col].values |= read;
+        if (in->slots > 0) brw_x_use_values(x, in->col);
     }
     for (int d = 0; d < x->ndistinct; d++) x->slot[x->nslots + d] = (x_slot){ S_DISTINCT, 8, -1 };
     for (int i = 0; i < q->naggs; i++) if (x->agg[i].kind == BRW_AGG_COUNT_DISTINCT) x->agg[i].value = x->nslots + input[i];
@@ -425,14 +304,26 @@ static int add_keys(x_query *x)
         x_key *key = &x->key[k];
         key->dim = q->keys[k].dim != 0;
         key->str = -1;
-        key->col = key->dim ? -1 : use_column(x, q->keys[k].col, "a key on");
-        key->type = brw_file_col(key->dim ? q->dim : q->file, (uint32_t)q->keys[k].col);
-        key->nullable = key->dim ? x->dim.null[k] != NULL : x->col[key->col].nullable;
-        if (!key->dim) read_as_key(x, key->col);
+        key->factor = 1;
+        if (key->dim) {
+            key->col = -1;
+            key->type = key->out = brw_file_col(q->dim, (uint32_t)q->keys[k].col);
+            key->nullable = x->dim.null[k] != NULL;
+        } else {
+            x_value v;
+            if (read_value(x, q->keys[k].col, q->keys[k].expr, q->keys[k].nexpr, "key", k, &v)) return -1;
+            key->col = v.col;
+            key->type = x->col[v.col].type;
+            key->out = v.type;
+            key->factor = v.factor;
+            key->offset = v.offset;
+            key->nullable = x->col[v.col].nullable;
+            read_as_key(x, v.col);
+        }
         if (key->type->cls == BRW_CLS_STR) { key->str = x->nstr++; continue; }
         int64_t mn = 0, mx = 0;
-        if (is_float(key->type)) key->bits = key->type->cls == BRW_CLS_F64 ? 64 : 32;
-        else if (key->dim ? dim_range(x, k, &mn, &mx) : brw_x_int_range(x, x->col[key->col].col, &mn, &mx)) {
+        if (brw_x_is_float(key->type)) key->bits = key->type->cls == BRW_CLS_F64 ? 64 : 32;
+        else if (key->dim ? dim_range(x, k, &mn, &mx) : brw_x_int_range(x, key->col, &mn, &mx)) {
             uint64_t span = (uint64_t)mx - (uint64_t)mn;
             key->base = mn;
             key->bits = (uint8_t)(span ? 64 - __builtin_clzll(span) : 0);
@@ -445,18 +336,31 @@ static int add_keys(x_query *x)
     return 0;
 }
 
+/* Make room for the columns that n steps read, and for one that they become. */
+static void count_steps(const brw_expr *e, int n, size_t *cols, int *conds)
+{
+    for (int i = 0; e && i < n; i++) {
+        bool choice = e[i].op == BRW_X_IF;
+        *cols += 1 + (choice && e[i].npreds > 0 ? (size_t)e[i].npreds : 0);
+        *conds += choice;
+    }
+}
+
 static int compile(x_query *x)
 {
     const brw_query *q = x->q;
     size_t most = (size_t)q->npreds + (size_t)q->nkeys + (size_t)q->naggs + 1;
     x->nkeys = q->nkeys;
     x->join_col = -1;
-    for (int i = 0; i < q->naggs; i++) if (q->aggs[i].expr && q->aggs[i].nexpr > 0) most += (size_t)q->aggs[i].nexpr;
+    int conds = 0;
+    for (int i = 0; i < q->naggs; i++) count_steps(q->aggs[i].expr, q->aggs[i].nexpr, &most, &conds);
+    for (int i = 0; i < q->nkeys; i++) count_steps(q->keys[i].expr, q->keys[i].nexpr, &most, &conds);
     x->col = brw_alloc(&x->arena, most * sizeof *x->col);
+    x->cond = brw_alloc(&x->arena, (size_t)conds * sizeof *x->cond);
     x->key = brw_alloc(&x->arena, ((size_t)q->nkeys + (size_t)q->naggs) * sizeof *x->key);
-    if (!x->col || !x->key || add_preds(x)) return -1;
+    if (!x->col || !x->cond || !x->key || add_preds(x)) return -1;
     if (q->dim) {
-        if ((x->join_col = use_column(x, q->fact_col, "a join on")) < 0 || brw_x_dim_load(x)) return -1;
+        if ((x->join_col = brw_x_use_column(x, q->fact_col, "a join on")) < 0 || brw_x_dim_load(x)) return -1;
         x->col[x->join_col].codes = true;
     }
     return add_aggs(x) || add_keys(x) ? -1 : 0;
@@ -464,13 +368,24 @@ static int compile(x_query *x)
 
 /* ---- values of the result ---- */
 
-/* A sum of integers. False when it does not fit into int64. */
+/* A sum of integers. Each value fits into int64, so the sum needs fewer than 128 bits. False when it does not fit into int64. */
 static bool int_sum(const x_query *x, const x_agg *a, const x_part *p, size_t g, brw_i128 *sum)
 {
     const void *state = p->state[a->value];
     *sum = x->slot[a->value].op == S_SUM64 ? ((const int64_t *)state)[g] : ((const brw_i128 *)state)[g];
     if (a->biased) *sum += (brw_i128)((const uint64_t *)p->state[a->count])[g] << 63;
+    if (a->factor != 1) *sum *= a->factor;
+    if (a->offset) *sum += (brw_i128)a->offset * ((const int64_t *)p->state[a->count])[g];
     return *sum >= INT64_MIN && *sum <= INT64_MAX;
+}
+
+static uint64_t float_to_node(const brw_col *type, double v)
+{
+    float f = (float)v;
+    uint32_t bits;
+    if (type->xform != BRW_XF_F32) return brw_f64_bits(v);
+    memcpy(&bits, &f, 4);
+    return bits;
 }
 
 static bool key_cell(const x_query *x, const x_key *k, const x_part *p, size_t g, uint64_t *v, brw_sv *s)
@@ -482,16 +397,9 @@ static bool key_cell(const x_query *x, const x_key *k, const x_part *p, size_t g
     const uint64_t *tok = p->tok + g * (size_t)x->ntok;
     uint64_t field = tok[k->tok] >> k->shift;
     *v = (k->bits < 64 ? field & ((UINT64_C(1) << k->bits) - 1) : field) + (uint64_t)k->base;
+    if (k->type->cls == BRW_CLS_F64) *v = float_to_node(k->out, brw_bits_f64(*v));
+    else *v = *v * (uint64_t)k->factor + (uint64_t)k->offset;
     return !(k->nullable && (tok[k->null_tok] >> k->null_shift & 1));
-}
-
-static uint64_t float_to_node(const brw_col *type, double v)
-{
-    float f = (float)v;
-    uint32_t bits;
-    if (type->xform != BRW_XF_F32) return brw_f64_bits(v);
-    memcpy(&bits, &f, 4);
-    return bits;
 }
 
 static bool is_count(int op) { return op == S_ROWS || op == S_COUNT || op == S_DISTINCT; }
@@ -510,13 +418,13 @@ static bool agg_cell(const x_query *x, const x_agg *a, const x_part *p, size_t g
         *v = brw_f64_bits(a->kind == BRW_AGG_AVG ? d / (double)count : d);
     } else if (op == S_SUM64 || op == S_SUM128) {
         int_sum(x, a, p, g, &sum);
-        const x_input *in = &x->input[x->slot[a->value].input];
-        if (a->kind == BRW_AGG_AVG) { *v = brw_f64_bits((double)sum / ((double)count * brw_pow10[in->scale])); return true; }
+        if (a->kind == BRW_AGG_AVG) { *v = brw_f64_bits((double)sum / ((double)count * brw_pow10[a->scale])); return true; }
         *v = (uint64_t)sum;
         if (a->wide) v[1] = (uint64_t)(sum >> 64);
     } else {
         *v = ((const uint64_t *)state)[g];
-        if (is_float(a->type)) *v = float_to_node(a->type, brw_bits_f64(brw_x_unorder(*v)));
+        if (brw_x_is_float(a->type)) *v = float_to_node(a->type, brw_bits_f64(brw_x_unorder(*v)));
+        else *v = *v * (uint64_t)a->factor + (uint64_t)a->offset;
     }
     return true;
 }
@@ -531,17 +439,20 @@ static bool cell(const x_query *x, int o, const x_part *p, size_t g, uint64_t v[
     return o < x->nkeys ? key_cell(x, &x->key[o], p, g, v, s) : agg_cell(x, &x->agg[o - x->nkeys], p, g, v, s);
 }
 
-static const brw_col *output_type(const x_query *x, int o) { return o < x->nkeys ? x->key[o].type : x->agg[o - x->nkeys].type; }
+static const brw_col *output_type(const x_query *x, int o) { return o < x->nkeys ? x->key[o].out : x->agg[o - x->nkeys].type; }
 
 static int check_sums(const x_query *x, const x_part *p)
 {
     for (int i = 0; i < x->naggs; i++) {
         const x_agg *a = &x->agg[i];
         brw_i128 sum;
-        if (a->kind != BRW_AGG_SUM || a->wide || x->slot[a->value].op != S_SUM128) continue;
-        for (size_t g = 0; g < p->n; g++)
-            if (!int_sum(x, a, p, g, &sum))
-                return brw_fail("the sum of column '%s' does not fit into int64", x->col[x->input[x->slot[a->value].input].col].type->name);
+        if (a->kind != BRW_AGG_SUM || a->wide || x->slot[a->value].op == S_SUMF) continue;
+        if (x->slot[a->value].op == S_SUM64 && a->factor == 1 && a->offset == 0) continue;
+        const char *name = x->q->aggs[i].expr ? NULL : x->col[x->input[x->slot[a->value].input].col].type->name;
+        for (size_t g = 0; g < p->n; g++) {
+            if (int_sum(x, a, p, g, &sum)) continue;
+            return name ? brw_fail("the sum of column '%s' does not fit into int64", name) : brw_fail("the sum of a calculated value does not fit into int64");
+        }
     }
     return 0;
 }
@@ -592,7 +503,7 @@ static uint64_t sort_key(const brw_col *type, uint64_t v, const brw_sv *s)
         return __builtin_bswap64(head);
     }
     if (type->xform == BRW_XF_F32) v = brw_f64_bits(brw_bits_f32(v));
-    if (is_float(type)) v = brw_x_order(v == UINT64_C(1) << 63 ? 0 : v);     /* -0 equals 0 */
+    if (brw_x_is_float(type)) v = brw_x_order(v == UINT64_C(1) << 63 ? 0 : v);     /* -0 equals 0 */
     return v ^ UINT64_C(1) << 63;
 }
 
@@ -933,7 +844,7 @@ static x_worker *new_worker(x_query *x, int number)
     if (!w) { brw_fail("out of memory"); return NULL; }
     w->x = x;
     w->number = number;
-    if (brw_x_scan_init(w) == 0 && brw_x_agg_init(w) == 0 && brw_x_group_init(w) == 0 && brw_x_distinct_init(w) == 0) return w;
+    if (brw_x_scan_init(w) == 0 && brw_x_calc_init(w) == 0 && brw_x_agg_init(w) == 0 && brw_x_group_init(w) == 0 && brw_x_distinct_init(w) == 0) return w;
     free_worker(w);
     return NULL;
 }
@@ -956,6 +867,7 @@ static x_worker *helper(const x_worker *w, int number, int (*begin)(x_worker *))
     memcpy(h->chunk, w->chunk, (size_t)x->ncols * sizeof *h->chunk);
     memcpy(h->done, w->done, (size_t)x->nslots * sizeof *h->done);
     memcpy(h->need, w->need, (size_t)x->ninputs * sizeof *h->need);
+    brw_x_calc_help(h, w);
     return begin(h) ? NULL : h;
 }
 
@@ -1003,7 +915,7 @@ static int order_tasks(x_query *x)
     if (!x->turn) return -1;
     for (uint32_t t = 0; t < x->nrgs; t++) {
         x->turn[t].task = t;
-        for (int c = 0; c < x->ncols; c++) x->turn[t].bytes += brw_chunk_bytes(x->f, x->rgs[t], x->col[c].col);
+        for (int c = 0; c < x->ncols; c++) if (!x->col[c].calc) x->turn[t].bytes += brw_chunk_bytes(x->f, x->rgs[t], x->col[c].col);
     }
     qsort(x->turn, x->nrgs, sizeof *x->turn, by_bytes);
     return 0;

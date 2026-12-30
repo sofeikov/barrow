@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <time.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <sys/resource.h>
@@ -325,6 +326,17 @@ typedef struct {
     size_t nseen, cap;
 } acc;
 
+/* An expression as a tree, and what is known about each step before any row is read. */
+#define MOST_STEPS 48
+typedef struct {
+    const brw_expr *e;         /* NULL: a column */
+    int n, col;
+    int a[MOST_STEPS], b[MOST_STEPS], scale[MOST_STEPS];
+    bool flt[MOST_STEPS], dec[MOST_STEPS], none[MOST_STEPS], text[MOST_STEPS];
+    const char *fmt[MOST_STEPS];
+    bool refused;              /* too many digits */
+} plan;
+
 typedef struct {
     val *key;
     acc *acc;
@@ -344,6 +356,7 @@ typedef struct {
     const table *facts, *dim;
     group *g;
     size_t n, cap, slots, *slot;    /* a hash table of numbers + 1 */
+    plan key[8], agg[8];
     bool overflow;             /* in an exact expression */
 } evaluator;
 
@@ -377,80 +390,174 @@ static group *find_group(evaluator *e, const val *key)
     }
 }
 
-/* The scale of an expression that is computed with decimals, -1 for float64, and -2 when it is refused. */
-static int exact_scale(const table *t, const brw_agg *a)
-{
-    int scale[70], top = 0;
-    bool decimals = false;
-    for (int i = 0; i < a->nexpr; i++) {
-        const brw_expr *x = &a->expr[i];
-        if (x->op == BRW_X_CONST || x->op == BRW_X_DIV) return -1;
-        if (x->op == BRW_X_COL && (is_f64(&t->col[x->col]) || is_f32(&t->col[x->col]))) return -1;
-        decimals |= x->op == BRW_X_COL && t->col[x->col].type.is_dec;
-    }
-    for (int i = 0; decimals && i < a->nexpr; i++) {
-        const brw_expr *x = &a->expr[i];
-        if (x->op == BRW_X_DEC) { scale[top++] = x->col; continue; }
-        if (x->op == BRW_X_COL) { scale[top++] = t->col[x->col].type.scale; continue; }
-        int b = scale[--top], *y = &scale[top - 1], less = *y < b ? *y : b, more = *y < b ? b : *y;
-        *y = x->op == BRW_X_MUL ? *y + b : more;
-        if (x->op == BRW_X_MUL ? *y > 38 : more - less > 18) return -2;
-    }
-    return decimals ? scale[0] : -1;
-}
-
 static bool in_int64(brw_i128 x) { return x >= INT64_MIN && x <= INT64_MAX; }
 
-/* `over` is set when a value on the way leaves int64. */
-static val evaluate_exact(const table *t, const brw_agg *a, size_t row, bool *over)
+static bool same_format(const char *a, const char *b) { return a == b || (a && b && strcmp(a, b) == 0); }
+
+static plan plan_of(const table *t, const brw_expr *e, int n, int32_t col)
 {
-    val stack[70];
-    int top = 0;
-    bool bad = false;
-    for (int i = 0; i < a->nexpr; i++) {
-        const brw_expr *x = &a->expr[i];
-        if (x->op == BRW_X_DEC) { stack[top++] = (val){ .kind = V_INT, .scale = x->col, .i = x->i64 }; continue; }
+    plan p = { .e = e, .n = e ? n : 0, .col = col };
+    int stack[MOST_STEPS], top = 0;
+    NEED(p.n <= MOST_STEPS, "an expression of %d steps", n);
+    for (int i = 0; i < p.n; i++) {
+        const brw_expr *x = &e[i];
+        bool math = x->op >= BRW_X_ADD && x->op <= BRW_X_DIV, two = math || x->op == BRW_X_IF;
+        int b = two ? stack[--top] : 0, a = two || (x->op > BRW_X_NULL && x->op != BRW_X_STR) ? stack[--top] : 0;
+        p.a[i] = a;
+        p.b[i] = b;
+        stack[top++] = i;
         if (x->op == BRW_X_COL) {
-            stack[top] = value_at(&t->col[x->col], row);
-            if (stack[top].kind == V_NULL) return stack[top];
-            bad |= !in_int64(stack[top++].i);
-            continue;
+            const column *c = &t->col[x->col];
+            p.flt[i] = is_f64(c) || is_f32(c);
+            p.text[i] = is_str(c);
+            p.dec[i] = c->type.is_dec;
+            p.scale[i] = c->type.scale;
+            p.fmt[i] = c->format;
         }
-        val b = stack[--top], *y = &stack[top - 1];
-        if (x->op == BRW_X_MUL) { y->i *= b.i; y->scale += b.scale; }
-        else {
-            for (; y->scale < b.scale; y->scale++) { y->i *= 10; bad |= !in_int64(y->i); if (bad) y->i = 0; }
-            for (; b.scale < y->scale; b.scale++) { b.i *= 10; bad |= !in_int64(b.i); if (bad) b.i = 0; }
-            y->i = x->op == BRW_X_ADD ? y->i + b.i : y->i - b.i;
+        if (x->op == BRW_X_CONST) p.flt[i] = true;
+        if (x->op == BRW_X_NULL) p.none[i] = true;
+        if (x->op == BRW_X_STR) p.text[i] = true;
+        if (x->op == BRW_X_DEC) { p.scale[i] = x->col; p.dec[i] = x->col > 0; }
+        if (x->op == BRW_X_TYPE) { p.fmt[i] = x->type; p.flt[i] = strcmp(x->type, "g") == 0; }
+        if (!two) continue;
+        p.flt[i] = p.flt[a] || p.flt[b] || x->op == BRW_X_DIV;
+        p.dec[i] = p.dec[a] || p.dec[b];
+        int more = p.scale[a] > p.scale[b] ? p.scale[a] : p.scale[b], less = p.scale[a] + p.scale[b] - more;
+        if (x->op == BRW_X_IF) {
+            p.none[i] = p.none[a] && p.none[b];
+            p.text[i] = p.text[a] || p.text[b];
+            p.fmt[i] = p.none[a] ? p.fmt[b] : p.none[b] || same_format(p.fmt[a], p.fmt[b]) ? p.fmt[a] : NULL;
         }
-        bad |= !in_int64(y->i);
-        if (bad) y->i = 0;
+        p.scale[i] = x->op == BRW_X_MUL ? p.scale[a] + p.scale[b] : more;
+        p.refused |= x->op == BRW_X_MUL ? p.scale[i] > 38 : !p.none[a] && !p.none[b] && more - less > 18;
     }
-    *over |= bad;
-    stack[0].dec = true;
-    return stack[0];
+    p.refused &= p.n > 0 && !p.flt[p.n - 1];        /* only the whole of an expression can have decimals and no floats */
+    return p;
 }
 
-static val evaluate(const table *t, const brw_agg *a, size_t row, bool *over)
+typedef struct {
+    bool null, bad;            /* bad: it left int64, or its type */
+    brw_i128 i;
+    int scale;
+    double f;
+    brw_sv s;
+} part;
+
+static void raise_part(part *v, int scale)
 {
-    if (!a->expr) return value_at(&t->col[a->col], row);
-    if (exact_scale(t, a) != -1) return evaluate_exact(t, a, row, over);
-    double stack[70];
-    int top = 0;
-    for (int i = 0; i < a->nexpr; i++) {
-        const brw_expr *x = &a->expr[i];
-        if (x->op == BRW_X_CONST) { stack[top++] = x->value; continue; }
-        if (x->op == BRW_X_DEC) { stack[top++] = (double)x->i64 / brw_pow10[x->col]; continue; }
-        if (x->op == BRW_X_COL) {
-            val v = value_at(&t->col[x->col], row);
-            if (v.kind == V_NULL) return v;
-            stack[top++] = as_double(&v);
-            continue;
-        }
-        double b = stack[--top], *y = &stack[top - 1];
-        *y = x->op == BRW_X_ADD ? *y + b : x->op == BRW_X_SUB ? *y - b : x->op == BRW_X_MUL ? *y * b : *y / b;
+    for (; v->scale < scale; v->scale++) { v->i *= 10; v->bad |= !in_int64(v->i); if (v->bad) v->i = 0; }
+}
+
+static int64_t down_div(int64_t a, int64_t b) { return a / b - (a % b < 0); }
+
+/* The calendar of the C library, within 400 years from 1970. */
+static int64_t month_of_day(int64_t day)
+{
+    struct tm tm;
+    int64_t era = down_div(day, 146097);
+    time_t at = (time_t)((day - era * 146097) * 86400);
+    gmtime_r(&at, &tm);
+    return era * 4800 + (tm.tm_year - 70) * 12 + tm.tm_mon;
+}
+static int64_t day_of_month(int64_t month)
+{
+    int64_t era = down_div(month, 4800), m = month - era * 4800;
+    struct tm tm = { .tm_year = (int)(70 + m / 12), .tm_mon = (int)(m % 12), .tm_mday = 1 };
+    return era * 146097 + timegm(&tm) / 86400;
+}
+
+static void check_type(part *v, const char *format, const char *from)
+{
+    brw_col type;
+    NEED(brw_col_parse(format, &type) == 0, "%s", brw_last_error());
+    int bits = type.is_bool ? 1 : type.width * 8 - type.is_signed;
+    brw_i128 most = ((brw_i128)1 << bits) - 1, least = type.is_signed ? -most - 1 : 0;
+    from = from ? from : "";
+    bool day = !strcmp(format, "tdD") || !strcmp(from, "tdD");
+    v->bad |= v->i < least || v->i > most;
+    if (day) v->bad |= v->i >= INT32_MAX || v->i <= -(brw_i128)INT32_MAX;
+    else if (!strncmp(format, "ts", 2) || !strncmp(from, "ts", 2)) v->bad |= v->i >= INT64_MAX || v->i <= -(brw_i128)INT64_MAX;
+}
+
+static bool passes(const table *t, size_t row, const brw_pred *p, int n);
+
+/* The value of step i. `want`: as a double. */
+static part part_of(const plan *p, const table *t, int i, size_t row, bool want)
+{
+    const brw_expr *x = &p->e[i];
+    bool f = p->flt[i] || (want && (x->op <= BRW_X_NULL || x->op == BRW_X_IF));
+    part v = { 0 }, b = { 0 };
+    val c = { .kind = V_INT, .i = x->i64, .scale = x->col };
+    switch (x->op) {
+    case BRW_X_COL:
+        c = value_at(&t->col[x->col], row);
+        v.null = c.kind == V_NULL;
+        if (v.null) return v;
+        if (c.kind == V_STR) v.s = c.s;
+        else if (f) v.f = as_double(&c);
+        else { v.i = c.i; v.scale = c.scale; v.bad = !in_int64(v.i); if (v.bad) v.i = 0; }
+        return v;
+    case BRW_X_CONST: v.f = x->value; return v;
+    case BRW_X_DEC: v.i = x->i64; v.scale = x->col; v.f = as_double(&c); return v;
+    case BRW_X_NULL: v.null = true; return v;
+    case BRW_X_STR: v.s = brw_sv_make(x->str.p, x->str.len); return v;
+    case BRW_X_IF:
+        v = part_of(p, t, passes(t, row, x->preds, x->npreds) ? p->a[i] : p->b[i], row, f);
+        if (!f && !v.null && !p->text[i]) raise_part(&v, p->scale[i]);
+        return v;
+    case BRW_X_TYPE:
+        v = part_of(p, t, p->a[i], row, f);
+        if (!f && !v.null) check_type(&v, x->type, p->fmt[p->a[i]]);
+        break;
+    case BRW_X_BYTES: case BRW_X_CHARS:
+        v = part_of(p, t, p->a[i], row, false);
+        for (uint32_t k = 0; !v.null && k < v.s.len; k++) v.i += x->op == BRW_X_BYTES || (brw_sv_data(&v.s)[k] & 0xc0) != 0x80;
+        break;
+    case BRW_X_IDIV: case BRW_X_MOD: {
+        v = part_of(p, t, p->a[i], row, false);
+        int64_t q = x->col ? (int64_t)v.i / x->i64 : down_div((int64_t)v.i, x->i64);
+        v.i = x->op == BRW_X_IDIV ? q : v.i - (brw_i128)q * x->i64;
+        break;
     }
-    return (val){ .kind = V_FLOAT, .f = stack[0] };
+    case BRW_X_MONTHS: case BRW_X_MONTH_START: {
+        v = part_of(p, t, p->a[i], row, false);
+        int64_t most = x->op == BRW_X_MONTHS ? INT64_C(1) << 40 : INT64_C(1) << 35;
+        if (v.i < -most || v.i > most) { v.bad = true; v.i = 0; }
+        v.i = x->op == BRW_X_MONTHS ? month_of_day((int64_t)v.i) : day_of_month((int64_t)v.i);
+        break;
+    }
+    default:
+        v = part_of(p, t, p->a[i], row, f);
+        b = part_of(p, t, p->b[i], row, f);
+        v.null |= b.null;
+        v.bad |= b.bad;
+        if (f) { v.f = x->op == BRW_X_ADD ? v.f + b.f : x->op == BRW_X_SUB ? v.f - b.f : x->op == BRW_X_MUL ? v.f * b.f : v.f / b.f; return v; }
+        if (v.null) return v;
+        if (x->op == BRW_X_MUL) { v.i *= b.i; v.scale += b.scale; }
+        else {
+            raise_part(&v, p->scale[i]);
+            raise_part(&b, p->scale[i]);
+            v.i = x->op == BRW_X_ADD ? v.i + b.i : v.i - b.i;
+        }
+        v.bad |= b.bad || !in_int64(v.i);
+        if (v.bad) v.i = 0;
+    }
+    if (v.bad) v.i = 0;
+    if (want && !f) v.f = (double)(int64_t)v.i;
+    return v;
+}
+
+static val evaluate(const table *t, const plan *p, size_t row, bool *over)
+{
+    if (!p->e) return value_at(&t->col[p->col], row);
+    int last = p->n - 1;
+    if (p->refused) return (val){ .kind = V_NULL };
+    part v = part_of(p, t, last, row, false);
+    if (v.null) return (val){ .kind = V_NULL };
+    *over |= v.bad;
+    if (p->text[last]) return (val){ .kind = V_STR, .s = v.s };
+    if (p->flt[last]) return (val){ .kind = V_FLOAT, .f = v.f };
+    return (val){ .kind = V_INT, .dec = p->dec[last], .scale = p->scale[last], .i = v.i };
 }
 
 static void add_row(evaluator *e, size_t row, size_t dim_row)
@@ -458,14 +565,12 @@ static void add_row(evaluator *e, size_t row, size_t dim_row)
     const brw_query *q = e->q;
     val key[8];
     for (int k = 0; k < q->nkeys; k++)
-        key[k] = q->keys[k].dim ? value_at(&e->dim->col[q->keys[k].col], dim_row) : value_at(&e->facts->col[q->keys[k].col], row);
+        key[k] = q->keys[k].dim ? value_at(&e->dim->col[q->keys[k].col], dim_row) : evaluate(e->facts, &e->key[k], row, &e->overflow);
     group *g = find_group(e, key);
     for (int i = 0; i < q->naggs; i++) {
         acc *a = &g->acc[i];
         if (q->aggs[i].kind == BRW_AGG_COUNT_STAR) { a->count++; continue; }
-        bool over = false;
-        val v = evaluate(e->facts, &q->aggs[i], row, &over);
-        e->overflow |= over && q->aggs[i].kind != BRW_AGG_COUNT;       /* that needs no values */
+        val v = evaluate(e->facts, &e->agg[i], row, &e->overflow);
         if (v.kind == V_NULL) continue;
         if (q->aggs[i].kind == BRW_AGG_COUNT_DISTINCT) {
             if (a->nseen == a->cap) {
@@ -557,6 +662,8 @@ static answer solve(const brw_query *q, const table *facts, const table *dim, si
     e.g = mem(e.cap * sizeof *e.g);
     e.slot = mem(e.slots * sizeof *e.slot);
     if (q->nkeys == 0) find_group(&e, NULL);
+    for (int k = 0; k < q->nkeys; k++) if (!q->keys[k].dim) e.key[k] = plan_of(facts, q->keys[k].expr, q->keys[k].nexpr, q->keys[k].col);
+    for (int i = 0; i < q->naggs; i++) e.agg[i] = plan_of(facts, q->aggs[i].expr, q->aggs[i].nexpr, q->aggs[i].col);
     for (size_t row = 0; row < facts->n; row++) {
         if (!passes(facts, row, q->preds, q->npreds)) continue;
         r.passed++;
@@ -569,7 +676,7 @@ static answer solve(const brw_query *q, const table *facts, const table *dim, si
         }
     }
     r.overflow = e.overflow;
-    for (int i = 0; i < q->naggs; i++) r.overflow |= q->aggs[i].expr && exact_scale(facts, &q->aggs[i]) == -2;
+    for (int i = 0; i < 8; i++) r.overflow |= e.key[i].refused || e.agg[i].refused;
     r.cell = mem(e.n * (size_t)(r.ncols + 1) * sizeof *r.cell);
     for (size_t g = 0; g < e.n; g++) {
         val *to = r.cell + g * (size_t)(r.ncols + 1);
@@ -633,22 +740,29 @@ static void print_val(const val *v)
     else printf("'%.*s' ", (int)v->s.len, brw_sv_data(&v->s));
 }
 
+static void describe_expr(const brw_query *q, const char *kind, int i, const brw_expr *x, int n)
+{
+    static const char *const NAME[] = { "col", "const", "+", "-", "*", "/", "dec", "null", "div", "mod", "months", "month_start", "bytes", "chars", "if", "str", "type" };
+    if (x) printf(" %s %d:", kind, i);
+    for (const brw_expr *e = x; x && e < x + n; e++) {
+        printf(" %s", NAME[e->op]);
+        if (e->op == BRW_X_COL) printf("(%d %s)", e->col, brw_col_format(q->file, (uint32_t)e->col));
+        if (e->op == BRW_X_CONST) printf("(%.17g)", e->value);
+        if (e->op == BRW_X_DEC || e->op == BRW_X_IDIV || e->op == BRW_X_MOD) printf("(%lld, %d)", (long long)e->i64, e->col);
+        if (e->op == BRW_X_TYPE) printf("(%s)", e->type);
+        if (e->op == BRW_X_STR) printf("(%d bytes)", (int)e->str.len);
+        if (e->op == BRW_X_IF) printf("(%d conditions)", e->npreds);
+    }
+}
+
 static void describe(const brw_query *q)
 {
     printf("  query: threads %d, flags %u, order %d%s, limit %lld;", q->nthreads, q->flags, q->order_by, q->descending ? " desc" : "", (long long)q->limit);
     for (int i = 0; i < q->npreds; i++) printf(" pred(%s %s op %d, %d values)", brw_col_name(q->file, (uint32_t)q->preds[i].col), brw_col_format(q->file, (uint32_t)q->preds[i].col), q->preds[i].op, q->preds[i].nvals);
-    for (int i = 0; i < q->nkeys; i++) printf(" key(%s%d %s)", q->keys[i].dim ? "dim " : "", q->keys[i].col, brw_col_format(q->keys[i].dim ? q->dim : q->file, (uint32_t)q->keys[i].col));
+    for (int i = 0; i < q->nkeys; i++) if (!q->keys[i].expr) printf(" key(%s%d %s)", q->keys[i].dim ? "dim " : "", q->keys[i].col, brw_col_format(q->keys[i].dim ? q->dim : q->file, (uint32_t)q->keys[i].col));
     for (int i = 0; i < q->naggs; i++) printf(" agg(%d of %d %s)", q->aggs[i].kind, q->aggs[i].col, q->aggs[i].col >= 0 ? brw_col_format(q->file, (uint32_t)q->aggs[i].col) : "");
-    for (int i = 0; i < q->naggs; i++) {
-        for (int k = 0; q->aggs[i].expr && k < q->aggs[i].nexpr; k++) {
-            const brw_expr *e = &q->aggs[i].expr[k];
-            if (k == 0) printf(" expr %d:", i);
-            if (e->op == BRW_X_COL) printf(" c%d:%s", e->col, brw_col_format(q->file, (uint32_t)e->col));
-            else if (e->op == BRW_X_CONST) printf(" %.17g", e->value);
-            else if (e->op == BRW_X_DEC) printf(" %llde-%d", (long long)e->i64, e->col);
-            else printf(" %c", "+-*/"[e->op - BRW_X_ADD]);
-        }
-    }
+    for (int i = 0; i < q->nkeys; i++) describe_expr(q, "key", i, q->keys[i].expr, q->keys[i].nexpr);
+    for (int i = 0; i < q->naggs; i++) describe_expr(q, "agg", i, q->aggs[i].expr, q->aggs[i].nexpr);
     if (q->dim) printf(" join %d = %d, %d preds", q->fact_col, q->dim_col, q->ndim_preds);
     printf("\n");
 }
@@ -663,7 +777,7 @@ static val *run_and_check(const brw_query *q, const answer *want, struct ArrowAr
     int bad = brw_query_run(q, out, &schema, &st);
     CHECK((bad != 0) == want->overflow, "%s", bad ? brw_last_error() : "no error");
     if (bad) {
-        CHECK((strstr(brw_last_error(), "fit into int64") || strstr(brw_last_error(), "digits")) && !out->release && !schema.release, "%s", brw_last_error());
+        CHECK((strstr(brw_last_error(), "fit into") || strstr(brw_last_error(), "digits")) && !out->release && !schema.release, "%s", brw_last_error());
         if (failures != before) describe(q);
         return NULL;
     }
@@ -809,28 +923,101 @@ static int random_preds(const table *t, brw_pred *p, constants *k, int tests)
     return n;
 }
 
-static size_t exact_exprs;     /* expressions that were computed with decimals */
-static int random_expr(const table *t, brw_expr *e, bool *exact)
+/* ---- random expressions ---- */
+
+typedef struct {
+    brw_expr e[MOST_STEPS];
+    int n, nconds;
+    brw_pred preds[2][MOST_PREDS];
+    constants consts[2][3];
+} expression;
+
+enum { WANT_INT, WANT_NUMBER, WANT_TEXT, WANT_TIME };
+static size_t exact_exprs, float_exprs, text_exprs, time_exprs;       /* of each kind that were made */
+
+/* A column of table t that is of this kind, or -1. */
+static int32_t column_of(const table *t, int want)
 {
-    int n = 0, depth = 0;
-    int32_t cols[32], nc = 0;
-    bool whole = below(2);             /* no floats, so that decimals are computed as such */
-    for (size_t c = 0; c < t->ncols; c++) {
+    for (int tries = 0; tries < 60; tries++) {
+        size_t c = below(t->ncols);
         const column *k = &t->col[c];
-        if (is_number(k) && !(whole && (is_f64(k) || is_f32(k) || (!k->exact && below(8))))) cols[nc++] = (int32_t)c;
+        bool number = is_number(k), flt = is_f64(k) || is_f32(k);
+        if (number && !flt && !k->exact && below(8)) continue;         /* or most would overflow */
+        if (want == WANT_INT ? number && !flt && !k->type.is_dec : want == WANT_NUMBER ? number : want == WANT_TEXT ? is_str(k) : !number && !is_str(k)) return (int32_t)c;
     }
-    *exact = false;
-    if (nc == 0) return 0;
-    do {
-        if (depth >= 2 && below(2)) { e[n++] = (brw_expr){ .op = BRW_X_ADD + (int)below(whole ? 3 : 4) }; depth--; }
-        else if (below(whole ? 3 : 6) == 0) { e[n++] = (brw_expr){ .op = BRW_X_DEC, .col = (int32_t)below(4), .i64 = (int64_t)below(400) - 100 }; depth++; }
-        else if (!whole && below(3) == 0) { e[n++] = (brw_expr){ .op = BRW_X_CONST, .value = (double)below(5) / 2 - 1 }; depth++; }
-        else { e[n++] = (brw_expr){ .op = BRW_X_COL, .col = cols[below((size_t)nc)] }; depth++; }
-    } while (n < 8);
-    while (depth > 1) { e[n++] = (brw_expr){ .op = BRW_X_ADD + (int)below(3) }; depth--; }
-    *exact = exact_scale(t, &(brw_agg){ .expr = e, .nexpr = n }) >= 0;
+    return -1;
+}
+
+static void put_step(expression *x, brw_expr e) { x->e[x->n++] = e; }
+
+static void random_part(const table *t, expression *x, int want, int depth);
+
+static void random_if(const table *t, expression *x, int want, int depth)
+{
+    static const brw_pred ALWAYS[1];
+    int k = x->nconds++;
+    random_part(t, x, want, depth);
+    if (want != WANT_TIME && below(3)) random_part(t, x, want, depth);
+    else put_step(x, (brw_expr){ .op = BRW_X_NULL });
+    int n = random_preds(t, x->preds[k], x->consts[k], (int)below(4));
+    put_step(x, (brw_expr){ .op = BRW_X_IF, .preds = n ? x->preds[k] : ALWAYS, .npreds = n });
+}
+
+static void random_leaf(const table *t, expression *x, int want)
+{
+    static uint8_t WORDS[] = "a watermel\xc3\xb3n, \xe2\x82\xac 5 and more";
+    int32_t c = below(5) ? column_of(t, want) : -1;
+    if (c >= 0) put_step(x, (brw_expr){ .op = BRW_X_COL, .col = c });
+    else if (want == WANT_TEXT) put_step(x, (brw_expr){ .op = BRW_X_STR, .str = { WORDS, below(sizeof WORDS) } });
+    else if (want == WANT_TIME) { put_step(x, (brw_expr){ .op = BRW_X_DEC, .i64 = (int64_t)below(30000) - 9000 }); put_step(x, (brw_expr){ .op = BRW_X_TYPE, .type = "tdD" }); }
+    else if (want == WANT_NUMBER && below(3) == 0) put_step(x, (brw_expr){ .op = BRW_X_CONST, .value = (double)below(5) / 2 - 1 });
+    else if (below(12) == 0) put_step(x, (brw_expr){ .op = BRW_X_NULL });
+    else put_step(x, (brw_expr){ .op = BRW_X_DEC, .col = want == WANT_INT ? 0 : (int32_t)below(4), .i64 = (int64_t)below(400) - 100 });
+}
+
+static void random_part(const table *t, expression *x, int want, int depth)
+{
+    static const char *const INTS[] = { "c", "C", "s", "S", "i", "I", "l", "b" };
+    static const int64_t BY[] = { 1, 2, 3, 7, 10, 60, 64, 1000, 86400, INT64_C(1) << 31, INT64_C(3600000000), INT64_C(1) << 62, INT64_MAX };
+    if (depth == 0) { random_leaf(t, x, want); return; }
+    if (below(5) == 0 && x->nconds < 2) { random_if(t, x, want, depth - 1); return; }
+    if (want == WANT_TEXT || want == WANT_TIME) { random_leaf(t, x, want); return; }
+    if (want == WANT_NUMBER && below(4) == 0) want = WANT_INT;
+    int op = (int)below(want == WANT_INT ? 9 : 5);
+    if (op < 4) {
+        random_part(t, x, want, depth - 1);
+        random_part(t, x, want, depth - 1);
+        put_step(x, (brw_expr){ .op = op == 3 && want == WANT_INT ? BRW_X_ADD : BRW_X_ADD + op });
+        return;
+    }
+    if (want == WANT_NUMBER) { random_part(t, x, want, depth - 1); put_step(x, (brw_expr){ .op = BRW_X_TYPE, .type = "g" }); return; }
+    if (op == 7) { random_part(t, x, WANT_TEXT, depth - 1); put_step(x, (brw_expr){ .op = BRW_X_BYTES + (int)below(2) }); return; }
+    bool time = op != 5 && below(3) == 0;
+    random_part(t, x, time ? WANT_TIME : WANT_INT, depth - 1);
+    if (time) put_step(x, (brw_expr){ .op = BRW_X_TYPE, .type = "l" });
+    if (op == 5) put_step(x, (brw_expr){ .op = BRW_X_TYPE, .type = INTS[below(4) ? 6 : below(8)] });
+    else if (op == 6) {
+        put_step(x, (brw_expr){ .op = BRW_X_MONTHS });
+        if (below(2)) put_step(x, (brw_expr){ .op = BRW_X_MONTH_START });
+    } else put_step(x, (brw_expr){ .op = BRW_X_IDIV + (int)below(2), .col = (int32_t)below(2), .i64 = BY[below(13)] });
+}
+
+/* `sum`: it must be a number. Sets whether sums of it are exact. */
+static int random_expr(const table *t, expression *x, bool sum, bool *exact)
+{
+    static const int WANT[] = { WANT_INT, WANT_INT, WANT_NUMBER, WANT_NUMBER, WANT_TEXT, WANT_TIME };
+    int want = WANT[below(sum ? 4 : 6)];
+    x->n = x->nconds = 0;
+    memset(x->consts, 0, sizeof x->consts);
+    random_part(t, x, want, 1 + (int)below(3));
+    if (want == WANT_INT && !sum && below(6) == 0) put_step(x, (brw_expr){ .op = BRW_X_TYPE, .type = below(2) ? "tdD" : "tsu:" });
+    const plan p = plan_of(t, x->e, x->n, -1);
+    *exact = !p.flt[x->n - 1];
     exact_exprs += *exact;
-    return n;
+    float_exprs += !*exact;
+    text_exprs += want == WANT_TEXT;
+    time_exprs += want == WANT_TIME;
+    return x->n;
 }
 
 static void random_query(const table *facts, const table *dim, brw_file *f, brw_file *d)
@@ -839,7 +1026,7 @@ static void random_query(const table *facts, const table *dim, brw_file *f, brw_
     constants consts[8];
     brw_key keys[4];
     brw_agg aggs[5];
-    brw_expr exprs[5][16];
+    static expression exprs[9];
     bool sortable[9];
     brw_query q = { .file = f, .preds = preds, .keys = keys, .aggs = aggs, .limit = -1, .order_by = -1 };
     memset(consts, 0, sizeof consts);
@@ -860,9 +1047,14 @@ static void random_query(const table *facts, const table *dim, brw_file *f, brw_
     }
     q.nkeys = (int)below(4);
     for (int i = 0; i < q.nkeys; i++) {
-        keys[i].dim = q.dim && below(2);
+        keys[i] = (brw_key){ .dim = q.dim && below(2) };
         keys[i].col = (int32_t)below(keys[i].dim ? dim->ncols : facts->ncols);
         sortable[i] = true;
+        bool exact;
+        if (keys[i].dim || below(3)) continue;
+        keys[i].col = -1;
+        keys[i].nexpr = random_expr(facts, &exprs[5 + i], false, &exact);
+        keys[i].expr = exprs[5 + i].e;
     }
     q.naggs = (int)below(5) + (q.nkeys == 0);
     for (int i = 0; i < q.naggs; i++) {
@@ -871,8 +1063,12 @@ static void random_query(const table *facts, const table *dim, brw_file *f, brw_
         bool exact = facts->col[col].exact || !(is_f64(&facts->col[col]) || is_f32(&facts->col[col]));
         if ((kind == BRW_AGG_SUM || kind == BRW_AGG_AVG) && !is_number(&facts->col[col])) kind = BRW_AGG_MIN;
         if (kind == BRW_AGG_SUM && facts->col[col].type.width == 8 && !facts->col[col].exact && below(8)) kind = BRW_AGG_AVG;      /* or most would overflow */
-        if (kind != BRW_AGG_COUNT_STAR && kind != BRW_AGG_COUNT_DISTINCT && below(4) == 0) n = random_expr(facts, exprs[i], &exact);
-        aggs[i] = (brw_agg){ .kind = kind, .col = kind == BRW_AGG_COUNT_STAR || n ? -1 : (int32_t)col, .expr = n ? exprs[i] : NULL, .nexpr = n };
+        if (kind != BRW_AGG_COUNT_STAR && below(3) == 0) n = random_expr(facts, &exprs[i], kind == BRW_AGG_SUM || kind == BRW_AGG_AVG, &exact);
+        aggs[i] = (brw_agg){ .kind = kind, .col = kind == BRW_AGG_COUNT_STAR || n ? -1 : (int32_t)col, .expr = n ? exprs[i].e : NULL, .nexpr = n };
+        if (n && i > 0 && aggs[i - 1].nexpr && below(3) == 0 && kind != BRW_AGG_SUM && kind != BRW_AGG_AVG) {     /* the same again */
+            aggs[i].expr = aggs[i - 1].expr;
+            aggs[i].nexpr = aggs[i - 1].nexpr;
+        }
         sortable[q.nkeys + i] = exact || (kind != BRW_AGG_SUM && kind != BRW_AGG_AVG);
     }
     int by = (int)below((size_t)(q.nkeys + q.naggs) + 1) - 1;
@@ -978,7 +1174,7 @@ static void test_failures(void)
     write_table(&t, FACTS, 65536);
     brw_file *f = brw_open(FACTS, 0);
     NEED(f, "%s", brw_last_error());
-    const brw_key key = { 0, 0 };
+    const brw_key key = { .dim = 0, .col = 0 };
     const brw_agg sum = { .kind = BRW_AGG_SUM, .col = 1 }, count = { .kind = BRW_AGG_COUNT_STAR, .col = -1 };
     brw_query q = { .file = f, .keys = &key, .nkeys = 1, .aggs = &sum, .naggs = 1, .order_by = -1, .limit = -1, .nthreads = 8 };
     for (int i = 0; i < 40; i++) {
@@ -987,12 +1183,21 @@ static void test_failures(void)
     }
     const brw_agg some[] = { { .kind = BRW_AGG_COUNT_DISTINCT, .col = 0 }, { .kind = BRW_AGG_COUNT_DISTINCT, .col = 1 }, { .kind = BRW_AGG_COUNT_DISTINCT, .col = 2 } };
     share_all(true);
-    for (int way = 0; way < 4; way++) {             /* one aggregate; three that count values, with and without keys, and by few groups */
-        const brw_key other = { 0, 1 };
-        q.aggs = way ? some : &count;
+    const int64_t ONE = 1;
+    const brw_pred is_one = { .col = 1, .op = BRW_OP_EQ, .nvals = 1, .i64 = &ONE };
+    const brw_expr part[] = { { .op = BRW_X_COL }, { .op = BRW_X_IDIV, .i64 = 7 }, { .op = BRW_X_NULL }, { .op = BRW_X_IF, .preds = &is_one, .npreds = 1 } },
+                   half[] = { { .op = BRW_X_COL, .col = 1 }, { .op = BRW_X_CONST, .value = 0.5 }, { .op = BRW_X_MUL } },
+                   length[] = { { .op = BRW_X_COL, .col = 2 }, { .op = BRW_X_CHARS } },
+                   word[] = { { .op = BRW_X_COL, .col = 2 }, { .op = BRW_X_STR, .str = { (const uint8_t *)"a word that is long", 19 } }, { .op = BRW_X_IF, .preds = &is_one, .npreds = 1 } };
+    const brw_key calculated = { .col = -1, .expr = part, .nexpr = 4 };
+    const brw_agg over[] = { { .kind = BRW_AGG_AVG, .col = -1, .expr = half, .nexpr = 3 }, { .kind = BRW_AGG_COUNT_DISTINCT, .col = -1, .expr = length, .nexpr = 2 },
+                             { .kind = BRW_AGG_MAX, .col = -1, .expr = word, .nexpr = 3 } };
+    for (int way = 0; way < 5; way++) {             /* one aggregate; three that count values, with and without keys, and by few groups; calculated values */
+        const brw_key other = { .dim = 0, .col = 1 };
+        q.aggs = way == 4 ? over : way ? some : &count;
         q.naggs = way ? 3 : 1;
         q.nkeys = way != 2;
-        q.keys = way == 3 ? &other : &key;
+        q.keys = way == 4 ? &calculated : way == 3 ? &other : &key;
         for (int k = 1; k <= (way ? 300 : 200); k++) {
             atomic_store(&until_none, k);
             bool failed = fails(&q, "out of memory"), none = atomic_exchange(&until_none, 0) <= 0;
@@ -1069,7 +1274,7 @@ static void test_many_groups(void)
     NEED(f, "%s", brw_last_error());
     const brw_agg aggs[] = { { .kind = BRW_AGG_COUNT_STAR, .col = -1 }, { .kind = BRW_AGG_SUM, .col = 2 }, { .kind = BRW_AGG_MIN, .col = 1 },
                              { .kind = BRW_AGG_SUM, .col = 3 }, { .kind = BRW_AGG_AVG, .col = 3 } };        /* the last two add floats */
-    static const brw_key KEYS[][2] = { { { 0, 0 } }, { { 0, 1 } }, { { 0, 0 }, { 0, 1 } }, { { 0, 2 }, { 0, 4 } }, { { 0, 5 }, { 0, 2 } }, { { 0, 3 } }, { { 0, 4 }, { 0, 0 } }, { { 0, 2 } }, { { 0, 5 } } };
+    static const brw_key KEYS[][2] = { { { .dim = 0, .col = 0 } }, { { .dim = 0, .col = 1 } }, { { .dim = 0, .col = 0 }, { .dim = 0, .col = 1 } }, { { .dim = 0, .col = 2 }, { .dim = 0, .col = 4 } }, { { .dim = 0, .col = 5 }, { .dim = 0, .col = 2 } }, { { .dim = 0, .col = 3 } }, { { .dim = 0, .col = 4 }, { .dim = 0, .col = 0 } }, { { .dim = 0, .col = 2 } }, { { .dim = 0, .col = 5 } } };
     static const int NKEYS[] = { 1, 1, 2, 2, 2, 1, 2, 1, 1 };
     const brw_pred few = { .col = 3, .op = BRW_OP_GT, .nvals = 1, .f64 = (double[]){ 8300 } };       /* about one row in 20 */
     for (int i = 0; i < 9; i++) {
@@ -1088,7 +1293,7 @@ static void test_many_groups(void)
         check_query(&q, &t, NULL, N);
     }
     for (int i = 0; i < 6; i++) {       /* few groups, which keep their numbers from one row group to the next when doubles are added up */
-        const brw_key few_keys[] = { { 0, 5 }, { 0, 4 } };
+        const brw_key few_keys[] = { { .dim = 0, .col = 5 }, { .dim = 0, .col = 4 } };
         brw_query q = { .file = f, .preds = &few, .npreds = i % 3 == 2, .keys = few_keys + i % 2, .nkeys = i < 4, .aggs = values + i % 3, .naggs = 7 - i % 3, .order_by = -1, .limit = -1 };
         check_query(&q, &t, NULL, N);
     }
@@ -1114,7 +1319,7 @@ static void test_errors(void)
     brw_file *f = brw_open(FACTS, 0);
     NEED(f, "%s", brw_last_error());
     brw_agg agg = { .kind = BRW_AGG_COUNT_STAR, .col = -1 };
-    brw_key key = { 0, 1 };
+    brw_key key = { .dim = 0, .col = 1 };
     brw_pred pred = { .col = 0, .op = BRW_OP_NOT_NULL };
     const brw_query good = { .file = f, .aggs = &agg, .naggs = 1, .keys = &key, .nkeys = 1, .order_by = -1, .limit = -1 };
     brw_query q = good;
@@ -1147,24 +1352,22 @@ static void test_errors(void)
     nested.release(&nested);
     nested_schema.release(&nested_schema);
     pred.op = BRW_OP_PREFIX;
-    brw_key bad_key = { 1, 0 };
+    brw_key bad_key = { .dim = 1, .col = 0 };
     FAILS(q.keys = &bad_key, "no join");
-    bad_key = (brw_key){ 0, -1 };
+    bad_key = (brw_key){ .dim = 0, .col = -1 };
     FAILS(q.keys = &bad_key, "column -1");
     FAILS((q.dim = f, q.fact_col = 0, q.dim_col = 1), "do not go together");
     FAILS((q.dim = f, q.fact_col = 3, q.dim_col = 3), "do not go together");
     FAILS((q.dim = f, q.fact_col = 0, q.dim_col = 2), "do not go together");
     FAILS((q.dim = f, q.fact_col = 0, q.dim_col = 5), "column 5");
-    static const brw_expr COLUMN = { .op = BRW_X_COL };
     static const struct { brw_agg a; const char *why; } AGG[] = {
         { { .kind = 7, .col = 0 }, "unknown kind" }, { { .kind = -1, .col = 0 }, "unknown kind" }, { { .kind = BRW_AGG_SUM, .col = 1 }, "not a number" },
         { { .kind = BRW_AGG_AVG, .col = 2 }, "not a number" }, { { .kind = BRW_AGG_MIN, .col = 5 }, "column 5" }, { { .kind = BRW_AGG_SUM, .col = -1 }, "column -1" },
         { { .kind = BRW_AGG_SUM, .col = 0 }, "fit into int64" }, { { .kind = BRW_AGG_COUNT_DISTINCT, .col = 5 }, "column 5" },
-        { { .kind = BRW_AGG_COUNT_DISTINCT, .col = -1, .expr = &COLUMN, .nexpr = 1 }, "not those of an expression" },
     };
     for (size_t i = 0; i < sizeof AGG / sizeof *AGG; i++) FAILS(q.aggs = &AGG[i].a, AGG[i].why);
     static const brw_expr LONELY[] = { { .op = BRW_X_COL }, { .op = BRW_X_ADD } }, TWO[] = { { .op = BRW_X_COL }, { .op = BRW_X_COL, .col = 3 } },
-                          TEXT[] = { { .op = BRW_X_COL, .col = 1 } }, ODD[] = { { .op = 9 } }, FINE[] = { { .op = BRW_X_DEC, .col = 39 } },
+                          TEXT[] = { { .op = BRW_X_COL, .col = 1 } }, ODD[] = { { .op = 17 } }, FINE[] = { { .op = BRW_X_DEC, .col = 39 } },
                           BELOW[] = { { .op = BRW_X_DEC, .col = -1 } };
     static const struct { const brw_expr *e; int n; const char *why; } EXPR[] = {
         { LONELY, 2, "too few operands" }, { TWO, 2, "leaves 2 values" }, { TEXT, 1, "not a number" }, { ODD, 1, "unknown operation" }, { ODD, 0, "without steps" },
@@ -1174,6 +1377,43 @@ static void test_errors(void)
         agg = (brw_agg){ .kind = BRW_AGG_SUM, .col = -1, .expr = EXPR[i].e, .nexpr = EXPR[i].n };
         FAILS((void)0, EXPR[i].why);
     }
+    static const uint8_t WORD[] = "word";
+    static const brw_pred NINTH = { .col = 9, .op = BRW_OP_NOT_NULL };
+#define C(c) { .op = BRW_X_COL, .col = c }
+    static const struct { brw_expr e[3]; int n; const char *why; } CALC[] = {
+        { { C(3), { .op = BRW_X_IDIV, .i64 = 2 } }, 2, "needs an integer" }, { { C(2), { .op = BRW_X_MOD, .i64 = 2 } }, 2, "needs an integer" },
+        { { C(1), { .op = BRW_X_MONTHS } }, 2, "needs an integer" }, { { C(0), { .op = BRW_X_IDIV } }, 2, "positive constant" },
+        { { C(0), { .op = BRW_X_MOD, .i64 = -3 } }, 2, "by -3" }, { { C(0), { .op = BRW_X_MOD, .i64 = 3, .col = 2 } }, 2, "unknown way 2" },
+        { { C(0), { .op = BRW_X_BYTES } }, 2, "only a string" }, { { { .op = BRW_X_CHARS } }, 1, "too few operands" },
+        { { C(0), C(0), { .op = BRW_X_IF, .npreds = -1 } }, 3, "wrong number" }, { { C(0), C(0), { .op = BRW_X_IF, .npreds = 1 } }, 3, "wrong number" },
+        { { C(0), C(0), { .op = BRW_X_IF, .npreds = 1, .preds = &NINTH } }, 3, "column 9" }, { { C(1), C(0), { .op = BRW_X_IF } }, 3, "a string and a number" },
+        { { C(2), C(0), { .op = BRW_X_IF } }, 3, "of type 'tdD' and one of type 'l'" }, { { C(0), { .op = BRW_X_TYPE } }, 2, "without a type" },
+        { { C(0), { .op = BRW_X_TYPE, .type = "L" } }, 2, "cannot become one of type 'L'" }, { { C(0), { .op = BRW_X_TYPE, .type = "u" } }, 2, "cannot become" },
+        { { C(0), { .op = BRW_X_TYPE, .type = "f" } }, 2, "cannot become" }, { { C(0), { .op = BRW_X_TYPE, .type = "d:9,2" } }, 2, "cannot become" },
+        { { C(0), { .op = BRW_X_TYPE, .type = "what" } }, 2, "not supported" }, { { C(3), { .op = BRW_X_TYPE, .type = "l" } }, 2, "only an integer" },
+        { { C(1), { .op = BRW_X_TYPE, .type = "l" } }, 2, "only an integer" }, { { C(1), { .op = BRW_X_TYPE, .type = "g" } }, 2, "not a number" },
+        { { C(0), { .op = BRW_X_TYPE, .type = "i" } }, 2, "does not fit into the type 'i'" }, { { C(0), { .op = BRW_X_TYPE, .type = "tsu:" } }, 2, "does not fit into the type 'tsu:'" },
+        { { { .op = BRW_X_STR, .str = { NULL, 4 } } }, 1, "without bytes" }, { { { .op = BRW_X_STR, .str = { WORD, UINT32_MAX } } }, 1, "4 GB" },
+        { { { .op = BRW_X_STR, .str = { WORD, 4 } }, C(0), { .op = BRW_X_ADD } }, 3, "not a number" }, { { C(0), { .op = -1 } }, 2, "unknown operation" },
+        { { C(0), C(0), { .op = BRW_X_ADD } }, 3, "needs more than int64" },
+    };
+#undef C
+    for (size_t i = 0; i < sizeof CALC / sizeof *CALC; i++) {
+        agg = (brw_agg){ .kind = BRW_AGG_MAX, .col = -1, .expr = CALC[i].e, .nexpr = CALC[i].n };
+        FAILS((void)0, CALC[i].why);
+        agg = (brw_agg){ .kind = BRW_AGG_COUNT_STAR, .col = -1 };
+        const brw_key by = { .col = -1, .expr = CALC[i].e, .nexpr = CALC[i].n }, dim_by = { .dim = 1, .col = -1, .expr = CALC[i].e, .nexpr = CALC[i].n };
+        FAILS(q.keys = &by, CALC[i].why);
+        FAILS((q.keys = &dim_by, q.dim = f), "columns of the first table");
+    }
+    static const brw_expr TIMES[] = { { .op = BRW_X_COL }, { .op = BRW_X_DEC, .i64 = 5 }, { .op = BRW_X_SUB } };
+    agg = (brw_agg){ .kind = BRW_AGG_SUM, .col = -1, .expr = TIMES, .nexpr = 3 };
+    FAILS((void)0, "the sum of a calculated value does not fit into int64");
+    agg.nexpr = -1;
+    FAILS((void)0, "without steps");
+    static const brw_expr WORDS[] = { { .op = BRW_X_STR, .str = { WORD, 4 } } };
+    agg = (brw_agg){ .kind = BRW_AGG_SUM, .col = -1, .expr = WORDS, .nexpr = 1 };
+    FAILS((void)0, "a calculated value of type 'u'");
     brw_expr deep[200];
     for (int i = 0; i < 200; i++) deep[i] = (brw_expr){ .op = i < 100 ? BRW_X_CONST : BRW_X_ADD, .value = 1 };
     agg = (brw_agg){ .kind = BRW_AGG_SUM, .col = -1, .expr = deep, .nexpr = 199 };
@@ -1195,6 +1435,29 @@ static void test_errors(void)
     table_free(&t);
 }
 
+/* All days of 400 years, after which the calendar repeats, and a few that are far away. */
+static void test_calendar(void)
+{
+    enum { DAYS = 146097, FAR = 2000 };
+    table t = { mem(sizeof(column)), 1, DAYS + FAR };
+    snprintf(t.col[0].name, sizeof t.col[0].name, "day");
+    random_column(&t.col[0], "l", t.n, KIND_SMALL, 0);
+    for (size_t i = 0; i < DAYS; i++) t.col[0].num[i] = i - 100000;
+    for (size_t i = 0; i < FAR; i++) t.col[0].num[DAYS + i] = below(2) ? rnd() >> 24 : -(rnd() >> 24);
+    write_table(&t, FACTS, 0);
+    brw_file *f = brw_open(FACTS, 0);
+    NEED(f, "%s", brw_last_error());
+    static const brw_expr MONTH[] = { { .op = BRW_X_COL }, { .op = BRW_X_MONTHS } };
+    static const brw_expr OF_MONTH[] = { { .op = BRW_X_COL }, { .op = BRW_X_COL }, { .op = BRW_X_MONTHS }, { .op = BRW_X_MONTH_START }, { .op = BRW_X_SUB } };
+    const brw_key key = { .col = -1, .expr = MONTH, .nexpr = 2 };
+    const brw_agg aggs[] = { { .kind = BRW_AGG_MIN, .col = 0 }, { .kind = BRW_AGG_MAX, .col = 0 }, { .kind = BRW_AGG_MIN, .col = -1, .expr = OF_MONTH, .nexpr = 5 },
+                             { .kind = BRW_AGG_MAX, .col = -1, .expr = OF_MONTH, .nexpr = 5 }, { .kind = BRW_AGG_COUNT_DISTINCT, .col = -1, .expr = OF_MONTH, .nexpr = 5 } };
+    brw_query q = { .file = f, .keys = &key, .nkeys = 1, .aggs = aggs, .naggs = 5, .order_by = -1, .limit = -1 };
+    check_query(&q, &t, NULL, t.n);
+    brw_close(f);
+    table_free(&t);
+}
+
 /* Constants of every size, so that whatever a query allocates next is once at the very end of a
  * block of its memory. A read past it only shows with a sanitizer. */
 static void test_memory(void)
@@ -1210,7 +1473,7 @@ static void test_memory(void)
     static int64_t vals[MOST];
     for (int i = 0; i < MOST; i++) vals[i] = 10 * i;
     const brw_agg count = { .kind = BRW_AGG_COUNT_STAR, .col = -1 };
-    const brw_key key = { 0, 0 };
+    const brw_key key = { .dim = 0, .col = 0 };
     for (int n = MOST - 200; n < MOST; n++) {
         const brw_pred in = { .col = 0, .op = BRW_OP_IN, .nvals = n, .i64 = vals };
         for (int nkeys = 0; nkeys < 2; nkeys++) {
@@ -1241,7 +1504,7 @@ static void test_corrupt(void)
     brw_file *f = brw_open(FACTS, BRW_OPEN_VERIFY);
     NEED(f, "%s", brw_last_error());
     const brw_agg aggs[] = { { .kind = BRW_AGG_AVG, .col = 0 }, { .kind = BRW_AGG_MIN, .col = 1 } };
-    const brw_key key = { 0, 1 };
+    const brw_key key = { .dim = 0, .col = 1 };
     for (int nkeys = 0; nkeys < 2; nkeys++) {
         for (int threads = 1; threads <= 8; threads += 7) {
             brw_query q = { .file = f, .aggs = aggs, .naggs = 2, .keys = &key, .nkeys = nkeys, .order_by = -1, .limit = -1, .nthreads = threads };
@@ -1314,7 +1577,7 @@ static void test_rising_text(void)
         bytes += len;
     }
     const brw_agg aggs[] = { { .kind = BRW_AGG_MAX, .col = 1 }, { .kind = BRW_AGG_MIN, .col = 1 }, { .kind = BRW_AGG_SUM, .col = 2 } };
-    const brw_key key = { 0, 0 };
+    const brw_key key = { .dim = 0, .col = 0 };
     for (int round = 0; round < 4; round++) {        /* memory first: a child uses what its parent has freed */
         text = round % 2 ? BRW_TEXT_SMALL : BRW_TEXT_FAST;
         disable = 1u << BRW_ENC_DICT | 1u << (round % 2 ? BRW_ENC_FSST : BRW_ENC_ZSTD);
@@ -1363,7 +1626,7 @@ static void callers(uint32_t rg_rows)
     brw_file *f = brw_open(FACTS, 0);
     NEED(f, "%s", brw_last_error());
     const brw_agg agg = { .kind = BRW_AGG_COUNT_STAR, .col = -1 };
-    const brw_key key = { 0, 0 };
+    const brw_key key = { .dim = 0, .col = 0 };
     const brw_query q = { .file = f, .aggs = &agg, .naggs = 1, .keys = &key, .nkeys = 1, .order_by = -1, .limit = -1, .nthreads = 8 };
     shared_query = &q;
     pthread_t thread[4];
@@ -1419,7 +1682,7 @@ static void test_large_dim(void)
     const brw_bytes seven = { (const uint8_t *)"7", 1 };
     const brw_pred few = { .col = 0, .op = BRW_OP_BETWEEN, .nvals = 2, .i64 = some }, has = { .col = 2, .op = BRW_OP_CONTAINS, .nvals = 1, .str = &seven };
     const brw_agg aggs[] = { { .kind = BRW_AGG_COUNT_STAR, .col = -1 }, { .kind = BRW_AGG_MAX, .col = 2 }, { .kind = BRW_AGG_SUM, .col = 0 } };
-    const brw_key keys[] = { { 1, 2 }, { 0, 1 } };
+    const brw_key keys[] = { { .dim = 1, .col = 2 }, { .dim = 0, .col = 1 } };
     brw_query_stats stats[2][2];
     for (int kept = 0; kept < 2; kept++) {
         brw_file *f = brw_open(FACTS, 0), *d = brw_open(DIM, 0);
@@ -1480,7 +1743,7 @@ static void test_damaged_frames(void)
     brw_file *checked = brw_open(FACTS, 0), *bad = brw_open(FACTS, BRW_OPEN_NO_VERIFY), *good = brw_open(DIM, 0);
     NEED(checked && bad && good, "%s", brw_last_error());
     const brw_agg count = { .kind = BRW_AGG_COUNT_STAR, .col = -1 }, least = { .kind = BRW_AGG_MIN, .col = 1 };
-    const brw_key key = { 0, 1 }, dim_key = { 1, 1 };
+    const brw_key key = { .dim = 0, .col = 1 }, dim_key = { .dim = 1, .col = 1 };
     const brw_bytes seven = { (const uint8_t *)"7", 1 };
     const brw_pred has = { .col = 1, .op = BRW_OP_CONTAINS, .nvals = 1, .str = &seven };
     const int64_t some = 100;
@@ -1526,7 +1789,7 @@ int main(int argc, char **argv)
     if (argc > 2) rounds = atoi(argv[2]);
     if (argc > 3) rng_state = strtoull(argv[3], NULL, 10) * 0x9E3779B97F4A7C15u + 1;
     static const struct { const char *name; void (*run)(void); } TESTS[] = {
-        { "errors", test_errors }, { "memory", test_memory }, { "corrupt", test_corrupt }, { "random", test_random }, { "callers", test_callers }, { "large_dim", test_large_dim }, { "frames", test_damaged_frames }, { "groups", test_many_groups },
+        { "errors", test_errors }, { "calendar", test_calendar }, { "memory", test_memory }, { "corrupt", test_corrupt }, { "random", test_random }, { "callers", test_callers }, { "large_dim", test_large_dim }, { "frames", test_damaged_frames }, { "groups", test_many_groups },
         { "failures", test_failures }, { "rising", test_rising_text },
     };
     for (size_t i = 0; i < sizeof TESTS / sizeof *TESTS; i++) {
@@ -1538,7 +1801,7 @@ int main(int argc, char **argv)
     }
     unlink(FACTS);
     unlink(DIM);
-    if (argc == 1) CHECK(exact_exprs > 50, "only %zu expressions with decimals", exact_exprs);
+    if (argc == 1) CHECK(exact_exprs > 200 && float_exprs > 100 && text_exprs > 50 && time_exprs > 50, "too few expressions: %zu exact, %zu with floats, %zu of text, %zu of times", exact_exprs, float_exprs, text_exprs, time_exprs);
     if (argc == 1) CHECK(zstd_chunks > 5, "only %zu ZSTD chunks in the random tables", zstd_chunks);
     printf("%d failures\n", failures);
     return failures != 0;

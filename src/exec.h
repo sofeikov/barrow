@@ -2,6 +2,7 @@
  *
  *   exec.c        checks a query, runs its row groups, sorts and writes the result
  *   exec_scan.c   which rows of a row group pass, and the values of these rows
+ *   exec_calc.c   values that are calculated from these, such as x + 1 or the minute of a time
  *   exec_join.c   the dimension table
  *   exec_agg.c    aggregates
  *   exec_group.c  group keys, groups, and the merge of what the workers found
@@ -42,34 +43,64 @@
 
 /* ---- a query, checked and made ready ---- */
 
-/* A column of the fact table. */
+/* A step of a calculated value, in postfix order. */
+enum { X_I64, X_F64, X_STR };
+typedef struct {
+    int op;                     /* BRW_X_* */
+    int col;                    /* of COL, and of BYTES and CHARS when they read a column, or else -1: the index of an x_col;
+                                 * the scale of DEC; of IF: which x_cond; of IDIV and MOD: how they round */
+    uint8_t form;               /* of its result. X_I64: int64, X_F64: doubles, X_STR: views */
+    bool to_double;             /* it is calculated as X_I64, and becomes X_F64 at the end */
+    bool check;                 /* it may leave int64, or its type, as far as the zone maps tell */
+    int table;                  /* of BYTES and CHARS: which of the worker's tables */
+    double value;               /* of a constant, in float64 */
+    int64_t i64;                /* of DEC, IDIV and MOD */
+    /* These bring the two sides of an exact +, - or IF to one scale: 1.5 + 0.25 is 15 * 10 + 25 * 1, with two
+     * digits behind the point. Elsewhere they are 1. */
+    int64_t up_a, up_b;
+    uint64_t low, magic;        /* of IDIV and MOD: see divide() in exec_calc.c */
+    int shift;
+    int64_t min, max;           /* what TYPE, MONTHS and MONTH_START allow */
+    brw_sv str;
+} x_step;
+
+typedef struct {
+    x_step *step;
+    int n;
+    int64_t min, max;           /* X_I64: no value is outside */
+    const char *what;           /* the type that a value may leave, or NULL when only int64 */
+} x_calc;
+
+/* A column of the fact table, or one that is calculated from these. */
 typedef struct {
     uint32_t col;
     const brw_col *type;
-    bool nullable;              /* a row group that is read has nulls in it */
+    x_calc *calc;               /* NULL: a column of the file */
+    bool nullable;              /* a row group that is read has nulls in it, or a value may leave its type */
     bool values;                /* read after the filter */
     bool codes;                 /* read after the filter, as codes where a chunk has a dictionary */
 } x_col;
 
-/* A step of an expression. `up_a` and `up_b` bring the two sides of an exact + or - to one scale:
- * 1.5 + 0.25 is 15 * 10 + 25 * 1, with two digits behind the point. Elsewhere they are 1. */
+/* The conditions of an IF. */
 typedef struct {
-    int op, col;                /* BRW_X_*, and the index of an x_col or the scale of DEC */
-    double value;               /* of a constant, in float64 */
-    int64_t i64;                /* of DEC */
-    int64_t up_a, up_b;
-} x_step;
+    const brw_pred *in;
+    int n;
+    brw_filter filter;
+    int *test_col;              /* as in x_query */
+} x_cond;
 
-/* What aggregates read: a column or an expression. Those that read the same share it. */
-enum { X_I64, X_F64, X_STR };
+/* A value as `factor` * a column + `offset`. So x + 1 needs no calculation for each row: its sum is that of x plus
+ * the number of rows, and groups by x + 1 are those by x. For all others these are 1 and 0. */
 typedef struct {
-    int col;                    /* index of an x_col, or -1 */
-    x_step *expr;
-    int nexpr;
-    uint8_t form;               /* X_I64: int64 as nodes hold them, X_F64: bits of doubles, X_STR: views */
-    bool is_dec;                /* X_I64: the values are decimals */
-    uint8_t scale;
-    bool checked;               /* an exact expression that may leave int64, as far as the zone maps tell */
+    int col;                    /* index of an x_col */
+    int64_t factor, offset;
+    const brw_col *type;        /* of the value */
+} x_value;
+
+/* A column that aggregates read. Those that read the same share it. */
+typedef struct {
+    int col;                    /* index of an x_col */
+    uint8_t form;               /* X_I64: int64 as nodes hold them */
     int64_t min, max;           /* X_I64: no value is outside */
     bool nullable;
     int slot, slots;            /* what is kept of it */
@@ -87,6 +118,8 @@ typedef struct {
     int kind;                   /* BRW_AGG_* */
     int value, count;           /* slots; without a count (-1) there always is a value */
     const brw_col *type;        /* of the output */
+    int64_t factor, offset;     /* as in x_value */
+    uint8_t scale;              /* of the values, when they are decimals */
     bool biased;                /* the values were uint64 ^ 2^63 */
     bool wide;                  /* a sum of decimals: its value has 128 bits */
 } x_agg;
@@ -96,7 +129,9 @@ typedef struct {
 typedef struct {
     bool dim;
     int col;                    /* index of an x_col, or of a key column of the dimension table */
-    const brw_col *type;
+    const brw_col *type;        /* of this column */
+    const brw_col *out;         /* of the output, which is factor * the column + offset */
+    int64_t factor, offset;
     bool nullable;
     int str;                    /* which string key it is, or -1 */
     int64_t base;
@@ -152,8 +187,12 @@ typedef struct {
     brw_filter filter;
     int *test_col;              /* index of an x_col for each of its tests */
     brw_filter dim_filter;      /* of the dimension table */
+    x_cond *cond;
+    int nconds;
+    int depth;                  /* most values an expression keeps at once */
+    int ntables;                /* of lengths */
     x_input *input;
-    int ninputs, depth;         /* most values an expression keeps at once */
+    int ninputs;
     x_slot *slot;
     int nslots;                 /* behind them are those of count(distinct), which are known after the merge */
     bool count_rows;            /* slot 0 is S_ROWS */
@@ -336,6 +375,12 @@ typedef struct {
     brw_sv *str;
 } x_full;
 
+/* Which of the rows that pass satisfy the conditions of an IF. */
+typedef struct {
+    const uint64_t *mask;       /* not set when all or none do */
+    bool all, none;
+} x_choice;
+
 struct x_worker {
     x_query *x;
     int number;                 /* its place in x->worker */
@@ -370,9 +415,19 @@ struct x_worker {
     uint64_t *block_num;        /* a block, or a vector */
     uint32_t block_code[VEC];
     brw_sv block_str[VEC];
-    double *stack;              /* for expressions: two vectors for each value kept */
+    uint64_t *stack;            /* for calculated values: two vectors for each value kept */
+    uint8_t *stack_flag;        /* and one of flags */
+    uint8_t **flag;             /* of each calculated x_col: its flags for the vector, or NULL when it has none */
+    uint8_t **flag_room;
     double **as_double;         /* the same as `num` for expressions, and `as_double_seen` as `seen` */
     uint32_t *as_double_seen;
+    x_choice *choice;           /* for each x_cond in this row group. A worker that helps has those of the other one, as with `length` */
+    uint64_t **choice_room;
+    brw_fwork *cond_work;
+    uint32_t *cond_rg;          /* row group + 1 that `choice` is for */
+    const uint32_t **length;    /* tables: the length of each entry of a dictionary, or NULL */
+    uint32_t **length_room;
+    uint32_t *length_rg;        /* as cond_rg */
     bool *done;                 /* slots that are settled for this row group */
     uint8_t *need;              /* NEED_* of each input */
 
@@ -404,9 +459,16 @@ struct x_worker {
 
 /* Keep the error of this thread for the caller of the query, and stop the others. */
 void brw_x_fail(x_query *x);
-/* The smallest and the largest int64 of a fact column in the row groups that are read. False when
- * there is none. */
-bool brw_x_int_range(const x_query *x, uint32_t col, int64_t *min, int64_t *max);
+/* The index of a column of the fact table in x->col, or -1. */
+int brw_x_use_column(x_query *x, int32_t col, const char *what);
+/* The smallest and the largest int64 of an x_col in the row groups that are read. False when there is none. */
+bool brw_x_int_range(const x_query *x, int c, int64_t *min, int64_t *max);
+/* int64 and float64, and decimal(38, scale), or NULL. */
+const brw_col *brw_x_type(x_query *x, const char *format);
+const brw_col *brw_x_decimal(x_query *x, int scale);
+static inline bool brw_x_is_float(const brw_col *c) { return c->cls == BRW_CLS_F64 || c->xform == BRW_XF_F32; }
+/* A type that arithmetic takes, and not a date or a time. */
+static inline bool brw_x_is_number(const brw_col *c) { return c->is_dec || (c->format[1] == 0 && strchr("cCsSiIlLfgbn", c->format[0])); }
 /* Walk over the rows of w that are left. `walk` calls brw_x_next until that returns false. It is called for
  * one piece of the rows after the other, and threads without a row group may take some of them. They have
  * workers of their own, which get the row group of w, and `begin` makes such a worker ready for it. */
@@ -415,6 +477,8 @@ int brw_x_walk(x_worker *w, int (*begin)(x_worker *w), int (*walk)(x_worker *w))
 /* ---- exec_scan.c ---- */
 
 int brw_x_scan_init(x_worker *w);
+/* The rows that satisfy test number `test` of a filter whose columns are test_col: the core of a brw_test_rows. */
+int brw_x_test_rows(x_worker *w, const brw_filter *f, const int *test_col, int test, const uint64_t *sel, uint64_t *out);
 /* Begin a row group: find the rows that pass. 0 or -1. */
 int brw_x_filter(x_worker *w);
 const brw_chunk *brw_x_chunk(x_worker *w, int c);        /* NULL on error */
@@ -425,7 +489,7 @@ int brw_x_check(const x_worker *w);
 /* Walk over the rows that are left. */
 void brw_x_start(x_worker *w);
 bool brw_x_next(x_worker *w, x_vec *v);
-/* Values of the rows of a vector. The chunk is open and has a root. */
+/* Values of the rows of a vector. The chunk is open and has a root. For a calculated column, brw_x_ready was called. */
 const uint64_t *brw_x_num(x_worker *w, int c, const x_vec *v);
 brw_sv *brw_x_str(x_worker *w, int c, const x_vec *v);
 void brw_x_codes(x_worker *w, int c, const x_vec *v, uint32_t *out);
@@ -433,6 +497,22 @@ void brw_x_codes(x_worker *w, int c, const x_vec *v, uint32_t *out);
 size_t brw_x_nulls(x_worker *w, int c, const x_vec *v, uint16_t *out);
 /* Whether views that brw_x_str returned may lose their bytes before the query ends. */
 bool brw_x_str_fades(const x_worker *w, int c);
+
+/* ---- exec_calc.c ---- */
+
+/* Check an expression, and find what its value is made of. `what` names it in a message. 0 or -1. */
+int brw_x_calc(x_query *x, const brw_expr *e, int n, const char *what, x_value *out);
+/* Mark what an x_col needs as columns whose values are read. */
+void brw_x_use_values(x_query *x, int c);
+int brw_x_calc_init(x_worker *w);
+/* Open what an x_col reads in this row group. 0 or -1. */
+int brw_x_open(x_worker *w, int c);
+/* Calculate the x_col for the rows of v. Does nothing for a column of the file. 0 or -1. */
+int brw_x_ready(x_worker *w, int c, const x_vec *v);
+/* `h` helps with the row group of w. */
+void brw_x_calc_help(x_worker *h, const x_worker *w);
+/* Decimals, given without their point, as doubles. */
+void brw_x_decimals(const uint64_t *v, size_t n, int scale, double *restrict out);
 
 /* ---- exec_join.c ---- */
 
@@ -454,8 +534,6 @@ static inline uint64_t brw_x_order(uint64_t bits)
 static inline uint64_t brw_x_unorder(uint64_t key) { return key ^ (uint64_t)((int64_t)key >> 63) >> 1; }
 
 int brw_x_agg_init(x_worker *w);
-/* Decimals, given without their point, as doubles. */
-void brw_x_decimals(const uint64_t *v, size_t n, int scale, double *restrict out);
 
 void brw_x_state_init(const x_query *x, void **state, size_t from, size_t to);
 /* Add the values of src[from .. from + n) to the groups gid[0 .. n) of dst. */
@@ -483,7 +561,7 @@ int brw_x_merge(x_query *x, int (*begin)(x_query *x, size_t ntasks, void *ctx),
 
 /* How to read each of x->key in this row group. */
 int brw_x_open_keys(x_worker *w);
-void brw_x_read_key(x_worker *w, int k, const x_vec *v, const uint32_t *dim_row, x_raw *raw);
+int brw_x_read_key(x_worker *w, int k, const x_vec *v, const uint32_t *dim_row, x_raw *raw);
 /* The numbers of n strings of key k in the table `s`, which gets those that are new. */
 int brw_x_number_strings(x_worker *w, x_strings *s, int k, const x_raw *raw, size_t n, uint32_t *out);
 /* Numbers that are equal exactly when the values are the same: 0 and -0 are, and so are all NaNs. */

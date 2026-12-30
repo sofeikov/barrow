@@ -250,24 +250,46 @@ enum {
     BRW_AGG_COUNT_DISTINCT = 6    /* how many different values a column has, without null. 0 and -0 are one, and all NaNs are one */
 };
 
-/* An aggregate reads one column, or an expression over numeric columns in postfix order. Example:
- * price * (1 - discount) is COL price, DEC 1, COL discount, SUB, MUL. A row where any column of the
- * expression is null is null.
+/* An aggregate or a group key reads one column, or a value that is calculated for each row: an expression in
+ * postfix order. Example: price * (1 - discount) is COL price, DEC 1, COL discount, SUB, MUL.
  *
- * An expression with a decimal column is computed exactly, in integers, when all its other columns are
- * decimals or integers, its constants are DEC, and it has no DIV. Then + and - have the larger scale of
- * their two sides, and * has the sum of both. It is an error when a row needs more than int64 on the way,
- * when the result has more than 38 digits behind the point, or when the two sides of + or - differ by more
- * than 18 of them. Every other expression is computed in float64. */
+ * Arithmetic on integers and decimals is exact, in int64, unless a float takes part in it: a float column, a
+ * CONST, or a DIV. Then + and - have the larger scale of their two sides, and * has the sum of both. It is an
+ * error when a row needs more than int64 on the way, when the result has more than 38 digits behind the
+ * point, or when the two sides of + or - differ by more than 18 of them. What a float takes part in is
+ * computed in float64, down to its columns: in a * b + 0.5, the product too.
+ *
+ * A row is null when a value that it needs is null. IF needs only the value that it chooses. An error in the
+ * other one, such as a product beyond int64, does not count. */
 enum {
     BRW_X_COL = 0, BRW_X_CONST = 1, BRW_X_ADD = 2, BRW_X_SUB = 3, BRW_X_MUL = 4, BRW_X_DIV = 5,
-    BRW_X_DEC = 6         /* a decimal constant: i64 divided by 10^col */
+    BRW_X_DEC = 6,        /* a decimal constant: i64 divided by 10^col */
+    BRW_X_NULL = 7,
+    /* The integer before it, divided by i64 > 0, and what is left over. With col = 0 the quotient is rounded
+     * down, and with col = 1 toward 0: -7 by 2 is -4 and leaves 1, or it is -3 and leaves -1. */
+    BRW_X_IDIV = 8, BRW_X_MOD = 9,
+    /* Days since 1970-01-01 to months since 1970-01, and such a month to its first day. With these, IDIV and
+     * MOD, all parts of a date are arithmetic: the year is 1970 plus the months divided by 12. */
+    BRW_X_MONTHS = 10, BRW_X_MONTH_START = 11,
+    BRW_X_BYTES = 12, BRW_X_CHARS = 13,         /* the length of the string before it, in bytes or code points */
+    BRW_X_IF = 14,        /* of the two values before it, the first where the conditions hold, or the second */
+    BRW_X_STR = 15,       /* the string constant `str` */
+    /* The value before it as one of the type `type`, an Arrow format string. An integer can become any type that
+     * is stored as one, but not a uint64. It is an error when it does not fit. A date or a time becomes the
+     * integer that is stored, or the other way around. INT64_MAX and -INT64_MAX, or the same of int32 for a
+     * date, are "infinity" to some databases, and an error here. "g" makes a number a float64. */
+    BRW_X_TYPE = 16
 };
 typedef struct {
     int32_t op;
-    int32_t col;              /* of COL; the scale of DEC, 0 to 38 */
+    int32_t col;              /* of COL; the scale of DEC, 0 to 38; how IDIV and MOD round */
     double value;             /* of CONST */
-    int64_t i64;              /* of DEC */
+    int64_t i64;              /* of DEC, IDIV and MOD */
+    brw_bytes str;            /* of STR */
+    const char *type;         /* of TYPE */
+    const brw_pred *preds;    /* of IF: as in brw_query, on columns of the fact table */
+    int32_t npreds;
+    int32_t pad;
 } brw_expr;
 
 typedef struct {
@@ -278,10 +300,14 @@ typedef struct {
     int32_t pad;
 } brw_agg;
 
-/* A group key: a column of the fact table, or with `dim` one of the joined dimension table. */
+/* A group key: a column of the fact table, or with `dim` one of the joined dimension table, or a value that is
+ * calculated from columns of the fact table. */
 typedef struct {
     int32_t dim;
-    int32_t col;
+    int32_t col;              /* -1 when `expr` is used */
+    const brw_expr *expr;     /* NULL when `col` is used */
+    int32_t nexpr;
+    int32_t pad;
 } brw_key;
 
 /* Switches that turn off one idea each, to measure what it is worth. */
@@ -326,8 +352,9 @@ typedef struct {
 
 /* The result as one struct array: keys k0, k1, ... in their column's type, then aggregates a0,
  * a1, ...: COUNT and COUNT_DISTINCT int64; SUM int64 for integers (an overflow is an error), decimal(38, scale) for
- * decimals, and float64 for floats; MIN and MAX the column's type; AVG float64. An expression counts as
- * a decimal(38, scale) when it is computed exactly, and as float64 otherwise. `stats` may be NULL. */
+ * decimals, and float64 for floats; MIN and MAX the column's type; AVG float64. A calculated value has the type
+ * that TYPE gave it, or that of the column when IF chose it. Otherwise it is an int64, a decimal(38, scale), a
+ * float64 or a string. `stats` may be NULL. */
 int brw_query_run(const brw_query *q, struct ArrowArray *out, struct ArrowSchema *out_schema, brw_query_stats *stats);
 
 #ifdef __cplusplus

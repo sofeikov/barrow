@@ -510,7 +510,7 @@ int brw_x_distinct(x_worker *w, const x_vec *v, const uint32_t *gid)
         uint32_t group[VEC], number[VEC];
         if (r->null) continue;                              /* every value is */
         if (set_aside_if_large(w, d)) return -1;
-        brw_x_read_key(w, k, v, NULL, &raw);
+        if (brw_x_read_key(w, k, v, NULL, &raw)) return -1;
         if (key->str >= 0) {
             p->text.asked += v->n;
             if (brw_x_number_strings(w, &p->s, k, &raw, v->n, number)) return -1;
