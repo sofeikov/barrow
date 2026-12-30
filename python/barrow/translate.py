@@ -311,7 +311,7 @@ def _type(t: dict) -> str:
         return f"DECIMAL({info['width']},{info.get('scale', 0)})"
     if info:                            # such as a collation, which changes what is equal
         raise Unknown(f"the type {t['id']} with {info.get('type', 'details')}")
-    return t["id"]
+    return '"NULL"' if t["id"] == "NULL" else t["id"]
 
 
 _COMPARE = {"COMPARE_EQUAL": "=", "COMPARE_NOTEQUAL": "<>", "COMPARE_LESSTHAN": "<", "COMPARE_GREATERTHAN": ">",
