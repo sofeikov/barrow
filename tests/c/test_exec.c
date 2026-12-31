@@ -22,7 +22,7 @@
 #endif
 
 static int failures;
-static char FACTS[600], DIM[600];       /* files next to this program */
+static char FACTS[600], DIM[600], DIM2[600];       /* files next to this program */
 
 #define CHECK(cond, ...) do { \
         if (!(cond)) { \
@@ -351,7 +351,7 @@ typedef struct {
 #define MOST_STEPS 48
 typedef struct {
     const brw_expr *e;         /* NULL: a column */
-    int n, col;
+    int n, table, col;
     int a[MOST_STEPS], b[MOST_STEPS], scale[MOST_STEPS];
     bool flt[MOST_STEPS], dec[MOST_STEPS], none[MOST_STEPS], text[MOST_STEPS];
     const char *fmt[MOST_STEPS];
@@ -369,12 +369,17 @@ typedef struct {
     val *cell;                 /* row by row */
     double *size;              /* what a float sum may be off by, in units of 1e-9 */
     bool overflow;
-    uint64_t passed;
+    size_t passed;
 } answer;
+
+enum { MOST_TABLES = 6 };
+
+/* A row of the join: the row of each table, the queried one first, or -1 where a LEFT join found nothing. */
+typedef struct { int32_t of[MOST_TABLES]; } joined_row;
 
 typedef struct {
     const brw_query *q;
-    const table *facts, *dim;
+    const table *const *t;     /* the queried table, and that of each join */
     group *g;
     size_t n, cap, slots, *slot;    /* a hash table of numbers + 1 */
     plan key[8], agg[8];
@@ -415,9 +420,9 @@ static bool in_int64(brw_i128 x) { return x >= INT64_MIN && x <= INT64_MAX; }
 
 static bool same_format(const char *a, const char *b) { return a == b || (a && b && strcmp(a, b) == 0); }
 
-static plan plan_of(const table *t, const brw_expr *e, int n, int32_t col)
+static plan plan_of(const table *const *t, const brw_expr *e, int n, int32_t table, int32_t col)
 {
-    plan p = { .e = e, .n = e ? n : 0, .col = col };
+    plan p = { .e = e, .n = e ? n : 0, .table = table, .col = col };
     int stack[MOST_STEPS], top = 0;
     NEED(p.n <= MOST_STEPS, "an expression of %d steps", n);
     for (int i = 0; i < p.n; i++) {
@@ -428,7 +433,7 @@ static plan plan_of(const table *t, const brw_expr *e, int n, int32_t col)
         p.b[i] = b;
         stack[top++] = i;
         if (x->op == BRW_X_COL) {
-            const column *c = &t->col[x->col];
+            const column *c = &t[x->table]->col[x->col];
             p.flt[i] = is_f64(c) || is_f32(c);
             p.text[i] = is_str(c);
             p.dec[i] = c->type.is_dec;
@@ -503,8 +508,13 @@ static void check_type(part *v, const char *format, const char *from)
 
 static bool passes(const table *t, size_t row, const brw_pred *p, int n);
 
+static val joined_value(const table *const *t, const joined_row *row, int table, int32_t col)
+{
+    return row->of[table] < 0 ? (val){ .kind = V_NULL } : value_at(&t[table]->col[col], (size_t)row->of[table]);
+}
+
 /* The value of step i. `want`: as a double. */
-static part part_of(const plan *p, const table *t, int i, size_t row, bool want)
+static part part_of(const plan *p, const table *const *t, int i, const joined_row *row, bool want)
 {
     const brw_expr *x = &p->e[i];
     bool f = p->flt[i] || (want && (x->op <= BRW_X_NULL || x->op == BRW_X_IF));
@@ -512,7 +522,7 @@ static part part_of(const plan *p, const table *t, int i, size_t row, bool want)
     val c = { .kind = V_INT, .i = x->i64, .scale = x->col };
     switch (x->op) {
     case BRW_X_COL:
-        c = value_at(&t->col[x->col], row);
+        c = joined_value(t, row, x->table, x->col);
         v.null = c.kind == V_NULL;
         if (v.null) return v;
         if (c.kind == V_STR) v.s = c.s;
@@ -524,7 +534,7 @@ static part part_of(const plan *p, const table *t, int i, size_t row, bool want)
     case BRW_X_NULL: v.null = true; return v;
     case BRW_X_STR: v.s = brw_sv_make(x->str.p, x->str.len); return v;
     case BRW_X_IF:
-        v = part_of(p, t, passes(t, row, x->preds, x->npreds) != (x->col == 1) ? p->a[i] : p->b[i], row, f);
+        v = part_of(p, t, passes(t[0], (size_t)row->of[0], x->preds, x->npreds) != (x->col == 1) ? p->a[i] : p->b[i], row, f);
         if (!f && !v.null && !p->text[i]) raise_part(&v, p->scale[i]);
         return v;
     case BRW_X_TYPE:
@@ -569,9 +579,9 @@ static part part_of(const plan *p, const table *t, int i, size_t row, bool want)
     return v;
 }
 
-static val evaluate(const table *t, const plan *p, size_t row, bool *over)
+static val evaluate(const table *const *t, const plan *p, const joined_row *row, bool *over)
 {
-    if (!p->e) return value_at(&t->col[p->col], row);
+    if (!p->e) return joined_value(t, row, p->table, p->col);
     int last = p->n - 1;
     if (p->refused) return (val){ .kind = V_NULL };
     part v = part_of(p, t, last, row, false);
@@ -582,17 +592,16 @@ static val evaluate(const table *t, const plan *p, size_t row, bool *over)
     return (val){ .kind = V_INT, .dec = p->dec[last], .scale = p->scale[last], .i = v.i };
 }
 
-static void add_row(evaluator *e, size_t row, size_t dim_row)
+static void add_row(evaluator *e, const joined_row *row)
 {
     const brw_query *q = e->q;
     val key[8];
-    for (int k = 0; k < q->nkeys; k++)
-        key[k] = q->keys[k].dim ? value_at(&e->dim->col[q->keys[k].col], dim_row) : evaluate(e->facts, &e->key[k], row, &e->overflow);
+    for (int k = 0; k < q->nkeys; k++) key[k] = evaluate(e->t, &e->key[k], row, &e->overflow);
     group *g = find_group(e, key);
     for (int i = 0; i < q->naggs; i++) {
         acc *a = &g->acc[i];
         if (q->aggs[i].kind == BRW_AGG_COUNT_STAR) { a->count++; continue; }
-        val v = evaluate(e->facts, &e->agg[i], row, &e->overflow);
+        val v = evaluate(e->t, &e->agg[i], row, &e->overflow);
         if (v.kind == V_NULL) continue;
         if (q->aggs[i].kind == BRW_AGG_COUNT_DISTINCT) {
             if (a->nseen == a->cap) {
@@ -676,27 +685,72 @@ static bool passes(const table *t, size_t row, const brw_pred *p, int n)
     return all == 2;
 }
 
-/* The rows have one cell more: the magnitude of what was added up, as a tolerance. */
-static answer solve(const brw_query *q, const table *facts, const table *dim, size_t most)
+typedef struct { joined_row *row; size_t n, cap; } joined_rows;
+
+static void put_row(joined_rows *to, joined_row row)
 {
-    evaluator e = { .q = q, .facts = facts, .dim = dim, .cap = most, .slots = 2 * most + 1 };
+    if (to->n == to->cap) {
+        to->row = realloc(to->row, (to->cap = 2 * to->cap + 64) * sizeof row);
+        NEED(to->row, "memory");
+    }
+    to->row[to->n++] = row;
+}
+
+/* The rows of a table that satisfy its conditions, joined to all that is joined to it. */
+static joined_rows rows_of_table(const brw_query *q, const table *const *t, int table, size_t *passed)
+{
+    joined_rows rows = { 0 };
+    for (size_t i = 0; i < t[table]->n; i++) {
+        joined_row row;
+        for (int k = 0; k < MOST_TABLES; k++) row.of[k] = k == table ? (int32_t)i : -1;
+        if (passes(t[table], i, table ? q->joins[table - 1].preds : q->preds, table ? q->joins[table - 1].npreds : q->npreds)) put_row(&rows, row);
+    }
+    if (passed) *passed = rows.n;
+    for (int j = 1; j <= q->njoins; j++) {
+        const brw_join *join = &q->joins[j - 1];
+        if (join->table != table) continue;
+        joined_rows other = rows_of_table(q, t, j, NULL), next = { 0 };
+        val *key = mem(other.n * sizeof *key);
+        bool nulls = false;
+        for (size_t b = 0; b < other.n; b++) {
+            key[b] = joined_value(t, &other.row[b], j, join->key);
+            nulls |= key[b].kind == V_NULL;
+        }
+        for (size_t a = 0; a < rows.n; a++) {
+            val k = joined_value(t, &rows.row[a], table, join->col);
+            bool found = false;
+            for (size_t b = 0; b < other.n && k.kind != V_NULL; b++) {
+                if (key[b].kind == V_NULL || compare(&k, &key[b]) != 0) continue;
+                found = true;
+                if (join->kind > BRW_JOIN_LEFT) break;
+                joined_row both = rows.row[a];
+                for (int i = 0; i < MOST_TABLES; i++) if (other.row[b].of[i] >= 0) both.of[i] = other.row[b].of[i];
+                put_row(&next, both);
+            }
+            bool alone = join->kind == BRW_JOIN_LEFT || join->kind == BRW_JOIN_ANTI || (join->kind == BRW_JOIN_NOT_IN && (other.n == 0 || (k.kind != V_NULL && !nulls)));
+            if (found ? join->kind == BRW_JOIN_SEMI : alone) put_row(&next, rows.row[a]);
+        }
+        free(key);
+        free(other.row);
+        free(rows.row);
+        rows = next;
+    }
+    return rows;
+}
+
+/* The rows have one cell more: the magnitude of what was added up, as a tolerance. */
+static answer solve(const brw_query *q, const table *const *t)
+{
     answer r = { .ncols = q->nkeys + q->naggs };
+    joined_rows rows = rows_of_table(q, t, 0, &r.passed);
+    evaluator e = { .q = q, .t = t, .cap = rows.n + 1, .slots = 2 * rows.n + 3 };
     e.g = mem(e.cap * sizeof *e.g);
     e.slot = mem(e.slots * sizeof *e.slot);
     if (q->nkeys == 0) find_group(&e, NULL);
-    for (int k = 0; k < q->nkeys; k++) if (!q->keys[k].dim) e.key[k] = plan_of(facts, q->keys[k].expr, q->keys[k].nexpr, q->keys[k].col);
-    for (int i = 0; i < q->naggs; i++) e.agg[i] = plan_of(facts, q->aggs[i].expr, q->aggs[i].nexpr, q->aggs[i].col);
-    for (size_t row = 0; row < facts->n; row++) {
-        if (!passes(facts, row, q->preds, q->npreds)) continue;
-        r.passed++;
-        if (!dim) { add_row(&e, row, 0); continue; }
-        val k = value_at(&facts->col[q->fact_col], row);
-        for (size_t d = 0; d < dim->n && k.kind != V_NULL; d++) {
-            val x = value_at(&dim->col[q->dim_col], d);
-            if (x.kind == V_NULL || compare(&k, &x) != 0) continue;
-            if (passes(dim, d, q->dim_preds, q->ndim_preds)) add_row(&e, row, d);
-        }
-    }
+    for (int k = 0; k < q->nkeys; k++) e.key[k] = plan_of(t, q->keys[k].expr, q->keys[k].nexpr, q->keys[k].table, q->keys[k].col);
+    for (int i = 0; i < q->naggs; i++) e.agg[i] = plan_of(t, q->aggs[i].expr, q->aggs[i].nexpr, q->aggs[i].table, q->aggs[i].col);
+    for (size_t i = 0; i < rows.n; i++) add_row(&e, &rows.row[i]);
+    free(rows.row);
     r.overflow = e.overflow;
     for (int i = 0; i < 8; i++) r.overflow |= e.key[i].refused || e.agg[i].refused;
     r.cell = mem(e.n * (size_t)(r.ncols + 1) * sizeof *r.cell);
@@ -762,13 +816,15 @@ static void print_val(const val *v)
     else printf("'%.*s' ", (int)v->s.len, brw_sv_data(&v->s));
 }
 
+static const brw_file *file_of(const brw_query *q, int table) { return table ? q->joins[table - 1].file : q->file; }
+
 static void describe_expr(const brw_query *q, const char *kind, int i, const brw_expr *x, int n)
 {
     static const char *const NAME[] = { "col", "const", "+", "-", "*", "/", "dec", "null", "div", "mod", "months", "month_start", "bytes", "chars", "if", "str", "type" };
     if (x) printf(" %s %d:", kind, i);
     for (const brw_expr *e = x; x && e < x + n; e++) {
         printf(" %s", NAME[e->op]);
-        if (e->op == BRW_X_COL) printf("(%d %s)", e->col, brw_col_format(q->file, (uint32_t)e->col));
+        if (e->op == BRW_X_COL) printf("(table %d, %d %s)", e->table, e->col, brw_col_format(file_of(q, e->table), (uint32_t)e->col));
         if (e->op == BRW_X_CONST) printf("(%.17g)", e->value);
         if (e->op == BRW_X_DEC || e->op == BRW_X_IDIV || e->op == BRW_X_MOD) printf("(%lld, %d)", (long long)e->i64, e->col);
         if (e->op == BRW_X_TYPE) printf("(%s)", e->type);
@@ -781,11 +837,15 @@ static void describe(const brw_query *q)
 {
     printf("  query: threads %d, flags %u, order %d%s, limit %lld;", q->nthreads, q->flags, q->order_by, q->descending ? " desc" : "", (long long)q->limit);
     for (int i = 0; i < q->npreds; i++) printf(" pred(%s %s op %d, %d values)", brw_col_name(q->file, (uint32_t)q->preds[i].col), brw_col_format(q->file, (uint32_t)q->preds[i].col), q->preds[i].op, q->preds[i].nvals);
-    for (int i = 0; i < q->nkeys; i++) if (!q->keys[i].expr) printf(" key(%s%d %s)", q->keys[i].dim ? "dim " : "", q->keys[i].col, brw_col_format(q->keys[i].dim ? q->dim : q->file, (uint32_t)q->keys[i].col));
-    for (int i = 0; i < q->naggs; i++) printf(" agg(%d of %d %s)", q->aggs[i].kind, q->aggs[i].col, q->aggs[i].col >= 0 ? brw_col_format(q->file, (uint32_t)q->aggs[i].col) : "");
+    for (int i = 0; i < q->nkeys; i++) if (!q->keys[i].expr) printf(" key(table %d, %d %s)", q->keys[i].table, q->keys[i].col, brw_col_format(file_of(q, q->keys[i].table), (uint32_t)q->keys[i].col));
+    for (int i = 0; i < q->naggs; i++) printf(" agg(%d of table %d, %d %s)", q->aggs[i].kind, q->aggs[i].table, q->aggs[i].col, q->aggs[i].col >= 0 ? brw_col_format(file_of(q, q->aggs[i].table), (uint32_t)q->aggs[i].col) : "");
     for (int i = 0; i < q->nkeys; i++) describe_expr(q, "key", i, q->keys[i].expr, q->keys[i].nexpr);
     for (int i = 0; i < q->naggs; i++) describe_expr(q, "agg", i, q->aggs[i].expr, q->aggs[i].nexpr);
-    if (q->dim) printf(" join %d = %d, %d preds", q->fact_col, q->dim_col, q->ndim_preds);
+    for (int i = 0; i < q->njoins; i++) {
+        const brw_join *j = &q->joins[i];
+        printf(" join(%s table %d, %d %s = %d, %d rows, %d preds)", (const char *[]){ "inner", "left", "semi", "anti", "not in" }[j->kind], j->table, j->col, brw_col_format(j->file, (uint32_t)j->key), j->key,
+               (int)brw_num_rows(j->file), j->npreds);
+    }
     printf("\n");
 }
 
@@ -859,9 +919,9 @@ static void check_threads(brw_query *q, int threads, const answer *want, const v
 }
 
 /* The same query with one thread and with several, and with switches. */
-static void check_query(brw_query *q, const table *facts, const table *dim, size_t most)
+static void check_query(brw_query *q, const table *const *t)
 {
-    answer want = solve(q, facts, dim, most);
+    answer want = solve(q, t);
     static const uint32_t FLAGS[] = { 0, 0, 1, 2, 4, 8, 3, 6, 12, 15 };
     static const int THREADS[] = { 2, 3, 5, 8, 16 };
     uint32_t some = (uint32_t)below(16);
@@ -956,6 +1016,9 @@ typedef struct {
 } expression;
 
 enum { WANT_INT, WANT_NUMBER, WANT_TEXT, WANT_TIME };
+static const table *const *leaf_table;         /* the tables whose columns an expression may have, and their numbers */
+static const int *leaf_of;
+static size_t nleaves;
 static size_t exact_exprs, float_exprs, text_exprs, time_exprs;       /* of each kind that were made */
 
 /* A column of table t that is of this kind, or -1. */
@@ -989,8 +1052,9 @@ static void random_if(const table *t, expression *x, int want, int depth)
 static void random_leaf(const table *t, expression *x, int want)
 {
     static uint8_t WORDS[] = "a watermel\xc3\xb3n, \xe2\x82\xac 5 and more";
-    int32_t c = below(5) ? column_of(t, want, x->binary) : -1;
-    if (c >= 0) put_step(x, (brw_expr){ .op = BRW_X_COL, .col = c });
+    int from = nleaves ? leaf_of[below(nleaves)] : 0;
+    int32_t c = below(5) ? column_of(from ? leaf_table[from] : t, want, x->binary) : -1;
+    if (c >= 0) put_step(x, (brw_expr){ .op = BRW_X_COL, .col = c, .table = from });
     else if (want == WANT_TEXT) put_step(x, (brw_expr){ .op = BRW_X_STR, .str = { WORDS, below(sizeof WORDS) } });
     else if (want == WANT_TIME) { put_step(x, (brw_expr){ .op = BRW_X_DEC, .i64 = (int64_t)below(30000) - 9000 }); put_step(x, (brw_expr){ .op = BRW_X_TYPE, .type = "tdD" }); }
     else if (want == WANT_NUMBER && below(3) == 0) put_step(x, (brw_expr){ .op = BRW_X_CONST, .value = (double)below(5) / 2 - 1 });
@@ -1035,7 +1099,7 @@ static int random_expr(const table *t, expression *x, bool sum, bool *exact)
     memset(x->consts, 0, sizeof x->consts);
     random_part(t, x, want, 1 + (int)below(3));
     if (want == WANT_INT && !sum && below(6) == 0) put_step(x, (brw_expr){ .op = BRW_X_TYPE, .type = below(2) ? "tdD" : "tsu:" });
-    const plan p = plan_of(t, x->e, x->n, -1);
+    const plan p = plan_of(nleaves ? leaf_table : &t, x->e, x->n, 0, -1);
     *exact = !p.flt[x->n - 1];
     exact_exprs += *exact;
     float_exprs += !*exact;
@@ -1044,51 +1108,78 @@ static int random_expr(const table *t, expression *x, bool sum, bool *exact)
     return x->n;
 }
 
-static void random_query(const table *facts, const table *dim, brw_file *f, brw_file *d)
+/* Up to four joins, each to the facts or to another joined table, with columns that go together. */
+static int random_joins(const table **t, const table *dims, brw_file *const *files, brw_join *joins, brw_pred (*preds)[MOST_PREDS], constants (*consts)[4])
 {
-    brw_pred preds[MOST_PREDS], dim_preds[MOST_PREDS];
-    constants consts[8];
-    brw_key keys[4];
-    brw_agg aggs[5];
-    static expression exprs[9];
-    bool sortable[9];
-    brw_query q = { .file = f, .preds = preds, .keys = keys, .aggs = aggs, .limit = -1, .order_by = -1 };
-    memset(consts, 0, sizeof consts);
-    q.npreds = random_preds(facts, preds, consts, (int)below(5));
-    if (d && below(2)) {
-        for (int tries = 0; tries < 50 && !q.dim; tries++) {
-            size_t a = below(facts->ncols), b = below(dim->ncols);
-            const column *x = &facts->col[a], *y = &dim->col[b];
+    int n = 0;
+    size_t rows = t[0]->n + 1;
+    for (int more = (int)below(5); more > 0; more--) {
+        int up = n == 0 || below(3) ? 0 : 1 + (int)below((size_t)n), which = (int)below(2);
+        const table *dim = &dims[which];
+        for (int tries = 0; tries < 50; tries++) {
+            size_t a = below(t[up]->ncols), b = below(dim->ncols);
+            const column *x = &t[up]->col[a], *y = &dim->col[b];
             if (x->type.cls != y->type.cls || is_f64(x) || is_f32(x) || is_f32(y) || x->type.is_bool != y->type.is_bool) continue;
             if (x->type.scale != y->type.scale || x->type.is_null || y->type.is_null) continue;
             if ((x->format[0] == 't' || y->format[0] == 't') && strcmp(x->format, y->format)) continue;
-            q.dim = d;
-            q.fact_col = (int32_t)a;
-            q.dim_col = (int32_t)b;
+            int kind = below(2) ? BRW_JOIN_INNER : (int)below(5);
+            if (kind <= BRW_JOIN_LEFT && rows * (dim->n + 1) > 200000) kind += BRW_JOIN_SEMI;      /* all of them may match */
+            if (kind <= BRW_JOIN_LEFT) rows *= dim->n + 1;
+            joins[n] = (brw_join){ .file = files[which], .kind = kind, .table = up, .col = (int32_t)a, .key = (int32_t)b, .preds = preds[n] };
+            joins[n].npreds = random_preds(dim, preds[n], consts[n], (int)below(4));
+            t[++n] = dim;
+            break;
         }
-        q.dim_preds = dim_preds;
-        if (q.dim) q.ndim_preds = random_preds(dim, dim_preds, &consts[4], (int)below(4));
+    }
+    return n;
+}
+
+static void random_query(const table *facts, const table *dims, brw_file *f, brw_file *const *files)
+{
+    brw_pred preds[MOST_PREDS], join_preds[4][MOST_PREDS];
+    static constants consts[4], join_consts[4][4];
+    brw_key keys[4];
+    brw_agg aggs[5];
+    brw_join joins[4];
+    static expression exprs[9];
+    bool sortable[9];
+    const table *t[MOST_TABLES] = { facts };
+    int seen[MOST_TABLES] = { 0 };                      /* the tables whose columns can be used */
+    brw_query q = { .file = f, .preds = preds, .keys = keys, .aggs = aggs, .joins = joins, .limit = -1, .order_by = -1 };
+    memset(consts, 0, sizeof consts);
+    memset(join_consts, 0, sizeof join_consts);
+    q.npreds = random_preds(facts, preds, consts, (int)below(5));
+    if (dims && below(3)) q.njoins = random_joins(t, dims, files, joins, join_preds, join_consts);
+    leaf_table = t;
+    leaf_of = seen;
+    nleaves = 1;
+    for (int i = 1; i <= q.njoins; i++) {
+        bool open = false;
+        for (size_t k = 0; k < nleaves; k++) open |= seen[k] == joins[i - 1].table;
+        if (open && joins[i - 1].kind <= BRW_JOIN_LEFT) seen[nleaves++] = i;
     }
     q.nkeys = (int)below(4);
     for (int i = 0; i < q.nkeys; i++) {
-        keys[i] = (brw_key){ .dim = q.dim && below(2) };
-        keys[i].col = (int32_t)below(keys[i].dim ? dim->ncols : facts->ncols);
+        keys[i] = (brw_key){ .table = seen[below(nleaves)] };
+        keys[i].col = (int32_t)below(t[keys[i].table]->ncols);
         sortable[i] = true;
         bool exact;
-        if (keys[i].dim || below(3)) continue;
-        keys[i].col = -1;
+        if (below(4)) continue;
+        keys[i] = (brw_key){ .col = -1 };
         keys[i].nexpr = random_expr(facts, &exprs[5 + i], false, &exact);
         keys[i].expr = exprs[5 + i].e;
     }
     q.naggs = (int)below(5) + (q.nkeys == 0);
     for (int i = 0; i < q.naggs; i++) {
-        int kind = (int)below(7), n = 0;
-        size_t col = below(facts->ncols);
-        bool exact = facts->col[col].exact || !(is_f64(&facts->col[col]) || is_f32(&facts->col[col]));
-        if ((kind == BRW_AGG_SUM || kind == BRW_AGG_AVG) && !is_number(&facts->col[col])) kind = BRW_AGG_MIN;
-        if (kind == BRW_AGG_SUM && facts->col[col].type.width == 8 && !facts->col[col].exact && below(8)) kind = BRW_AGG_AVG;      /* or most would overflow */
+        int kind = (int)below(7), n = 0, from = seen[below(nleaves)];
+        size_t col = below(t[from]->ncols);
+        const column *c = &t[from]->col[col];
+        bool exact = c->exact || !(is_f64(c) || is_f32(c));
+        if ((kind == BRW_AGG_SUM || kind == BRW_AGG_AVG) && !is_number(c)) kind = BRW_AGG_MIN;
+        if (kind == BRW_AGG_SUM && c->type.width == 8 && !c->exact && below(8)) kind = BRW_AGG_AVG;      /* or most would overflow */
         if (kind != BRW_AGG_COUNT_STAR && below(3) == 0) n = random_expr(facts, &exprs[i], kind == BRW_AGG_SUM || kind == BRW_AGG_AVG, &exact);
-        aggs[i] = (brw_agg){ .kind = kind, .col = kind == BRW_AGG_COUNT_STAR || n ? -1 : (int32_t)col, .expr = n ? exprs[i].e : NULL, .nexpr = n };
+        bool plain = kind != BRW_AGG_COUNT_STAR && !n;
+        aggs[i] = (brw_agg){ .kind = kind, .col = plain ? (int32_t)col : -1, .table = plain ? from : 0, .expr = n ? exprs[i].e : NULL, .nexpr = n };
         if (n && i > 0 && aggs[i - 1].nexpr && below(3) == 0 && kind != BRW_AGG_SUM && kind != BRW_AGG_AVG) {     /* the same again */
             aggs[i].expr = aggs[i - 1].expr;
             aggs[i].nexpr = aggs[i - 1].nexpr;
@@ -1100,7 +1191,8 @@ static void random_query(const table *facts, const table *dim, brw_file *f, brw_
     if (by >= 0 && sortable[by]) q.order_by = by;
     q.descending = (int)below(2);
     if (below(2)) q.limit = (int64_t)below(12);
-    check_query(&q, facts, q.dim ? dim : NULL, (facts->n + 1) * (q.dim ? dim->n + 1 : 1));
+    check_query(&q, t);
+    nleaves = 0;
 }
 
 static int rounds = 60;
@@ -1110,7 +1202,7 @@ static void test_random(void)
 {
     static const size_t SIZES[] = { 0, 1, 700, 1024, 2500, 5000, 9000 };
     for (int round = 0; round < rounds; round++) {
-        table facts = random_table(NFORMATS, SIZES[round % 7]), dim = random_table(5, below(40));
+        table facts = random_table(NFORMATS, SIZES[round % 7]), dims[2] = { random_table(5, below(40)), random_table(NFORMATS, below(12)) };
         disable = below(2) ? 0 : (uint32_t)rnd() | 1u << BRW_ENC_DICT;       /* a dictionary mostly wins */
         disable &= (1u << BRW_ENC_COUNT) - 1;
         text = (int32_t)below(3);
@@ -1121,23 +1213,23 @@ static void test_random(void)
         brw_file *f = parts ? in_parts(&facts, FACTS, rg_rows) : brw_open(FACTS, 0);
         disable = below(2) ? 0 : 1u << BRW_ENC_DICT | 1u << BRW_ENC_FSST;
         text = disable ? BRW_TEXT_SMALL : BRW_TEXT_AUTO;
-        write_table(&dim, DIM, 1024);
-        brw_file *d = dim_parts ? in_parts(&dim, DIM, 1024) : brw_open(DIM, 0);
+        write_table(&dims[0], DIM, 1024);
+        write_table(&dims[1], DIM2, 1024);
+        brw_file *d[2] = { dim_parts ? in_parts(&dims[0], DIM, 1024) : brw_open(DIM, 0), brw_open(DIM2, 0) };
         disable = 0;
         text = BRW_TEXT_AUTO;
-        NEED(f && d, "%s", brw_last_error());
+        NEED(f && d[0] && d[1], "%s", brw_last_error());
         for (uint32_t i = 0; i < facts.ncols * brw_num_rgs(f); i++) {
             const brw_chunk *ch = brw_file_chunk(f, i / facts.ncols, i % facts.ncols);
             zstd_chunks += ch && ch->root && ch->root->enc == BRW_ENC_ZSTD;
         }
         /* Without room for text, a chunk with frames is for a single use. */
         brw_drop_cache(f);
-        if (below(2)) { brw_file_keep_text(f, 0); brw_file_keep_text(d, 0); }
-        for (int i = 0; i < 25; i++) random_query(&facts, &dim, f, d);
+        if (below(2)) { brw_file_keep_text(f, 0); brw_file_keep_text(d[0], 0); }
+        for (int i = 0; i < 25; i++) random_query(&facts, dims, f, d);
         brw_close(f);
-        brw_close(d);
         table_free(&facts);
-        table_free(&dim);
+        for (int i = 0; i < 2; i++) { brw_close(d[i]); table_free(&dims[i]); }
     }
 }
 
@@ -1201,7 +1293,7 @@ static void test_failures(void)
     write_table(&t, FACTS, 65536);
     brw_file *f = brw_open(FACTS, 0);
     NEED(f, "%s", brw_last_error());
-    const brw_key key = { .dim = 0, .col = 0 };
+    const brw_key key = { .col = 0 };
     const brw_agg sum = { .kind = BRW_AGG_SUM, .col = 1 }, count = { .kind = BRW_AGG_COUNT_STAR, .col = -1 };
     brw_query q = { .file = f, .keys = &key, .nkeys = 1, .aggs = &sum, .naggs = 1, .order_by = -1, .limit = -1, .nthreads = 8 };
     for (int i = 0; i < 40; i++) {
@@ -1220,7 +1312,7 @@ static void test_failures(void)
     const brw_agg over[] = { { .kind = BRW_AGG_AVG, .col = -1, .expr = half, .nexpr = 3 }, { .kind = BRW_AGG_COUNT_DISTINCT, .col = -1, .expr = length, .nexpr = 2 },
                              { .kind = BRW_AGG_MAX, .col = -1, .expr = word, .nexpr = 3 } };
     for (int way = 0; way < 5; way++) {             /* one aggregate; three that count values, with and without keys, and by few groups; calculated values */
-        const brw_key other = { .dim = 0, .col = 1 };
+        const brw_key other = { .col = 1 };
         q.aggs = way == 4 ? over : way ? some : &count;
         q.naggs = way ? 3 : 1;
         q.nkeys = way != 2;
@@ -1301,14 +1393,14 @@ static void test_many_groups(void)
     NEED(f, "%s", brw_last_error());
     const brw_agg aggs[] = { { .kind = BRW_AGG_COUNT_STAR, .col = -1 }, { .kind = BRW_AGG_SUM, .col = 2 }, { .kind = BRW_AGG_MIN, .col = 1 },
                              { .kind = BRW_AGG_SUM, .col = 3 }, { .kind = BRW_AGG_AVG, .col = 3 } };        /* the last two add floats */
-    static const brw_key KEYS[][2] = { { { .dim = 0, .col = 0 } }, { { .dim = 0, .col = 1 } }, { { .dim = 0, .col = 0 }, { .dim = 0, .col = 1 } }, { { .dim = 0, .col = 2 }, { .dim = 0, .col = 4 } }, { { .dim = 0, .col = 5 }, { .dim = 0, .col = 2 } }, { { .dim = 0, .col = 3 } }, { { .dim = 0, .col = 4 }, { .dim = 0, .col = 0 } }, { { .dim = 0, .col = 2 } }, { { .dim = 0, .col = 5 } } };
+    static const brw_key KEYS[][2] = { { { .col = 0 } }, { { .col = 1 } }, { { .col = 0 }, { .col = 1 } }, { { .col = 2 }, { .col = 4 } }, { { .col = 5 }, { .col = 2 } }, { { .col = 3 } }, { { .col = 4 }, { .col = 0 } }, { { .col = 2 } }, { { .col = 5 } } };
     static const int NKEYS[] = { 1, 1, 2, 2, 2, 1, 2, 1, 1 };
     const brw_pred few = { .col = 3, .op = BRW_OP_GT, .nvals = 1, .f64 = (double[]){ 8300 } };       /* about one row in 20 */
     for (int i = 0; i < 9; i++) {
         for (int naggs = i % 3 ? 3 : 1; naggs <= 5; naggs += i % 3 ? 2 : 4) {
             brw_query q = { .file = f, .preds = &few, .npreds = naggs == 3, .keys = KEYS[i], .nkeys = NKEYS[i], .aggs = aggs, .naggs = naggs, .order_by = -1, .limit = -1 };
             if (i % 2) { q.order_by = NKEYS[i]; q.descending = 1; q.limit = 1000; }
-            check_query(&q, &t, NULL, N);
+            check_query(&q, (const table *[]){ &t });
         }
     }
     const brw_agg values[] = { { .kind = BRW_AGG_COUNT_DISTINCT, .col = 1 }, { .kind = BRW_AGG_COUNT_DISTINCT, .col = 0 }, { .kind = BRW_AGG_SUM, .col = 2 },
@@ -1317,17 +1409,17 @@ static void test_many_groups(void)
     for (int i = 0; i < 10; i++) {      /* different values of several columns; the last time without keys */
         brw_query q = { .file = f, .preds = &few, .npreds = i % 3 == 1, .keys = KEYS[i % 9], .nkeys = i < 9 ? NKEYS[i] : 0, .aggs = values + i % 2, .naggs = i % 4 + 2, .order_by = -1, .limit = -1 };
         if (i % 2) { q.order_by = q.nkeys; q.descending = 1; q.limit = 1000; }
-        check_query(&q, &t, NULL, N);
+        check_query(&q, (const table *[]){ &t });
     }
     for (int i = 0; i < 6; i++) {       /* few groups, which keep their numbers from one row group to the next when doubles are added up */
-        const brw_key few_keys[] = { { .dim = 0, .col = 5 }, { .dim = 0, .col = 4 } };
+        const brw_key few_keys[] = { { .col = 5 }, { .col = 4 } };
         brw_query q = { .file = f, .preds = &few, .npreds = i % 3 == 2, .keys = few_keys + i % 2, .nkeys = i < 4, .aggs = values + i % 3, .naggs = 7 - i % 3, .order_by = -1, .limit = -1 };
-        check_query(&q, &t, NULL, N);
+        check_query(&q, (const table *[]){ &t });
     }
     for (int i = 0; i < 10; i++) {      /* one group: the sum of doubles goes row group by row group */
         const brw_pred above = { .col = 3, .op = BRW_OP_GT, .nvals = 1, .f64 = (double[]){ 1000 * i - 9000 } };
         brw_query q = { .file = f, .preds = &above, .npreds = 1, .aggs = &aggs[3], .naggs = 1, .order_by = -1, .limit = -1 };
-        check_query(&q, &t, NULL, 1);
+        check_query(&q, (const table *[]){ &t });
     }
     brw_close(f);
     table_free(&t);
@@ -1346,7 +1438,7 @@ static void test_errors(void)
     brw_file *f = brw_open(FACTS, 0);
     NEED(f, "%s", brw_last_error());
     brw_agg agg = { .kind = BRW_AGG_COUNT_STAR, .col = -1 };
-    brw_key key = { .dim = 0, .col = 1 };
+    brw_key key = { .col = 1 };
     brw_pred pred = { .col = 0, .op = BRW_OP_NOT_NULL };
     const brw_query good = { .file = f, .aggs = &agg, .naggs = 1, .keys = &key, .nkeys = 1, .order_by = -1, .limit = -1 };
     brw_query q = good;
@@ -1361,7 +1453,6 @@ static void test_errors(void)
     FAILS((q.preds = &pred, q.npreds = 1, pred.col = 9), "column 9");
     pred.col = 0;
     FAILS((q.preds = &pred, q.npreds = 1, pred.op = BRW_OP_PREFIX, pred.nvals = 1), "PREFIX");
-    FAILS((q.dim_preds = &pred, q.ndim_preds = 1), "no join");
     pred = (brw_pred){ .col = 0, .op = BRW_OP_NOT_NULL };
     enum { MANY = 204 };
     brw_pred steps[MANY] = { pred, pred, { .op = BRW_OP_OR, .nvals = 3 } }, not = { .op = BRW_OP_NOT, .nvals = 1 };
@@ -1379,14 +1470,31 @@ static void test_errors(void)
     nested.release(&nested);
     nested_schema.release(&nested_schema);
     pred.op = BRW_OP_PREFIX;
-    brw_key bad_key = { .dim = 1, .col = 0 };
-    FAILS(q.keys = &bad_key, "no join");
-    bad_key = (brw_key){ .dim = 0, .col = -1 };
+    brw_key bad_key = { .table = 1, .col = 0 };
+    FAILS(q.keys = &bad_key, "table 1");
+    bad_key = (brw_key){ .col = -1 };
     FAILS(q.keys = &bad_key, "column -1");
-    FAILS((q.dim = f, q.fact_col = 0, q.dim_col = 1), "do not go together");
-    FAILS((q.dim = f, q.fact_col = 3, q.dim_col = 3), "do not go together");
-    FAILS((q.dim = f, q.fact_col = 0, q.dim_col = 2), "do not go together");
-    FAILS((q.dim = f, q.fact_col = 0, q.dim_col = 6), "column 6");
+    brw_join joins[2] = { { .file = f, .key = 1 }, { .file = f } };
+#define JOIN_FAILS(N, CHANGE, WHY) do { \
+        joins[0] = joins[1] = (brw_join){ .file = f }; \
+        FAILS((q.joins = joins, q.njoins = N, CHANGE), WHY); \
+    } while (0)
+    JOIN_FAILS(1, joins[0].key = 1, "do not go together");
+    JOIN_FAILS(1, joins[0].key = joins[0].col = 3, "do not go together");
+    JOIN_FAILS(1, joins[0].key = 2, "do not go together");
+    JOIN_FAILS(1, joins[0].key = 6, "column 6");
+    JOIN_FAILS(1, joins[0].col = -1, "column -1");
+    JOIN_FAILS(1, joins[0].kind = 5, "kind 5");
+    JOIN_FAILS(1, joins[0].file = NULL, "there is no file");
+    JOIN_FAILS(1, joins[0].table = 1, "table 1");
+    JOIN_FAILS(2, joins[1].table = 2, "table 2");
+    JOIN_FAILS(2, joins[1].table = -1, "table -1");
+    JOIN_FAILS(1, q.joins = NULL, "without the array");
+    JOIN_FAILS(-1, (void)0, "negative");
+    JOIN_FAILS(1, joins[0].npreds = 1, "wrong number of conditions");
+    bad_key = (brw_key){ .table = 1 };
+    JOIN_FAILS(1, (joins[0].kind = BRW_JOIN_SEMI, q.keys = &bad_key), "only tells which rows stay");
+    JOIN_FAILS(2, (joins[0].kind = BRW_JOIN_ANTI, joins[1].table = 1, bad_key.table = 2, q.keys = &bad_key), "only tells which rows stay");
     static const struct { brw_agg a; const char *why; } AGG[] = {
         { { .kind = 7, .col = 0 }, "unknown kind" }, { { .kind = -1, .col = 0 }, "unknown kind" }, { { .kind = BRW_AGG_SUM, .col = 1 }, "not a number" },
         { { .kind = BRW_AGG_AVG, .col = 2 }, "not a number" }, { { .kind = BRW_AGG_MIN, .col = 6 }, "column 6" }, { { .kind = BRW_AGG_SUM, .col = -1 }, "column -1" },
@@ -1429,9 +1537,8 @@ static void test_errors(void)
         agg = (brw_agg){ .kind = BRW_AGG_MAX, .col = -1, .expr = CALC[i].e, .nexpr = CALC[i].n };
         FAILS((void)0, CALC[i].why);
         agg = (brw_agg){ .kind = BRW_AGG_COUNT_STAR, .col = -1 };
-        const brw_key by = { .col = -1, .expr = CALC[i].e, .nexpr = CALC[i].n }, dim_by = { .dim = 1, .col = -1, .expr = CALC[i].e, .nexpr = CALC[i].n };
+        const brw_key by = { .col = -1, .expr = CALC[i].e, .nexpr = CALC[i].n };
         FAILS(q.keys = &by, CALC[i].why);
-        FAILS((q.keys = &dim_by, q.dim = f), "columns of the first table");
     }
     static const brw_expr TIMES[] = { { .op = BRW_X_COL }, { .op = BRW_X_DEC, .i64 = 5 }, { .op = BRW_X_SUB } };
     agg = (brw_agg){ .kind = BRW_AGG_SUM, .col = -1, .expr = TIMES, .nexpr = 3 };
@@ -1454,10 +1561,10 @@ static void test_errors(void)
     NEED(f, "%s", brw_last_error());
     agg = (brw_agg){ .kind = BRW_AGG_SUM, .col = 0 };
     q = (brw_query){ .file = f, .aggs = &agg, .naggs = 1, .order_by = -1, .limit = -1 };
-    check_query(&q, &t, NULL, 1);
+    check_query(&q, (const table *[]){ &t });
     q.keys = &key;
     q.nkeys = 1;
-    check_query(&q, &t, NULL, 100);
+    check_query(&q, (const table *[]){ &t });
     brw_close(f);
     table_free(&t);
 }
@@ -1482,7 +1589,7 @@ static void test_calendar(void)
     const brw_agg aggs[] = { { .kind = BRW_AGG_MIN, .col = 0 }, { .kind = BRW_AGG_MAX, .col = 0 }, { .kind = BRW_AGG_MIN, .col = -1, .expr = OF_MONTH, .nexpr = 5 },
                              { .kind = BRW_AGG_MAX, .col = -1, .expr = OF_MONTH, .nexpr = 5 }, { .kind = BRW_AGG_COUNT_DISTINCT, .col = -1, .expr = OF_MONTH, .nexpr = 5 } };
     brw_query q = { .file = f, .keys = &key, .nkeys = 1, .aggs = aggs, .naggs = 5, .order_by = -1, .limit = -1 };
-    check_query(&q, &t, NULL, t.n);
+    check_query(&q, (const table *[]){ &t });
     brw_close(f);
     table_free(&t);
 }
@@ -1502,12 +1609,12 @@ static void test_memory(void)
     static int64_t vals[MOST];
     for (int i = 0; i < MOST; i++) vals[i] = 10 * i;
     const brw_agg count = { .kind = BRW_AGG_COUNT_STAR, .col = -1 };
-    const brw_key key = { .dim = 0, .col = 0 };
+    const brw_key key = { .col = 0 };
     for (int n = MOST - 200; n < MOST; n++) {
         const brw_pred in = { .col = 0, .op = BRW_OP_IN, .nvals = n, .i64 = vals };
         for (int nkeys = 0; nkeys < 2; nkeys++) {
             brw_query q = { .file = f, .preds = &in, .npreds = 1, .keys = &key, .nkeys = nkeys, .aggs = &count, .naggs = 1, .order_by = -1, .limit = -1 };
-            check_query(&q, &t, NULL, 3);
+            check_query(&q, (const table *[]){ &t });
         }
     }
     brw_close(f);
@@ -1533,7 +1640,7 @@ static void test_corrupt(void)
     brw_file *f = brw_open(FACTS, BRW_OPEN_VERIFY);
     NEED(f, "%s", brw_last_error());
     const brw_agg aggs[] = { { .kind = BRW_AGG_AVG, .col = 0 }, { .kind = BRW_AGG_MIN, .col = 1 } };
-    const brw_key key = { .dim = 0, .col = 1 };
+    const brw_key key = { .col = 1 };
     for (int nkeys = 0; nkeys < 2; nkeys++) {
         for (int threads = 1; threads <= 8; threads += 7) {
             brw_query q = { .file = f, .aggs = aggs, .naggs = 2, .keys = &key, .nkeys = nkeys, .order_by = -1, .limit = -1, .nthreads = threads };
@@ -1606,7 +1713,7 @@ static void test_rising_text(void)
         bytes += len;
     }
     const brw_agg aggs[] = { { .kind = BRW_AGG_MAX, .col = 1 }, { .kind = BRW_AGG_MIN, .col = 1 }, { .kind = BRW_AGG_SUM, .col = 2 } };
-    const brw_key key = { .dim = 0, .col = 0 };
+    const brw_key key = { .col = 0 };
     for (int round = 0; round < 4; round++) {        /* memory first: a child uses what its parent has freed */
         text = round % 2 ? BRW_TEXT_SMALL : BRW_TEXT_FAST;
         disable = 1u << BRW_ENC_DICT | 1u << (round % 2 ? BRW_ENC_FSST : BRW_ENC_ZSTD);
@@ -1621,7 +1728,7 @@ static void test_rising_text(void)
             q.file = brw_open(FACTS, 0);
             NEED(q.file, "%s", brw_last_error());
             if (i / 2) brw_file_keep_text(q.file, 0);
-            check_query(&q, &t, NULL, 1000);
+            check_query(&q, (const table *[]){ &t });
             brw_close(q.file);
         }
     }
@@ -1655,7 +1762,7 @@ static void callers(uint32_t rg_rows)
     brw_file *f = brw_open(FACTS, 0);
     NEED(f, "%s", brw_last_error());
     const brw_agg agg = { .kind = BRW_AGG_COUNT_STAR, .col = -1 };
-    const brw_key key = { .dim = 0, .col = 0 };
+    const brw_key key = { .col = 0 };
     const brw_query q = { .file = f, .aggs = &agg, .naggs = 1, .keys = &key, .nkeys = 1, .order_by = -1, .limit = -1, .nthreads = 8 };
     shared_query = &q;
     pthread_t thread[4];
@@ -1707,11 +1814,11 @@ static void test_large_dim(void)
     write_table(&t, DIM, 8192);
     text = BRW_TEXT_AUTO;
     disable = 0;
-    const int64_t some[2] = { 4000, 4300 };
+    const int64_t some[3] = { 4000, 4300, 4350 };
     const brw_bytes seven = { (const uint8_t *)"7", 1 };
     const brw_pred few = { .col = 0, .op = BRW_OP_BETWEEN, .nvals = 2, .i64 = some }, has = { .col = 2, .op = BRW_OP_CONTAINS, .nvals = 1, .str = &seven };
     const brw_agg aggs[] = { { .kind = BRW_AGG_COUNT_STAR, .col = -1 }, { .kind = BRW_AGG_MAX, .col = 2 }, { .kind = BRW_AGG_SUM, .col = 0 } };
-    const brw_key keys[] = { { .dim = 1, .col = 2 }, { .dim = 0, .col = 1 } };
+    const brw_key keys[] = { { .table = 1, .col = 2 }, { .col = 1 } };
     brw_query_stats stats[2][2];
     for (int kept = 0; kept < 2; kept++) {
         brw_file *f = brw_open(FACTS, 0), *d = brw_open(DIM, 0);
@@ -1719,11 +1826,21 @@ static void test_large_dim(void)
         if (!kept) { brw_file_keep_text(f, 0); brw_file_keep_text(d, 0); }
         for (int by = 0; by < 2; by++) {             /* join on a number, and on the text itself */
             for (int more = 0; more < 2; more++) {
-                brw_query q = { .file = f, .preds = &few, .npreds = 1, .dim = d, .fact_col = by, .dim_col = by, .dim_preds = &has, .ndim_preds = more,
+                const brw_join join = { .file = d, .col = by, .key = by, .preds = &has, .npreds = more };
+                brw_query q = { .file = f, .preds = &few, .npreds = 1, .joins = &join, .njoins = 1,
                                 .keys = keys, .nkeys = 2, .aggs = aggs, .naggs = 3, .order_by = -1, .limit = -1 };
-                check_query(&q, &t, &t, 1000);
+                check_query(&q, (const table *[]){ &t, &t });
             }
-            brw_query q = { .file = f, .preds = &few, .npreds = 1, .dim = d, .fact_col = by, .dim_col = by, .aggs = aggs, .naggs = 3, .order_by = -1, .limit = -1, .nthreads = 8 };
+            for (int kind = 0; kind < 10; kind++) {     /* of every kind, and with a table that is joined to the large one */
+                const brw_pred others = { .col = 0, .op = BRW_OP_BETWEEN, .nvals = 2, .i64 = some + 1 };
+                const brw_join two[] = { { .file = d, .kind = kind % 5, .col = by, .key = by, .preds = &has, .npreds = kind & 1 },
+                                         { .file = d, .kind = kind / 2, .table = 1, .col = 1 - by, .key = 1 - by, .preds = &others, .npreds = 1 } };
+                brw_query q = { .file = f, .preds = &few, .npreds = 1, .joins = two, .njoins = 1 + (int)below(2), .keys = kind % 5 > BRW_JOIN_LEFT ? keys + 1 : keys, .nkeys = 1,
+                                .aggs = aggs, .naggs = 3, .order_by = -1, .limit = -1 };
+                check_query(&q, (const table *[]){ &t, &t, &t });
+            }
+            const brw_join join = { .file = d, .col = by, .key = by };
+            brw_query q = { .file = f, .preds = &few, .npreds = 1, .joins = &join, .njoins = 1, .aggs = aggs, .naggs = 3, .order_by = -1, .limit = -1, .nthreads = 8 };
             struct ArrowArray a;
             struct ArrowSchema s;
             NEED(brw_query_run(&q, &a, &s, &stats[kept][by]) == 0, "%s", brw_last_error());
@@ -1772,11 +1889,13 @@ static void test_damaged_frames(void)
     brw_file *checked = brw_open(FACTS, 0), *bad = brw_open(FACTS, BRW_OPEN_NO_VERIFY), *good = brw_open(DIM, 0);
     NEED(checked && bad && good, "%s", brw_last_error());
     const brw_agg count = { .kind = BRW_AGG_COUNT_STAR, .col = -1 }, least = { .kind = BRW_AGG_MIN, .col = 1 };
-    const brw_key key = { .dim = 0, .col = 1 }, dim_key = { .dim = 1, .col = 1 };
+    const brw_key key = { .col = 1 }, dim_key = { .table = 1, .col = 1 };
     const brw_bytes seven = { (const uint8_t *)"7", 1 };
     const brw_pred has = { .col = 1, .op = BRW_OP_CONTAINS, .nvals = 1, .str = &seven };
     const int64_t some = 100;
     const brw_pred few = { .col = 0, .op = BRW_OP_LT, .nvals = 1, .i64 = &some };
+    brw_join text_good = { .file = good, .col = 1, .key = 1 }, text_bad = { .file = bad, .col = 1, .key = 1 }, number = { .file = bad }, has_seven = { .file = bad, .preds = &has, .npreds = 1 };
+    brw_join *const all[] = { &text_bad, &number, &has_seven };
     const brw_query TRY[] = {
         { .file = bad, .aggs = &count, .preds = &has, .npreds = 1 },
         { .file = bad, .aggs = &count, .preds = &has, .npreds = 1, .flags = BRW_Q_NO_PUSHDOWN },
@@ -1784,11 +1903,11 @@ static void test_damaged_frames(void)
         { .file = bad, .aggs = &least, .preds = &few, .npreds = 1 },
         { .file = bad, .aggs = &least, .flags = BRW_Q_NO_LATE },
         { .file = bad, .aggs = &count, .keys = &key, .nkeys = 1 },
-        { .file = bad, .aggs = &count, .dim = good, .fact_col = 1, .dim_col = 1 },
-        { .file = bad, .aggs = &count, .dim = good, .fact_col = 1, .dim_col = 1, .preds = &few, .npreds = 1 },
-        { .file = good, .aggs = &count, .dim = bad, .fact_col = 1, .dim_col = 1 },
-        { .file = good, .aggs = &count, .dim = bad, .fact_col = 0, .dim_col = 0, .dim_preds = &has, .ndim_preds = 1 },
-        { .file = good, .aggs = &count, .dim = bad, .fact_col = 0, .dim_col = 0, .keys = &dim_key, .nkeys = 1 },
+        { .file = bad, .aggs = &count, .joins = &text_good, .njoins = 1 },
+        { .file = bad, .aggs = &count, .joins = &text_good, .njoins = 1, .preds = &few, .npreds = 1 },
+        { .file = good, .aggs = &count, .joins = &text_bad, .njoins = 1 },
+        { .file = good, .aggs = &count, .joins = &has_seven, .njoins = 1 },
+        { .file = good, .aggs = &count, .joins = &number, .njoins = 1, .keys = &dim_key, .nkeys = 1 },
     };
     for (size_t i = 0; i < 2 * (sizeof TRY / sizeof *TRY); i++) {
         brw_query q = TRY[i / 2];
@@ -1796,8 +1915,10 @@ static void test_damaged_frames(void)
         q.order_by = q.limit = -1;
         q.nthreads = i % 2 ? 8 : 1;
         CHECK(fails(&q, "column 1 'c1', row group ") && strstr(brw_last_error(), "does not decompress"), "query %zu: %s", i / 2, brw_last_error());
-        if (q.file == bad) q.file = checked; else q.dim = checked;
+        if (q.file == bad) q.file = checked;
+        for (int k = 0; k < 3; k++) all[k]->file = checked;
         CHECK(fails(&q, "checksum"), "query %zu: %s", i / 2, brw_last_error());
+        for (int k = 0; k < 3; k++) all[k]->file = bad;
     }
     brw_query q = { .file = bad, .aggs = &count, .naggs = 1, .order_by = -1, .limit = -1, .preds = &few, .npreds = 1 };
     struct ArrowArray a;
@@ -1815,6 +1936,7 @@ int main(int argc, char **argv)
 {
     snprintf(FACTS, sizeof FACTS, "%s.%d.brw", argv[0], (int)getpid());
     snprintf(DIM, sizeof DIM, "%s.%d.dim.brw", argv[0], (int)getpid());
+    snprintf(DIM2, sizeof DIM2, "%s.%d.dim2.brw", argv[0], (int)getpid());
     if (argc > 2) rounds = atoi(argv[2]);
     if (argc > 3) rng_state = strtoull(argv[3], NULL, 10) * 0x9E3779B97F4A7C15u + 1;
     static const struct { const char *name; void (*run)(void); } TESTS[] = {
@@ -1830,6 +1952,7 @@ int main(int argc, char **argv)
     }
     unlink(FACTS);
     unlink(DIM);
+    unlink(DIM2);
     if (argc == 1) CHECK(exact_exprs > 200 && float_exprs > 100 && text_exprs > 50 && time_exprs > 50, "too few expressions: %zu exact, %zu with floats, %zu of text, %zu of times", exact_exprs, float_exprs, text_exprs, time_exprs);
     if (argc == 1) CHECK(zstd_chunks > 5, "only %zu ZSTD chunks in the random tables", zstd_chunks);
     printf("%d failures\n", failures);

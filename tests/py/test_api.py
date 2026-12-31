@@ -302,7 +302,7 @@ def test_wrong_requests(f, zones):
         (TypeError, "not an expression", lambda: c + 1 > 5), (TypeError, "not an expression", lambda: c + 1 == 5), (TypeError, "nothing equals None", lambda: c == None),  # noqa: E711
         (TypeError, "nothing equals None", lambda: c.isin([1, None])), (TypeError, "list of values", lambda: col("kind").isin("cash")),
         (TypeError, "only text", lambda: f.scan(where=c.contains(1))), (TypeError, "made with col", lambda: f.scan(where=True)),
-        (TypeError, "made with col", lambda: f.scan(where=bw.dim("borough") == "EWR")), (TypeError, "not the name", lambda: f.scan([1])),
+        (TypeError, "`where` of its Join", lambda: f.scan(where=bw.dim("borough") == "EWR")), (TypeError, "not the name", lambda: f.scan([1])),
         (TypeError, "group keys are in the result", lambda: f.query(["zone"])), (TypeError, "name of a column or an expression", lambda: bw.sum(1)),
         (TypeError, "count_distinct takes the name of a column or an expression, not 5", lambda: bw.count_distinct(5)), (TypeError, "5 is not a group key", lambda: f.query(bw.count(), group_by=[5])),
         (ValueError, "there is no join", lambda: f.query(bw.count(), group_by=[bw.dim("borough")])), (TypeError, "barrow.Join", lambda: f.query(bw.count(), join=zones)),

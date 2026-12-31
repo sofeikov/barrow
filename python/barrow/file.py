@@ -17,7 +17,7 @@ from . import _lib
 from ._lib import ArrowArray, ArrowArrayStream, ArrowSchema, BarrowError, lib
 from .calculate import steps
 from .convert import Type, make_preds, parse_type
-from .expr import Agg, Column, Condition, Dim, Expr, Join, Order, as_value
+from .expr import HOW, Agg, Column, Condition, Dim, Expr, Join, Order, as_value
 
 _STRINGS = {"view": _lib.STR_VIEW, "utf8": _lib.STR_UTF8, "dict": _lib.STR_DICT, "auto": _lib.STR_AUTO}
 
@@ -163,14 +163,15 @@ class File:
         lib.brw_take(self._handle(), cols, ncols, numbers, n, _mode(strings), threads, out, schema)
         return pa.Table.from_batches([_import(out, schema)])
 
-    def query(self, select: Iterable[Agg] | Agg = (), where: Condition | None = None, group_by: Iterable[str | Expr | Dim] = (), *,
-              order_by: int | str | None = None, descending: bool = False, limit: int | None = None, join: Join | None = None,
+    def query(self, select: Iterable[Agg] | Agg = (), where: Condition | None = None, group_by: Iterable[str | Expr] = (), *,
+              order_by: int | str | None = None, descending: bool = False, limit: int | None = None, join: Join | list[Join] | None = None,
               threads: int = 0, zonemap: bool = True, pushdown: bool = True, late: bool = True, dict_group: bool = True) -> pa.Table:
         """Aggregates of the rows that satisfy `where`, for each group: first the keys, then `select`.
 
         group_by   names of columns, and values that are calculated, such as col("time").hour().alias("hour")
         order_by   the index of an aggregate in `select`, or the name of a column of the result.
                    Nulls come last in both directions, and ties go by the keys.
+        join       another table, or several: see Join. This file is best the largest one
         threads    0 takes all performance cores
 
         Without `order_by` and `limit`, up to 16,384 groups go by their keys, and the order of more
@@ -178,16 +179,23 @@ class File:
         worth. What the query touched is in `last_stats`.
         """
         select = [select] if isinstance(select, Agg) else list(select)
-        group_by = [group_by] if isinstance(group_by, (str, Expr, Condition, Dim)) else list(group_by)
+        group_by = [group_by] if isinstance(group_by, (str, Expr, Condition)) else list(group_by)
         q = _lib.Query(file=self._handle(), nthreads=threads, descending=descending, limit=-1 if limit is None else _limit(limit))
         q.flags = (not zonemap) * _lib.Q_NO_ZONEMAP | (not pushdown) * _lib.Q_NO_PUSHDOWN \
             | (not late) * _lib.Q_NO_LATE | (not dict_group) * _lib.Q_NO_DICT_GROUP
         q.preds, q.npreds = self._preds(where)
-        if join is not None:
-            self._add_join(q, join)
+        joins = _all_joins(join)
+        q.njoins, q.joins = len(joins), (_lib.Join * len(joins))(*[self._join(j, up, joins) for j, up in joins])
+
+        def find(name: str | Dim) -> tuple[int, Type, int]:
+            if isinstance(name, str):
+                return *self._column(name), 0
+            table = _table_of(name, joins)
+            return *joins[table - 1][0].file._column(name.name), table
+
         q.nkeys, q.naggs = len(group_by), len(select)
-        q.keys = (_lib.Key * len(group_by))(*[self._key(k, join) for k in group_by])
-        q.aggs = (_lib.Agg * len(select))(*[self._agg(a) for a in select])
+        q.keys = (_lib.Key * len(group_by))(*[_key(k, find) for k in group_by])
+        q.aggs = (_lib.Agg * len(select))(*[_agg(a, find) for a in select])
         names = _distinct([k if isinstance(k, str) else getattr(k, "name", None) or "expr" for k in group_by] + [a.name for a in select])
         q.order_by = -1 if order_by is None else _order(order_by, names, len(group_by))
         out, schema, stats = ArrowArray(), ArrowSchema(), _lib.QueryStats()
@@ -231,35 +239,67 @@ class File:
             raise TypeError(f"a condition is made with col, such as col('x') > 5, not {where!r}")
         return make_preds(where, self._column)
 
-    def _add_join(self, q: _lib.Query, join: Join) -> None:
-        if not isinstance(join, Join) or not isinstance(join.file, File):
-            raise TypeError("join takes a barrow.Join of an open file")
-        fact, other = (join.on, join.on) if isinstance(join.on, str) else join.on
-        q.dim = join.file._handle()
-        q.fact_col, q.dim_col = self._column(fact)[0], join.file._column(other)[0]
-        q.dim_preds, q.ndim_preds = join.file._preds(join.where)
+    def _join(self, join: Join, up: int, joins: list[tuple[Join, int]]) -> _lib.Join:
+        other = joins[up - 1][0].file if up else self
+        left, right = (join.on, join.on) if isinstance(join.on, str) else join.on
+        return _lib.Join(join.file._handle(), *join.file._preds(join.where), HOW[join.how], up, other._column(left)[0], join.file._column(right)[0])
 
-    def _key(self, key, join: Join | None) -> _lib.Key:
-        if isinstance(key, Dim):
-            if join is None:
-                raise ValueError(f"{key} is a column of a joined table, but there is no join")
-            return _lib.Key(1, join.file._column(key.name)[0])
-        if not isinstance(key, (str, Expr, Condition)):
-            raise TypeError(f"{key!r} is not a group key: that is the name of a column or an expression")
-        return _lib.Key(0, *self._value(key))
 
-    def _agg(self, agg: Agg) -> _lib.Agg:
-        if not isinstance(agg, Agg):
-            raise TypeError(f"select takes aggregates such as barrow.sum('x'), not {agg!r}; group keys are in the result by themselves")
-        return _lib.Agg(agg.kind, -1) if agg.expr is None else _lib.Agg(agg.kind, *self._value(agg.expr))
+# ---- from expressions and joins to the structs of the library ----
 
-    def _value(self, x: str | Expr | Condition) -> tuple:
-        """A column, or the steps of an expression."""
-        x = as_value(x) if isinstance(x, Condition) else x
-        if isinstance(x, str) or len(x.steps) == 1 and x.steps[0][0] == _lib.X_COL:
-            return self._column(x if isinstance(x, str) else x.steps[0][1])[0],
-        found = steps(x, self._column)
-        return -1, (_lib.Expr * len(found))(*found), len(found)
+def _all_joins(join: Join | list[Join] | None, up: int = 0, out: list | None = None) -> list[tuple[Join, int]]:
+    """Every join, also those that are joined to a joined table, and which table it is joined to: 0 for the queried one, or its place in
+    this list, from 1."""
+    out = [] if out is None else out
+    for j in join if isinstance(join, (list, tuple)) else [] if join is None else [join]:
+        if not isinstance(j, Join) or not isinstance(j.file, File):
+            raise TypeError("join takes a barrow.Join of an open file, or a list of them")
+        if any(j is other for other, _ in out):
+            raise ValueError("a Join is there twice: make another one for the second use of the table")
+        out.append((j, up))
+        _all_joins(j.join, len(out), out)
+    return out
+
+
+def _table_of(column: Dim, joins: list[tuple[Join, int]]) -> int:
+    """The place of the table that has it, from 1."""
+    if not joins:
+        raise ValueError(f"{column} is a column of a joined table, but there is no join")
+    if column.join is not None:
+        found = [i for i, (j, _) in enumerate(joins, 1) if j is column.join]
+        if not found:
+            raise ValueError(f"{column} is a column of a Join that the query does not have")
+    else:
+        found = [i for i, (j, _) in enumerate(joins, 1) if len(joins) == 1 or column.name in j.file.column_names]
+        if len(found) != 1:
+            raise ValueError(f"{len(found) or 'none'} of the joined tables {'have' if found else 'has'} a column '{column.name}'"
+                             + (": take it from its Join, as in customer['name']" if found else ""))
+    return found[0]
+
+
+def _key(key, find) -> _lib.Key:
+    if not isinstance(key, (str, Expr, Condition)):
+        raise TypeError(f"{key!r} is not a group key: that is the name of a column or an expression")
+    return _lib.Key(*_value(key, find))
+
+
+def _agg(agg: Agg, find) -> _lib.Agg:
+    if not isinstance(agg, Agg):
+        raise TypeError(f"select takes aggregates such as barrow.sum('x'), not {agg!r}; group keys are in the result by themselves")
+    if agg.expr is None:
+        return _lib.Agg(agg.kind, -1)
+    table, *value = _value(agg.expr, find)
+    return _lib.Agg(agg.kind, *value, table)
+
+
+def _value(x: str | Expr | Condition, find) -> tuple:
+    """The table and the column, or the steps of an expression."""
+    x = as_value(x) if isinstance(x, Condition) else x
+    if isinstance(x, str) or len(x.steps) == 1 and x.steps[0][0] == _lib.X_COL:
+        column, _, table = find(x if isinstance(x, str) else x.steps[0][1])
+        return table, column, None, 0
+    found = steps(x, find)
+    return 0, -1, (_lib.Expr * len(found))(*found), len(found)
 
 
 class Scan:

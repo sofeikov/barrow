@@ -1,19 +1,24 @@
-/* The join: the rows of the dimension table by their key, and the pairs that rows of facts form
- * with them. */
+/* Joins: the rows of the other tables by their join key, and the rows of facts that match them.
+ *
+ * A table that is joined to a joined table is merged into it when that one is read. Example: orders are the facts, customers are
+ * joined to them, and countries to the customers. Then the customers get the name of their country, and a customer without a country
+ * goes. So for the orders there is only one other table.
+ *
+ * What is left are tables that are joined to the facts. Those that leave few rows, or that only say which rows stay, are a filter
+ * like the predicates: brw_x_join_filter. The others are looked up row by row: brw_x_join_next. */
 #include "exec.h"
 
 #define UNSEEN (NONE - 1)       /* in x_worker.join_map: an entry that was not looked up yet */
 
-/* ---- reading the dimension table ----
+/* ---- reading a table ----
  *
  * Two passes over its row groups, on all threads. The first finds the rows that can matter and
- * their join keys. The second reads the group keys of these rows only.
+ * their join keys. The second reads the other columns of these rows only.
  *
- * Before that, when the facts have predicates and the dimension table is large, the filter of the
- * facts runs. If it leaves few rows, then the rows of the dimension table that match none of them
- * are not kept. */
+ * Before that, when something leaves out rows of facts and the table is large, the filters of the facts run. If they leave few rows,
+ * then the rows of the table that match none of them are not kept. */
 
-/* A dimension table from so many rows on is worth it to look at the facts first, and to leave out
+/* A table from so many rows on is worth it to look at the facts first, and to leave out
  * its rows when it has so many times more of them than there are facts. */
 #define LARGE_DIM 16384
 #define MANY_TIMES 4
@@ -21,66 +26,94 @@
 /* Below one row in so many, rows are read one by one. */
 #define FEW_ROWS 8
 
+/* A table filters the facts before the other columns are read when it leaves less than this share of them. */
+#define FILTER_SHARE 0.7
+
+/* A bitmap of join keys that are far apart has at most so many bits: 2 MB. */
+#define MOST_BITS (1u << 24)
+
+/* Tables that are merged may have so many times more rows than the first one of them, and some more. */
+#define MOST_MERGED 4
+#define SOME_MORE 4000000
+
 /* What the first pass found in a row group. */
 typedef struct {
     brw_arena arena;
-    uint32_t n, at;             /* rows, and those in the row groups before */
-    uint32_t *row;              /* numbers in the row group, rising */
-    uint64_t *num;              /* join keys as the fact column has them, one of the two */
+    uint32_t nrows, *row;       /* numbers in the row group, rising */
+    uint64_t *num;              /* their join keys as the column on the other side has them, one of the two */
     brw_sv *str;
+    uint32_t **id;              /* for each table that is joined to this one: the number of the join key of each row, or NONE */
+    /* With the rows that these tables have for them. */
+    uint32_t n, at;             /* rows, and those in the row groups before */
+    uint32_t *from;             /* which of `row` each one is; NULL: the same */
+    uint32_t **other;           /* and its row in each of these tables */
+    uint32_t passed;            /* rows that satisfy the predicates */
+    bool null_key;
 } piece;
 
 typedef struct {
     x_query *x;
-    const brw_col *fact, *dim;
-    int64_t min, max;           /* of the join keys of the facts, when `bounded` */
+    x_dim *d;
+    brw_file *f;
+    const brw_col *left, *key;  /* the two join columns: of the other side, and of this table */
+    int64_t min, max;           /* of the join keys of the other side, when `bounded` */
     bool bounded;
     uint64_t *seen, mask;       /* a bit for each hash of a join key that facts have; NULL: not known */
     piece *piece;
     brw_fwork *work;            /* one for each worker */
+    brw_arena arena;            /* until the table is read */
+    x_dim **kid;                /* the tables that are joined to this one */
+    bool *keep;                 /* whether their rows are needed, or only whether there is one */
+    int *own;                   /* places in x->joined of the columns of this table itself */
+    int nkids, nown;
+    atomic_ullong merged;       /* rows so far */
+    double matched, tried;      /* rows before and after the tables that are joined to it */
 } loader;
 
-/* Open a chunk, and count its bytes at the first use of its column. `use` is a place in x->dim_use, which may name a
+static bool only_tests(const x_dim *d) { return d->join->kind >= BRW_JOIN_SEMI; }
+
+/* Open a chunk, and count its bytes at the first use of its column. `use` is a place in d->use, which may name a
  * column twice. The filter decides which place comes first. */
-static const brw_chunk *dim_chunk(x_query *x, uint32_t rg, int use)
+static const brw_chunk *open_chunk(const loader *l, uint32_t rg, int use)
 {
-    uint8_t *used = x->dim_used + (size_t)rg * (size_t)x->ndim_uses;
-    const brw_chunk *c = brw_file_chunk(x->q->dim, rg, x->dim_use[use]);
-    for (int u = 0; u < x->ndim_uses; u++) if (x->dim_use[u] == x->dim_use[use] && used[u]) return c;
+    const x_dim *d = l->d;
+    uint8_t *used = d->used + (size_t)rg * (size_t)d->nuses;
+    const brw_chunk *c = brw_file_chunk(l->f, rg, d->use[use]);
+    for (int u = 0; u < d->nuses; u++) if (d->use[u] == d->use[use] && used[u]) return c;
     used[use] = 1;
     return c;
 }
 
-typedef struct { x_query *x; uint32_t rg; } dim_rows;
+typedef struct { const loader *l; uint32_t rg; } rows_of;
 
 static int test_rows(void *ctx, int test, const uint64_t *sel, uint64_t *out)
 {
-    const dim_rows *d = ctx;
-    const brw_file *f = d->x->q->dim;
-    const brw_chunk *c = dim_chunk(d->x, d->rg, test);
+    const rows_of *r = ctx;
+    const loader *l = r->l;
+    const brw_chunk *c = open_chunk(l, r->rg, test);
     if (!c) return -1;
-    brw_chunk_mask(c, &d->x->dim_filter.test[test], 0, brw_blocks(brw_rg_rows(f, d->rg)), sel, out);
-    int bad = brw_chunk_check(f, d->rg, d->x->dim_use[test], c);
+    brw_chunk_mask(c, &l->d->filter.test[test], 0, brw_blocks(brw_rg_rows(l->f, r->rg)), sel, out);
+    int bad = brw_chunk_check(l->f, r->rg, l->d->use[test], c);
     brw_chunk_done(c);
     return bad;
 }
 
-/* The rows that satisfy the predicates: 0, or -1 on error. */
+/* The rows that satisfy the predicates: 0, or -1 on error. Rows whose join key says that they match nothing may be left out, but
+ * NOT IN has to know whether there are any. */
 static int passing(const loader *l, uint32_t rg, int worker, uint64_t *mask)
 {
-    x_query *x = l->x;
-    const brw_query *q = x->q;
-    brw_file *f = q->dim;
-    bool zones = !(q->flags & BRW_Q_NO_ZONEMAP);
-    size_t count = brw_rg_rows(f, rg);
+    const x_dim *d = l->d;
+    bool zones = !(l->x->q->flags & BRW_Q_NO_ZONEMAP), all = d->join->kind == BRW_JOIN_NOT_IN;
+    size_t count = brw_rg_rows(l->f, rg);
     uint32_t left;
     memset(mask, 0, brw_blocks(count) * BRW_BLOCK / 8);
-    const brw_zone *z = brw_file_zone(f, rg, (uint32_t)q->dim_col);
-    if (z->nulls == count) return 0;
-    if (zones && l->bounded && (z->flags & BRW_ZONE_VALID) && l->fact->xform == l->dim->xform
+    const brw_zone *z = brw_file_zone(l->f, rg, (uint32_t)d->join->key);
+    if (z->nulls == count && !all) return 0;
+    if (zones && l->bounded && !all && (z->flags & BRW_ZONE_VALID) && l->left->xform == l->key->xform
         && ((int64_t)z->max < l->min || (int64_t)z->min > l->max)) return 0;
-    if (brw_filter_rows(&x->dim_filter, &l->work[worker], rg, zones, test_rows, &(dim_rows){ x, rg }, NULL, mask, &left)) return -1;
+    if (brw_filter_rows(&d->filter, &l->work[worker], rg, zones, test_rows, &(rows_of){ l, rg }, NULL, mask, &left)) return -1;
     if (left == count) brw_set_bits(mask, 0, count);
+    if (left == 0) memset(mask, 0, brw_blocks(count) * BRW_BLOCK / 8);
     return 0;
 }
 
@@ -107,6 +140,8 @@ static void read_rows(const brw_node *nd, const uint32_t *row, uint32_t n, uint3
     for (uint32_t i = 0; num && i < n; i++) num[i] = num[row[i]];
 }
 
+static inline bool is_valid(const brw_chunk *c, uint32_t row) { return !c->valid || (c->valid[row / 64] >> (row % 64) & 1); }
+
 static inline bool seen(const loader *l, uint64_t hash) { return l->seen[(hash & l->mask) / 64] >> (hash % 64) & 1; }
 
 /* Drop the keys that no fact has. */
@@ -123,10 +158,10 @@ static uint32_t useful_strs(const loader *l, brw_sv *key, uint32_t *row, uint32_
     return m;
 }
 
-/* Bring uint64 keys to the form that the fact column has, and drop those that no fact has. */
+/* Bring uint64 keys to the form that the column on the other side has, and drop those that no fact has. */
 static uint32_t useful_keys(const loader *l, uint64_t *key, uint32_t *row, uint32_t n)
 {
-    bool from_u64 = l->dim->xform == BRW_XF_U64, convert = from_u64 != (l->fact->xform == BRW_XF_U64);
+    bool from_u64 = l->key->xform == BRW_XF_U64, convert = from_u64 != (l->left->xform == BRW_XF_U64);
     if (!convert && !l->bounded) return n;
     uint32_t m = 0;
     for (uint32_t i = 0; i < n; i++) {
@@ -149,74 +184,212 @@ static uint32_t useful_keys(const loader *l, uint64_t *key, uint32_t *row, uint3
     return m;
 }
 
-/* The last use of a chunk of the dimension table: check it, and copy strings that would go with it. */
-static int dim_done(x_query *x, uint32_t rg, int use, const brw_chunk *c, brw_sv *str, uint32_t n)
+/* The last use of a chunk: check it, and copy strings that would go with it. */
+static int chunk_done(const loader *l, uint32_t rg, int use, const brw_chunk *c, brw_sv *str, uint32_t n)
 {
-    int bad = brw_chunk_check(x->q->dim, rg, x->dim_use[use], c);
-    if (!bad && !c->kept && str) bad = brw_views_keep(str, n, &x->dim.heap[rg]);
+    int bad = brw_chunk_check(l->f, rg, l->d->use[use], c);
+    if (!bad && !c->kept && str) bad = brw_views_keep(str, n, &l->d->heap[rg]);
     brw_chunk_done(c);
     return bad;
 }
 
-static int find_rows(const loader *l, uint32_t rg, int worker)
+/* The join keys of the rows of a piece. Those without a key go, and those whose key the other side does not have may go. */
+static int read_join_keys(const loader *l, uint32_t rg, piece *p)
 {
-    x_query *x = l->x;
-    piece *p = &l->piece[rg];
-    size_t count = brw_rg_rows(x->q->dim, rg), full = brw_blocks(count) * BRW_BLOCK;
-    uint64_t *mask = brw_alloc_raw(&p->arena, full / 8);
-    if (!mask || passing(l, rg, worker, mask)) return -1;
-    size_t n = bm_count(mask, count);
-    if (n == 0) return 0;
-    int use = x->dim_filter.ntests;
-    const brw_chunk *c = dim_chunk(x, rg, use);
+    int use = l->d->filter.ntests;
+    uint32_t count = brw_rg_rows(l->f, rg), n = 0;
+    size_t full = brw_blocks(count) * BRW_BLOCK;
+    const brw_chunk *c = open_chunk(l, rg, use);
     if (!c) return -1;
-    if (!c->root) return dim_done(x, rg, use, c, NULL, 0);
-    if (c->valid) {
-        bm_binop(mask, c->valid, mask, count, BM_OP_AND);
-        n = bm_count(mask, count);
-    }
+    for (uint32_t i = 0; c->root && i < p->nrows; i++) { p->row[n] = p->row[i]; n += is_valid(c, p->row[i]); }
+    p->null_key = n < p->nrows;
+    p->nrows = n;
+    if (n == 0) return chunk_done(l, rg, use, c, NULL, 0);
     bool str = c->root->cls == BRW_CLS_STR;
-    p->row = brw_alloc_raw(&p->arena, brw_max(n, 1) * sizeof *p->row);
     if (str) p->str = brw_alloc_raw(&p->arena, full * sizeof *p->str);
     else p->num = brw_alloc_raw(&p->arena, full * 8);
-    if (!p->row || (!p->str && !p->num)) { brw_chunk_done(c); return -1; }
+    if (!p->str && !p->num) { brw_chunk_done(c); return -1; }
+    read_rows(c->root, p->row, n, count, p->num, p->str, &l->d->heap[rg]);
+    p->nrows = str ? useful_strs(l, p->str, p->row, n) : useful_keys(l, p->num, p->row, n);
+    return chunk_done(l, rg, use, c, p->str, p->nrows);
+}
+
+static void find_ints(const x_dim *d, const uint64_t *k, size_t n, uint32_t *id);
+static void find_strs(const x_dim *d, const brw_sv *k, size_t n, uint32_t *id, uint32_t *nkeys);
+
+/* Whether a row whose join key has the number `id` in `d` stays. */
+static inline bool stays(const x_dim *d, uint32_t id, bool null)
+{
+    switch (d->join->kind) {
+    case BRW_JOIN_INNER: case BRW_JOIN_SEMI: return id != NONE;
+    case BRW_JOIN_LEFT: return true;
+    case BRW_JOIN_ANTI: return id == NONE;
+    default: return d->no_rows || (!d->null_key && !null && id == NONE);
+    }
+}
+
+/* Look up the rows of a piece in the table `k` of those that are joined to this one, and drop those that do not match. */
+static int match_piece(const loader *l, uint32_t rg, piece *p, int k)
+{
+    const x_dim *kid = l->kid[k];
+    int use = l->d->filter.ntests + 1 + k;
+    uint32_t count = brw_rg_rows(l->f, rg), n = 0;
+    size_t full = brw_blocks(count) * BRW_BLOCK;
+    const brw_chunk *c = open_chunk(l, rg, use);
+    if (!c) return -1;
+    uint32_t *id = brw_alloc_raw(&p->arena, full * sizeof *id);
+    brw_arena a = { 0 };
+    brw_heap heap = { .cur = NULL };
+    bool str = c->root && c->root->cls == BRW_CLS_STR;
+    void *key = brw_alloc_raw(&a, c->root ? full * (str ? sizeof(brw_sv) : 8) : 1);
+    if (id && key) {
+        if (c->root) read_rows(c->root, p->row, p->nrows, count, str ? NULL : key, str ? key : NULL, &heap);
+        for (uint32_t i = 0; i < p->nrows; i += VEC) {
+            size_t m = brw_min(p->nrows - i, VEC);
+            if (!c->root) memset(id + i, 0xff, m * sizeof *id);
+            else if (str) find_strs(kid, (const brw_sv *)key + i, m, id + i, NULL);
+            else find_ints(kid, (const uint64_t *)key + i, m, id + i);
+        }
+        for (uint32_t i = 0; i < p->nrows; i++) {
+            bool null = !c->root || !is_valid(c, p->row[i]);
+            uint32_t found = null ? NONE : id[i];
+            p->row[n] = p->row[i];
+            if (p->num) p->num[n] = p->num[i];
+            if (p->str) p->str[n] = p->str[i];
+            for (int o = 0; o < k; o++) if (p->id[o]) p->id[o][n] = p->id[o][i];
+            id[n] = found;
+            n += stays(kid, found, null);
+        }
+        p->nrows = n;
+        if (l->keep[k]) p->id[k] = id;
+    }
+    int bad = id && key ? chunk_done(l, rg, use, c, NULL, 0) : (brw_chunk_done(c), -1);
+    brw_heap_free(&heap);
+    brw_arena_free(&a);
+    return bad;
+}
+
+static uint32_t rows_with(const x_dim *d, uint32_t id) { return id == NONE || d->unique ? 1 : d->start[id + 1] - d->start[id]; }
+
+/* A row for each combination of the rows that match in the tables that are joined to this one. */
+static int combine(loader *l, piece *p)
+{
+    bool several = false;
+    uint64_t total = p->nrows, most = (uint64_t)MOST_MERGED * brw_num_rows(l->f) + SOME_MORE;
+    for (int k = 0; k < l->nkids; k++) several |= p->id[k] && !l->kid[k]->unique;
+    if (several) {
+        total = 0;
+        for (uint32_t i = 0; i < p->nrows; i++) {
+            uint64_t n = 1;
+            for (int k = 0; k < l->nkids; k++) if (p->id[k] && n <= most) n *= rows_with(l->kid[k], p->id[k][i]);
+            total += brw_min(n, most + 1);
+        }
+    }
+    if (total + atomic_fetch_add(&l->merged, total) > brw_min(most, UNSEEN - 1))
+        return brw_fail("join: too many rows of the joined tables match each other. Begin with the table that has the most rows");
+    p->n = (uint32_t)total;
+    if (several && !(p->from = brw_alloc_raw(&p->arena, total * sizeof *p->from))) return -1;
+    for (int k = 0; k < l->nkids; k++)
+        if (p->id[k] && !(p->other[k] = brw_alloc_raw(&p->arena, brw_max(total, 1) * sizeof **p->other))) return -1;
+    if (!several) {
+        for (int k = 0; k < l->nkids; k++) for (uint32_t i = 0; p->id[k] && i < p->n; i++) p->other[k][i] = p->id[k][i] == NONE ? l->kid[k]->n : p->id[k][i];
+        return 0;
+    }
+    uint32_t to = 0;
+    for (uint32_t i = 0; i < p->nrows; i++) {
+        uint32_t first = to, n = 1;
+        for (int k = 0; k < l->nkids; k++) if (p->id[k]) n *= rows_with(l->kid[k], p->id[k][i]);
+        for (; to < first + n; to++) {
+            uint32_t which = to - first;
+            p->from[to] = i;
+            for (int k = 0; k < l->nkids; k++) {
+                if (!p->id[k]) continue;
+                const x_dim *kid = l->kid[k];
+                uint32_t id = p->id[k][i], m = rows_with(kid, id);
+                p->other[k][to] = id == NONE ? kid->n : kid->unique ? id : kid->list[kid->start[id] + which % m];
+                which /= m;
+            }
+        }
+    }
+    return 0;
+}
+
+static int match_pieces(const loader *l, uint32_t rg, piece *p)
+{
+    for (int k = 0; k < l->nkids && p->nrows > 0; k++) if (match_piece(l, rg, p, k)) return -1;
+    return 0;
+}
+
+static int find_rows(loader *l, uint32_t rg, int worker)
+{
+    piece *p = &l->piece[rg];
+    size_t count = brw_rg_rows(l->f, rg), full = brw_blocks(count) * BRW_BLOCK;
+    uint64_t *mask = brw_alloc_raw(&p->arena, full / 8);
+    p->id = brw_alloc(&p->arena, (size_t)l->nkids * sizeof *p->id);
+    p->other = brw_alloc(&p->arena, (size_t)l->nkids * sizeof *p->other);
+    if (!mask || !p->id || !p->other || passing(l, rg, worker, mask)) return -1;
+    p->passed = p->nrows = (uint32_t)bm_count(mask, count);
+    if (p->nrows == 0) return 0;
+    if (!(p->row = brw_alloc_raw(&p->arena, p->nrows * sizeof *p->row))) return -1;
     list_bits(mask, full / 64, p->row);
-    read_rows(c->root, p->row, (uint32_t)n, (uint32_t)count, p->num, p->str, &x->dim.heap[rg]);
-    p->n = str ? useful_strs(l, p->str, p->row, (uint32_t)n) : useful_keys(l, p->num, p->row, (uint32_t)n);
-    return dim_done(x, rg, use, c, p->str, p->n);
+    if (l->d->join->kind == BRW_JOIN_NOT_IN) {      /* only a row that is left at the end counts as a null */
+        if (match_pieces(l, rg, p)) return -1;
+        p->passed = p->nrows;
+        if (p->nrows > 0 && read_join_keys(l, rg, p)) return -1;
+    } else {
+        if (read_join_keys(l, rg, p)) return -1;
+        p->at = p->nrows;                           /* until the second pass: see load_table */
+        if (match_pieces(l, rg, p)) return -1;
+    }
+    return combine(l, p);
 }
 
 static void find_task(void *ctx, size_t rg, int worker)
 {
-    const loader *l = ctx;
+    loader *l = ctx;
     if (atomic_load_explicit(&l->x->failed, memory_order_relaxed)) return;
     if (find_rows(l, (uint32_t)rg, worker)) brw_x_fail(l->x);
 }
 
-/* The group keys of the rows of a row group. */
-static int read_keys(const loader *l, uint32_t rg)
+/* The values of a column of the table itself, for the rows of a piece. */
+static int read_own(const loader *l, uint32_t rg, int use, int j, uint64_t **num, brw_sv **str)
 {
-    x_query *x = l->x;
-    x_dim *d = &x->dim;
+    const x_dim *d = l->d;
     piece *p = &l->piece[rg];
-    uint32_t count = brw_rg_rows(x->q->dim, rg);
+    uint32_t count = brw_rg_rows(l->f, rg);
     size_t full = brw_blocks(count) * BRW_BLOCK;
+    const brw_chunk *c = open_chunk(l, rg, use);
+    if (!c) return -1;
+    bool text = d->str[j] != NULL, any = c->root != NULL;
+    if (any && text && !*str) *str = brw_alloc_raw(&p->arena, full * sizeof **str);
+    if (any && !text && !*num) *num = brw_alloc_raw(&p->arena, full * 8);
+    bool ready = any && (text ? *str != NULL : *num != NULL);
+    if (ready) read_rows(c->root, p->row, p->nrows, count, text ? NULL : *num, text ? *str : NULL, &d->heap[rg]);
+    for (uint32_t i = 0; d->null[j] && i < p->n; i++) d->null[j][p->at + i] = !any || !is_valid(c, p->row[p->from ? p->from[i] : i]);
+    if (chunk_done(l, rg, use, c, ready && text ? *str : NULL, p->nrows) || ready != any) return -1;
+    if (!any) return 0;
+    if (text) for (uint32_t i = 0; i < p->n; i++) d->str[j][p->at + i] = (*str)[p->from ? p->from[i] : i];
+    else for (uint32_t i = 0; i < p->n; i++) d->num[j][p->at + i] = (*num)[p->from ? p->from[i] : i];
+    return 0;
+}
+
+/* All columns for the rows of a row group: those of the table itself, and those of the tables that are joined to it. */
+static int read_values(const loader *l, uint32_t rg)
+{
+    const x_dim *d = l->d;
+    const piece *p = &l->piece[rg];
     uint64_t *num = NULL;
     brw_sv *str = NULL;
-    for (int k = 0; k < x->nkeys && p->n > 0; k++) {
-        if (!x->q->keys[k].dim) continue;
-        int use = x->dim_filter.ntests + 1 + k;
-        const brw_chunk *c = dim_chunk(x, rg, use);
-        if (!c) return -1;
-        if (d->null[k]) for (uint32_t i = 0; i < p->n; i++) d->null[k][p->at + i] = !c->root || (c->valid && !(c->valid[p->row[i] / 64] >> (p->row[i] % 64) & 1));
-        bool text = d->str[k] != NULL, any = c->root != NULL;
-        if (any && text && !str) str = brw_alloc_raw(&p->arena, full * sizeof *str);
-        if (any && !text && !num) num = brw_alloc_raw(&p->arena, full * 8);
-        bool ready = any && (text ? str != NULL : num != NULL);
-        if (ready) read_rows(c->root, p->row, p->n, count, text ? NULL : num, text ? str : NULL, &d->heap[rg]);
-        if (dim_done(x, rg, use, c, ready && text ? str : NULL, p->n) || ready != any) return -1;
-        if (ready && text) memcpy(d->str[k] + p->at, str, p->n * sizeof *str);
-        if (ready && !text) memcpy(d->num[k] + p->at, num, p->n * 8);
+    if (p->n == 0) return 0;
+    for (int i = 0; i < l->nown; i++) if (read_own(l, rg, d->filter.ntests + 1 + l->nkids + i, l->own[i], &num, &str)) return -1;
+    for (int k = 0; k < l->nkids; k++) {
+        const x_dim *kid = l->kid[k];
+        const uint32_t *row = p->other[k];
+        for (int j = 0; row && j < l->x->njoined; j++) {
+            if (kid->str[j]) for (uint32_t i = 0; i < p->n; i++) d->str[j][p->at + i] = kid->str[j][row[i]];
+            if (kid->num[j]) for (uint32_t i = 0; i < p->n; i++) d->num[j][p->at + i] = kid->num[j][row[i]];
+            if (kid->null[j]) for (uint32_t i = 0; i < p->n; i++) d->null[j][p->at + i] = kid->null[j][row[i]];
+        }
     }
     return 0;
 }
@@ -225,23 +398,34 @@ static void read_task(void *ctx, size_t rg, int worker)
 {
     const loader *l = ctx;
     if (atomic_load_explicit(&l->x->failed, memory_order_relaxed)) return;
-    if (read_keys(l, (uint32_t)rg)) brw_x_fail(l->x);
+    if (read_values(l, (uint32_t)rg)) brw_x_fail(l->x);
 }
 
-/* Room for the group keys of all rows. */
-static int alloc_keys(x_query *x, const piece *piece)
+/* Room for the values of a column of all rows, and of the row that is null. */
+static int alloc_column(const loader *l, int j, bool nulls)
 {
-    x_dim *d = &x->dim;
-    for (int k = 0; k < x->nkeys; k++) {
-        if (!x->q->keys[k].dim) continue;
-        uint32_t col = (uint32_t)x->q->keys[k].col;
+    x_query *x = l->x;
+    x_dim *d = l->d;
+    bool left = d->join->kind == BRW_JOIN_LEFT;
+    size_t n = (size_t)d->n + 1;
+    if ((nulls || left) && !(d->null[j] = brw_alloc(&x->arena, n))) return -1;
+    if (left) d->null[j][d->n] = 1;
+    if (x->joined[j].type->cls == BRW_CLS_STR) d->str[j] = brw_alloc(&x->arena, n * sizeof **d->str);
+    else d->num[j] = brw_alloc(&x->arena, n * 8);
+    return d->str[j] || d->num[j] ? 0 : -1;
+}
+
+static int alloc_columns(const loader *l)
+{
+    x_dim *d = l->d;
+    for (int i = 0; i < l->nown; i++) {
         bool nulls = false;
-        for (uint32_t rg = 0; rg < d->nheaps; rg++) nulls |= piece[rg].n > 0 && brw_file_zone(x->q->dim, rg, col)->nulls > 0;
-        if (nulls && !(d->null[k] = brw_alloc(&x->arena, d->n))) return -1;
-        if (brw_file_col(x->q->dim, col)->cls == BRW_CLS_STR) d->str[k] = brw_alloc(&x->arena, d->n * sizeof **d->str);
-        else d->num[k] = brw_alloc(&x->arena, d->n * 8);
-        if (!d->str[k] && !d->num[k]) return -1;
+        for (uint32_t rg = 0; rg < d->nheaps; rg++) nulls |= l->piece[rg].n > 0 && brw_file_zone(l->f, rg, l->x->joined[l->own[i]].col)->nulls > 0;
+        if (alloc_column(l, l->own[i], nulls)) return -1;
     }
+    for (int k = 0; k < l->nkids; k++)
+        for (int j = 0; j < l->x->njoined; j++)
+            if ((l->kid[k]->num[j] || l->kid[k]->str[j]) && alloc_column(l, j, l->kid[k]->null[j] != NULL)) return -1;
     return 0;
 }
 
@@ -271,11 +455,17 @@ static inline uint64_t int_slot(const x_dim *d, uint64_t k)
     return at;
 }
 
-static uint32_t find_int(const x_dim *d, int64_t k)
+/* The numbers of join keys, or NONE. */
+static void find_ints(const x_dim *d, const uint64_t *k, size_t n, uint32_t *id)
 {
-    if (k < d->min || k > d->max) return NONE;
-    if (d->direct) return d->direct[(uint64_t)k - (uint64_t)d->min];
-    return d->ints.id[int_slot(d, (uint64_t)k)];
+    const uint64_t min = (uint64_t)d->min, span = (uint64_t)d->max - min;
+    if (d->nkeys == 0) { memset(id, 0xff, n * sizeof *id); return; }
+    if (d->direct) {
+        for (size_t i = 0; i < n; i++) id[i] = k[i] - min <= span ? d->direct[k[i] - min] : NONE;
+        return;
+    }
+    if (d->ints.mask >= LARGE_TABLE) for (size_t i = 0; i < n; i++) __builtin_prefetch(&d->ints.id[brw_mix(k[i]) & d->ints.mask]);
+    for (size_t i = 0; i < n; i++) id[i] = k[i] - min <= span ? d->ints.id[int_slot(d, k[i])] : NONE;
 }
 
 /* The numbers of up to VEC strings. New ones get the next number when `nkeys` is given, and NONE
@@ -284,6 +474,7 @@ static void find_strs(const x_dim *d, const brw_sv *k, size_t n, uint32_t *id, u
 {
     uint64_t h[VEC], *table = d->strs.table, mask = d->strs.mask;
     brw_sv *key = d->strs.key;
+    if (d->n == 0) { memset(id, 0xff, n * sizeof *id); return; }
     for (size_t i = 0; i < n; i++) brw_x_prefetch(&k[i]);
     for (size_t i = 0; i < n; i++) { h[i] = brw_x_hash(&k[i]); __builtin_prefetch(&table[h[i] & mask]); }
     for (size_t i = 0; i < n; i++) {
@@ -304,9 +495,8 @@ static void find_strs(const x_dim *d, const brw_sv *k, size_t n, uint32_t *id, u
 }
 
 /* Give each distinct key the next number, and set id[row]. */
-static int number_ints(x_query *x, const uint64_t *key, uint32_t *id, uint32_t *nkeys)
+static int number_ints(x_query *x, x_dim *d, const uint64_t *key, uint32_t *id)
 {
-    x_dim *d = &x->dim;
     d->min = INT64_MAX;
     d->max = INT64_MIN;
     for (uint32_t i = 0; i < d->n; i++) {
@@ -314,7 +504,8 @@ static int number_ints(x_query *x, const uint64_t *key, uint32_t *id, uint32_t *
         d->min = k < d->min ? k : d->min;
         d->max = k > d->max ? k : d->max;
     }
-    uint64_t span = d->n ? (uint64_t)d->max - (uint64_t)d->min : 0;
+    if (d->n == 0) return 0;
+    uint64_t span = (uint64_t)d->max - (uint64_t)d->min;
     if (span < 65536 || span / 8 < d->n) {
         if (!(d->direct = new_ids(x, span + 1))) return -1;
     } else {
@@ -332,31 +523,30 @@ static int number_ints(x_query *x, const uint64_t *key, uint32_t *id, uint32_t *
             d->ints.key[at] = key[i];
             slot = &d->ints.id[at];
         }
-        if (*slot == NONE) *slot = (*nkeys)++;
+        if (*slot == NONE) *slot = d->nkeys++;
         id[i] = *slot;
     }
     return 0;
 }
 
-static int number_strs(x_query *x, const brw_sv *key, uint32_t *id, uint32_t *nkeys)
+static int number_strs(x_query *x, x_dim *d, const brw_sv *key, uint32_t *id)
 {
-    x_dim *d = &x->dim;
     uint64_t size = table_size(d->n);
     d->strs.mask = size - 1;
     d->strs.key = brw_alloc_raw(&x->arena, d->n * sizeof *d->strs.key);
     d->strs.table = brw_alloc(&x->arena, size * 8);
     if (!d->strs.key || !d->strs.table) return -1;
-    for (size_t i = 0; i < d->n; i += VEC) find_strs(d, key + i, brw_min(d->n - i, VEC), id + i, nkeys);
+    for (size_t i = 0; i < d->n; i += VEC) find_strs(d, key + i, brw_min(d->n - i, VEC), id + i, &d->nkeys);
     return 0;
 }
 
 /* The rows of each key, when some key has several. */
-static int list_rows(x_query *x, const uint32_t *id, uint32_t nkeys)
+static int list_rows(x_query *x, x_dim *d, const uint32_t *id)
 {
-    x_dim *d = &x->dim;
-    d->most = d->n > 0;
-    d->unique = nkeys == d->n;
-    if (d->unique) return 0;            /* keys were numbered in the order of their rows */
+    uint32_t nkeys = d->nkeys;
+    d->most = 1;
+    d->unique = nkeys == d->n;          /* then keys were numbered in the order of their rows */
+    if (d->unique || only_tests(d)) return 0;
     d->start = brw_alloc(&x->arena, ((size_t)nkeys + 1) * sizeof *d->start);
     d->list = brw_alloc_raw(&x->arena, d->n * sizeof *d->list);
     if (!d->start || !d->list) return -1;
@@ -383,12 +573,11 @@ static bool same_kind(const brw_col *a, const brw_col *b)
 typedef struct {
     loader *l;
     x_worker **worker;
-    x_pre *pre;
     uint64_t **seen;            /* of each worker, as in loader */
     int64_t *min, *max;         /* of the join keys in each row group */
 } scouts;
 
-/* The filter needs no more of a worker than brw_x_scan_init makes. */
+/* The filters need no more of a worker than brw_x_scan_init and brw_x_join_init make. */
 static int scout(scouts *s, size_t task, int worker)
 {
     x_query *x = s->l->x;
@@ -396,19 +585,23 @@ static int scout(scouts *s, size_t task, int worker)
     if (!w) {
         if (!(w = s->worker[worker] = calloc(1, sizeof *w))) return brw_fail("out of memory");
         w->x = x;
-        if (brw_x_scan_init(w)) return -1;
+        if (brw_x_scan_init(w) || brw_x_join_init(w)) return -1;
     }
     w->rg = x->rgs[task];
+    w->task = task;
+    uint64_t before = w->passed;
     int bad = brw_x_filter(w) || brw_x_check(w) ? -1 : 0;
-    x_pre *p = &s->pre[task];       /* x->pre is set when all are known: brw_x_filter looks at it */
+    x_pre *p = &x->pre[task];
+    p->known = true;
+    p->passed = (uint32_t)(w->passed - before);
     p->left = w->left;
     p->all = w->all;
     for (int c = 0; c < x->ncols; c++) {
-        p->used[c] = w->chunk[c] != NULL;
-        p->chunk[c] = w->chunk[c] && w->chunk[c]->kept ? w->chunk[c] : NULL;
+        p->used[c] |= w->chunk[c] != NULL;
+        if (w->chunk[c] && w->chunk[c]->kept) p->chunk[c] = w->chunk[c];
     }
     brw_x_done(w);
-    if (!bad && !w->all) memcpy(p->mask, w->mask, (size_t)w->blocks * BRW_BLOCK / 8);
+    if (!bad && !w->all && w->left > 0) memcpy(p->mask, w->mask, (size_t)w->blocks * BRW_BLOCK / 8);
     return bad;
 }
 
@@ -436,11 +629,11 @@ static int mark(scouts *s, size_t task, int worker)
     s->min[task] = INT64_MAX;
     s->max[task] = INT64_MIN;
     if (p->left == 0) return 0;
-    uint32_t rg = x->rgs[task], count = brw_rg_rows(x->f, rg), n = p->left, col = x->col[x->join_col].col;
+    uint32_t rg = x->rgs[task], count = brw_rg_rows(x->f, rg), n = p->left, col = x->col[l->d->col].col;
     const brw_chunk *c = brw_file_chunk(x->f, rg, col);
     if (!c) return -1;
-    p->used[x->join_col] = true;
-    if (c->kept) p->chunk[x->join_col] = c;
+    p->used[l->d->col] = true;
+    if (c->kept) p->chunk[l->d->col] = c;
     if (!c->root) { brw_chunk_done(c); return 0; }
     size_t full = brw_blocks(count) * BRW_BLOCK;
     brw_arena a = { 0 };
@@ -455,7 +648,7 @@ static int mark(scouts *s, size_t task, int worker)
         else list_bits(p->mask, full / 64, row);
         read_rows(c->root, row, n, count, text ? NULL : key, text ? key : NULL, &heap);
         for (uint32_t i = 0; i < n; i++) {
-            if (c->valid && !(c->valid[row[i] / 64] >> (row[i] % 64) & 1)) continue;
+            if (!is_valid(c, row[i])) continue;
             int64_t k = text ? 0 : ((const int64_t *)key)[i];
             uint64_t h = text ? brw_sv_hash((const brw_sv *)key + i) : brw_mix((uint64_t)k);
             s->min[task] = k < s->min[task] ? k : s->min[task];
@@ -477,41 +670,65 @@ static void mark_task(void *ctx, size_t task, int worker)
     if (mark(s, task, worker)) brw_x_fail(s->l->x);
 }
 
-/* Run the filter of the facts, and learn which join keys are left when these are few. */
+/* Room for what the filters find in each row group. */
+static int alloc_pre(x_query *x)
+{
+    size_t words = 0, nc = (size_t)x->ncols;
+    for (uint32_t t = 0; t < x->nrgs; t++) words += brw_blocks(brw_rg_rows(x->f, x->rgs[t])) * BRW_BLOCK_WORDS;
+    x_pre *pre = brw_alloc(&x->arena, x->nrgs * sizeof *pre);
+    const brw_chunk **chunk = brw_alloc(&x->arena, x->nrgs * nc * sizeof *chunk);
+    bool *used = brw_alloc(&x->arena, x->nrgs * nc * sizeof *used);
+    uint64_t *mask = brw_alloc_raw(&x->arena, words * 8);
+    if (!pre || !chunk || !used || !mask) return -1;
+    for (uint32_t t = 0; t < x->nrgs; t++) {
+        pre[t] = (x_pre){ .mask = mask, .used = used + t * nc, .chunk = chunk + t * nc };
+        mask += brw_blocks(brw_rg_rows(x->f, x->rgs[t])) * BRW_BLOCK_WORDS;
+    }
+    x->pre = pre;
+    x->npre = x->ncols;
+    return 0;
+}
+
+static int by_share(const void *a, const void *b)
+{
+    const x_dim *x = *(x_dim *const *)a, *y = *(x_dim *const *)b;
+    return x->share != y->share ? (x->share > y->share) - (x->share < y->share) : (x > y) - (x < y);
+}
+
+/* The filters that did not run yet go by how much they leave out. */
+static void sort_filters(x_query *x)
+{
+    if (x->nfilters > x->npre_filters) qsort(x->filters + x->npre_filters, (size_t)(x->nfilters - x->npre_filters), sizeof *x->filters, by_share);
+}
+
+/* Run the filters of the facts that are known, and learn which join keys are left when these are few. */
 static int look_at_facts(loader *l)
 {
     x_query *x = l->x;
-    if (brw_filter_none(&x->filter) || brw_num_rows(x->q->dim) < LARGE_DIM || (x->q->flags & (BRW_Q_NO_LATE | BRW_Q_NO_PUSHDOWN))) return 0;
-    size_t words = 0, left = 0;
-    for (uint32_t t = 0; t < x->nrgs; t++) words += brw_blocks(brw_rg_rows(x->f, x->rgs[t])) * BRW_BLOCK_WORDS;
+    if ((brw_filter_none(&x->filter) && x->nfilters == 0) || brw_num_rows(l->f) < LARGE_DIM || (x->q->flags & (BRW_Q_NO_LATE | BRW_Q_NO_PUSHDOWN))) return 0;
     int nw = brw_workers(x->q->nthreads);
     scouts s = { .l = l };
-    s.worker = brw_alloc(&x->arena, (size_t)nw * sizeof *s.worker);
-    s.seen = brw_alloc(&x->arena, (size_t)nw * sizeof *s.seen);
-    s.min = brw_alloc(&x->arena, x->nrgs * sizeof *s.min);
-    s.max = brw_alloc(&x->arena, x->nrgs * sizeof *s.max);
-    s.pre = brw_alloc(&x->arena, x->nrgs * sizeof *s.pre);
-    const brw_chunk **chunk = brw_alloc(&x->arena, (size_t)x->nrgs * (size_t)x->ncols * sizeof *chunk);
-    bool *used = brw_alloc(&x->arena, (size_t)x->nrgs * (size_t)x->ncols * sizeof *used);
-    uint64_t *mask = brw_alloc_raw(&x->arena, words * 8);
-    if (!s.worker || !s.seen || !s.min || !s.max || !s.pre || !chunk || !used || !mask) return -1;
-    for (uint32_t t = 0; t < x->nrgs; t++) {
-        size_t at = (size_t)t * (size_t)x->ncols;
-        s.pre[t] = (x_pre){ .mask = mask, .used = used + at, .chunk = chunk + at };
-        mask += brw_blocks(brw_rg_rows(x->f, x->rgs[t])) * BRW_BLOCK_WORDS;
+    s.worker = brw_alloc(&l->arena, (size_t)nw * sizeof *s.worker);
+    s.seen = brw_alloc(&l->arena, (size_t)nw * sizeof *s.seen);
+    s.min = brw_alloc(&l->arena, x->nrgs * sizeof *s.min);
+    s.max = brw_alloc(&l->arena, x->nrgs * sizeof *s.max);
+    if (!s.worker || !s.seen || !s.min || !s.max) return -1;
+    if (!x->pre || x->nfilters > x->npre_filters) {
+        if (!x->pre && alloc_pre(x)) return -1;
+        sort_filters(x);
+        brw_parallel(x->q->nthreads, x->nrgs, scout_task, &s);
+        for (int i = 0; i < nw; i++) if (s.worker[i]) free_scout(s.worker[i]);
+        if (atomic_load(&x->failed)) return brw_fail("%s", x->error);
+        x->npre_filters = x->nfilters;
     }
-    x->npre = x->ncols;
-    brw_parallel(x->q->nthreads, x->nrgs, scout_task, &s);
-    for (int i = 0; i < nw; i++) if (s.worker[i]) free_scout(s.worker[i]);
-    if (atomic_load(&x->failed)) return brw_fail("%s", x->error);
-    for (uint32_t t = 0; t < x->nrgs; t++) left += s.pre[t].left;
-    x->pre = s.pre;
-    if (left > brw_num_rows(x->q->dim) / MANY_TIMES) return 0;
+    size_t left = 0;
+    for (uint32_t t = 0; t < x->nrgs; t++) left += x->pre[t].left;
+    if (left > brw_num_rows(l->f) / MANY_TIMES) return 0;
 
     uint64_t bits = 4096;
     while (bits < 16 * left) bits *= 2;
     l->mask = bits - 1;
-    if (!(l->seen = brw_alloc(&x->arena, bits / 8))) return -1;
+    if (!(l->seen = brw_alloc(&l->arena, bits / 8))) return -1;
     brw_parallel(x->q->nthreads, x->nrgs, mark_task, &s);
     for (int i = 0; i < nw; i++) {
         for (size_t k = 0; s.seen[i] && k < bits / 64; k++) l->seen[k] |= s.seen[i][k];
@@ -528,157 +745,599 @@ static int look_at_facts(loader *l)
     return 0;
 }
 
-static int load(loader *l)
+/* ---- one table ---- */
+
+/* Whether keys, aggregates or expressions read a column of this table, or of one that is joined to it. */
+static bool is_wanted(const x_query *x, const x_dim *d)
+{
+    for (int j = 0; j < x->njoined; j++)
+        for (int t = x->joined[j].table; t >= 0; t = x->dim[t].up) if (&x->dim[t] == d) return true;
+    return false;
+}
+
+/* Which tables are joined to this one, and which of its columns are read. */
+static int plan_table(loader *l, bool rows_matter)
 {
     x_query *x = l->x;
-    const brw_query *q = x->q;
-    x_dim *d = &x->dim;
-    d->nheaps = brw_num_rgs(q->dim);
-    d->heap = brw_alloc(&x->arena, d->nheaps * sizeof *d->heap);
-    l->piece = brw_alloc(&x->arena, d->nheaps * sizeof *l->piece);
-    if (brw_filter_compile(&x->dim_filter, q->dim, q->dim_preds, q->ndim_preds, &x->arena)) return -1;
-    int ntests = x->dim_filter.ntests, nw = brw_workers(q->nthreads);
-    l->work = brw_alloc(&x->arena, (size_t)nw * sizeof *l->work);
-    x->ndim_uses = ntests + 1 + x->nkeys;
-    x->dim_use = brw_alloc(&x->arena, (size_t)x->ndim_uses * sizeof *x->dim_use);
-    x->dim_used = brw_alloc(&x->arena, d->nheaps * (size_t)x->ndim_uses);
-    if (!d->heap || !l->piece || !l->work || !x->dim_use || !x->dim_used) return -1;
-    for (int i = 0; i < nw; i++) if (brw_filter_work(&x->dim_filter, &l->work[i], &x->arena)) return -1;
-    for (int i = 0; i < ntests; i++) x->dim_use[i] = (uint32_t)x->dim_filter.test[i].col;
-    x->dim_use[ntests] = (uint32_t)q->dim_col;
-    for (int k = 0; k < x->nkeys; k++) if (q->keys[k].dim) x->dim_use[ntests + 1 + k] = (uint32_t)q->keys[k].col;
-    if (x->nrgs == 0) return 0;         /* no fact is left that could have a match */
-    if (look_at_facts(l)) return -1;
-
-    brw_parallel(q->nthreads, d->nheaps, find_task, l);
-    if (atomic_load(&x->failed)) return brw_fail("%s", x->error);
-    for (uint32_t rg = 0; rg < d->nheaps; rg++) {
-        l->piece[rg].at = d->n;
-        d->n += l->piece[rg].n;
+    x_dim *d = l->d;
+    int me = (int)(d - x->dim);
+    l->kid = brw_alloc(&l->arena, (size_t)x->ndims * sizeof *l->kid);
+    l->keep = brw_alloc(&l->arena, (size_t)x->ndims * sizeof *l->keep);
+    l->own = brw_alloc(&l->arena, (size_t)x->njoined * sizeof *l->own);
+    if (!l->kid || !l->keep || !l->own) return -1;
+    for (int i = 0; i < x->ndims; i++) {
+        x_dim *kid = &x->dim[i];
+        bool many = !kid->unique && !only_tests(kid);
+        if (kid->up != me) continue;
+        l->keep[l->nkids] = rows_matter && (many || is_wanted(x, kid));
+        if (kid->join->kind == BRW_JOIN_LEFT && !l->keep[l->nkids]) continue;       /* it changes nothing */
+        l->kid[l->nkids++] = kid;
     }
-    if (alloc_keys(x, l->piece)) return -1;
-    brw_parallel(q->nthreads, d->nheaps, read_task, l);
-    if (atomic_load(&x->failed)) return brw_fail("%s", x->error);
+    for (int j = 0; j < x->njoined; j++) if (x->joined[j].table == me) l->own[l->nown++] = j;
 
-    uint32_t nkeys = 0, *id = brw_alloc_raw(&x->arena, brw_max(d->n, 1) * sizeof *id);
-    void *key = brw_alloc_raw(&x->arena, brw_max(d->n, 1) * sizeof(brw_sv));
-    if (!id || !key) return -1;
-    bool str = l->dim->cls == BRW_CLS_STR;
-    for (uint32_t rg = 0; rg < d->nheaps; rg++) {
-        const piece *p = &l->piece[rg];
-        if (p->n && str) memcpy((brw_sv *)key + p->at, p->str, p->n * sizeof(brw_sv));
-        if (p->n && !str) memcpy((uint64_t *)key + p->at, p->num, p->n * 8);
-    }
-    if (str ? number_strs(x, key, id, &nkeys) : number_ints(x, key, id, &nkeys)) return -1;
-    return list_rows(x, id, nkeys);
-}
-
-int brw_x_dim_load(x_query *x)
-{
-    const brw_query *q = x->q;
-    x_dim *d = &x->dim;
-    loader l = { .x = x, .fact = brw_file_col(x->f, (uint32_t)q->fact_col), .dim = brw_file_col(q->dim, (uint32_t)q->dim_col) };
-    if (!same_kind(l.fact, l.dim))
-        return brw_fail("join: column '%s' of type '%s' and column '%s' of type '%s' do not go together", l.fact->name,
-                        l.fact->format, l.dim->name, l.dim->format);
-    if (brw_num_rows(q->dim) >= UNSEEN) return brw_fail("join: the second table has too many rows");
-    d->num = brw_alloc(&x->arena, (size_t)x->nkeys * sizeof *d->num);
-    d->str = brw_alloc(&x->arena, (size_t)x->nkeys * sizeof *d->str);
-    d->null = brw_alloc(&x->arena, (size_t)x->nkeys * sizeof *d->null);
-    if (!d->num || !d->str || !d->null) return -1;
-    l.bounded = l.fact->cls == BRW_CLS_I64 && brw_x_int_range(x, x->join_col, &l.min, &l.max);
-    int bad = load(&l);
-    for (uint32_t rg = 0; l.piece && rg < d->nheaps; rg++) brw_arena_free(&l.piece[rg].arena);
-    for (size_t u = 0; x->dim_used && u < (size_t)d->nheaps * (size_t)x->ndim_uses; u++)
-        if (x->dim_used[u]) x->dim_bytes += brw_chunk_bytes(q->dim, (uint32_t)(u / (size_t)x->ndim_uses), x->dim_use[u % (size_t)x->ndim_uses]);
-    return bad;
-}
-
-void brw_x_dim_free(x_query *x) { for (uint32_t i = 0; x->dim.heap && i < x->dim.nheaps; i++) brw_heap_free(&x->dim.heap[i]); }
-
-/* ---- matching rows of facts ---- */
-
-int brw_x_join_begin(x_worker *w)
-{
-    const brw_chunk *c = brw_x_chunk(w, w->x->join_col);
-    if (!c) return -1;
-    if (!c->root || c->root->enc != BRW_ENC_DICT) return 0;
-    if (!w->join_map && !(w->join_map = brw_alloc_raw(&w->arena, BRW_MAX_DICT * sizeof *w->join_map))) return -1;
-    for (uint32_t i = 0; i < c->root->u.dict.size; i++) w->join_map[i] = UNSEEN;
+    int ntests = d->filter.ntests, nw = brw_workers(x->q->nthreads);
+    d->nuses = ntests + 1 + l->nkids + l->nown;
+    d->use = brw_alloc(&x->arena, (size_t)d->nuses * sizeof *d->use);
+    d->used = brw_alloc(&x->arena, (size_t)d->nheaps * (size_t)d->nuses);
+    l->work = brw_alloc(&l->arena, (size_t)nw * sizeof *l->work);
+    l->piece = brw_alloc(&l->arena, (size_t)d->nheaps * sizeof *l->piece);
+    if (!d->use || !d->used || !l->work || !l->piece) return -1;
+    for (int i = 0; i < nw; i++) if (brw_filter_work(&d->filter, &l->work[i], &l->arena)) return -1;
+    for (int i = 0; i < ntests; i++) d->use[i] = (uint32_t)d->filter.test[i].col;
+    d->use[ntests] = (uint32_t)d->join->key;
+    for (int k = 0; k < l->nkids; k++) d->use[ntests + 1 + k] = (uint32_t)l->kid[k]->join->col;
+    for (int i = 0; i < l->nown; i++) d->use[ntests + 1 + l->nkids + i] = x->joined[l->own[i]].col;
     return 0;
 }
 
-/* The number of the join key of each row, or NONE. */
-static void find_keys(x_worker *w, const x_vec *v, uint32_t *id)
+/* The numbers of the join keys, and the rows of each. */
+static int number_keys(loader *l)
 {
-    const x_dim *d = &w->x->dim;
-    int c = w->x->join_col;
+    x_query *x = l->x;
+    x_dim *d = l->d;
+    bool str = l->key->cls == BRW_CLS_STR;
+    size_t size = str ? sizeof(brw_sv) : 8, n = brw_max(d->n, 1);
+    uint32_t *id = brw_alloc_raw(&l->arena, n * sizeof *id);
+    uint8_t *key = brw_alloc_raw(&l->arena, n * size);
+    if (!id || !key) return -1;
+    for (uint32_t rg = 0; rg < d->nheaps; rg++) {
+        const piece *p = &l->piece[rg];
+        if (p->n == 0) continue;
+        if (!p->from) memcpy(key + p->at * size, str ? (const void *)p->str : p->num, p->n * size);
+        else if (str) for (uint32_t i = 0; i < p->n; i++) ((brw_sv *)(void *)key)[p->at + i] = p->str[p->from[i]];
+        else for (uint32_t i = 0; i < p->n; i++) ((uint64_t *)(void *)key)[p->at + i] = p->num[p->from[i]];
+    }
+    if (str ? number_strs(x, d, (const brw_sv *)(void *)key, id) : number_ints(x, d, (const uint64_t *)(void *)key, id)) return -1;
+    return list_rows(x, d, id);
+}
+
+/* About how many of the rows that this table is joined to have a match: as many as there are rows here that satisfy its predicates and
+ * those of the tables that are joined to it, for the other side has every key about as often. */
+static double share_of(const loader *l)
+{
+    double passed = 0, tried = 1, matched = 1;
+    for (uint32_t rg = 0; rg < l->d->nheaps; rg++) {
+        const piece *p = &l->piece[rg];
+        passed += p->passed;
+        tried += p->at;
+        matched += p->nrows;
+    }
+    if (l->d->join->kind == BRW_JOIN_NOT_IN) tried = matched;
+    double share = passed / (double)brw_max(brw_num_rows(l->f), 1) * (matched / tried);
+    return l->d->join->kind > BRW_JOIN_SEMI ? 1 - share : share;
+}
+
+/* The smallest and the largest value of a column that keys or aggregates read. */
+static void set_range(x_query *x, int j)
+{
+    x_joined *c = &x->joined[j];
+    const x_dim *d = &x->dim[c->top];
+    if (c->type->cls != BRW_CLS_I64 || !d->num[j]) return;
+    for (uint32_t i = 0; i < d->n; i++) {
+        if (d->null[j] && d->null[j][i]) continue;
+        int64_t v = (int64_t)d->num[j][i];
+        c->min = c->any && c->min < v ? c->min : v;
+        c->max = c->any && c->max > v ? c->max : v;
+        c->any = true;
+    }
+}
+
+/* A bit for each number between the smallest and the largest join key, and one that is never set. */
+static int set_bits(x_query *x, x_dim *d)
+{
+    uint64_t span = (uint64_t)d->max - (uint64_t)d->min;
+    if (!d->direct && (!d->ints.id || span > MOST_BITS)) return 0;
+    if (!(d->bits = brw_alloc(&x->arena, (size_t)(span / 64 + 2) * 8))) return -1;
+    if (d->direct) {
+        for (uint64_t i = 0; i <= span; i++) d->bits[i / 64] |= (uint64_t)(d->direct[i] != NONE) << (i % 64);
+    } else {
+        for (uint64_t at = 0; at <= d->ints.mask; at++) {
+            uint64_t i = d->ints.key[at] - (uint64_t)d->min;
+            if (d->ints.id[at] != NONE) d->bits[i / 64] |= UINT64_C(1) << (i % 64);
+        }
+    }
+    d->dense = d->nkeys == span + 1;
+    return 0;
+}
+
+/* Of a table that is joined to the facts: what it does. */
+static int set_role(x_query *x, x_dim *d)
+{
+    bool many = !d->unique && !only_tests(d);
+    d->walks = !only_tests(d) && (many || is_wanted(x, d));
+    d->filters = only_tests(d) || (d->join->kind == BRW_JOIN_INNER && (!d->walks || d->n == 0 || d->share < FILTER_SHARE));
+    if (d->walks) x->walks[x->nwalks++] = d;
+    if (!d->filters) return 0;
+    x->filters[x->nfilters++] = d;
+    return set_bits(x, d);
+}
+
+static int read_table(loader *l, bool rows_matter)
+{
+    x_query *x = l->x;
+    x_dim *d = l->d;
+    size_t nj = brw_max((size_t)x->njoined, 1);
+    d->nheaps = brw_num_rgs(l->f);
+    d->heap = brw_alloc(&x->arena, brw_max(d->nheaps, 1) * sizeof *d->heap);
+    d->num = brw_alloc(&x->arena, nj * sizeof *d->num);
+    d->str = brw_alloc(&x->arena, nj * sizeof *d->str);
+    d->null = brw_alloc(&x->arena, nj * sizeof *d->null);
+    if (!d->heap || !d->num || !d->str || !d->null) return -1;
+    if (brw_filter_compile(&d->filter, l->f, d->join->preds, d->join->npreds, &x->arena) || plan_table(l, rows_matter)) return -1;
+    if (x->nrgs == 0) return 0;         /* no fact is left that could have a match */
+    if (d->up < 0 && look_at_facts(l)) return -1;
+
+    brw_parallel(x->q->nthreads, d->nheaps, find_task, l);
+    if (atomic_load(&x->failed)) return brw_fail("%s", x->error);
+    double share = d->up < 0 ? share_of(l) : 0;
+    d->no_rows = true;
+    for (uint32_t rg = 0; rg < d->nheaps; rg++) {
+        piece *p = &l->piece[rg];
+        p->at = d->n;
+        d->n += p->n;
+        d->no_rows &= p->passed == 0;
+        d->null_key |= p->null_key;
+    }
+    if (alloc_columns(l)) return -1;
+    brw_parallel(x->q->nthreads, d->nheaps, read_task, l);
+    if (atomic_load(&x->failed)) return brw_fail("%s", x->error);
+    if (number_keys(l)) return -1;
+    d->share = share;
+    return d->up < 0 ? set_role(x, d) : 0;
+}
+
+static int column_range(const brw_file *f, uint32_t col, int64_t *min, int64_t *max)
+{
+    bool any = false;
+    for (uint32_t rg = 0; rg < brw_num_rgs(f); rg++) {
+        const brw_zone *z = brw_file_zone(f, rg, col);
+        if (!(z->flags & BRW_ZONE_VALID)) continue;
+        int64_t mn = (int64_t)z->min, mx = (int64_t)z->max;
+        *min = any && *min < mn ? *min : mn;
+        *max = any && *max > mx ? *max : mx;
+        any = true;
+    }
+    return any;
+}
+
+/* The file and the column that a table is joined to. */
+static const brw_file *other_side(const x_query *x, const x_dim *d) { return d->up < 0 ? x->f : x->dim[d->up].join->file; }
+
+static int load_table(x_query *x, x_dim *d, bool rows_matter)
+{
+    const brw_file *other = other_side(x, d);
+    loader l = { .x = x, .d = d, .f = d->join->file, .left = brw_file_col(other, (uint32_t)d->join->col), .key = brw_file_col(d->join->file, (uint32_t)d->join->key) };
+    if (l.left->cls == BRW_CLS_I64)
+        l.bounded = d->up < 0 ? brw_x_int_range(x, d->col, &l.min, &l.max) : column_range(other, (uint32_t)d->join->col, &l.min, &l.max);
+    int bad = read_table(&l, rows_matter);
+    for (uint32_t rg = 0; l.piece && rg < d->nheaps; rg++) brw_arena_free(&l.piece[rg].arena);
+    brw_arena_free(&l.arena);
+    return bad;
+}
+
+/* ---- all tables ---- */
+
+static int check_types(const x_query *x, const x_dim *d)
+{
+    const brw_col *a = brw_file_col(other_side(x, d), (uint32_t)d->join->col), *b = brw_file_col(d->join->file, (uint32_t)d->join->key);
+    if (!same_kind(a, b))
+        return brw_fail("join: column '%s' of type '%s' and column '%s' of type '%s' do not go together", a->name, a->format, b->name, b->format);
+    if (brw_num_rows(d->join->file) >= UNSEEN) return brw_fail("join: a joined table has too many rows");
+    return 0;
+}
+
+static int top_of(const x_query *x, int i)
+{
+    while (x->dim[i].up >= 0) i = x->dim[i].up;
+    return i;
+}
+
+/* Whether the rows of a table matter, or only whether there is one: not when it is joined to one that only tests. */
+static bool rows_matter(const x_query *x, int i)
+{
+    for (; i >= 0; i = x->dim[i].up) if (only_tests(&x->dim[i])) return false;
+    return true;
+}
+
+static int by_rows(const void *a, const void *b)
+{
+    const x_dim *x = *(x_dim *const *)a, *y = *(x_dim *const *)b;
+    uint64_t n = brw_num_rows(x->join->file), m = brw_num_rows(y->join->file);
+    return n != m ? (n > m) - (n < m) : (x > y) - (x < y);
+}
+
+/* First those that have at most one row for each fact, for the vectors stay small. */
+static int by_growth(const void *a, const void *b)
+{
+    const x_dim *x = *(x_dim *const *)a, *y = *(x_dim *const *)b;
+    return x->unique != y->unique ? y->unique - x->unique : by_share(a, b);
+}
+
+int brw_x_join_load(x_query *x)
+{
+    size_t n = (size_t)x->ndims;
+    x_dim **top = brw_alloc(&x->arena, n * sizeof *top);
+    x->filters = brw_alloc(&x->arena, n * sizeof *x->filters);
+    x->walks = brw_alloc(&x->arena, n * sizeof *x->walks);
+    if (!top || !x->filters || !x->walks) return -1;
+    size_t ntop = 0;
+    for (int i = 0; i < x->ndims; i++) {
+        if (check_types(x, &x->dim[i])) return -1;
+        if (x->dim[i].up < 0) top[ntop++] = &x->dim[i];
+    }
+    for (int j = 0; j < x->njoined; j++) x->joined[j].top = top_of(x, x->joined[j].table);
+    /* The small ones first: when they leave few facts, less is kept of the large ones. */
+    qsort(top, ntop, sizeof *top, by_rows);
+    for (size_t t = 0; t < ntop; t++)
+        for (int i = x->ndims; i-- > 0;)                /* a table comes after the one that it is joined to */
+            if (&x->dim[top_of(x, i)] == top[t] && load_table(x, &x->dim[i], rows_matter(x, i))) return -1;
+    for (int j = 0; j < x->njoined; j++) set_range(x, j);
+    sort_filters(x);
+    if (x->nwalks) qsort(x->walks, (size_t)x->nwalks, sizeof *x->walks, by_growth);
+    return 0;
+}
+
+uint64_t brw_x_join_bytes(const x_query *x)
+{
+    uint64_t bytes = 0;
+    for (int i = 0; i < x->ndims; i++) {
+        const x_dim *d = &x->dim[i];
+        for (uint32_t rg = 0; d->used && rg < d->nheaps; rg++)
+            for (int u = 0; u < d->nuses; u++) if (d->used[(size_t)rg * (size_t)d->nuses + (size_t)u]) bytes += brw_chunk_bytes(d->join->file, rg, d->use[u]);
+    }
+    return bytes;
+}
+
+void brw_x_join_free(x_query *x)
+{
+    for (int i = 0; i < x->ndims; i++)
+        for (uint32_t rg = 0; x->dim[i].heap && rg < x->dim[i].nheaps; rg++) brw_heap_free(&x->dim[i].heap[rg]);
+}
+
+/* ---- matching rows of facts ---- */
+
+int brw_x_join_init(x_worker *w)
+{
+    const x_query *x = w->x;
+    size_t n = (size_t)x->ndims, nw = (size_t)x->nwalks;
+    if (n == 0) return 0;
+    w->join_map = brw_alloc(&w->arena, n * sizeof *w->join_map);
+    w->join_rg = brw_alloc(&w->arena, n * sizeof *w->join_rg);
+    w->dim_row = brw_alloc(&w->arena, n * sizeof *w->dim_row);
+    w->level = brw_alloc_raw(&w->arena, nw * sizeof *w->level);
+    w->match = brw_alloc_raw(&w->arena, brw_blocks(brw_rg_size(x->f)) * BRW_BLOCK / 8);
+    if (!w->join_map || !w->join_rg || !w->dim_row || !w->level || !w->match) return -1;
+    for (size_t i = 0; i < nw; i++) {
+        x_level *l = &w->level[i];
+        l->in.n = l->at = l->k = 0;
+        l->before = brw_alloc(&w->arena, i * sizeof *l->before);
+        l->others = brw_alloc_raw(&w->arena, i * sizeof *l->others);
+        if (!l->before || !l->others) return -1;
+    }
+    return 0;
+}
+
+/* The map from the entries of a dictionary to the numbers of join keys, for this row group. NULL on error. */
+static uint32_t *map_of(x_worker *w, const x_dim *d, const brw_node *nd)
+{
+    size_t i = (size_t)(d - w->x->dim);
+    if (!w->join_map[i] && !(w->join_map[i] = brw_alloc_raw(&w->arena, BRW_MAX_DICT * sizeof **w->join_map))) return NULL;
+    if (w->join_rg[i] != w->rg + 1) for (uint32_t e = 0; e < nd->u.dict.size; e++) w->join_map[i][e] = UNSEEN;
+    w->join_rg[i] = w->rg + 1;
+    return w->join_map[i];
+}
+
+int brw_x_join_begin(x_worker *w)
+{
+    for (int i = 0; i < w->x->nwalks; i++) {
+        const x_dim *d = w->x->walks[i];
+        const brw_chunk *c = brw_x_chunk(w, d->col);
+        if (!c || (c->root && c->root->enc == BRW_ENC_DICT && !map_of(w, d, c->root))) return -1;
+    }
+    return 0;
+}
+
+/* The number of the join key of each row, or NONE. The chunk is open, and the map is there for a dictionary. */
+static void find_keys(x_worker *w, const x_dim *d, const x_vec *v, uint32_t *id)
+{
+    int c = d->col;
     const brw_node *nd = w->chunk[c]->root;
-    if (!nd) { for (size_t i = 0; i < v->n; i++) id[i] = NONE; return; }
+    if (!nd) { memset(id, 0xff, v->n * sizeof *id); return; }
     if (nd->enc == BRW_ENC_DICT) {
-        uint32_t *map = w->join_map, unseen = 0;
+        uint32_t *map = w->join_map[d - w->x->dim], unseen = 0;
         brw_x_codes(w, c, v, id);
         for (size_t i = 0; i < v->n; i++) unseen |= map[id[i]] == UNSEEN;
         for (size_t i = 0; unseen && i < v->n; i++) {
             uint32_t e = id[i];
             if (map[e] != UNSEEN) continue;
             if (nd->cls == BRW_CLS_STR) find_strs(d, &nd->u.dict.sv[e], 1, &map[e], NULL);
-            else map[e] = find_int(d, (int64_t)nd->u.dict.val[e]);
+            else find_ints(d, &nd->u.dict.val[e], 1, &map[e]);
         }
         for (size_t i = 0; i < v->n; i++) id[i] = map[id[i]];
     } else if (nd->cls == BRW_CLS_STR) {
         find_strs(d, brw_x_str(w, c, v), v->n, id, NULL);
     } else {
-        const uint64_t *k = brw_x_num(w, c, v);
-        for (size_t i = 0; i < v->n; i++) id[i] = find_int(d, (int64_t)k[i]);
+        find_ints(d, brw_x_num(w, c, v), v->n, id);
     }
     uint16_t null[VEC];
     size_t n = brw_x_nulls(w, c, v, null);
     for (size_t i = 0; i < n; i++) id[null[i]] = NONE;
 }
 
-void brw_x_join_start(x_worker *w, const x_vec *v)
+/* ---- as a filter ---- */
+
+/* Whether none (0), some (1) or all (2) of the bits [from, to] are set. */
+static int bits_between(const uint64_t *bits, uint64_t from, uint64_t to)
 {
-    find_keys(w, v, w->join_id);
-    w->join_at = w->join_k = 0;
+    bool any = false, all = true;
+    for (uint64_t i = from / 64; i <= to / 64 && (all || !any); i++) {
+        uint64_t in = ~UINT64_C(0);
+        if (i == from / 64) in &= ~UINT64_C(0) << (from % 64);
+        if (i == to / 64) in &= ~UINT64_C(0) >> (63 - to % 64);
+        any |= (bits[i] & in) != 0;
+        all &= (bits[i] & in) == in;
+    }
+    return all ? 2 : any;
 }
+
+/* What the zone map of the join column says about its values: 0 none has a match, 1 unknown, 2 every one has. */
+static int zone_says(const x_worker *w, const x_dim *d, const brw_zone *z)
+{
+    if (d->nkeys == 0 || z->nulls == w->rows) return 0;
+    if (w->x->col[d->col].type->cls != BRW_CLS_I64 || !(z->flags & BRW_ZONE_VALID) || (w->x->q->flags & BRW_Q_NO_ZONEMAP)) return 1;
+    int64_t mn = (int64_t)z->min, mx = (int64_t)z->max;
+    if (mx < d->min || mn > d->max) return 0;
+    if (!d->bits) return 1;
+    int says = bits_between(d->bits, (uint64_t)brw_max(mn, d->min) - (uint64_t)d->min, (uint64_t)brw_min(mx, d->max) - (uint64_t)d->min);
+    return says == 2 && (mn < d->min || mx > d->max) ? 1 : says;
+}
+
+/* Where so many rows of a block are left, all of it is read, and otherwise only these rows. */
+#define WHOLE_BLOCK 96
+
+/* One bit for each of 1,024 bytes that are 0 or 1. */
+static void pack_bytes(const uint8_t *hit, uint64_t *out)
+{
+    for (size_t i = 0; i < BRW_BLOCK_WORDS; i++) {
+        uint64_t word = 0;
+        for (size_t k = 0; k < 8; k++) {
+            uint64_t eight;
+            memcpy(&eight, hit + i * 64 + k * 8, 8);
+            word |= (eight * UINT64_C(0x0102040810204080) >> 56) << (k * 8);
+        }
+        out[i] = word;
+    }
+}
+
+/* When the join keys lie in a small part of the range of the values, a comparison with this range comes first. It reads packed data.
+ * Example: the days of one year among those of seven. False when nothing is left to test. */
+static bool match_range(x_worker *w, const x_dim *d, const brw_node *nd, const brw_zone *z)
+{
+    double all = (double)(int64_t)z->max - (double)(int64_t)z->min, some = (double)d->max - (double)d->min;
+    if (some * 2 > all && !(d->dense && (d->min > (int64_t)z->min || d->max < (int64_t)z->max))) return true;
+    const brw_cpred range = { .dom = BRW_DOM_I64, .kind = BRW_P_RANGE, .lo = d->min, .hi = d->max };
+    brw_num_mask(nd, &range, 0, w->blocks, w->mask, w->match);
+    if (d->dense) return false;
+    for (size_t i = 0; i < brw_words(w->rows); i++) w->mask[i] &= w->match[i];
+    return true;
+}
+
+/* Which values are join keys, with a bit for each number. Only rows of the mask count. */
+static void match_ints(x_worker *w, const x_dim *d, const brw_node *nd)
+{
+    const uint64_t min = (uint64_t)d->min, end = (uint64_t)d->max - min + 1, *bits = d->bits;       /* bit `end` is never set */
+    uint32_t idx[VEC];
+    uint8_t hit[VEC];
+    uint64_t *v = w->block_num;
+    for (size_t b = 0; b < w->blocks; b++) {
+        uint64_t *out = w->match + b * BRW_BLOCK_WORDS;
+        size_t rows = brw_block_len(w->rows, b), n = bm_count(w->mask + b * BRW_BLOCK_WORDS, rows);
+        memset(out, 0, BRW_BLOCK / 8);
+        if (n == 0) continue;
+        bool whole = n >= WHOLE_BLOCK || n == rows;
+        if (whole) {
+            brw_num_decode(nd, b, 1, v);
+            n = rows;
+        } else {
+            brw_x_rows_in_block(w, b, idx);
+            brw_num_gather(nd, idx, n, v);
+        }
+        for (size_t i = 0; i < n; i++) v[i] = v[i] - min < end ? v[i] - min : end;
+        for (size_t i = 0; i < n; i++) hit[i] = bits[v[i] / 64] >> (v[i] % 64) & 1;
+        if (whole) {
+            memset(hit + n, 0, VEC - n);
+            pack_bytes(hit, out);
+        } else {
+            for (size_t i = 0; i < n; i++) out[idx[i] % BRW_BLOCK / 64] |= (uint64_t)hit[i] << (idx[i] % 64);
+        }
+    }
+}
+
+/* The same for any other column, one key after the other. */
+static void match_keys(x_worker *w, const x_dim *d)
+{
+    uint32_t idx[VEC], id[VEC];
+    for (size_t b = 0; b < w->blocks; b++) {
+        uint64_t *out = w->match + b * BRW_BLOCK_WORDS;
+        x_vec v = { .n = (uint32_t)brw_x_rows_in_block(w, b, idx), .block = (uint32_t)b };
+        memset(out, 0, BRW_BLOCK / 8);
+        if (v.n == 0) continue;
+        v.idx = v.n == brw_block_len(w->rows, b) ? NULL : idx;
+        brw_x_turn(w);
+        find_keys(w, d, &v, id);
+        for (uint32_t i = 0; i < v.n; i++) {
+            uint32_t row = v.idx ? idx[i] % BRW_BLOCK : i;
+            out[row / 64] |= (uint64_t)(id[i] != NONE) << (row % 64);
+        }
+    }
+}
+
+/* Find which rows of the mask have a match: w->match. When only rows with a match stay, others may go from the mask here. 0 or -1. */
+static int find_matches(x_worker *w, const x_dim *d, const brw_chunk *c, const brw_zone *z, bool with)
+{
+    const brw_node *nd = c->root;
+    bool plain = w->x->q->flags & BRW_Q_NO_PUSHDOWN;
+    if (nd->enc == BRW_ENC_DICT) {
+        uint32_t *map = map_of(w, d, nd), size = nd->u.dict.size;
+        if (!map) return -1;
+        if (!plain && size <= w->left) {
+            uint8_t *hit = (uint8_t *)w->block_str;         /* it has room for 16 KB: more entries go one after the other */
+            _Static_assert(sizeof w->block_str >= 16 * VEC, "room for the entries");
+            if (size <= sizeof w->block_str) {
+                if (nd->cls == BRW_CLS_STR) for (uint32_t i = 0; i < size; i += VEC) find_strs(d, nd->u.dict.sv + i, brw_min(size - i, VEC), map + i, NULL);
+                else find_ints(d, nd->u.dict.val, size, map);
+                for (uint32_t i = 0; i < size; i++) hit[i] = map[i] != NONE;
+                brw_codes_mask(nd->kid[0], hit, size, 0, w->blocks, w->mask, w->match);
+                return 0;
+            }
+        }
+    } else if (d->bits && !plain) {
+        if (!with || !(z->flags & BRW_ZONE_VALID) || match_range(w, d, nd, z)) match_ints(w, d, nd);
+        return 0;
+    }
+    match_keys(w, d);
+    return 0;
+}
+
+static int none_left(x_worker *w)
+{
+    w->left = 0;
+    w->all = false;
+    return 0;
+}
+
+static int filter_by(x_worker *w, const x_dim *d)
+{
+    int kind = d->join->kind;
+    bool with = kind == BRW_JOIN_INNER || kind == BRW_JOIN_SEMI;        /* rows with a match stay, or those without one */
+    if (kind == BRW_JOIN_NOT_IN && d->no_rows) return 0;
+    if (kind == BRW_JOIN_NOT_IN && d->null_key) return none_left(w);
+    const brw_zone *z = brw_file_zone(w->x->f, w->rg, w->x->col[d->col].col);
+    int says = zone_says(w, d, z);
+    if (says == 0 && with) return none_left(w);
+    if (says == 0 && (kind == BRW_JOIN_ANTI || z->nulls == 0)) return 0;
+    if (says == 2 && z->nulls == 0) return with ? 0 : none_left(w);
+
+    const brw_chunk *c = brw_x_chunk(w, d->col);
+    if (!c) return -1;
+    if (!c->root) return kind == BRW_JOIN_ANTI ? 0 : none_left(w);
+    size_t words = brw_words(w->rows), left = 0;
+    if (w->all) {
+        memset(w->mask, 0, (size_t)w->blocks * BRW_BLOCK / 8);
+        brw_set_bits(w->mask, 0, w->rows);
+        w->all = false;
+    }
+    if (says == 1 && find_matches(w, d, c, z, with)) return -1;
+    if (says != 1) memset(w->match, says ? 0xff : 0, (size_t)w->blocks * BRW_BLOCK / 8);
+    for (size_t i = 0; i < words; i++) {
+        uint64_t valid = c->valid ? c->valid[i] : ~UINT64_C(0), match = w->match[i];
+        w->mask[i] &= with ? match & valid : kind == BRW_JOIN_ANTI ? ~(match & valid) : ~match & valid;
+        left += (size_t)__builtin_popcountll(w->mask[i]);
+    }
+    w->left = (uint32_t)left;
+    w->all = left == w->rows;
+    return 0;
+}
+
+int brw_x_join_filter(x_worker *w, int from)
+{
+    for (int i = from; i < w->x->nfilters && w->left > 0; i++) if (filter_by(w, w->x->filters[i])) return -1;
+    return 0;
+}
+
+/* ---- row by row ---- */
 
 static inline uint32_t row_at(const x_vec *v, uint32_t i) { return v->idx ? v->idx[i] : v->block * BRW_BLOCK + i; }
 
-bool brw_x_join_next(x_worker *w, const x_vec *v, x_vec *out, const uint32_t **dim_row)
+/* Begin with the rows in l->in. */
+static void look_up(x_worker *w, int i)
 {
-    const x_dim *d = &w->x->dim;
-    uint32_t n = 0, i = w->join_at;
-    *out = *v;
-    if (d->unique && i == 0) {          /* mostly every row has its match */
-        uint32_t lost = 0;
-        for (uint32_t k = 0; k < v->n; k++) lost |= w->join_id[k] == NONE;
-        if (!lost) {
-            w->join_at = v->n;
-            *dim_row = w->join_id;
+    x_level *l = &w->level[i];
+    const x_dim *d = w->x->walks[i];
+    find_keys(w, d, &l->in, l->id);
+    /* After a LEFT join, row n stands for no match. */
+    if (d->join->kind == BRW_JOIN_LEFT && d->unique) for (uint32_t k = 0; k < l->in.n; k++) l->id[k] = l->id[k] == NONE ? d->n : l->id[k];
+    for (int j = 0; j < i; j++) l->before[j] = w->dim_row[w->x->walks[j] - w->x->dim];
+    l->at = l->k = 0;
+}
+
+/* The next rows that go on from table i, of those in l->in. */
+static bool match_some(x_worker *w, int i, x_vec *out)
+{
+    x_level *l = &w->level[i];
+    const x_dim *d = w->x->walks[i];
+    const uint32_t **dim_row = &w->dim_row[d - w->x->dim];
+    uint32_t n = 0, at = l->at, in = l->in.n, from[VEC];
+    if (at >= in) return false;
+    *out = l->in;
+    if (d->unique) {
+        for (uint32_t k = 0; k < in; k++) { from[n] = k; l->row[n] = l->id[k]; n += l->id[k] != NONE; }
+        l->at = in;
+        if (n == in) {                  /* mostly every row has its match */
+            *dim_row = l->id;
+            for (int j = 0; j < i; j++) w->dim_row[w->x->walks[j] - w->x->dim] = l->before[j];
             return true;
         }
     }
-    for (; i < v->n && n < VEC; i++) {
-        uint32_t id = w->join_id[i];
-        if (id == NONE) continue;
-        if (d->unique) {
-            w->join_idx[n] = row_at(v, i);
-            w->join_row[n++] = id;
+    for (; !d->unique && at < in && n < VEC; at++) {
+        uint32_t id = l->id[at];
+        if (id == NONE) {
+            if (d->join->kind == BRW_JOIN_LEFT) { from[n] = at; l->row[n++] = d->n; }
             continue;
         }
-        uint32_t k = d->start[id] + w->join_k, stop = d->start[id + 1];
-        for (; k < stop && n < VEC; k++) {
-            w->join_idx[n] = row_at(v, i);
-            w->join_row[n++] = d->list[k];
-        }
-        w->join_k = k < stop ? k - d->start[id] : 0;
+        uint32_t k = d->start[id] + l->k, stop = d->start[id + 1];
+        for (; k < stop && n < VEC; k++) { from[n] = at; l->row[n++] = d->list[k]; }
+        l->k = k < stop ? k - d->start[id] : 0;
         if (k < stop) break;            /* more of the same row next time */
     }
-    w->join_at = i;
-    w->now++;                           /* these are other rows than those whose values were read */
+    if (!d->unique) l->at = at;
+    if (n == 0) return false;
+    for (uint32_t k = 0; k < n; k++) l->idx[k] = row_at(&l->in, from[k]);
+    for (int j = 0; j < i; j++) {
+        for (uint32_t k = 0; k < n; k++) l->others[j][k] = l->before[j][from[k]];
+        w->dim_row[w->x->walks[j] - w->x->dim] = l->others[j];
+    }
+    *dim_row = l->row;
+    brw_x_turn(w);                      /* these are other rows than those whose values were read */
     out->n = n;
-    out->idx = w->join_idx;
-    *dim_row = w->join_row;
-    return n > 0;
+    out->idx = l->idx;
+    return true;
 }
+
+static bool next_from(x_worker *w, int i, x_vec *out)
+{
+    while (!match_some(w, i, out)) {
+        if (i == 0 || !next_from(w, i - 1, &w->level[i].in)) return false;
+        look_up(w, i);
+    }
+    return true;
+}
+
+void brw_x_join_start(x_worker *w, const x_vec *v)
+{
+    for (int i = 1; i < w->x->nwalks; i++) w->level[i].in.n = w->level[i].at = 0;
+    w->level[0].in = *v;
+    look_up(w, 0);
+}
+
+bool brw_x_join_next(x_worker *w, x_vec *out) { return next_from(w, w->x->nwalks - 1, out); }

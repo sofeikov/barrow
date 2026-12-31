@@ -281,7 +281,7 @@ class Column(Expr):
 
     def _test(self, op: int, *constants) -> Condition:
         for c in constants:
-            if isinstance(c, (Expr, Dim)):
+            if isinstance(c, Expr):
                 raise TypeError(f"column '{self.name}' can be compared with constants only")
             if c is None:
                 raise TypeError(f"column '{self.name}': nothing equals None; use .is_null() or .not_null()")
@@ -338,10 +338,28 @@ class Order:
         return f"col({self.name!r}).{'desc' if self.descending else 'asc'}({first})"
 
 
-@dataclass(frozen=True)
-class Dim:
-    """A column of the joined table, as a group key."""
-    name: str
+class Dim(Expr):
+    """A column of a joined table, for `group_by`, aggregates and calculated values."""
+
+    __slots__ = ("join",)
+
+    def __init__(self, name: str, join: "Join | None" = None):
+        if not isinstance(name, str):
+            raise TypeError(f"a column is named by a str, not by {name!r}")
+        super().__init__(((_lib.X_COL, self),), name)
+        self.join = join                    # None: the only joined table that has a column of this name
+
+    def _refuse(self, other):
+        raise TypeError(f"{self} is a column of a joined table: a condition on it goes to `where` of its Join")
+
+    __lt__ = __le__ = __gt__ = __ge__ = __eq__ = __ne__ = _refuse
+    __hash__ = None
+
+    def __reduce__(self):
+        return Dim, (self.name, self.join)
+
+    def __repr__(self):
+        return f"dim({self.name!r})"
 
 
 @dataclass(frozen=True)
@@ -356,13 +374,40 @@ class Agg:
         return Agg(self.kind, self.expr, name)
 
 
-@dataclass(frozen=True)
+HOW = {"inner": _lib.JOIN_INNER, "left": _lib.JOIN_LEFT, "semi": _lib.JOIN_SEMI, "anti": _lib.JOIN_ANTI, "not in": _lib.JOIN_NOT_IN}
+
+
+@dataclass(frozen=True, eq=False)
 class Join:
-    """An inner join with a small table: rows where the column on[0] of the queried file equals
-    on[1] of `file`. `on` may be one name that both have. `where` is a condition on `file`."""
+    """A table that is joined to the queried one, or to another joined one.
+
+        nation = bw.Join(nations, ("nation", "id"))
+        customer = bw.Join(customers, ("customer", "id"), col("active") == True, join=nation)
+        orders.query(bw.sum("price"), group_by=[nation["name"], customer["city"]], join=customer)
+
+    file     an open file, best a small one. Its rows that are needed stay in memory
+    on       rows match where the column on[0] of the other table equals on[1] of `file`. It may be one name that both have
+    where    a condition on `file`
+    how      "inner": rows without a match go. "left": they stay, and the columns of this table are null for them.
+             "semi": rows with a match stay, each of them once, and "anti": those without one. "not in" is "anti" as SQL
+             has it for NOT IN (SELECT ...): nothing stays when `file` has a null there, and a null goes
+    join     one Join, or a list of them, that are joined to this table. This comes first: what they leave of `file` is joined then
+
+    join["name"] is a column of `file` for `group_by`, aggregates and calculated values."""
     file: Any
     on: str | tuple[str, str]
     where: Condition | None = None
+    how: str = "inner"
+    join: Any = None
+
+    def __post_init__(self):
+        if self.how not in HOW:
+            raise ValueError(f"how is {self.how!r}; it can be {', '.join(HOW)}")
+
+    def __getitem__(self, name: str) -> Dim:
+        return Dim(name, self)
+
+    __iter__ = None                         # or Python would ask for the columns 0, 1, 2 and so on
 
 
 def col(name: str) -> Column:
@@ -371,7 +416,7 @@ def col(name: str) -> Column:
 
 
 def dim(name: str) -> Dim:
-    """A column of the joined table, for `group_by`."""
+    """A column of the joined table. With several of them, only one may have a column of this name. See also Join."""
     return Dim(name)
 
 

@@ -196,7 +196,6 @@ BOTH = [
 ]
 DUCKDB = {
     "SELECT median(k) FROM trips": "the aggregate median",
-    "SELECT count(DISTINCT t.g), count(DISTINCT z.name) FROM trips t JOIN zones z ON t.k = z.k": "columns of both tables",
     "SELECT sum(DISTINCT k) FROM trips": "sum(DISTINCT)",
     "SELECT DISTINCT g FROM trips LIMIT 10": "the first different values",
     "SELECT sum(length(upper(name))) FROM trips": "the function upper",
@@ -233,15 +232,27 @@ DUCKDB = {
     "SELECT string_agg(g, ',' ORDER BY g) FROM trips": "the aggregate string_agg",
     "SELECT g, count(*) FROM trips GROUP BY ROLLUP (g)": "GROUPING SETS",
     "SELECT avg(n) FROM (SELECT count(*) AS n FROM trips GROUP BY g)": "groups of groups",
-    "SELECT t.g, count(*) FROM trips t LEFT JOIN zones z ON t.k = z.k GROUP BY t.g": "a join of type LEFT",
     "SELECT count(*) FROM trips t JOIN zones z ON t.k = z.k AND t.name = z.name": "a join on several columns",
     "SELECT count(*) FROM trips t, zones z": "a join without a column on each side",
     "SELECT count(*) FROM trips t JOIN zones z ON t.k > z.k": "a join",
     "SELECT count(*) FROM trips t JOIN zones z ON t.f = z.w": "a join on floats",
     "SELECT t.g, count(*) FROM trips t, zones z WHERE t.k = z.w GROUP BY t.g": "a join",
-    "SELECT sum(t.y), max(z.w) FROM trips t JOIN zones z ON t.k = z.k": "columns of both tables",
-    "SELECT count(*) FROM trips t JOIN trips v ON t.k = v.k JOIN zones z ON z.k = t.k": "a join of more than two files",
-    "SELECT count(*) FROM trips WHERE k IN (SELECT k FROM zones)": "a join",
+    "SELECT t.g, count(*) FROM trips t FULL JOIN zones z ON t.k = z.k GROUP BY t.g": "a join of type OUTER",
+    "SELECT count(*) FROM trips t JOIN zones z ON t.k = z.k JOIN trips v ON v.k = t.k AND v.s = z.w": "a join on several columns",
+    "SELECT count(*) FROM trips t JOIN zones z ON t.k = z.k JOIN trips v ON v.k = t.k WHERE v.s = z.w": "a join on several columns",
+    "SELECT count(*) FROM trips t LEFT JOIN zones z ON t.k = z.k AND t.x > 1": "a join on several columns",
+    "SELECT count(*) FROM trips t LEFT JOIN zones z ON t.k = z.k WHERE z.w IS NULL": "a condition that is true for rows without a match",
+    "SELECT count(*) FROM trips t LEFT JOIN zones z ON t.k = z.k WHERE z.w > 3 OR z.w IS NULL": "a condition that is true for rows without a match",
+    "SELECT count(*) FROM trips t LEFT JOIN zones z ON t.k = z.k WHERE t.x > 1 OR z.w > 3": "a condition on several tables",
+    "SELECT count(*) FROM trips t LEFT JOIN zones z ON t.k = z.k WHERE z.w NOT IN (SELECT s FROM trips)": "NOT IN (SELECT ...) on a column that a LEFT JOIN may leave null",
+    "SELECT count(*) FROM trips WHERE k IN (SELECT k FROM zones) OR x > 1": "a constant condition",
+    "SELECT k IN (SELECT k FROM zones) AS a, count(*) FROM trips GROUP BY a": "IN (SELECT ...) or EXISTS inside of an expression",
+    "SELECT count(*) FROM trips WHERE k > ANY (SELECT k FROM zones)": "a join on something other than equal columns",
+    "SELECT sum(o) FROM (SELECT t.k, z.o FROM trips t LEFT JOIN (SELECT k, 1 AS o FROM zones) z ON t.k = z.k)": "a calculation below a LEFT JOIN",
+    "SELECT sum(CASE WHEN z.w > 3 THEN t.k END) + sum(CASE WHEN t.x > 3 THEN t.k END) FROM trips t JOIN zones z ON t.k = z.k": "a condition inside of a calculation, on columns of a joined table",
+    "SELECT count(*) FROM trips t JOIN (SELECT k, max(w) AS m FROM zones GROUP BY k) z ON t.k = z.k": "a join of groups",
+    "SELECT count(*) FROM trips WHERE k IN (SELECT k FROM zones GROUP BY k HAVING count(*) > 1)": "a join of groups",
+    "SELECT count(*) FROM trips WHERE x > (SELECT avg(w) FROM zones)": "a join of groups",
     "SELECT row_number() OVER (ORDER BY k), k FROM trips": "WINDOW",
     "SELECT count(*) FROM trips UNION ALL SELECT count(*) FROM zones": "UNION",
     "SELECT DISTINCT ON (g) g, g || 'x' FROM trips": "DISTINCT ON",
@@ -275,7 +286,7 @@ def test_condition_for_duckdb(both):
     assert tested("SELECT median(k) FROM trips WHERE name LIKE '%a%' OR k % 2 = 1") == []
     assert tested("SELECT median(k) FROM trips WHERE k = 1") == []            # DuckDB hands this over itself
     assert tested("SELECT t.g, z.w FROM trips t JOIN zones z ON t.k = z.k WHERE t.name LIKE 'a%' AND z.name LIKE '%1'") == ["trips"]
-    assert tested("SELECT t.g, z.w FROM trips t LEFT JOIN (FROM zones WHERE name LIKE 'n%') z ON t.k = z.k WHERE t.x > 1") == ["zones"]
+    assert tested("SELECT t.g, z.w FROM trips t LEFT JOIN (FROM zones WHERE name LIKE 'n%') z ON t.k = z.k WHERE t.x > 1") == ["zones", "trips"]
     # The other reader of the same table needs all rows.
     for text in ("SELECT count(*) FROM (FROM trips WHERE name LIKE 'a%') a JOIN trips b ON a.k = b.k AND a.g = b.g", "SELECT g FROM trips WHERE name LIKE 'a%' UNION ALL SELECT g FROM trips",
                  "SELECT mode(g) FROM trips WHERE name LIKE 'a%' AND k > (SELECT avg(k) FROM trips)", "WITH a AS MATERIALIZED (FROM trips) SELECT count(DISTINCT g) FROM a WHERE name LIKE 'a%' AND k > (SELECT avg(k) FROM a)",
@@ -926,7 +937,7 @@ def test_deep_conditions(both):
 def test_keys_of_the_smaller_table(both):
     """They are calculated once for each of its rows that counts, and next to keys of the other table."""
     join = "FROM trips t JOIN zones z ON t.k = z.k"
-    for keys, way in (("length(z.name)", "both"), ("CASE WHEN z.w > 3 THEN 'far' ELSE z.name END", "both"), ("hour(t.ts), length(z.name)", "both"), ("length(z.name), t.b, t.s + 1", "both"), ("z.w % 2, t.b", "duckdb"), ("t.k + z.k", "both"), ("t.k + z.w", "duckdb"),
+    for keys, way in (("length(z.name)", "both"), ("CASE WHEN z.w > 3 THEN 'far' ELSE z.name END", "both"), ("hour(t.ts), length(z.name)", "both"), ("length(z.name), t.b, t.s + 1", "both"), ("z.w % 2, t.b", "duckdb"), ("t.k + z.k", "both"), ("t.k + z.w", "barrow"),
                       ("z.name", "barrow"), ("hour(t.ts)", "barrow")):
         for text in (f"SELECT {keys}, count(*) AS n, sum(t.s) AS v {join} GROUP BY ALL", f"SELECT {keys}, max(t.x) AS v {join} WHERE t.y > 1 AND z.w < 6 GROUP BY ALL"):
             assert both.way(text) == way, text
@@ -937,15 +948,15 @@ def test_keys_of_the_smaller_table(both):
 
 
 def test_keys_of_a_table_that_is_hardly_smaller(tmp_path):
-    """Then barrow reads this one row by row and needs no help, unless something is calculated from the other one too."""
+    """Then barrow calculates them for each row, and needs no help."""
     n = 3000
     bw.write_table(pa.table({"k": np.arange(n) % 100, "a": np.arange(n) % 7}), tmp_path / "t.brw")
     for rows, way in ((n - 1, "barrow answers it."), (n // 10, "barrow answers it."), (n // 10 - 1, "barrow makes the groups")):
         bw.write_table(pa.table({"k": np.arange(rows), "name": [f"{'x' * (i % 5)}" for i in range(rows)]}), tmp_path / "s.brw")
         files = {x: tmp_path / f"{x}.brw" for x in "ts"}
-        for text, said in (("SELECT length(s.name) AS v, count(*) AS n FROM t JOIN s ON t.k = s.k GROUP BY 1 ORDER BY 1", way),
-                           ("SELECT length(s.name) AS v, sum(t.a) AS n FROM t JOIN s ON t.k = s.k GROUP BY 1 ORDER BY 1", "barrow makes the groups")):
-            assert bw.explain(text, files).startswith(said), (rows, text)
+        for value in ("count(*)", "sum(t.a)", "sum(t.a * s.k)"):
+            text = f"SELECT length(s.name) AS v, {value} AS n FROM t JOIN s ON t.k = s.k GROUP BY 1 ORDER BY 1"
+            assert bw.explain(text, files).startswith(way), (rows, text)
             assert bw.sql(text, files) == bw.sql(text, files, engine="duckdb")
 
 
@@ -981,16 +992,21 @@ def test_paths_in_any_query(tmp_path, monkeypatch):
         bw.sql("SELECT count(*) FROM 'missing.brw'")
 
 
-def test_a_small_table_by_groups_of_a_large_one(tmp_path):
-    """barrow would hold the large one in memory. DuckDB answers then, but not when only the key is counted."""
-    n = 1_100_000
+def test_a_large_table_below_a_small_one(tmp_path, monkeypatch):
+    """barrow reads the large one row by row. After LEFT JOIN it cannot: then it holds the columns in memory, up to a limit."""
+    monkeypatch.setattr("barrow.translate._MOST_JOINED", 50_000)
+    n = 60_000
     bw.write_table(pa.table({"k": np.arange(n) % 9, "g": np.arange(n) % 5}), tmp_path / "large.brw")
     bw.write_table(pa.table({"k": range(8), "w": range(8)}), tmp_path / "small.brw")
     files = {x: tmp_path / f"{x}.brw" for x in ("large", "small")}
-    text = "SELECT l.g, count(s.{}) AS n FROM large l JOIN small s ON l.k = s.k GROUP BY l.g ORDER BY l.g"
-    assert bw.explain(text.format("w"), files).startswith("DuckDB answers it. barrow does not do this: aggregates of a small table by groups of a large one")
-    assert bw.explain(text.format("k"), files) == "barrow answers it."
-    assert bw.sql(text.format("w"), files) == bw.sql(text.format("k"), files) == bw.sql(text.format("k"), files, engine="duckdb")
+    text = "SELECT l.g, count(s.{}) AS n FROM small s {} JOIN large l ON l.k = s.k GROUP BY l.g ORDER BY l.g"
+    for column, how, barrow in (("w", "", True), ("k", "", True), ("w", "LEFT", False), ("k", "RIGHT", True)):
+        said = bw.explain(text.format(column, how), files)
+        assert said == "barrow answers it." if barrow else "columns of a table that is much larger" in said, said
+        assert bw.sql(text.format(column, how), files) == bw.sql(text.format(column, how), files, engine="duckdb")
+    monkeypatch.undo()
+    assert bw.explain(text.format("w", "LEFT"), files) == "barrow answers it."
+    assert bw.sql(text.format("w", "LEFT"), files) == bw.sql(text.format("w", "LEFT"), files, engine="duckdb")
 
 
 def test_long_queries(both):

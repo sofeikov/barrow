@@ -3,7 +3,7 @@
  *   exec.c        checks a query, runs its row groups, sorts and writes the result
  *   exec_scan.c   which rows of a row group pass, and the values of these rows
  *   exec_calc.c   values that are calculated from these, such as x + 1 or the minute of a time
- *   exec_join.c   the dimension table
+ *   exec_join.c   the other tables of a join
  *   exec_agg.c    aggregates
  *   exec_group.c  group keys, groups, and the merge of what the workers found
  *   exec_distinct.c  the different values of a column in each group
@@ -36,6 +36,9 @@
 #define LOOSE_RUNS 4
 /* Up to so many groups, floats are added up in several banks: see exec_agg.c. */
 #define MOST_BANKED 256
+/* With fewer than one row in so many left, rows are read one by one and not by the block. Measured:
+ * the two cost the same at 3% of the rows for SPARSE nodes and at 10% to 15% for the others. */
+#define SPARSE_SHARE 10
 /* Prefetch from this many places in a hash table on: 2 MB. */
 #define LARGE_TABLE (1u << 18)
 /* Runs with so few groups in all are merged at once. */
@@ -71,11 +74,12 @@ typedef struct {
     const char *what;           /* the type that a value may leave, or NULL when there is none or more than one */
 } x_calc;
 
-/* A column of the fact table, or one that is calculated from these. */
+/* A column of the fact table or of a joined one, or one that is calculated from these. */
 typedef struct {
     uint32_t col;
+    int joined;                 /* 0, or for a column of a joined table its place in x->joined + 1 */
     const brw_col *type;
-    x_calc *calc;               /* NULL: a column of the file */
+    x_calc *calc;               /* NULL: a column of a file */
     bool nullable;              /* a row group that is read has nulls in it, or a value may leave its type */
     bool values;                /* read after the filter */
     bool codes;                 /* read after the filter, as codes where a chunk has a dictionary */
@@ -127,8 +131,8 @@ typedef struct {
 /* A group key. Numbers are packed into tokens of 64 bits as `value - base`, with one more bit for
  * null. Every string key has a token of its own: a number that the worker gave to the string. */
 typedef struct {
-    bool dim;
-    int col;                    /* index of an x_col, or of a key column of the dimension table */
+    int col;                    /* index of an x_col */
+    int joined;                 /* as in this x_col. Then the numbers of the rows in the joined table are codes for a reader */
     const brw_col *type;        /* of this column */
     const brw_col *out;         /* of the output, which is factor * the column + offset */
     int64_t factor, offset;
@@ -139,31 +143,56 @@ typedef struct {
     int tok, null_tok;
 } x_key;
 
-/* The rows of the dimension table that satisfy its predicates and have a join key. */
+/* A column of a joined table that keys, aggregates or expressions read. */
 typedef struct {
+    int table;                  /* which x_dim has it */
+    int top;                    /* and which one has it for the rows of facts: see x_dim */
+    uint32_t col;
+    const brw_col *type;
+    bool any;                   /* it has a number, and these are the smallest and the largest */
+    int64_t min, max;
+} x_joined;
+
+/* A joined table: its rows that satisfy the predicates and have a join key. When other tables are joined to it, it has their
+ * columns too, and a row for each match. So the rows of facts need to look only at the tables that are joined to them. */
+typedef struct {
+    const brw_join *join;
+    int up;                     /* the x_dim that it is joined to, or -1 for the facts */
+    int col;                    /* then this is the x_col of the facts with the join key */
+    brw_filter filter;
+    uint32_t *use;              /* columns that are read: of its predicates, the join key, those of the tables joined to it, and values */
+    int nuses;
+    uint8_t *used;              /* those of them that were opened, for each of its row groups */
+
     uint32_t n, nheaps;
     brw_heap *heap;             /* strings of each of its row groups */
-    uint64_t **num;             /* values of each group key, one of the two */
+    uint64_t **num;             /* values of each x_joined, one of the two, or none when it does not have it */
     brw_sv **str;
-    uint8_t **null;             /* NULL when there are none */
+    uint8_t **null;             /* NULL when there are none. After a LEFT join, row n is null */
     int64_t min, max;           /* of the join key, when it is a number */
+    uint32_t nkeys;             /* different join keys */
     uint32_t *direct;           /* join key - min -> number of the key, or NONE */
+    uint64_t *bits;             /* join key - min -> whether it is there, when there is not too much between min and max. Only for a filter */
+    bool dense;                 /* all bits are set */
     struct { uint64_t *key; uint32_t *id; uint64_t mask; } ints;
     struct { uint64_t *table, mask; brw_sv *key; } strs;     /* `table` as in x_groups, and the keys by number */
     bool unique;                /* then the number of a key is its row */
     uint32_t most;              /* rows with the same key, at most */
     uint32_t *start, *list;     /* rows of key k: list[start[k] .. start[k + 1]) */
+    bool no_rows, null_key;     /* of the rows that satisfy the predicates: there are none, or one has no join key */
+    double share;               /* about how many of the rows that are joined to it have a match */
+    bool filters, walks;        /* see brw_x_join_filter and brw_x_join_next */
 } x_dim;
 
 typedef struct { uint64_t bytes; uint32_t task; } x_turn;
 
-/* Which rows of a row group of facts satisfy the predicates, when the join had to know it first. */
+/* Which rows of a row group of facts satisfy the predicates, when a join had to know it first. */
 typedef struct {
     uint64_t *mask;             /* whole blocks; not set when `all` pass */
     bool *used;                 /* which of the first x->npre x_cols were opened for it */
     const brw_chunk **chunk;    /* those of them that the file keeps */
-    uint32_t left;
-    bool all;
+    uint32_t left, passed;      /* rows that pass all filters, and those that satisfy the predicates */
+    bool all, known;
 } x_pre;
 
 typedef struct x_worker x_worker;
@@ -177,16 +206,11 @@ typedef struct {
     uint32_t *rgs, nrgs;        /* row groups to read */
     x_turn *turn;               /* the order in which threads take them; NULL: as in the file */
     uint64_t rows;              /* in these */
-    uint32_t *dim_use;          /* columns of the dimension table: of its predicates, the join, and the keys */
-    int ndim_uses;
-    uint8_t *dim_used;          /* those of them that were read, for each of its row groups */
-    uint64_t dim_bytes;
 
     x_col *col;
     int ncols;
     brw_filter filter;
     int *test_col;              /* index of an x_col for each of its tests */
-    brw_filter dim_filter;      /* of the dimension table */
     x_cond *cond;
     int nconds;
     int depth;                  /* most values an expression keeps at once */
@@ -204,10 +228,16 @@ typedef struct {
     uint8_t tok_bits;           /* bits in use, when there is one token */
     bool direct;                /* the only token is small enough to index an array */
     bool ordered;               /* there are float sums, which depend on the order of additions */
-    int join_col;               /* index of an x_col, or -1 without a join */
+    x_dim *dim;                 /* for each join */
+    int ndims;
+    x_joined *joined;
+    int njoined;
+    x_dim **filters;            /* those of `dim` that leave out rows of facts, in this order */
+    int nfilters;
+    x_dim **walks;              /* those whose matches are looked up for the rows that are left */
+    int nwalks;
     x_pre *pre;                 /* for each of `rgs`, or NULL */
-    int npre;                   /* columns that were known then */
-    x_dim dim;
+    int npre, npre_filters;     /* columns and filters that were there then */
 
     void **total;               /* without keys: as the state of x_groups, with a group for each worker, or when
                                  * `ordered`, for each of `rgs` */
@@ -381,6 +411,16 @@ typedef struct {
     bool all, none;
 } x_choice;
 
+/* Where the look for matches in a joined table is. */
+typedef struct {
+    x_vec in;                   /* rows that come from the table before */
+    const uint32_t **before;    /* and the rows of the tables before for them */
+    uint32_t id[VEC];           /* the number of the join key of each, or NONE */
+    uint32_t at, k;             /* where it goes on: a row, and one of its matches */
+    uint32_t idx[VEC], row[VEC];        /* rows that go on to the next table, and the row of this one for each */
+    uint32_t (*others)[VEC];    /* and those of the tables before */
+} x_level;
+
 struct x_worker {
     x_query *x;
     int number;                 /* its place in x->worker */
@@ -431,9 +471,11 @@ struct x_worker {
     bool *done;                 /* slots that are settled for this row group */
     uint8_t *need;              /* NEED_* of each input */
 
-    uint32_t *join_map;         /* dictionary entry -> join key, or NONE */
-    uint32_t join_id[VEC], join_idx[VEC], join_row[VEC];
-    uint32_t join_at, join_k;   /* where the matches of a vector go on */
+    uint64_t *match;            /* rows that have a match in the joined table that filters them now */
+    uint32_t **join_map;        /* for each x_dim: dictionary entry -> join key, or NONE */
+    uint32_t *join_rg;          /* row group + 1 that it is for */
+    x_level *level;             /* for each of x->walks */
+    const uint32_t **dim_row;   /* for each x_dim that is one of them: its rows for the rows of the vector */
 
     x_groups g;
     x_strings s;
@@ -459,8 +501,8 @@ struct x_worker {
 
 /* Keep the error of this thread for the caller of the query, and stop the others. */
 void brw_x_fail(x_query *x);
-/* The index of a column of the fact table in x->col, or -1. */
-int brw_x_use_column(x_query *x, int32_t col, const char *what);
+/* The index of a column in x->col, or -1. `table` as in brw_key. */
+int brw_x_use_column(x_query *x, int32_t table, int32_t col, const char *what);
 /* The smallest and the largest int64 of an x_col in the row groups that are read. False when there is none. */
 bool brw_x_int_range(const x_query *x, int c, int64_t *min, int64_t *max);
 /* int64 and float64, and decimal(38, scale), or NULL. */
@@ -482,6 +524,10 @@ int brw_x_test_rows(x_worker *w, const brw_filter *f, const int *test_col, int t
 /* Begin a row group: find the rows that pass. 0 or -1. */
 int brw_x_filter(x_worker *w);
 const brw_chunk *brw_x_chunk(x_worker *w, int c);        /* NULL on error */
+/* Begin another vector, whose rows are not those of the one before. */
+void brw_x_turn(x_worker *w);
+/* The rows of block b that are set in the mask. `out` is not set when all are. */
+size_t brw_x_rows_in_block(const x_worker *w, size_t b, uint32_t *out);
 /* End a row group, whether it worked or not: give its chunks back. */
 void brw_x_done(x_worker *w);
 /* 0, or an error when a chunk that was read is damaged. */
@@ -516,12 +562,18 @@ void brw_x_decimals(const uint64_t *v, size_t n, int scale, double *restrict out
 
 /* ---- exec_join.c ---- */
 
-int brw_x_dim_load(x_query *x);
-void brw_x_dim_free(x_query *x);
+/* Read the joined tables. The columns of x->joined are known. */
+int brw_x_join_load(x_query *x);
+uint64_t brw_x_join_bytes(const x_query *x);
+void brw_x_join_free(x_query *x);
+int brw_x_join_init(x_worker *w);
+/* Leave out the rows of a row group that have no match, or for ANTI those that have one, with x->filters[from] and those after it.
+ * 0 or -1. */
+int brw_x_join_filter(x_worker *w, int from);
 int brw_x_join_begin(x_worker *w);                       /* a row group */
 void brw_x_join_start(x_worker *w, const x_vec *v);      /* a vector */
-/* The next pairs of a fact row and a row of the dimension table. False when there are no more. */
-bool brw_x_join_next(x_worker *w, const x_vec *v, x_vec *out, const uint32_t **dim_row);
+/* The next rows of facts with a match in each of x->walks, and w->dim_row for them. False when there are no more. */
+bool brw_x_join_next(x_worker *w, x_vec *out);
 
 /* ---- exec_agg.c ---- */
 
@@ -561,7 +613,7 @@ int brw_x_merge(x_query *x, int (*begin)(x_query *x, size_t ntasks, void *ctx),
 
 /* How to read each of x->key in this row group. */
 int brw_x_open_keys(x_worker *w);
-int brw_x_read_key(x_worker *w, int k, const x_vec *v, const uint32_t *dim_row, x_raw *raw);
+int brw_x_read_key(x_worker *w, int k, const x_vec *v, x_raw *raw);
 /* The numbers of n strings of key k in the table `s`, which gets those that are new. */
 int brw_x_number_strings(x_worker *w, x_strings *s, int k, const x_raw *raw, size_t n, uint32_t *out);
 /* Numbers that are equal exactly when the values are the same: 0 and -0 are, and so are all NaNs. */

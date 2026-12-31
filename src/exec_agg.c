@@ -209,7 +209,7 @@ static const uint16_t *rows_that_count(x_worker *w, int c, const x_vec *v, uint1
         hole = w->flag[c];
     } else {
         uint16_t null[VEC];
-        if (!w->chunk[c]->root) { *n = 0; return out; }
+        if (!w->x->col[c].joined && !w->chunk[c]->root) { *n = 0; return out; }
         size_t holes = brw_x_nulls(w, c, v, null);
         if (holes == 0) hole = NULL;
         else memset(room, 0, v->n);
@@ -405,25 +405,24 @@ static int begin_scalar(x_worker *w)
 {
     brw_x_state_init(w->x, w->g.state, 0, 1);
     if (w->x->ndistinct && (brw_x_open_keys(w) || brw_x_distinct_begin(w))) return -1;
-    return w->x->join_col >= 0 ? brw_x_join_begin(w) : 0;
+    return brw_x_join_begin(w);
 }
 
 static int add_rows(x_worker *w)
 {
     x_vec v, part;
-    const uint32_t *dim_row;
-    bool join = w->x->join_col >= 0;
+    bool join = w->x->nwalks > 0;
     while (brw_x_next(w, &v)) {
         if (!join) { if (brw_x_update(w, &v, NULL)) return -1; continue; }
         brw_x_join_start(w, &v);
-        while (brw_x_join_next(w, &v, &part, &dim_row)) if (brw_x_update(w, &part, NULL)) return -1;
+        while (brw_x_join_next(w, &part)) if (brw_x_update(w, &part, NULL)) return -1;
     }
     return give_state(w);
 }
 
 int brw_x_scalar(x_worker *w)
 {
-    bool any, join = w->x->join_col >= 0;
+    bool any, join = w->x->nwalks > 0;
     memset(w->done, 0, (size_t)w->x->nslots);
     if (begin_scalar(w) || (!join && shortcuts(w)) || brw_x_agg_open(w, &any)) return -1;
     if (give_state(w)) return -1;       /* what is settled without a walk */

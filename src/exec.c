@@ -20,12 +20,26 @@ static int check_column(const brw_file *f, int32_t col, const char *what)
     return 0;
 }
 
-int brw_x_use_column(x_query *x, int32_t col, const char *what)
+/* The place of a column of a joined table in x->joined, or -1. */
+static int find_joined(const x_query *x, int32_t table, int32_t col)
 {
-    if (check_column(x->f, col, what)) return -1;
-    for (int c = 0; c < x->ncols; c++) if (!x->col[c].calc && x->col[c].col == (uint32_t)col) return c;
+    for (int j = 0; j < x->njoined; j++) if (x->joined[j].table == table - 1 && x->joined[j].col == (uint32_t)col) return j;
+    return -1;
+}
+
+int brw_x_use_column(x_query *x, int32_t table, int32_t col, const char *what)
+{
+    int j = table ? find_joined(x, table, col) : -1;            /* add_joined has checked them all */
+    if (!table && check_column(x->f, col, what)) return -1;
+    for (int c = 0; c < x->ncols; c++) if (!x->col[c].calc && x->col[c].joined == j + 1 && x->col[c].col == (uint32_t)col) return c;
     x_col *c = &x->col[x->ncols];
     c->col = (uint32_t)col;
+    c->joined = j + 1;
+    if (table) {
+        c->type = x->joined[j].type;
+        c->nullable = x->dim[x->joined[j].top].null[j] != NULL;
+        return x->ncols++;
+    }
     c->type = brw_file_col(x->f, (uint32_t)col);
     for (uint32_t i = 0; i < x->nrgs; i++) c->nullable |= brw_file_zone(x->f, x->rgs[i], c->col)->nulls > 0;
     return x->ncols++;
@@ -36,6 +50,12 @@ bool brw_x_int_range(const x_query *x, int c, int64_t *min, int64_t *max)
     bool any = false;
     const x_calc *calc = x->col[c].calc;
     if (calc) { *min = calc->min; *max = calc->max; return true; }
+    if (x->col[c].joined) {
+        const x_joined *j = &x->joined[x->col[c].joined - 1];
+        *min = j->min;
+        *max = j->max;
+        return j->any;
+    }
     for (uint32_t i = 0; i < x->nrgs; i++) {
         const brw_zone *z = brw_file_zone(x->f, x->rgs[i], x->col[c].col);
         if (!(z->flags & BRW_ZONE_VALID)) continue;
@@ -66,8 +86,8 @@ const brw_col *brw_x_decimal(x_query *x, int scale)
 static int check_shape(const brw_query *q)
 {
     if (!q->file) return brw_fail("a query without a file");
-    if (q->npreds < 0 || q->nkeys < 0 || q->naggs < 0 || q->ndim_preds < 0) return brw_fail("a query with a negative count");
-    if ((q->npreds && !q->preds) || (q->nkeys && !q->keys) || (q->naggs && !q->aggs) || (q->ndim_preds && !q->dim_preds))
+    if (q->npreds < 0 || q->nkeys < 0 || q->naggs < 0 || q->njoins < 0) return brw_fail("a query with a negative count");
+    if ((q->npreds && !q->preds) || (q->nkeys && !q->keys) || (q->naggs && !q->aggs) || (q->njoins && !q->joins))
         return brw_fail("a query with a count, but without the array for it");
     if (q->nkeys + q->naggs == 0) return brw_fail("a query without output: it has no keys and no aggregates");
     if (q->order_by < -1 || q->order_by >= q->nkeys + q->naggs)
@@ -75,15 +95,64 @@ static int check_shape(const brw_query *q)
     if (q->limit < -1) return brw_fail("the limit is %lld", (long long)q->limit);
     if (q->flags & ~(uint32_t)(BRW_Q_NO_ZONEMAP | BRW_Q_NO_PUSHDOWN | BRW_Q_NO_LATE | BRW_Q_NO_DICT_GROUP))
         return brw_fail("unknown flags %#x", q->flags);
-    if (!q->dim && q->ndim_preds) return brw_fail("predicates on a second table, but there is no join");
-    for (int i = 0; i < q->nkeys; i++) {
-        if (q->keys[i].dim && !q->dim) return brw_fail("key %d is in a second table, but there is no join", i);
-        if (q->keys[i].dim && q->keys[i].expr) return brw_fail("key %d: values are calculated only from columns of the first table", i);
-        if (q->keys[i].expr) continue;
-        if (check_column(q->keys[i].dim ? q->dim : q->file, q->keys[i].col, "a key on")) return -1;
+    for (int i = 0; i < q->njoins; i++) {
+        const brw_join *j = &q->joins[i];
+        if (!j->file) return brw_fail("join %d: there is no file", i);
+        if (j->kind < BRW_JOIN_INNER || j->kind > BRW_JOIN_NOT_IN) return brw_fail("join %d: unknown kind %d", i, j->kind);
+        if (j->table < 0 || j->table > i) return brw_fail("join %d is joined to table %d, which must be 0 or one of the joins before it, counted from 1", i, j->table);
+        if (j->npreds < 0 || (j->npreds && !j->preds)) return brw_fail("join %d: a wrong number of conditions", i);
+        if (check_column(j->table ? q->joins[j->table - 1].file : q->file, j->col, "a join on") || check_column(j->file, j->key, "a join on")) return -1;
     }
-    if (q->dim && (check_column(q->file, q->fact_col, "a join on") || check_column(q->dim, q->dim_col, "a join on"))) return -1;
     return 0;
+}
+
+/* ---- columns of joined tables ---- */
+
+static int add_joined(x_query *x, int32_t table, int32_t col, const char *what)
+{
+    const brw_query *q = x->q;
+    if (table == 0) return 0;
+    if (table < 0 || table > q->njoins) return brw_fail("%s a column of table %d; the query has %d joins", what, table, q->njoins);
+    if (check_column(q->joins[table - 1].file, col, what)) return -1;
+    for (int32_t t = table; t; t = q->joins[t - 1].table)
+        if (q->joins[t - 1].kind >= BRW_JOIN_SEMI) return brw_fail("%s a column of join %d, which only tells which rows stay", what, table - 1);
+    if (find_joined(x, table, col) >= 0) return 0;
+    x->joined[x->njoined++] = (x_joined){ .table = table - 1, .col = (uint32_t)col, .type = brw_file_col(q->joins[table - 1].file, (uint32_t)col) };
+    return 0;
+}
+
+static int add_joined_of(x_query *x, const brw_expr *e, int n)
+{
+    for (int i = 0; e && i < n; i++) if (e[i].op == BRW_X_COL && add_joined(x, e[i].table, e[i].col, "an expression on")) return -1;
+    return 0;
+}
+
+/* The tables that are joined are read before keys and aggregates are planned, so this tells which of their columns these need. */
+static int add_joins(x_query *x, size_t most)
+{
+    const brw_query *q = x->q;
+    x->ndims = q->njoins;
+    x->dim = brw_alloc(&x->arena, (size_t)x->ndims * sizeof *x->dim);
+    x->joined = brw_alloc(&x->arena, most * sizeof *x->joined);
+    if (!x->dim || !x->joined) return -1;
+    for (int i = 0; i < q->nkeys; i++) {
+        const brw_key *k = &q->keys[i];
+        if (k->expr ? add_joined_of(x, k->expr, k->nexpr) : add_joined(x, k->table, k->col, "a key on")) return -1;
+    }
+    for (int i = 0; i < q->naggs; i++) {
+        const brw_agg *a = &q->aggs[i];
+        if (a->kind == BRW_AGG_COUNT_STAR) continue;
+        if (a->expr ? add_joined_of(x, a->expr, a->nexpr) : add_joined(x, a->table, a->col, "an aggregate on")) return -1;
+    }
+    for (int i = 0; i < x->ndims; i++) {
+        x_dim *d = &x->dim[i];
+        d->join = &q->joins[i];
+        d->up = d->join->table - 1;
+        if (d->up >= 0) continue;
+        if ((d->col = brw_x_use_column(x, 0, d->join->col, "a join on")) < 0) return -1;
+        x->col[d->col].codes = true;
+    }
+    return x->ndims ? brw_x_join_load(x) : 0;
 }
 
 /* The row groups that may have rows for the result. */
@@ -107,7 +176,7 @@ static int add_preds(x_query *x)
     if (brw_filter_compile(&x->filter, x->f, q->preds, q->npreds, &x->arena) || choose_rgs(x)) return -1;
     x->test_col = brw_alloc(&x->arena, (size_t)x->filter.ntests * sizeof *x->test_col);
     if (!x->test_col) return -1;
-    for (int i = 0; i < x->filter.ntests; i++) if ((x->test_col[i] = brw_x_use_column(x, x->filter.test[i].col, "a predicate on")) < 0) return -1;
+    for (int i = 0; i < x->filter.ntests; i++) if ((x->test_col[i] = brw_x_use_column(x, 0, x->filter.test[i].col, "a predicate on")) < 0) return -1;
     return 0;
 }
 
@@ -121,13 +190,13 @@ static void read_as_key(x_query *x, int c)
 /* ---- aggregates ---- */
 
 /* The value that an aggregate or a key reads. */
-static int read_value(x_query *x, int32_t col, const brw_expr *e, int n, const char *kind, int i, x_value *out)
+static int read_value(x_query *x, int32_t table, int32_t col, const brw_expr *e, int n, const char *kind, int i, x_value *out)
 {
     char what[32];
     snprintf(what, sizeof what, "%s %d", kind, i);
     if (e) return brw_x_calc(x, e, n, what, out);
     snprintf(what, sizeof what, "%s on", kind);
-    int c = brw_x_use_column(x, col, what);
+    int c = brw_x_use_column(x, table, col, what);
     if (c < 0) return -1;
     *out = (x_value){ .col = c, .factor = 1, .type = x->col[c].type };
     return 0;
@@ -140,7 +209,7 @@ static int add_input(x_query *x, int i)
     const brw_agg *a = &x->q->aggs[i];
     x_agg *out = &x->agg[i];
     x_value v;
-    if (read_value(x, a->col, a->expr, a->nexpr, "aggregate", i, &v)) return -1;
+    if (read_value(x, a->table, a->col, a->expr, a->nexpr, "aggregate", i, &v)) return -1;
     if ((a->kind == BRW_AGG_SUM || a->kind == BRW_AGG_AVG) && !brw_x_is_number(v.type)) {
         if (a->expr) return brw_fail("%s of a calculated value of type '%s', which is not a number", NAME[a->kind], v.type->format);
         return brw_fail("%s of column '%s' of type '%s', which is not a number", NAME[a->kind], v.type->name, v.type->format);
@@ -162,7 +231,8 @@ static bool sum_fits(const x_query *x, const x_input *in)
 {
     unsigned __int128 most = in->min < 0 ? -(unsigned __int128)in->min : 0;
     if (in->max > 0 && (unsigned __int128)in->max > most) most = (unsigned __int128)in->max;
-    unsigned __int128 rows = (unsigned __int128)x->rows * (x->join_col >= 0 ? brw_max(x->dim.most, 1) : 1);
+    unsigned __int128 rows = x->rows;
+    for (int i = 0; i < x->nwalks && rows <= INT64_MAX; i++) rows *= x->walks[i]->most;
     return most == 0 || rows <= INT64_MAX / most;
 }
 
@@ -221,11 +291,11 @@ static int add_distinct(x_query *x, int i)
 {
     const brw_agg *a = &x->q->aggs[i];
     x_value v;
-    if (read_value(x, a->col, a->expr, a->nexpr, "aggregate", i, &v)) return -1;
+    if (read_value(x, a->table, a->col, a->expr, a->nexpr, "aggregate", i, &v)) return -1;
     x_key *key = &x->key[x->nkeys];
     for (int d = 0; d < x->ndistinct; d++) if (key[d].col == v.col) return d;       /* as many as of x + 1 */
     const x_col *col = &x->col[v.col];
-    key[x->ndistinct] = (x_key){ .col = v.col, .type = col->type, .nullable = col->nullable, .str = col->type->cls == BRW_CLS_STR ? 0 : -1, .bits = 64 };
+    key[x->ndistinct] = (x_key){ .col = v.col, .joined = col->joined, .type = col->type, .nullable = col->nullable, .str = col->type->cls == BRW_CLS_STR ? 0 : -1, .bits = 64 };
     read_as_key(x, v.col);
     return x->ndistinct++;
 }
@@ -270,20 +340,6 @@ static int add_aggs(x_query *x)
 
 /* ---- keys ---- */
 
-/* The smallest and the largest value of a key column of the dimension table. */
-static bool dim_range(const x_query *x, int k, int64_t *min, int64_t *max)
-{
-    bool any = false;
-    for (uint32_t i = 0; i < x->dim.n; i++) {
-        if (x->dim.null[k] && x->dim.null[k][i]) continue;
-        int64_t v = (int64_t)x->dim.num[k][i];
-        *min = any && *min < v ? *min : v;
-        *max = any && *max > v ? *max : v;
-        any = true;
-    }
-    return any;
-}
-
 /* Find room for a field of `bits` in the tokens, of which `used` tells how full they are. */
 static void place_field(x_query *x, uint8_t *used, unsigned bits, int *tok, uint8_t *shift)
 {
@@ -302,28 +358,21 @@ static int add_keys(x_query *x)
     if (!used) return -1;
     for (int k = 0; k < x->nkeys; k++) {
         x_key *key = &x->key[k];
-        key->dim = q->keys[k].dim != 0;
+        x_value v;
+        if (read_value(x, q->keys[k].table, q->keys[k].col, q->keys[k].expr, q->keys[k].nexpr, "key", k, &v)) return -1;
         key->str = -1;
-        key->factor = 1;
-        if (key->dim) {
-            key->col = -1;
-            key->type = key->out = brw_file_col(q->dim, (uint32_t)q->keys[k].col);
-            key->nullable = x->dim.null[k] != NULL;
-        } else {
-            x_value v;
-            if (read_value(x, q->keys[k].col, q->keys[k].expr, q->keys[k].nexpr, "key", k, &v)) return -1;
-            key->col = v.col;
-            key->type = x->col[v.col].type;
-            key->out = v.type;
-            key->factor = v.factor;
-            key->offset = v.offset;
-            key->nullable = x->col[v.col].nullable;
-            read_as_key(x, v.col);
-        }
+        key->col = v.col;
+        key->joined = x->col[v.col].joined;
+        key->type = x->col[v.col].type;
+        key->out = v.type;
+        key->factor = v.factor;
+        key->offset = v.offset;
+        key->nullable = x->col[v.col].nullable;
+        read_as_key(x, v.col);
         if (key->type->cls == BRW_CLS_STR) { key->str = x->nstr++; continue; }
         int64_t mn = 0, mx = 0;
         if (brw_x_is_float(key->type)) key->bits = key->type->cls == BRW_CLS_F64 ? 64 : 32;
-        else if (key->dim ? dim_range(x, k, &mn, &mx) : brw_x_int_range(x, key->col, &mn, &mx)) {
+        else if (brw_x_int_range(x, key->col, &mn, &mx)) {
             uint64_t span = (uint64_t)mx - (uint64_t)mn;
             key->base = mn;
             key->bits = (uint8_t)(span ? 64 - __builtin_clzll(span) : 0);
@@ -349,21 +398,16 @@ static void count_steps(const brw_expr *e, int n, size_t *cols, int *conds)
 static int compile(x_query *x)
 {
     const brw_query *q = x->q;
-    size_t most = (size_t)q->npreds + (size_t)q->nkeys + (size_t)q->naggs + 1;
+    size_t most = (size_t)q->npreds + (size_t)q->nkeys + (size_t)q->naggs + (size_t)q->njoins + 1;
     x->nkeys = q->nkeys;
-    x->join_col = -1;
     int conds = 0;
     for (int i = 0; i < q->naggs; i++) count_steps(q->aggs[i].expr, q->aggs[i].nexpr, &most, &conds);
     for (int i = 0; i < q->nkeys; i++) count_steps(q->keys[i].expr, q->keys[i].nexpr, &most, &conds);
     x->col = brw_alloc(&x->arena, most * sizeof *x->col);
     x->cond = brw_alloc(&x->arena, (size_t)conds * sizeof *x->cond);
     x->key = brw_alloc(&x->arena, ((size_t)q->nkeys + (size_t)q->naggs) * sizeof *x->key);
-    if (!x->col || !x->cond || !x->key || add_preds(x)) return -1;
-    if (q->dim) {
-        if ((x->join_col = brw_x_use_column(x, q->fact_col, "a join on")) < 0 || brw_x_dim_load(x)) return -1;
-        x->col[x->join_col].codes = true;
-    }
-    return add_aggs(x) || add_keys(x) ? -1 : 0;
+    if (!x->col || !x->cond || !x->key) return -1;
+    return add_preds(x) || add_joins(x, most) || add_aggs(x) || add_keys(x) ? -1 : 0;
 }
 
 /* ---- values of the result ---- */
@@ -890,7 +934,7 @@ static x_worker *new_worker(x_query *x, int number)
     if (!w) { brw_fail("out of memory"); return NULL; }
     w->x = x;
     w->number = number;
-    if (brw_x_scan_init(w) == 0 && brw_x_calc_init(w) == 0 && brw_x_agg_init(w) == 0 && brw_x_group_init(w) == 0 && brw_x_distinct_init(w) == 0) return w;
+    if (brw_x_scan_init(w) == 0 && brw_x_join_init(w) == 0 && brw_x_calc_init(w) == 0 && brw_x_agg_init(w) == 0 && brw_x_group_init(w) == 0 && brw_x_distinct_init(w) == 0) return w;
     free_worker(w);
     return NULL;
 }
@@ -961,7 +1005,7 @@ static int order_tasks(x_query *x)
     if (!x->turn) return -1;
     for (uint32_t t = 0; t < x->nrgs; t++) {
         x->turn[t].task = t;
-        for (int c = 0; c < x->ncols; c++) if (!x->col[c].calc) x->turn[t].bytes += brw_chunk_bytes(x->f, x->rgs[t], x->col[c].col);
+        for (int c = 0; c < x->ncols; c++) if (!x->col[c].calc && !x->col[c].joined) x->turn[t].bytes += brw_chunk_bytes(x->f, x->rgs[t], x->col[c].col);
     }
     qsort(x->turn, x->nrgs, sizeof *x->turn, by_bytes);
     return 0;
@@ -999,7 +1043,7 @@ static int run(x_query *x, struct ArrowArray *out, struct ArrowSchema *schema)
 
 static void fill_stats(const x_query *x, brw_query_stats *stats)
 {
-    *stats = (brw_query_stats){ .rows_scanned = x->rows, .rgs_total = brw_num_rgs(x->f), .bytes_touched = x->dim_bytes };
+    *stats = (brw_query_stats){ .rows_scanned = x->rows, .rgs_total = brw_num_rgs(x->f), .bytes_touched = brw_x_join_bytes(x) };
     stats->rgs_pruned = stats->rgs_total - x->nrgs;
     for (int i = 0; i < x->nworkers; i++) {
         if (!x->worker[i]) continue;
@@ -1022,7 +1066,7 @@ int brw_query_run(const brw_query *q, struct ArrowArray *out, struct ArrowSchema
     if (!bad && stats) fill_stats(x, stats);
     for (int i = 0; x->worker && i < x->nworkers; i++) if (x->worker[i]) free_worker(x->worker[i]);
     pthread_mutex_destroy(&x->lock);
-    brw_x_dim_free(x);
+    brw_x_join_free(x);
     brw_arena_free(&x->arena);
     free(x);
     return bad;

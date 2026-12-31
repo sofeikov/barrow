@@ -523,7 +523,7 @@ int brw_x_open_keys(x_worker *w)
     const x_query *x = w->x;
     for (int k = 0; k < x->nkeys + x->ndistinct; k++) {
         x_reader *r = &w->reader[k];
-        if (x->key[k].dim) continue;
+        if (x->key[k].joined) continue;
         if (brw_x_open(w, x->key[k].col)) return -1;
         *r = (x_reader){ .map = r->map };
         if (x->col[x->key[k].col].calc) continue;
@@ -537,12 +537,12 @@ int brw_x_open_keys(x_worker *w)
     return 0;
 }
 
-int brw_x_read_key(x_worker *w, int k, const x_vec *v, const uint32_t *dim_row, x_raw *raw)
+int brw_x_read_key(x_worker *w, int k, const x_vec *v, x_raw *raw)
 {
     const x_key *key = &w->x->key[k];
     const x_reader *r = &w->reader[k];
     *raw = (x_raw){ 0 };
-    if (key->dim) { raw->code = dim_row; return 0; }
+    if (key->joined) { raw->code = w->dim_row[w->x->joined[key->joined - 1].top]; return 0; }
     if (brw_x_ready(w, key->col, v)) return -1;
     raw->null = w->null[k];
     raw->nnull = r->null ? 0 : brw_x_nulls(w, key->col, v, w->null[k]);
@@ -561,10 +561,10 @@ int brw_x_read_key(x_worker *w, int k, const x_vec *v, const uint32_t *dim_row, 
     return 0;
 }
 
-static int group_vector(x_worker *w, const x_vec *v, const uint32_t *dim_row)
+static int group_vector(x_worker *w, const x_vec *v)
 {
     if (set_aside_if_large(w)) return -1;
-    for (int k = 0; k < w->x->nkeys; k++) if (brw_x_read_key(w, k, v, dim_row, &w->raw[k])) return -1;
+    for (int k = 0; k < w->x->nkeys; k++) if (brw_x_read_key(w, k, v, &w->raw[k])) return -1;
     return find_groups(w, w->raw, v->n, w->gid) || brw_x_update(w, v, w->gid) ? -1 : 0;
 }
 
@@ -673,7 +673,7 @@ static int find_segments(x_worker *w, runs *r)
     const x_query *x = w->x;
     size_t limit = brw_min(w->left, w->rows) / 2, total = 0, count;
     w->segs = 0;
-    if (x->join_col >= 0 || w->is_full || (x->q->flags & BRW_Q_NO_DICT_GROUP)) return 0;
+    if (x->nwalks > 0 || w->is_full || (x->q->flags & BRW_Q_NO_DICT_GROUP)) return 0;
     if (!w->rank_at && segments_init(w)) return -1;
     for (int k = 0; k < x->nkeys; k++) {
         if (!runs_of(w, k, limit, &r[k], &count)) return 0;
@@ -749,16 +749,18 @@ int brw_x_group_init(x_worker *w)
     for (int k = 0; k < x->nkeys + x->ndistinct; k++) {
         const x_key *key = &x->key[k];
         x_reader *r = &w->reader[k];
-        size_t entries = key->dim ? brw_max(x->dim.n, 1) : BRW_MAX_DICT;
+        const x_dim *dim = key->joined ? &x->dim[x->joined[key->joined - 1].top] : NULL;
+        size_t entries = dim ? (size_t)dim->n + 1 : BRW_MAX_DICT;
         w->code[k] = brw_alloc_raw(&w->arena, VEC * sizeof **w->code);
         w->null[k] = brw_alloc_raw(&w->arena, VEC * sizeof **w->null);
         if (!w->code[k] || !w->null[k]) return -1;
         if (has_map(x, key) && !(r->map = brw_alloc_raw(&w->arena, (entries + 1) * sizeof *r->map))) return -1;
-        if (!key->dim) continue;
+        if (!dim) continue;
         r->size = (uint32_t)entries;
-        r->val = x->dim.num[k];
-        r->sv = x->dim.str[k];
-        r->null = x->dim.null[k];
+        r->val = dim->num[key->joined - 1];
+        r->sv = dim->str[key->joined - 1];
+        r->null = dim->null[key->joined - 1];
+        if (r->map) memset(r->map, 0xff, (entries + 1) * sizeof *r->map);        /* its codes mean the same in every row group */
     }
     if (nk == 0) return groups_reserve(w, 1);
     forget_maps(w);
@@ -784,18 +786,17 @@ static int begin_groups(x_worker *w)
     w->rg_runs = 0;
     w->g.nloose = 0;            /* what happens in a row group depends on nothing before it */
     if (end_loose(w) || brw_x_open_keys(w) || set_aside_if_large(w) || brw_x_distinct_begin(w)) return -1;
-    return w->x->join_col >= 0 ? brw_x_join_begin(w) : 0;
+    return brw_x_join_begin(w);
 }
 
 static int group_rows(x_worker *w)
 {
     x_vec v, part;
-    const uint32_t *dim_row;
-    bool join = w->x->join_col >= 0;
+    bool join = w->x->nwalks > 0;
     while (brw_x_next(w, &v)) {
-        if (!join) { if (group_vector(w, &v, NULL)) return -1; continue; }
+        if (!join) { if (group_vector(w, &v)) return -1; continue; }
         brw_x_join_start(w, &v);
-        while (brw_x_join_next(w, &v, &part, &dim_row)) if (group_vector(w, &part, dim_row)) return -1;
+        while (brw_x_join_next(w, &part)) if (group_vector(w, &part)) return -1;
     }
     return 0;
 }

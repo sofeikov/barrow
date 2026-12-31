@@ -52,11 +52,11 @@ static bool is_number(const planner *p, int i)
     return p->step[i].form != X_STR && (!p->is[i].type || brw_x_is_number(p->is[i].type));
 }
 
-static int read_column(planner *p, int i, int32_t col)
+static int read_column(planner *p, int i, int32_t table, int32_t col)
 {
     x_step *e = &p->step[i];
     known *r = &p->is[i];
-    if ((e->col = brw_x_use_column(p->x, col, "an expression on")) < 0) return -1;
+    if ((e->col = brw_x_use_column(p->x, table, col, "an expression on")) < 0) return -1;
     r->type = p->x->col[e->col].type;
     r->is_dec = r->type->is_dec;
     r->scale = r->type->scale;
@@ -100,7 +100,7 @@ static int add_conditions(planner *p, const brw_pred *in, int n)
     c->test_col = brw_alloc(&x->arena, (size_t)c->filter.ntests * sizeof *c->test_col);
     if (!c->test_col) return -1;
     for (int t = 0; t < c->filter.ntests; t++)
-        if ((c->test_col[t] = brw_x_use_column(x, c->filter.test[t].col, "a condition on")) < 0) return -1;
+        if ((c->test_col[t] = brw_x_use_column(x, 0, c->filter.test[t].col, "a condition on")) < 0) return -1;
     return x->nconds++;
 }
 
@@ -162,7 +162,7 @@ static int plan_step(planner *p, int i, const brw_expr *given)
     known *r = &p->is[i];
     e->form = X_I64;
     switch (e->op) {
-    case BRW_X_COL: return read_column(p, i, given->col);
+    case BRW_X_COL: return read_column(p, i, given->table, given->col);
     case BRW_X_CONST: e->form = X_F64; e->value = given->value; return 0;
     case BRW_X_DEC:
         if (given->col < 0 || given->col > BRW_MAX_SCALE) return brw_fail("a constant with %d digits behind the point; there can be 0 to %d", given->col, BRW_MAX_SCALE);
@@ -593,7 +593,7 @@ static uint32_t code_points(const brw_sv *v)
 /* The length of each entry of a dictionary, when that is less work than the length of each row. */
 static int measure(x_worker *w, const x_step *e)
 {
-    const brw_node *nd = w->chunk[e->col]->root;
+    const brw_node *nd = w->chunk[e->col] ? w->chunk[e->col]->root : NULL;      /* NULL for a column of a joined table */
     uint32_t **room = &w->length_room[e->table];
     if (w->length_rg[e->table] == w->rg + 1) return 0;
     w->length_rg[e->table] = w->rg + 1;
@@ -608,11 +608,12 @@ static int measure(x_worker *w, const x_step *e)
 int brw_x_open(x_worker *w, int c)
 {
     const x_calc *k = w->x->col[c].calc;
+    if (w->x->col[c].joined) return 0;
     if (!k) return brw_x_chunk(w, c) ? 0 : -1;
     for (int i = 0; i < k->n; i++) {
         const x_step *e = &k->step[i];
         bool length = (e->op == BRW_X_BYTES || e->op == BRW_X_CHARS) && e->col >= 0;
-        if ((e->op == BRW_X_COL || length) && !brw_x_chunk(w, e->col)) return -1;
+        if ((e->op == BRW_X_COL || length) && brw_x_open(w, e->col)) return -1;
         if ((length && measure(w, e)) || (e->op == BRW_X_IF && choose(w, e->col))) return -1;
     }
     return 0;
@@ -897,7 +898,7 @@ static operand of_string(const place *p, const x_step *e, const operand *a)
 static bool has_values(const place *p, int c, operand *r)
 {
     x_worker *w = p->w;
-    if (!w->chunk[c]->root) {
+    if (!w->x->col[c].joined && !w->chunk[c]->root) {
         memset(p->flag, NULL_ROW, p->n);
         r->flag = p->flag;
         return false;

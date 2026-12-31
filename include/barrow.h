@@ -326,7 +326,7 @@ typedef struct {
     const char *type;         /* of TYPE */
     const brw_pred *preds;    /* of IF: as in brw_query, on columns of the fact table */
     int32_t npreds;
-    int32_t pad;
+    int32_t table;            /* of COL: which table has the column, as in brw_key */
 } brw_expr;
 
 typedef struct {
@@ -334,18 +334,42 @@ typedef struct {
     int32_t col;              /* -1 for COUNT_STAR, and when `expr` is used */
     const brw_expr *expr;     /* NULL when `col` is used */
     int32_t nexpr;
-    int32_t pad;
+    int32_t table;            /* of `col`: as in brw_key */
 } brw_agg;
 
-/* A group key: a column of the fact table, or with `dim` one of the joined dimension table, or a value that is
- * calculated from columns of the fact table. */
+/* A group key: a column, or a value that is calculated for each row. */
 typedef struct {
-    int32_t dim;
+    int32_t table;            /* of `col`: 0 for the fact table, which is `file` of the query, and i for joins[i - 1] */
     int32_t col;              /* -1 when `expr` is used */
     const brw_expr *expr;     /* NULL when `col` is used */
     int32_t nexpr;
     int32_t pad;
 } brw_key;
+
+/* Another table that is joined to the fact table, or to one that was joined before. Its rows are those that satisfy `preds`.
+ * Two rows match when `col` of that table equals `key` of this one. These are integers, decimals of the same scale, times of the
+ * same unit, or strings. A null matches nothing.
+ *
+ * Example: orders have the number of a customer, and customers have that of a country. To group orders by the name of the country,
+ * joins[0] has the customers with table = 0, and joins[1] the countries with table = 1. */
+enum {
+    BRW_JOIN_INNER = 0,       /* a row is repeated for each match, and goes when there is none */
+    BRW_JOIN_LEFT = 1,        /* the same, but without a match it stays, and the columns of this table are null */
+    BRW_JOIN_SEMI = 2,        /* a row stays once when it has a match. The columns of this table cannot be used, as in the two below */
+    BRW_JOIN_ANTI = 3,        /* a row stays when it has no match */
+    BRW_JOIN_NOT_IN = 4       /* the same as SQL has it for NOT IN (SELECT ...): if this table has a null, no row stays. Otherwise
+                               * a null of `col` goes, unless this table has no rows at all */
+};
+typedef struct {
+    brw_file *file;
+    const brw_pred *preds;
+    int32_t npreds;
+    int32_t kind;             /* BRW_JOIN_* */
+    int32_t table;            /* 0 for the fact table, or i for joins[i - 1], which must come before this one */
+    int32_t col;              /* a column of that table */
+    int32_t key;              /* a column of `file` */
+    int32_t pad;
+} brw_join;
 
 /* Switches that turn off one idea each, to measure what it is worth. */
 #define BRW_Q_NO_ZONEMAP 1    /* do not skip row groups by minimum and maximum; bounds of blocks stay in use */
@@ -353,11 +377,10 @@ typedef struct {
 #define BRW_Q_NO_LATE 4       /* decode every needed column for all rows before filtering */
 #define BRW_Q_NO_DICT_GROUP 8 /* hash decoded values instead of using dictionary codes as groups */
 
-/* SELECT keys, aggs FROM file [JOIN dim ON file.fact_col = dim.dim_col] WHERE preds [AND dim_preds]
- * GROUP BY keys ORDER BY order_by LIMIT limit.
+/* SELECT keys, aggs FROM file [JOIN ...] WHERE preds GROUP BY keys ORDER BY order_by LIMIT limit.
  *
- * The join is an inner equi-join on an integer, decimal or string column. Two decimals need the same scale. A dimension row that matches is
- * repeated for each match, as in SQL. */
+ * The rows of `file` are read one after the other, and what is needed of the joined tables stays in memory. So `file` is best the
+ * largest one. */
 typedef struct {
     brw_file *file;
     const brw_pred *preds;
@@ -370,18 +393,15 @@ typedef struct {
     int32_t descending;
     int32_t nthreads;     /* 0 = all cores */
     int64_t limit;        /* -1 = all */
-    brw_file *dim;        /* NULL without a join */
-    int32_t fact_col;
-    int32_t dim_col;
-    const brw_pred *dim_preds;
-    int32_t ndim_preds;
+    const brw_join *joins;
+    int32_t njoins;
     uint32_t flags;       /* BRW_Q_* */
 } brw_query;
 
 /* What a query touched. */
 typedef struct {
     uint64_t rows_scanned;     /* rows of the row groups that were not pruned */
-    uint64_t rows_passed;      /* rows that satisfied the predicates (before the join) */
+    uint64_t rows_passed;      /* rows that satisfied the predicates (before the joins) */
     uint64_t rgs_total;
     uint64_t rgs_pruned;       /* by the zone maps in the footer: no byte of them is read */
     uint64_t bytes_touched;    /* file size of the column chunks that were used */

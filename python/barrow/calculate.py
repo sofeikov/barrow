@@ -73,8 +73,8 @@ def _type_of_constant(x) -> Type:
     return type_of(pa.bool_() if isinstance(x, bool) else pa.int64() if isinstance(x, int) else x.type if isinstance(x, Nanoseconds) else pa.scalar(x).type)
 
 
-def steps(expr, find: Callable[[str], tuple[int, Type]]) -> list[Step]:
-    """An expression as the library takes it. `find` gives the number and the type of a column."""
+def steps(expr, find: Callable[..., tuple[int, Type, int]]) -> list[Step]:
+    """An expression as the library takes it. `find` gives the number and the type of a column, and the number of its table."""
     nodes, stack = [], []
     for op, x in expr.steps:
         n = 0 if op in _LEAVES else 2 if op in _ARITHMETIC or op == _lib.X_IF else 1
@@ -100,7 +100,8 @@ def _add(out: list[Step], node: _Node, find) -> None:
     """The steps of one node, after those of its arguments."""
     op, x = node.op, node.x
     if op == _lib.X_COL:
-        out.append(Step(op, find(x)[0]))
+        column, _, table = find(x)
+        out.append(Step(op, column, table=table))
     elif op == _lib.X_CONST:
         out += _constant(node)
     elif op == _lib.X_IF:
