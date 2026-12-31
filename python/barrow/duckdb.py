@@ -137,7 +137,7 @@ class Dataset(pyarrow.dataset.Dataset):
 
 
 def dataset(source, where: Condition | None = None, *, threads: int = 0) -> Dataset:
-    """A barrow file for the FROM of DuckDB, given by its path or as an open File."""
+    """A barrow file for the FROM of DuckDB, given as an open File or by what bw.open takes."""
     return Dataset(source, where, threads=threads)
 
 

@@ -8,6 +8,7 @@ from pathlib import Path
 import pyarrow as pa
 
 from barrow._lib import ArrowArray, ArrowSchema, lib, release
+from barrow.file import File
 from barrow.writer import _row_groups
 
 BUILD = Path(__file__).resolve().parents[2] / "build"
@@ -43,10 +44,8 @@ def share_all(on: bool) -> None:
 def assert_same(path, data: pa.Table, rg_rows: int = 131072) -> None:
     """Every value and null of the file is the one in `data`, bit for bit."""
     schema, groups = _row_groups(data, rg_rows)
-    file = lib.brw_open(os.fsencode(path), 0)
-    rows, rgs = lib.brw_num_rows(file), lib.brw_num_rgs(file)
-    names = [lib.brw_col_name(file, i) for i in range(lib.brw_num_cols(file))]
-    lib.brw_close(file)
+    with File(path) as file:
+        rows, rgs, names = file.num_rows, file.num_row_groups, file.column_names
     assert (rows, names) == (data.num_rows, data.schema.names)
     seen = 0
     for rg, batch in enumerate(groups):

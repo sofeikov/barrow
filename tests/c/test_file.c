@@ -1,7 +1,7 @@
 /* Files, column chunks, zone maps and predicates, from Arrow arrays built by hand.
  *
  * Every Arrow buffer is allocated at its exact size, so AddressSanitizer sees any read past it. */
-#include "internal.h"
+#include "format.h"
 
 #include <glob.h>
 #include <math.h>
@@ -597,6 +597,228 @@ static void test_two_writers(void)
     schema_free(&s);
     column_free(&a);
     column_free(&b);
+}
+
+/* ---- continuing a file ---- */
+
+/* Continue PATH, which has the first `from` rows of n, with the rest, and give the writer back. */
+static brw_writer *append_rows(const column *cols, size_t ncols, size_t from, size_t n, const brw_write_opts *o, uint32_t rg_rows, bool offsets)
+{
+    struct ArrowArray tail;
+    struct ArrowSchema tail_schema;
+    schema s = make_schema(cols, ncols);
+    brw_writer *w = brw_writer_append(PATH, &s.root, o, &tail, &tail_schema);
+    schema_free(&s);
+    if (!w) return NULL;
+    CHECK(brw_writer_rg_size(w) == rg_rows && (size_t)tail.length == from % rg_rows && tail.n_children == (int64_t)ncols && tail_schema.n_children == (int64_t)ncols,
+          "%lld rows of %zu are left, in groups of %u", (long long)tail.length, from, brw_writer_rg_size(w));
+    tail.release(&tail);
+    tail_schema.release(&tail_schema);
+    for (size_t at = from - from % rg_rows; at < n; at += rg_rows) {
+        struct ArrowArray batch = make_batch(cols, ncols, at, brw_min(rg_rows, n - at), offsets ? below(20) : 0);
+        CHECK(brw_writer_write(w, &batch) == 0, "%s", brw_last_error());
+        array_free(&batch);
+    }
+    return w;
+}
+
+/* A file that grows in steps has the same bytes as one that is written at once. */
+static void test_append(void)
+{
+    static const size_t SIZES[] = { 1, 1024, 3000, 5000, 9000 };
+    for (int round = 0; round < 40; round++) {
+        size_t n = SIZES[round % 5], ncols = NFORMATS, size[2], from = below(3) ? below(n + 1) : below(n / 1024 + 1) * 1024;
+        uint32_t rg_rows = 1024 * (1 + (uint32_t)below(3));
+        column cols[NFORMATS];
+        for (size_t c = 0; c < ncols; c++) cols[c] = random_column(FORMATS[c], FORMATS[c], n, (int)below(KIND_COUNT), (int)below(5));
+        brw_write_opts o = { .rg_rows = rg_rows, .max_depth = -1, .text = (int32_t)below(3), .disable = below(2) ? 0 : NO_DICT_OR_FSST };
+        write_file(cols, ncols, n, &o, false);
+        uint8_t *once = load(&size[0]);
+        write_file(cols, ncols, from, &o, true);
+        while (from < n) {
+            size_t to = below(3) ? n : from + below(n - from + 1);
+            if (below(2)) o.rg_rows = 0;
+            brw_file *before = brw_open(PATH, 0);
+            brw_writer *w = append_rows(cols, ncols, from, to, &o, rg_rows, below(2));
+            NEED(w, "%s", brw_last_error());
+            CHECK(unfinished() == 1, "%zu files", unfinished());
+            if (below(4) == 0) {                       /* give up: then the old file is still there, and there is no other */
+                brw_writer_abort(w);
+                CHECK(unfinished() == 0, "%zu files", unfinished());
+                check_file(cols, ncols, from, rg_rows, BRW_OPEN_VERIFY);
+                brw_close(before);
+                continue;
+            }
+            CHECK(brw_writer_close(w) == 0 && unfinished() == 0, "%s", brw_last_error());
+            CHECK(brw_num_rows(before) == from && brw_verify(before) == 0, "an open file changed: %s", brw_last_error());
+            brw_close(before);
+            from = to;
+        }
+        check_file(cols, ncols, n, rg_rows, BRW_OPEN_VERIFY);
+        uint8_t *steps = load(&size[1]);
+        /* The version may be higher than it has to be, when a chunk with zstd was written again without it. */
+        uint32_t a, b;
+        memcpy(&a, once + 4, 4);
+        memcpy(&b, steps + 4, 4);
+        if (size[0] == size[1] && a < b) { memcpy(steps + 4, &a, 4); memcpy(steps + size[1] - 8, &a, 4); }
+        CHECK(size[0] == size[1] && a <= b && memcmp(once, steps, size[0]) == 0, "%zu bytes and not %zu", size[1], size[0]);
+        free(once);
+        free(steps);
+        for (size_t c = 0; c < ncols; c++) column_free(&cols[c]);
+    }
+}
+
+static void test_append_errors(void)
+{
+    column c[3] = { random_column("l", "n", 3000, KIND_WIDE, 0), random_column("u", "s", 3000, KIND_WIDE, 1), random_column("tsu:UTC", "t", 3000, KIND_WIDE, 1) };
+    brw_write_opts o = { .rg_rows = 1024, .max_depth = -1 };
+    write_file(c, 3, 2500, &o, false);
+    size_t size, again;
+    uint8_t *old = load(&size);
+#define NOT(NCOLS, OPTS, WHY) CHECK(!append_rows(c, NCOLS, 2500, 3000, OPTS, 1024, false) && error_has(WHY), "%s", brw_last_error())
+    NOT(2, &o, "2 columns, and ");
+    NOT(3, &((brw_write_opts){ .rg_rows = 2048, .max_depth = -1 }), "row groups of 2048 rows, and ");
+    const char *name = c[1].name, *format = c[2].format;
+    c[1].name = "S";
+    NOT(3, &o, "column 1 is 'S', and in ");
+    c[1].name = name;
+    c[2].format = "tsn:Asia/Tokyo";
+    NOT(3, &o, "column 't' is timestamp[ns, tz=Asia/Tokyo], and in ");
+    CHECK(error_has("it is timestamp[us, tz=UTC]"), "%s", brw_last_error());
+    c[2].format = format;
+#undef NOT
+    /* Without its last rows, the file would lose them. */
+    struct ArrowArray tail;
+    struct ArrowSchema tail_schema;
+    schema s = make_schema(c, 3);
+    brw_writer *w = brw_writer_append(PATH, &s.root, NULL, &tail, &tail_schema);
+    NEED(w && tail.length == 452, "%s", brw_last_error());
+    tail.release(&tail);
+    tail_schema.release(&tail_schema);
+    struct ArrowArray batch = make_batch(c, 3, 2500, 100, 0);
+    CHECK(brw_writer_write(w, &batch) == 0, "%s", brw_last_error());
+    array_free(&batch);
+    CHECK(brw_writer_close(w) == -1 && error_has("it had 2500 rows, and now it would have 2148"), "%s", brw_last_error());
+    uint8_t *now = load(&again);
+    CHECK(size == again && memcmp(old, now, size) == 0 && unfinished() == 0, "the file changed");
+    free(now);
+    /* Somebody writes a new file meanwhile. That one stays. */
+    w = append_rows(c, 3, 2500, 3000, &o, 1024, false);
+    write_file(c, 3, 10, &o, false);
+    CHECK(w && brw_writer_close(w) == -1 && error_has("another file took its place"), "%s", brw_last_error());
+    check_file(c, 3, 10, 1024, BRW_OPEN_VERIFY);
+    /* Its data is damaged: in a full row group the damage stays where it is, and in the last one it is an error. */
+    for (int last = 0; last < 2; last++) {
+        rec_tail t;
+        rec_chunk r;
+        memcpy(&t, old + size - sizeof t, sizeof t);
+        memcpy(&r, old + t.footer_at + sizeof(rec_head) + 3 * sizeof(rec_col) + (last ? 6 : 0) * sizeof r, sizeof r);
+        old[r.at + 40] ^= 1;
+        store(old, size);
+        w = append_rows(c, 3, 2500, 3000, &o, 1024, false);
+        CHECK(last ? !w && error_has("column 0 'n', row group 2: the bytes do not match their checksum") : w && brw_writer_close(w) == 0, "%s", brw_last_error());
+        if (last) continue;
+        brw_file *f = brw_open(PATH, 0);
+        CHECK(f && brw_num_rows(f) == 3000 && brw_verify(f) == -1 && error_has("row group 0"), "%s", brw_last_error());
+        brw_close(f);
+        old[r.at + 40] ^= 1;
+    }
+    CHECK(unfinished() == 0, "%zu files", unfinished());
+    unlink(PATH);
+    CHECK(!brw_writer_append(PATH, &s.root, NULL, &tail, &tail_schema) && error_has("No such file"), "%s", brw_last_error());
+    schema_free(&s);
+    free(old);
+    for (int i = 0; i < 3; i++) column_free(&c[i]);
+}
+
+/* Several threads add rows to one file. None of them is lost. */
+static void add_task(void *ctx, size_t task, int worker)
+{
+    const column *c = ctx;
+    struct ArrowArray tail;
+    struct ArrowSchema tail_schema;
+    schema s = make_schema(c, 1);
+    brw_writer *w = brw_writer_append(PATH, &s.root, &(brw_write_opts){ .max_depth = -1, .nthreads = 1 }, &tail, &tail_schema);
+    NEED(w, "%s", brw_last_error());
+    /* The old rows and one more, a one. */
+    int64_t v[1024];
+    size_t n = (size_t)tail.length;
+    if (n) memcpy(v, (const int64_t *)tail.children[0]->buffers[1] + tail.children[0]->offset, n * 8);
+    v[n] = 1;
+    tail.release(&tail);
+    tail_schema.release(&tail_schema);
+    struct ArrowArray kid = { .length = (int64_t)n + 1, .n_buffers = 2, .buffers = (const void *[]){ NULL, v } }, *kids = &kid;
+    struct ArrowArray batch = { .length = (int64_t)n + 1, .n_buffers = 1, .buffers = (const void *[]){ NULL }, .n_children = 1, .children = &kids };
+    CHECK(brw_writer_write(w, &batch) == 0 && brw_writer_close(w) == 0, "%s", brw_last_error());
+    schema_free(&s);
+}
+
+static void test_append_race(void)
+{
+    enum { MANY = 1200 };
+    column c = random_column("l", "n", 1, KIND_CONST, 0);
+    write_file(&c, 1, 0, &(brw_write_opts){ .rg_rows = 1024, .max_depth = -1 }, false);
+    brw_parallel(8, MANY, add_task, &c);
+    column_free(&c);
+    brw_file *f = brw_open(PATH, 0);
+    NEED(f, "%s", brw_last_error());
+    struct ArrowArray a;
+    struct ArrowSchema s;
+    brw_agg sum = { .kind = BRW_AGG_SUM, .col = 0 };
+    NEED(brw_query_run(&(brw_query){ .file = f, .aggs = &sum, .naggs = 1, .order_by = -1, .limit = -1 }, &a, &s, NULL) == 0, "%s", brw_last_error());
+    CHECK(brw_num_rows(f) == MANY && *(const int64_t *)a.children[0]->buffers[1] == MANY && unfinished() == 0, "%zu rows", (size_t)brw_num_rows(f));
+    a.release(&a);
+    s.release(&s);
+    brw_close(f);
+}
+
+/* Files that do not fit together, and the name of the right one in messages. */
+static void test_many_errors(void)
+{
+    char other[sizeof PATH + 8];
+    snprintf(other, sizeof other, "%s.b", PATH);
+    const char *paths[] = { PATH, other, PATH };
+    brw_write_opts o = { .rg_rows = 1024, .max_depth = -1 };
+    column a[2] = { random_column("l", "n", 3000, KIND_WIDE, 0), random_column("u", "s", 3000, KIND_WIDE, 1) };
+    static const struct { const char *name, *format; size_t ncols; const char *why; } OTHERS[] = {
+        { "s", "u", 2, NULL }, { "S", "u", 2, "column 1 is 'S', and in " }, { "s", "z", 2, "column 's' is binary, and in " }, { "s", "u", 1, "it has 1 columns, and " },
+        { "s", "d:9,2,32", 2, "column 's' is decimal32(9, 2), and in " }, { "s", "tDm", 2, "column 's' is duration[ms], and in " },
+    };
+    for (size_t i = 0; i < sizeof OTHERS / sizeof *OTHERS; i++) {
+        column b[2] = { random_column("l", "n", 2000, KIND_WIDE, 0), random_column(OTHERS[i].format, OTHERS[i].name, 2000, KIND_SMALL, 1) };
+        write_file(b, OTHERS[i].ncols, 2000, &o, false);
+        rename(PATH, other);
+        write_file(a, 2, 3000, &o, false);
+        brw_file *f = brw_open_many(paths, 3, 0);
+        CHECK(!f == !!OTHERS[i].why, "%s", brw_last_error());
+        if (!f) CHECK(error_has(OTHERS[i].why) && error_has(".b: "), "%s", brw_last_error());
+        if (f) {
+            CHECK(brw_num_rows(f) == 8000 && brw_num_rgs(f) == 8 && brw_num_cols(f) == 2 && brw_rg_rows(f, 4) == 976 && brw_rg_size(f) == 1024, "%zu rows", (size_t)brw_num_rows(f));
+            CHECK(brw_verify(f) == 0 && brw_chunk_bytes(f, 3, 0) > 0 && brw_chunk_bytes(f, 8, 0) == 0 && error_has("row group 8, column 0: the table has 8 and 2"), "%s", brw_last_error());
+            for (uint32_t rg = 0; rg < 8; rg++) check_chunk(f, rg, 0, rg < 3 || rg > 4 ? &a[0] : &b[0], (rg < 3 ? rg : rg < 5 ? rg - 3 : rg - 5) * 1024, brw_rg_rows(f, rg));
+            FILE *file = fopen(other, "r+b");          /* in the second file, which is mapped */
+            NEED(file && fseek(file, 100, SEEK_SET) == 0 && fputc(77, file) == 77 && fclose(file) == 0, "cannot change %s", other);
+            CHECK(brw_verify(f) == -1 && error_has(".b: column 0 'n', row group 0"), "%s", brw_last_error());
+            brw_drop_cache(f);
+            CHECK(!brw_file_chunk(f, 3, 0) && error_has(".b: column 0 'n', row group 0") && brw_file_chunk(f, 0, 0) && brw_file_chunk(f, 5, 0), "%s", brw_last_error());
+            brw_close(f);
+        }
+        column_free(&b[0]);
+        column_free(&b[1]);
+    }
+    unlink(other);
+    CHECK(!brw_open_many(paths, 3, 0) && error_has(".b: No such file"), "%s", brw_last_error());
+    CHECK(!brw_open_many(paths, 0, 0) && error_has("one file or more"), "%s", brw_last_error());
+    /* More files than are opened on one thread. The message names the first one that is not there. */
+    const char *many[300];
+    for (int i = 0; i < 300; i++) many[i] = i == 123 ? "gone.1" : i > 200 ? "gone.2" : PATH;
+    CHECK(!brw_open_many(many, 300, 0) && error_has("gone.1: "), "%s", brw_last_error());
+    many[123] = PATH;
+    brw_file *f = brw_open_many(many, 200, 0);
+    CHECK(f && brw_num_rows(f) == 600000, "%s", brw_last_error());
+    brw_close(f);
+    column_free(&a[0]);
+    column_free(&a[1]);
 }
 
 /* A file has the lowest version that can read it, at both ends. */
@@ -1262,6 +1484,7 @@ int main(int argc, char **argv)
         { "checksum", test_checksum }, { "types", test_types },           { "col text", test_col_text },
         { "shapes", test_shapes },     { "refusals", test_refusals },
         { "two writers", test_two_writers }, { "versions", test_versions },
+        { "append", test_append },     { "append errors", test_append_errors }, { "append race", test_append_race }, { "many errors", test_many_errors },
         { "compile", test_compile },   { "predicates", test_predicates }, { "threads", test_threads }, { "corrupt", test_corrupt },
     };
     for (size_t i = 0; i < sizeof TESTS / sizeof *TESTS; i++) {

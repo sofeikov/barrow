@@ -5,7 +5,15 @@
 #include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/clonefile.h>
+#elif !defined(FICLONE)
+#define FICLONE _IOW(0x94, 9, int)
+#endif
 
 /* The deepest cascade: every leaf may need one more level, and node.c opens 8. */
 #define MAX_DEPTH 6
@@ -37,12 +45,15 @@ struct brw_writer {
     uint64_t rows;
     uint32_t rg_rows, ncols, nrgs;
     uint32_t version;          /* that the types and the chunks so far need */
+    uint32_t head_version;     /* the one that the file has in front now */
     int nthreads;
     brw_enc_opts enc;          /* without `text`, which each column has */
     wcol *cols;
     scratch *scratch;          /* one for each worker */
     int workers;
     brw_buf chunks;            /* rec_chunk of every chunk so far */
+    int old;                   /* the file that is continued, open and locked, or -1 */
+    uint64_t old_rows;
     bool failed;
     char error[400];           /* the first error: the file cannot be finished after it */
 };
@@ -85,6 +96,10 @@ static bool known_text(int text) { return text >= BRW_TEXT_FAST && text <= BRW_T
 static void writer_free(brw_writer *w)
 {
     if (w->out) fclose(w->out);
+    if (w->old >= 0) {
+        flock(w->old, LOCK_UN);        /* a forked child may have it, too, and closing it here would not be enough */
+        close(w->old);
+    }
     for (uint32_t c = 0; w->cols && c < w->ncols; c++) {
         free((char *)w->cols[c].col.name);
         free((char *)w->cols[c].col.format);
@@ -109,24 +124,35 @@ static int put(brw_writer *w, const void *p, size_t n)
     return 0;
 }
 
-/* Create the file to write to, next to `path`. No other writer has it, and it was not there before. */
-static int create_tmp(brw_writer *w)
+/* Create the file to write to, next to `path`. No other writer has it, and it was not there before. It is empty, or a clone
+ * of the old file, which shares its bytes on the disk, where the file system can do that. */
+static int create_tmp(brw_writer *w, bool *cloned)
 {
     size_t cap = strlen(w->path) + 40;
     if (!(w->tmp = malloc(cap))) return brw_fail("out of memory");
     int fd;
     unsigned k = 0;
-    do snprintf(w->tmp, cap, "%s.%ld-%u.tmp", w->path, (long)getpid(), k++);
-    while ((fd = open(w->tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666)) < 0 && errno == EEXIST);
-    if (fd < 0) return brw_fail("%s: %s", w->tmp, strerror(errno));
-    if ((w->out = fdopen(fd, "wb"))) return 0;
+    do {
+        snprintf(w->tmp, cap, "%s.%ld-%u.tmp", w->path, (long)getpid(), k++);
+#ifdef __APPLE__
+        *cloned = w->old >= 0 && fclonefileat(w->old, AT_FDCWD, w->tmp, CLONE_NOOWNERCOPY) == 0;
+#endif
+        fd = open(w->tmp, *cloned ? O_WRONLY | O_CLOEXEC : O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    } while (fd < 0 && !*cloned && errno == EEXIST);
+    if (fd >= 0 && (w->out = fdopen(fd, "wb"))) {
+#ifndef __APPLE__
+        *cloned = w->old >= 0 && ioctl(fd, FICLONE, w->old) == 0;
+#endif
+        return 0;
+    }
     brw_fail("%s: %s", w->tmp, strerror(errno));
-    close(fd);
-    unlink(w->tmp);
+    if (fd >= 0) close(fd);
+    if (fd >= 0 || *cloned) unlink(w->tmp);
     return -1;
 }
 
-static int writer_init(brw_writer *w, const char *path, const struct ArrowSchema *schema, const brw_write_opts *o)
+/* All but the file. */
+static int writer_init(brw_writer *w, const struct ArrowSchema *schema, const brw_write_opts *o)
 {
     if (!schema->format || strcmp(schema->format, "+s") != 0) return brw_fail("the schema of a table must be a struct");
     if (schema->n_children < 0 || schema->n_children > INT32_MAX) return brw_fail("%lld columns", (long long)schema->n_children);
@@ -141,10 +167,9 @@ static int writer_init(brw_writer *w, const char *path, const struct ArrowSchema
     w->nthreads = o ? o->nthreads : 0;
     w->workers = brw_workers(w->nthreads);
 
-    w->path = strdup(path);
     w->cols = calloc(brw_max((size_t)schema->n_children, 1), sizeof *w->cols);
     w->scratch = calloc((size_t)w->workers, sizeof *w->scratch);
-    if (!w->path || !w->cols || !w->scratch) return brw_fail("out of memory");
+    if (!w->cols || !w->scratch) return brw_fail("out of memory");
     w->ncols = (uint32_t)schema->n_children;
     w->version = 1;
     for (uint32_t c = 0; c < w->ncols; c++) {
@@ -153,20 +178,124 @@ static int writer_init(brw_writer *w, const char *path, const struct ArrowSchema
         if (!known_text(w->cols[c].text)) return brw_fail("column '%.80s': unknown profile %d for text", w->cols[c].col.name, w->cols[c].text);
         if (w->cols[c].col.is_dec || w->cols[c].col.is_null) w->version = 3;
     }
+    return 0;
+}
 
-    if (create_tmp(w)) return -1;
+static int start_new(brw_writer *w, const char *path)
+{
+    bool cloned = false;
+    if (!(w->path = strdup(path))) return brw_fail("out of memory");
+    if (create_tmp(w, &cloned)) return -1;
     uint32_t head[FILE_HEAD / 4] = { MAGIC, w->version };       /* `finish` corrects the version */
+    w->head_version = w->version;
     return put(w, head, sizeof head);
+}
+
+static brw_writer *writer_new(void)
+{
+    brw_writer *w = calloc(1, sizeof *w);
+    if (w) w->old = -1;
+    else brw_fail("out of memory");
+    return w;
+}
+
+static brw_writer *writer_failed(brw_writer *w)
+{
+    if (w->out) unlink(w->tmp);
+    writer_free(w);
+    return NULL;
 }
 
 brw_writer *brw_writer_open(const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts)
 {
-    brw_writer *w = calloc(1, sizeof *w);
-    if (!w) { brw_fail("out of memory"); return NULL; }
-    if (writer_init(w, path, schema, opts) == 0) return w;
-    if (w->out) unlink(w->tmp);
-    writer_free(w);
-    return NULL;
+    brw_writer *w = writer_new();
+    return !w || (writer_init(w, schema, opts) == 0 && start_new(w, path) == 0) ? w : writer_failed(w);
+}
+
+/* ---- continuing a file ---- */
+
+static bool same_file(int fd, const char *path)
+{
+    struct stat a, b;
+    return fstat(fd, &a) == 0 && stat(path, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+/* Open the file and lock it. Who had it before may have put a new one at `path`. The lock would then be on a file that is gone. */
+static int lock_old(brw_writer *w)
+{
+    for (;;) {
+        if ((w->old = open(w->path, O_RDWR | O_CLOEXEC)) < 0) return brw_fail("%s: %s", w->path, strerror(errno));
+        if (flock(w->old, LOCK_EX)) return brw_fail("%s: it cannot be locked: %s", w->path, strerror(errno));
+        if (same_file(w->old, w->path)) return 0;
+        flock(w->old, LOCK_UN);
+        close(w->old);
+    }
+}
+
+static int check_schema(const brw_writer *w, const brw_file *f)
+{
+    if (w->ncols != brw_num_cols(f)) return brw_fail("%u columns, and %s has %u", w->ncols, w->path, brw_num_cols(f));
+    for (uint32_t c = 0; c < w->ncols; c++) {
+        const brw_col *a = &w->cols[c].col, *b = brw_file_col(f, c);
+        if (brw_same_column(c, a->name, a->format, b->name, b->format, w->path)) return -1;
+    }
+    return 0;
+}
+
+/* The rows behind the last full row group. */
+static int take_tail(const brw_writer *w, const brw_full *old, struct ArrowArray *tail, struct ArrowSchema *tail_schema)
+{
+    size_t n = (size_t)(w->old_rows - old->rows);
+    int64_t *row = malloc(brw_max(n, 1) * sizeof *row);
+    if (!row) return brw_fail("out of memory");
+    for (size_t i = 0; i < n; i++) row[i] = (int64_t)(old->rows + i);
+    int bad = brw_take(old->file, NULL, -1, row, n, BRW_STR_VIEW, w->nthreads, tail, tail_schema);
+    free(row);
+    return bad;
+}
+
+/* Start with the full row groups of the old file. */
+static int keep_full(brw_writer *w, const brw_full *old)
+{
+    bool cloned = false;
+    struct stat st;
+    if (create_tmp(w, &cloned)) return -1;
+    if (fstat(w->old, &st) || fchmod(fileno(w->out), st.st_mode & 07777)) return brw_fail("%s: %s", w->tmp, strerror(errno));
+    if (!cloned) {
+        if (put(w, old->bytes, old->end)) return -1;
+    } else if (ftruncate(fileno(w->out), (off_t)old->end) || fseeko(w->out, (off_t)old->end, SEEK_SET)) {
+        return brw_fail("%s: %s", w->tmp, strerror(errno));
+    }
+    w->at = old->end;
+    w->rows = old->rows;
+    w->nrgs = old->rgs;
+    w->head_version = old->version;
+    w->version = brw_max(w->version, old->version);
+    brw_buf_put(&w->chunks, old->chunks, (size_t)old->rgs * w->ncols * sizeof(rec_chunk));
+    return w->chunks.oom ? brw_fail("out of memory") : 0;
+}
+
+static int start_old(brw_writer *w, const char *path, const brw_write_opts *o, struct ArrowArray *tail, struct ArrowSchema *tail_schema)
+{
+    brw_full old;
+    /* What a link points to is continued, and not the link replaced by a file. */
+    if (!(w->path = realpath(path, NULL))) return brw_fail("%s: %s", path, strerror(errno));
+    if (lock_old(w) || brw_file_full(w->old, w->path, &old)) return -1;
+    w->old_rows = brw_num_rows(old.file);
+    int bad = check_schema(w, old.file);
+    if (!bad && o && o->rg_rows && o->rg_rows != brw_rg_size(old.file))
+        bad = brw_fail("row groups of %u rows, and %s has groups of %u", o->rg_rows, w->path, brw_rg_size(old.file));
+    w->rg_rows = brw_rg_size(old.file);
+    if (!bad && !(bad = keep_full(w, &old))) bad = take_tail(w, &old, tail, tail_schema);
+    brw_close(old.file);
+    return bad;
+}
+
+brw_writer *brw_writer_append(const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts,
+                              struct ArrowArray *tail, struct ArrowSchema *tail_schema)
+{
+    brw_writer *w = writer_new();
+    return !w || (writer_init(w, schema, opts) == 0 && start_old(w, path, opts, tail, tail_schema) == 0) ? w : writer_failed(w);
 }
 
 /* ---- from Arrow to one array of values ---- */
@@ -560,6 +689,8 @@ static int write_batch(brw_writer *w, const struct ArrowArray *batch)
     return 0;
 }
 
+uint32_t brw_writer_rg_size(const brw_writer *w) { return w->rg_rows; }
+
 int brw_writer_write(brw_writer *w, const struct ArrowArray *batch)
 {
     if (w->failed) return brw_fail("an earlier row group could not be written: %s", w->error);
@@ -603,12 +734,15 @@ static int build_footer(const brw_writer *w, brw_buf *out, brw_buf *strings)
 static int finish(brw_writer *w)
 {
     if (w->failed) return brw_fail("%s was not written: %s", w->path, w->error);
+    if (w->rows < w->old_rows)
+        return brw_fail("%s: it had %llu rows, and now it would have %llu: its last rows must be written again before the new ones", w->path,
+                        (unsigned long long)w->old_rows, (unsigned long long)w->rows);
     brw_buf footer = { 0 }, strings = { 0 };
     int bad = build_footer(w, &footer, &strings);
     if (!bad) {
         rec_tail t = { w->at, footer.len, brw_xxh64(footer.p, footer.len, 0), w->version, MAGIC };
         bad = put(w, footer.p, footer.len) || put(w, &t, sizeof t) ? -1 : 0;
-        if (!bad && w->version != 1) {
+        if (!bad && w->version != w->head_version) {
             bad = fseek(w->out, 4, SEEK_SET) ? brw_fail("%s: %s", w->tmp, strerror(errno)) : put(w, &w->version, 4);
         }
     }
@@ -617,7 +751,9 @@ static int finish(brw_writer *w)
     if (bad) return -1;
     int closed = fclose(w->out);
     w->out = NULL;
-    if (closed != 0 || rename(w->tmp, w->path) != 0) return brw_fail("%s: %s", w->path, strerror(errno));
+    if (closed != 0) return brw_fail("%s: %s", w->tmp, strerror(errno));
+    if (w->old >= 0 && !same_file(w->old, w->path)) return brw_fail("%s: another file took its place while rows were added to it", w->path);
+    if (rename(w->tmp, w->path) != 0) return brw_fail("%s: %s", w->path, strerror(errno));
     return 0;
 }
 

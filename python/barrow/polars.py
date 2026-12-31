@@ -15,7 +15,7 @@ from .file import File, open
 
 
 def scan_polars(source, *, threads: int = 0) -> pl.LazyFrame:
-    """A LazyFrame over a barrow file, given by its path or as an open File.
+    """A LazyFrame over a barrow file, given as an open File or by what bw.open takes.
 
     The file reads only the columns that the query needs, and only the rows that satisfy those parts
     of its filters that compare columns with constants. polars does the rest.

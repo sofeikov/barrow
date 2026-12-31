@@ -442,7 +442,30 @@ typedef struct {
                                   * above the last row; NULL when no value is null, or all are */
 } brw_chunk;
 
-uint32_t brw_rg_rows(const brw_file *f, uint32_t rg);
+/* A brw_file is one file, or several files with the same columns as one table: brw_open_many. All that follows takes the
+ * number of a row group in the table, and finds the file that has it. */
+
+/* The way from the number of a row to its row group. In one file every row group but the last has `rg_rows` rows, so it is a
+ * division. With several files, the last group of each may be shorter, and `first` tells where each one starts. */
+typedef struct {
+    uint32_t rg_rows;            /* no row group has more. A multiple of 1,024 */
+    unsigned shift;              /* one file: rg_rows is 2 to this power, or 0 */
+    const uint64_t *first;       /* several files: the first row of each group, and the number of all rows. NULL for one file */
+    const uint32_t *near;        /* several files: the group of each row whose number is a multiple of 2^shift, and the last group twice */
+} brw_rg_map;
+const brw_rg_map *brw_file_map(const brw_file *f);
+static inline uint64_t brw_rg_first(const brw_rg_map *m, uint32_t rg) { return m->first ? m->first[rg] : (uint64_t)rg * m->rg_rows; }
+/* `row` must be in the table. */
+static inline uint32_t brw_rg_of(const brw_rg_map *m, uint64_t row)
+{
+    if (!m->first) return (uint32_t)(m->shift ? row >> m->shift : row / m->rg_rows);
+    uint32_t lo = m->near[row >> m->shift], hi = m->near[(row >> m->shift) + 1];
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo + 1) / 2;
+        if (m->first[mid] <= row) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+}
 /* Never NULL. A column whose record in the footer is corrupt has the format "", and then
  * brw_file_chunk and brw_pred_compile report the error. */
 const brw_col *brw_file_col(const brw_file *f, uint32_t col);
@@ -466,6 +489,16 @@ void brw_file_keep_text(brw_file *f, uint64_t most);
  * after reading. Only ZSTD nodes have such parts. */
 int brw_chunk_check(const brw_file *f, uint32_t rg, uint32_t col, const brw_chunk *c);
 void brw_file_retain(brw_file *f);     /* brw_close drops one reference */
+/* For the writer that continues a file: what it can keep, which are the full row groups. */
+typedef struct {
+    brw_file *file;              /* the caller closes it */
+    uint32_t rgs, version;
+    uint64_t rows, end;          /* no chunk of them has a byte behind `end` */
+    const uint8_t *chunks, *bytes;       /* the records of their chunks, and the file */
+} brw_full;
+int brw_file_full(int fd, const char *path, brw_full *out);
+/* 0, or an error that says how the first column, of a file or of new rows, differs from the second one in `where2`. */
+int brw_same_column(uint32_t col, const char *name, const char *format, const char *name2, const char *format2, const char *where2);
 
 /* A brw_pred made ready for a file: validated, with its constants copied into `a`, and in the
  * simplest form: an IN list without gaps is a RANGE, one of a single string is EQ, a NaN constant

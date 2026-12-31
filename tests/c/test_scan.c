@@ -11,6 +11,8 @@
 
 static int failures;
 static char PATH[600];         /* a file next to this program */
+static char PART[8][620];      /* and the same table in several files, */
+static uint32_t nparts;        /* or 0 */
 
 #define CHECK(cond, ...) do { \
         if (!(cond)) { \
@@ -158,7 +160,7 @@ static struct ArrowArray make_array(const column *c, size_t from, size_t n, cons
     return (struct ArrowArray){ .length = (int64_t)n, .null_count = -1, .n_buffers = is_str(c) ? 3 : 2, .buffers = buffers };
 }
 
-static void write_file(const column *cols, size_t ncols, size_t n, const brw_write_opts *o)
+static void write_rows(const char *path, const column *cols, size_t ncols, size_t first, size_t n, const brw_write_opts *o)
 {
     struct ArrowSchema *kids = mem(ncols * sizeof *kids), **at = mem(ncols * sizeof *at);
     for (size_t i = 0; i < ncols; i++) {
@@ -166,19 +168,50 @@ static void write_file(const column *cols, size_t ncols, size_t n, const brw_wri
         at[i] = &kids[i];
     }
     struct ArrowSchema root = { .format = "+s", .n_children = (int64_t)ncols, .children = at };
-    brw_writer *w = brw_writer_open(PATH, &root, o);
+    brw_writer *w = brw_writer_open(path, &root, o);
     NEED(w, "%s", brw_last_error());
     struct ArrowArray *arrays = mem(ncols * sizeof *arrays), **ptrs = mem(ncols * sizeof *ptrs);
     const void *(*buffers)[3] = mem(ncols * sizeof *buffers), *none = NULL;
     for (size_t from = 0; from < n; from += o->rg_rows) {
         size_t rows = brw_min(n - from, o->rg_rows);
-        for (size_t i = 0; i < ncols; i++) { arrays[i] = make_array(&cols[i], from, rows, buffers[i]); ptrs[i] = &arrays[i]; }
+        for (size_t i = 0; i < ncols; i++) { arrays[i] = make_array(&cols[i], first + from, rows, buffers[i]); ptrs[i] = &arrays[i]; }
         struct ArrowArray batch = { .length = (int64_t)rows, .n_buffers = 1, .buffers = &none, .n_children = (int64_t)ncols, .children = ptrs };
         NEED(brw_writer_write(w, &batch) == 0, "%s", brw_last_error());
         for (size_t i = 0; i < ncols; i++) for (int64_t b = 0; b < arrays[i].n_buffers; b++) free((void *)buffers[i][b]);
     }
     NEED(brw_writer_close(w) == 0, "%s", brw_last_error());
     free(kids); free(at); free(arrays); free(ptrs); free(buffers);
+}
+
+static void write_file(const column *cols, size_t ncols, size_t n, const brw_write_opts *o)
+{
+    write_rows(PATH, cols, ncols, 0, n, o);
+    nparts = 0;                /* those of the table before */
+}
+
+/* The same rows once more, cut anywhere: some files may be empty or have one row, and each has row groups of its own size. */
+static void write_parts(const column *cols, size_t ncols, size_t n, const brw_write_opts *o)
+{
+    uint32_t count = 2 + (uint32_t)below(7);
+    size_t at = 0;
+    for (nparts = 0; nparts < count; nparts++) {
+        brw_write_opts own = *o;
+        size_t left = n - at, rows = nparts + 1 == count ? left : below(4) ? below(left / 2 + 2) : brw_min(below(2), left);
+        rows = brw_min(rows, left);
+        own.rg_rows = below(2) ? o->rg_rows : 1024 * (1 + (uint32_t)below(o->rg_rows / 1024));
+        snprintf(PART[nparts], sizeof PART[nparts], "%s.%u", PATH, nparts);
+        write_rows(PART[nparts], cols, ncols, at, rows, &own);
+        at += rows;
+    }
+}
+
+static brw_file *open_parts(void)
+{
+    const char *paths[8];
+    for (uint32_t i = 0; i < nparts; i++) paths[i] = PART[i];
+    brw_file *f = brw_open_many(paths, nparts, 0);
+    NEED(f, "%s", brw_last_error());
+    return f;
 }
 
 /* ---- reading Arrow arrays ---- */
@@ -388,7 +421,9 @@ static table random_table(size_t ncols, size_t n, uint32_t rg_rows)
     uint32_t disable = below(2) ? 0 : 1u << BRW_ENC_DICT | (below(2) ? 1u << BRW_ENC_FSST : 0) | (below(2) ? 1u << BRW_ENC_BITPACK : 0);
     /* Without FSST as well, SMALL makes ZSTD nodes of most text. The other two make none of rows. */
     int32_t text = below(2) ? BRW_TEXT_SMALL : (int32_t)below(3);
-    write_file(t.cols, ncols, n, &(brw_write_opts){ .rg_rows = rg_rows, .max_depth = -1, .disable = disable, .nthreads = 1, .text = text });
+    brw_write_opts o = { .rg_rows = rg_rows, .max_depth = -1, .disable = disable, .nthreads = 1, .text = text };
+    write_file(t.cols, ncols, n, &o);
+    write_parts(t.cols, ncols, n, &o);
     count_zstd(ncols);
     return t;
 }
@@ -464,16 +499,34 @@ static void check_batch(const table *t, const request *q, const struct ArrowArra
 
 #define MAX_BATCHES 64
 
-/* One stream from start to end. The file is closed and the stream is released at some point. */
+/* The table of random_table, in one file or in several. */
 static brw_file *open_file(void)
 {
-    brw_file *f = brw_open(PATH, 0);
+    brw_file *f = nparts && below(2) ? open_parts() : brw_open(PATH, 0);
     NEED(f, "%s", brw_last_error());
     /* Without room for text, a chunk with frames is for a single use. */
     if (below(2)) brw_file_keep_text(f, below(2) ? 0 : 200000);
     return f;
 }
 
+/* The row group of every row. */
+static uint32_t *groups_of(const brw_file *f, size_t n)
+{
+    uint32_t *group = mem(n * sizeof *group);
+    size_t at = 0;
+    CHECK(brw_num_rows(f) == n && brw_rg_rows(f, brw_num_rgs(f)) == 0, "%zu rows", (size_t)brw_num_rows(f));
+    for (uint32_t rg = 0; rg < brw_num_rgs(f); rg++) {
+        CHECK(brw_rg_first(brw_file_map(f), rg) == at && brw_rg_rows(f, rg) <= brw_rg_size(f), "row group %u", rg);
+        for (uint32_t i = 0; i < brw_rg_rows(f, rg); i++, at++) {
+            group[at] = rg;
+            CHECK(brw_rg_of(brw_file_map(f), at) == rg, "row %zu is in row group %u", at, rg);
+        }
+    }
+    CHECK(at == n, "the row groups have %zu rows", at);
+    return group;
+}
+
+/* One stream from start to end. The file is closed and the stream is released at some point. */
 static void check_scan(const table *t, const request *q, const pred *p, size_t np, size_t *rows)
 {
     struct ArrowArrayStream st;
@@ -481,6 +534,7 @@ static void check_scan(const table *t, const request *q, const pred *p, size_t n
     struct ArrowArray batch[MAX_BATCHES];
     size_t want = expected_rows(t, p, np, rows), nb = 0, at = 0;
     brw_file *f = open_file();
+    uint32_t *group = groups_of(f, t->n);
     open_scan(f, q, p, np, &st);
     bool early = below(2);
     if (early) brw_close(f);
@@ -503,7 +557,7 @@ static void check_scan(const table *t, const request *q, const pred *p, size_t n
     for (size_t b = 0; b < nb; b++) {
         size_t n = (size_t)batch[b].length;
         NEED(at + n <= want, "%zu rows, not %zu", at + n, want);
-        CHECK(rows[at] / t->rg_rows == rows[at + n - 1] / t->rg_rows && (at + n == want || rows[at + n] / t->rg_rows > rows[at] / t->rg_rows),
+        CHECK(group[rows[at]] == group[rows[at + n - 1]] && (at + n == want || group[rows[at + n]] > group[rows[at]]),
               "a batch is not one row group");
         check_batch(t, q, &batch[b], &schema, rows + at, n);
         at += n;
@@ -511,6 +565,7 @@ static void check_scan(const table *t, const request *q, const pred *p, size_t n
         CHECK(!batch[b].release, "an array that is released");
     }
     CHECK(at == want, "%zu rows, not %zu", at, want);
+    free(group);
     schema.release(&schema);
 }
 
@@ -586,7 +641,7 @@ static void test_lifetimes(void)
         struct ArrowArray batch, kid[NFORMATS];
         request q = { .ncols = -1, .nout = t.ncols, .strings = round % 3, .nthreads = round % 2 ? 8 : 1 };
         for (size_t i = 0; i < t.ncols; i++) q.cols[i] = (int32_t)i;
-        brw_file *f = brw_open(PATH, 0);
+        brw_file *f = round / 6 ? open_parts() : brw_open(PATH, 0);
         NEED(f, "%s", brw_last_error());
         open_scan(f, &q, NULL, 0, &st);
         brw_close(f);
@@ -610,7 +665,7 @@ static void test_lifetimes(void)
                 dict.release(&dict);
                 continue;
             }
-            check_array(&kid[i], s, &t.cols[i], rows, 2048);
+            check_array(&kid[i], s, &t.cols[i], rows, (size_t)batch.length);
             kid[i].release(&kid[i]);
         }
         schema.release(&schema);
@@ -635,8 +690,7 @@ static bool is_kept(brw_file *f, uint32_t rg, uint32_t col)
 static void test_kept(void)
 {
     table t = random_table(NFORMATS, 9000, 2048);
-    brw_file *f = brw_open(PATH, 0);
-    NEED(f, "%s", brw_last_error());
+    brw_file *f = open_parts();
     for (int round = 0; round < 6; round++) {
         struct ArrowArrayStream st;
         struct ArrowArray batch;
@@ -1355,6 +1409,7 @@ int main(int argc, char **argv)
         fflush(stdout);
     }
     unlink(PATH);
+    for (size_t i = 0; i < sizeof PART / sizeof *PART; i++) if (PART[i][0]) unlink(PART[i]);
     if (argc == 1) CHECK(zstd_chunks > 50, "only %zu ZSTD chunks in the random tables", zstd_chunks);
     if (argc == 1) CHECK(auto_layouts[0] > 50 && auto_layouts[1] > 50, "AUTO gave %zu columns as views and %zu as dictionaries", auto_layouts[0], auto_layouts[1]);
     return failures != 0;

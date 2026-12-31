@@ -205,7 +205,7 @@ static void fill_array(const column *c, size_t from, size_t n, struct ArrowArray
 static uint32_t disable;       /* encodings that the writer may not use */
 static int32_t text = BRW_TEXT_AUTO;           /* and its profile for text */
 
-static void write_table(const table *t, const char *path, uint32_t rg_rows)
+static void write_rows(const table *t, size_t first, size_t count, const char *path, uint32_t rg_rows)
 {
     size_t nc = t->ncols;
     struct ArrowSchema *fields = mem(nc * sizeof *fields), **fp = mem(nc * sizeof *fp);
@@ -219,8 +219,8 @@ static void write_table(const table *t, const char *path, uint32_t rg_rows)
     brw_writer *w = brw_writer_open(path, &schema, &(brw_write_opts){ .rg_rows = rg_rows, .max_depth = -1, .disable = disable, .text = text });
     NEED(w, "%s", brw_last_error());
     size_t step = rg_rows ? rg_rows : BRW_DEFAULT_RG;
-    for (size_t at = 0; at < t->n; at += step) {
-        size_t n = brw_min(step, t->n - at);
+    for (size_t at = first; at < first + count; at += step) {
+        size_t n = brw_min(step, first + count - at);
         const void *none[1] = { NULL };
         struct ArrowArray batch = { .length = (int64_t)n, .n_buffers = 1, .buffers = none, .n_children = (int64_t)nc, .children = ap };
         for (size_t c = 0; c < nc; c++) fill_array(&t->col[c], at, n, &arrays[c]);
@@ -232,6 +232,26 @@ static void write_table(const table *t, const char *path, uint32_t rg_rows)
     }
     NEED(brw_writer_close(w) == 0, "%s", brw_last_error());
     free(fields); free(fp); free(arrays); free(ap);
+}
+
+static void write_table(const table *t, const char *path, uint32_t rg_rows) { write_rows(t, 0, t->n, path, rg_rows); }
+
+/* The same as several files, which may be empty. An open file needs no name. */
+static brw_file *in_parts(const table *t, const char *path, uint32_t rg_rows)
+{
+    char part[5][620];
+    const char *paths[5];
+    uint32_t n = 2 + (uint32_t)below(4);
+    for (size_t i = 0, at = 0; i < n; i++) {
+        size_t left = t->n - at, rows = i + 1 == n ? left : brw_min(left, below(left / 2 + 2));
+        snprintf(part[i], sizeof part[i], "%s.%zu", path, i);
+        paths[i] = part[i];
+        write_rows(t, at, rows, paths[i], below(2) ? rg_rows : 1024 * (1 + (uint32_t)below(4)));
+        at += rows;
+    }
+    brw_file *f = brw_open_many(paths, n, 0);
+    for (uint32_t i = 0; i < n; i++) unlink(paths[i]);
+    return f;
 }
 
 /* ---- values ---- */
@@ -1094,13 +1114,16 @@ static void test_random(void)
         disable &= (1u << BRW_ENC_COUNT) - 1;
         text = (int32_t)below(3);
         if (disable && text == BRW_TEXT_SMALL) disable = (disable | 1u << BRW_ENC_FSST) & ~(1u << BRW_ENC_ZSTD);
-        write_table(&facts, FACTS, (uint32_t)(1 + below(4)) * 1024);
+        uint32_t rg_rows = (uint32_t)(1 + below(4)) * 1024;
+        bool parts = below(2), dim_parts = below(2);
+        write_table(&facts, FACTS, rg_rows);
+        brw_file *f = parts ? in_parts(&facts, FACTS, rg_rows) : brw_open(FACTS, 0);
         disable = below(2) ? 0 : 1u << BRW_ENC_DICT | 1u << BRW_ENC_FSST;
         text = disable ? BRW_TEXT_SMALL : BRW_TEXT_AUTO;
         write_table(&dim, DIM, 1024);
+        brw_file *d = dim_parts ? in_parts(&dim, DIM, 1024) : brw_open(DIM, 0);
         disable = 0;
         text = BRW_TEXT_AUTO;
-        brw_file *f = brw_open(FACTS, 0), *d = brw_open(DIM, 0);
         NEED(f && d, "%s", brw_last_error());
         for (uint32_t i = 0; i < facts.ncols * brw_num_rgs(f); i++) {
             const brw_chunk *ch = brw_file_chunk(f, i / facts.ncols, i % facts.ncols);

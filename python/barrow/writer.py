@@ -1,6 +1,7 @@
 """Writing Arrow data to a barrow file."""
 
 import ctypes as C
+import itertools
 import os
 from collections.abc import Iterable, Iterator, Mapping
 
@@ -34,22 +35,62 @@ def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disabl
     """
     if rg_rows <= 0:
         raise ValueError(f"rg_rows is {rg_rows}; it must be positive")
-    opts, named = WriteOpts(rg_rows, max_depth, _mask(disable), threads), None
+    schema, groups = _row_groups(data, rg_rows)
+    opts = _options(schema, rg_rows, max_depth, disable, threads, text)
+    _write_all(_open(lib.brw_writer_open, path, schema, opts), groups)
+
+
+def append_table(data, path, *, max_depth: int = 2, disable: Iterable[str] = (), threads: int = 0, text: str | Mapping[str, str] = "fast") -> None:
+    """Add the rows of `data` to the file at `path`, behind its own.
+
+    `data` can be what write_table takes. It must have the columns of the file, in the same order and of the same types:
+    `table.cast(bw.open(path).schema)` may help. The file keeps its rg_rows. It does not keep the other options, so give
+    the same as in write_table. Then the result is the file that write_table makes of all rows at once.
+
+    The new file takes the place of the old one when all of it is written. Until then, and after an error, the old one stays as it
+    was. Who has it open keeps the rows that it had, and has to open it again to see the new ones. When several threads or processes
+    add rows to one file, they do it one after the other.
+
+    All full row groups stay as they are, and only the last one is written again. So for few rows this costs as much as writing
+    131,072. For rows that come in many small portions, collect some first, or write each portion into a file of its own
+    and open them as one table: bw.open("logs/*.brw").
+    """
+    schema, batches = _batches(data)
+    opts = _options(schema, 0, max_depth, disable, threads, text)
+    tail, tail_schema = ArrowArray(), ArrowSchema()
+    writer = _open(lib.brw_writer_append, path, schema, opts, C.byref(tail), C.byref(tail_schema))
+    _write_all(writer, _behind(writer, tail, tail_schema, schema, batches))
+
+
+def _behind(writer, tail: ArrowArray, tail_schema: ArrowSchema, schema: pa.Schema, data: pa.Table | pa.RecordBatchReader) -> Iterator[pa.RecordBatch]:
+    """Row groups of the last rows of the old file and the new ones. A generator, so that `_write_all` takes care of every error."""
+    last = pa.RecordBatch._import_from_c(C.addressof(tail), C.addressof(tail_schema))
+    batches = data.to_batches() if isinstance(data, pa.Table) else data
+    yield from _of_stream(itertools.chain([last], batches), schema, lib.brw_writer_rg_size(writer))
+
+
+def _options(schema: pa.Schema, rg_rows: int, max_depth: int, disable: Iterable[str], threads: int, text: str | Mapping[str, str]) -> WriteOpts:
+    opts = WriteOpts(rg_rows, max_depth, _mask(disable), threads)
     if isinstance(text, Mapping):
         named = {column: _profile(f"text[{column!r}]", name) for column, name in text.items()}
+        opts.col_text = (C.c_int32 * len(schema))(*_of_columns(named, schema))
     else:
         opts.text = _profile("text", text, ", or a dict from names of columns to these")
-    schema, groups = _row_groups(data, rg_rows)
-    if named is not None:
-        opts.col_text = (C.c_int32 * len(schema))(*_of_columns(named, schema))
+    return opts
+
+
+def _open(function, path, schema: pa.Schema, opts: WriteOpts, *more):
     for name in schema.names:
         c_text(name)
     exported = ArrowSchema()
     schema._export_to_c(C.addressof(exported))
     try:
-        writer = lib.brw_writer_open(c_text(os.fsencode(path)), C.byref(exported), C.byref(opts))
+        return function(c_text(os.fsencode(path)), C.byref(exported), C.byref(opts), *more)
     finally:
         release(exported)
+
+
+def _write_all(writer, groups: Iterable[pa.RecordBatch]) -> None:
     try:
         for batch in groups:
             _write(writer, batch)
@@ -103,20 +144,24 @@ def _of_columns(named: dict[str, int], schema: pa.Schema) -> list[int]:
 
 def _row_groups(data, rows: int) -> tuple[pa.Schema, Iterator[pa.RecordBatch]]:
     """The schema without dictionaries, and batches of exactly `rows` rows, the last one excepted."""
-    if isinstance(data, pa.RecordBatch):
-        data = pa.Table.from_batches([data])
-    if isinstance(data, pa.Table):
-        schema = _plain(data.schema)
-        return schema, _of_table(data, schema, rows)
-    if not isinstance(data, pa.RecordBatchReader):
+    schema, batches = _batches(data)
+    if isinstance(batches, pa.Table):
+        return schema, _of_table(batches, schema, rows)
+    return schema, _of_stream(batches, schema, rows)
+
+
+def _batches(data) -> tuple[pa.Schema, pa.Table | pa.RecordBatchReader]:
+    """The schema without dictionaries, and the data as pyarrow has it."""
+    if not isinstance(data, (pa.Table, pa.RecordBatch, pa.RecordBatchReader)):
         if hasattr(data, "__arrow_c_stream__"):
             data = pa.RecordBatchReader.from_stream(data)
         elif hasattr(data, "__arrow_c_array__"):
-            return _row_groups(pa.record_batch(data), rows)
+            data = pa.record_batch(data)
         else:
             raise TypeError(f"cannot write a {type(data).__name__}: it is not Arrow data and has no __arrow_c_stream__")
-    schema = _plain(data.schema)
-    return schema, _of_stream(data, schema, rows)
+    if isinstance(data, pa.RecordBatch):
+        data = pa.Table.from_batches([data])
+    return _plain(data.schema), data
 
 
 def _plain(schema: pa.Schema) -> pa.Schema:
@@ -150,7 +195,7 @@ def _of_table(table: pa.Table, schema: pa.Schema, rows: int) -> Iterator[pa.Reco
         yield _batch([c.chunks for c in part.columns], schema, min(rows, table.num_rows - at))
 
 
-def _of_stream(reader: pa.RecordBatchReader, schema: pa.Schema, rows: int) -> Iterator[pa.RecordBatch]:
+def _of_stream(reader: Iterable[pa.RecordBatch], schema: pa.Schema, rows: int) -> Iterator[pa.RecordBatch]:
     parts, have = [], 0
     for batch in reader:
         while have + batch.num_rows >= rows:

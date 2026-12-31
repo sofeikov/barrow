@@ -1,6 +1,7 @@
 """An open barrow file: scan, top, take and query."""
 
 import ctypes as C
+import glob
 import operator
 import os
 from array import array
@@ -30,17 +31,22 @@ class Stats(NamedTuple):
 
 
 class File:
-    """A barrow file that is open for reading. Several threads may use it, but not while one closes it.
+    """A barrow file that is open for reading, or several files as one table. Several threads may use it, but not while one closes it.
 
     Chunks stay open once they were used, so later queries on the same columns are faster.
+
+    path       as it was given
+    paths      of all files, in the order of their rows
     """
 
     def __init__(self, path, *, verify: bool = True):
         self._file = None
         self._columns: dict[str, tuple[int, Type]] = {}
         self._stats = None
-        self._file = lib.brw_open(_lib.c_text(os.fsencode(path)), 0 if verify else _lib.OPEN_NO_VERIFY)
-        self.path = os.fspath(path)
+        self.paths = _paths(path)
+        self.path = os.fspath(path) if isinstance(path, (str, bytes, os.PathLike)) else self.paths[0] if len(self.paths) == 1 else f"{self.paths[0]} and {len(self.paths) - 1} more"
+        names = [_lib.c_text(os.fsencode(p)) for p in self.paths]
+        self._file = lib.brw_open_many((C.c_char_p * len(names))(*names), len(names), 0 if verify else _lib.OPEN_NO_VERIFY)
         self.num_rows: int = lib.brw_num_rows(self._file)
         self.num_columns: int = lib.brw_num_cols(self._file)
         self.num_row_groups: int = lib.brw_num_rgs(self._file)
@@ -56,7 +62,8 @@ class File:
     def __exit__(self, *error): self.close()
 
     def __repr__(self):
-        return f"<barrow.File {self.path!r}: {self.num_rows:,} rows, {self.num_columns} columns, {self.num_row_groups} row groups>"
+        files = f"{len(self.paths)} files, " if len(self.paths) > 1 else ""
+        return f"<barrow.File {self.path!r}: {files}{self.num_rows:,} rows, {self.num_columns} columns, {self.num_row_groups} row groups>"
 
     # ---- what is in it ----
 
@@ -269,9 +276,29 @@ class Scan:
             raise BarrowError(str(e)) from None
 
 
-def open(path, *, verify: bool = True) -> File:
-    """Open a barrow file.
+def _paths(given) -> list[str]:
+    """All files that a path, a pattern or a list of these stands for."""
+    if not isinstance(given, (str, bytes, os.PathLike)):
+        paths = [p for one in given for p in _paths(one)]
+        if not paths:
+            raise ValueError("a table needs one file or more, and the list is empty")
+        return paths
+    path = os.fsdecode(given)
+    if not glob.has_magic(path) or os.path.lexists(path):       # a file may have a * in its name
+        return [path]
+    found = sorted(p for p in glob.glob(path, recursive=True) if not os.path.isdir(p))
+    if not found:
+        raise FileNotFoundError(f"no file matches {path}")
+    return found
 
+
+def open(path, *, verify: bool = True) -> File:
+    """Open a barrow file, or several files as one table.
+
+    path       of one file, or a pattern such as "logs/*.brw", or a list of these. A pattern stands for all files that match,
+               sorted by their paths: * is any part of a name, ? one character, [ab] one of these, and ** any folders.
+               The rows of the table are those of the first file, then those of the second one, and so on. All files must have
+               the same columns, in the same order and of the same types
     verify     compare a column chunk with its checksum before its first use. Without it, damage to
                the file may give a wrong result and no error.
     """

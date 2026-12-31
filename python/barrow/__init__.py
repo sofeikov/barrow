@@ -3,11 +3,11 @@
 from ._lib import BarrowError
 from .expr import Agg, Column, Condition, Expr, Join, avg, col, count, count_distinct, dim, max, min, sum, when
 from .file import File, Scan, Stats, open
-from .writer import write_table
+from .writer import append_table, write_table
 
 
 def scan_polars(source, *, threads: int = 0):
-    """A polars LazyFrame over a barrow file, given by its path or as an open File.
+    """A polars LazyFrame over a barrow file, given as an open File or by what bw.open takes.
 
     barrow reads only the columns that the query needs, and only the rows that satisfy those parts
     of its filters that compare columns with constants. polars does the rest.
@@ -17,7 +17,7 @@ def scan_polars(source, *, threads: int = 0):
 
 
 def dataset(source, where: Condition | None = None, *, threads: int = 0):
-    """A barrow file, given by its path or as an open File, as a table for DuckDB.
+    """A barrow file, given as an open File or by what bw.open takes, as a table for DuckDB.
 
     Put it into a variable and name that in FROM. DuckDB asks for the columns that a query needs, and hands over
     those parts of its filters that compare a column with constants. barrow tests them on the encoded data.
@@ -35,12 +35,13 @@ def sql(text: str, tables: dict | None = None, *, threads: int = 0, engine: str 
 
         bw.sql("select city, count(*) from trips group by city", trips="trips.brw")
         bw.sql("select city, count(*) from 'trips.brw' group by city")
+        bw.sql("select city, count(*) from 'trips/2026-*.brw' group by city")
 
     DuckDB reads the text. If barrow's own engine can answer the query, it does. If not, DuckDB answers it over
     bw.dataset. Values, names and types are those of DuckDB in both cases, and `explain` tells who answers.
 
-    tables     by their names in the query, as a dict or as keywords: paths, open Files, or bw.dataset. Tables of
-               pyarrow, polars or pandas work too, and then DuckDB answers. A name that ends in .brw is a path itself
+    tables     by their names in the query, as a dict or as keywords: what bw.open takes, open Files, or bw.dataset. Tables of
+               pyarrow, polars or pandas work too, and then DuckDB answers. A name that ends in .brw is a path or a pattern itself
     threads    of the two engines; 0 takes all performance cores in barrow and all cores in DuckDB
     engine     "barrow" raises an error in place of a query by DuckDB, and "duckdb" never asks barrow's engine
     """
@@ -57,6 +58,6 @@ def explain(text: str, tables: dict | None = None, **more) -> str:
 
 
 __all__ = [
-    "Agg", "BarrowError", "Column", "Condition", "Expr", "File", "Join", "Scan", "Stats", "avg", "col", "count", "count_distinct", "dataset", "dim",
+    "Agg", "BarrowError", "Column", "Condition", "Expr", "File", "Join", "Scan", "Stats", "append_table", "avg", "col", "count", "count_distinct", "dataset", "dim",
     "explain", "max", "min", "open", "scan_polars", "sql", "sum", "when", "write_table",
 ]
