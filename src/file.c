@@ -144,6 +144,15 @@ __attribute__((constructor)) static void at_load(void) { pthread_atfork(before_f
  * message that is not UTF-8, and its user does not learn what happened. */
 static bool inside_char(char c) { return (c & 0xC0) == 0x80; }
 
+/* The bytes of a name that a message shows. */
+#define NAME_SHOWN 80
+static int shown(const char *name)
+{
+    size_t n = brw_min(strlen(name), NAME_SHOWN);
+    while (n > 0 && inside_char(name[n])) n--;
+    return (int)n;
+}
+
 static void keep_path(brw_file *f, const char *path)
 {
     size_t len = strlen(path), most = sizeof f->path - 4;
@@ -301,12 +310,23 @@ static const char *type_name(const char *format, char *out, size_t cap)
     return out;
 }
 
+/* "d:15,2,128" is a longer way to write "d:15,2". */
+static size_t format_len(const char *format)
+{
+    size_t n = strlen(format);
+    return format[0] == 'd' && n > 4 && strcmp(format + n - 4, ",128") == 0 && strchr(format, ',') < format + n - 4 ? n - 4 : n;
+}
+
 int brw_same_column(uint32_t col, const char *name, const char *format, const char *name2, const char *format2, const char *where2)
 {
     char a[80], b[80];
-    if (strcmp(name, name2) != 0) return brw_fail("column %u is '%.80s', and in %s it is '%.80s'", col, name, where2, name2);
-    if (strcmp(format, format2) == 0) return 0;
-    return brw_fail("column '%.80s' is %s, and in %s it is %s", name, type_name(format, a, sizeof a), where2, type_name(format2, b, sizeof b));
+    size_t n = format_len(format);
+    if (!*format || !*format2) return brw_fail("the description of column %u is damaged, or there is no memory to read it", col);
+    if (strcmp(name, name2) != 0)
+        return brw_fail("column %u is '%.*s', and in %s it is '%.*s'%s", col, shown(name), name, where2, shown(name2), name2,
+                        shown(name) == shown(name2) && memcmp(name, name2, (size_t)shown(name)) == 0 ? ": the names differ behind that" : "");
+    if (n == format_len(format2) && memcmp(format, format2, n) == 0) return 0;
+    return brw_fail("column '%.*s' is %s, and in %s it is %s", shown(name), name, type_name(format, a, sizeof a), where2, type_name(format2, b, sizeof b));
 }
 
 /* Files of one table have the same columns, in the same order and of the same types. */
@@ -602,15 +622,12 @@ static int open_chunk(const brw_file *f, uint32_t rg, uint32_t col, brw_chunk *c
 }
 
 /* Say in the error where it happened. The number tells columns with the same name apart. */
-#define NAME_SHOWN 80
 static void locate_error(const brw_file *f, uint32_t rg, uint32_t col)
 {
     char why[160];
     const char *name = brw_file_col(f, col)->name;
-    size_t shown = brw_min(strlen(name), NAME_SHOWN);
-    while (shown > 0 && inside_char(name[shown])) shown--;
     snprintf(why, sizeof why, "%s", brw_last_error());
-    brw_fail("%s: column %u '%.*s', row group %u: %s", f->path, col, (int)shown, name, rg, why);
+    brw_fail("%s: column %u '%.*s', row group %u: %s", f->path, col, shown(name), name, rg, why);
 }
 
 static _Atomic(opened *) *slot_of(brw_file *f, uint32_t rg, uint32_t col) { return &f->slots[(size_t)rg * f->ncols + col]; }

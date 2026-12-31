@@ -494,14 +494,19 @@ static int out_chunk(brw_own *o, brw_file *f, uint32_t rg, uint32_t col, const p
 
 /* ---- the columns of a result ---- */
 
-/* What AUTO is for a column. When a chunk takes at most 2 bytes for each row, the rows share few strings.
+/* What AUTO is for a column. When a chunk takes at most 2 bytes for each row, the rows share few strings. A few
+ * rows cannot show that, so a group that is small beside the others counts only in the sum of all.
  * The footer has the size, so nothing is read for this. The text of a chunk of 4 MB is always shorter than
  * the 2 GB that a dictionary can have: zstd gives at most 256 times the bytes. */
 static uint8_t auto_layout(const brw_file *f, uint32_t col)
 {
-    for (uint32_t rg = 0; rg < brw_num_rgs(f); rg++)
-        if (brw_chunk_bytes(f, rg, col) > brw_min((size_t)brw_rg_rows(f, rg) * 2, 4 << 20)) return BRW_STR_VIEW;
-    return BRW_STR_DICT;
+    uint64_t all = 0;
+    for (uint32_t rg = 0; rg < brw_num_rgs(f); rg++) {
+        uint64_t bytes = brw_chunk_bytes(f, rg, col), rows = brw_rg_rows(f, rg);
+        if (bytes > 4 << 20 || (bytes > 2 * rows && rows > brw_rg_size(f) / 16)) return BRW_STR_VIEW;
+        all += bytes;
+    }
+    return all > 2 * brw_num_rows(f) ? BRW_STR_VIEW : BRW_STR_DICT;
 }
 
 /* Copy the list of columns, or make one of all of them. `layout` gets the layout of each, if it has strings.
@@ -656,13 +661,15 @@ static void column_task(void *ctx, size_t task, int worker)
     if (!t->bad && t->rows.m) scan_column(s, t, task % (size_t)s->ncols, worker);
 }
 
+#define SMALL_GROUP 65536      /* see size_window */
+
 /* Filter the next row groups that the zone maps do not rule out. */
 static void fill_window(scan *s)
 {
     s->at = s->ready = s->filled = 0;
     for (size_t rows = 0; s->next < brw_num_rgs(s->f) && s->filled < s->nslots && rows < s->most; s->next++) {
         if (brw_filter_zone(&s->filter, &s->work[0], s->next) == 0) continue;
-        rows += brw_rg_rows(s->f, s->next);
+        rows += brw_min(brw_rg_rows(s->f, s->next), SMALL_GROUP);
         slot *t = &s->slots[s->filled++];
         t->rg = s->next;
         for (int32_t i = 0; i < s->ncols; i++) t->kids[i].release = NULL;
@@ -678,7 +685,7 @@ static void fill_window(scan *s)
 static void decode_some(scan *s)
 {
     s->first = s->ready;
-    for (size_t rows = 0; s->ready < s->filled && rows < s->enough; s->ready++) rows += s->slots[s->ready].rows.m;
+    for (size_t rows = 0; s->ready < s->filled && rows < s->enough; s->ready++) rows += brw_min(s->slots[s->ready].rows.m, SMALL_GROUP);
     brw_parallel(s->nthreads, (s->ready - s->first) * (size_t)s->ncols, column_task, s);
 }
 
@@ -755,17 +762,17 @@ static void stream_release(struct ArrowArrayStream *st)
 
 /* Decode so many rows in one go that each thread has 16 columns to do, but no more: memory that the
  * caller gives back is used again, and fresh pages are slow. A filter may leave few rows, so with
- * one the window is larger. Many files may have small row groups. Then more of them are in the window. */
-#define SMALL_GROUP 65536
+ * one the window is larger. Many files may have small row groups. Then more of them are in the window: as many as
+ * have the rows of so many groups with SMALL_GROUP rows. A larger group counts like one of these. */
 static void size_window(scan *s)
 {
     size_t threads = (size_t)s->workers, most = threads == 1 ? 1 : 2 * threads;
     size_t groups = brw_min(16 * threads / brw_max((size_t)s->ncols, 1) + 1, most), nrgs = brw_max(brw_num_rgs(s->f), 1);
-    size_t size = brw_max(brw_num_rows(s->f) / nrgs, 1024), larger = brw_max(brw_rg_size(s->f), brw_min(SMALL_GROUP, brw_num_rows(s->f)));
-    s->enough = groups * larger;
+    size_t size = brw_max(brw_num_rows(s->f) / nrgs, 1024);
+    s->enough = groups * SMALL_GROUP;
     if (!brw_filter_none(&s->filter)) groups = most;
-    s->most = groups * larger;
-    s->nslots = brw_min(groups * brw_max(larger / size, 1), nrgs);
+    s->most = groups * SMALL_GROUP;
+    s->nslots = brw_min(groups * brw_max(SMALL_GROUP / size, 1), nrgs);
 }
 
 static int scan_memory(scan *s)

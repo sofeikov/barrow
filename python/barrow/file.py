@@ -4,6 +4,7 @@ import ctypes as C
 import glob
 import operator
 import os
+import re
 from array import array
 from collections.abc import Iterable
 from functools import cached_property
@@ -40,7 +41,7 @@ class File:
     """
 
     def __init__(self, path, *, verify: bool = True):
-        self._file = None
+        self._file, self._verify = None, verify
         self._columns: dict[str, tuple[int, Type]] = {}
         self._stats = None
         self.paths = _paths(path)
@@ -58,8 +59,12 @@ class File:
             lib.brw_close(file)
 
     def __del__(self): self.close()
+    def __reduce__(self): return File._again, (self.paths, self._verify)       # a copy, also in another process, opens the files itself
     def __enter__(self): return self
     def __exit__(self, *error): self.close()
+
+    @staticmethod
+    def _again(paths: list[str], verify: bool) -> "File": return File(paths, verify=verify)
 
     def __repr__(self):
         files = f"{len(self.paths)} files, " if len(self.paths) > 1 else ""
@@ -276,9 +281,14 @@ class Scan:
             raise BarrowError(str(e)) from None
 
 
+_UNFINISHED = re.compile(r"\.\d+-\d+\.tmp$")          # the end of the names that writers use until a file is complete
+
+
 def _paths(given) -> list[str]:
     """All files that a path, a pattern or a list of these stands for."""
     if not isinstance(given, (str, bytes, os.PathLike)):
+        if not isinstance(given, Iterable) or hasattr(given, "read"):
+            raise TypeError(f"expected a path, a pattern or a list of these, and not {type(given).__name__}")
         paths = [p for one in given for p in _paths(one)]
         if not paths:
             raise ValueError("a table needs one file or more, and the list is empty")
@@ -286,7 +296,9 @@ def _paths(given) -> list[str]:
     path = os.fsdecode(given)
     if not glob.has_magic(path) or os.path.lexists(path):       # a file may have a * in its name
         return [path]
-    found = sorted(p for p in glob.glob(path, recursive=True) if not os.path.isdir(p))
+    found = sorted(p for p in glob.glob(path, recursive=True) if not _UNFINISHED.search(p) and not os.path.isdir(p))
+    if "**" in path:            # it goes through links to folders as well, and may find a file in several ways
+        found = sorted({os.path.realpath(p): p for p in reversed(found)}.values())
     if not found:
         raise FileNotFoundError(f"no file matches {path}")
     return found
@@ -296,7 +308,8 @@ def open(path, *, verify: bool = True) -> File:
     """Open a barrow file, or several files as one table.
 
     path       of one file, or a pattern such as "logs/*.brw", or a list of these. A pattern stands for all files that match,
-               sorted by their paths: * is any part of a name, ? one character, [ab] one of these, and ** any folders.
+               sorted by their paths: * is any part of a name, ? one character, [ab] one of these, and ** any folders. It leaves
+               out names that begin with a dot, and files that write_table or append_table has not finished yet.
                The rows of the table are those of the first file, then those of the second one, and so on. All files must have
                the same columns, in the same order and of the same types
     verify     compare a column chunk with its checksum before its first use. Without it, damage to

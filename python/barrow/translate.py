@@ -152,7 +152,7 @@ class _Query:
         for name, x in given.items():
             if _folded(name) in map(_folded, out):
                 raise ValueError(f"two tables have the name {name}: DuckDB does not tell upper and lower case apart")
-            if isinstance(x, (str, os.PathLike, list, tuple)):
+            if isinstance(x, (str, bytes, os.PathLike, list, tuple)):
                 x = open(x)
                 self.opened.append(x)
             out[name] = Dataset(x, threads=self.threads) if isinstance(x, File) else x

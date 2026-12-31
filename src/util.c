@@ -72,7 +72,8 @@ struct brw_arena_block {
     size_t used, cap;
 };
 #define ARENA_HEAD 64          /* the block's own fields, padded so that the memory after it is aligned */
-#define ARENA_BLOCK 65536      /* smallest block */
+#define ARENA_BLOCK 65536      /* the size that blocks grow to */
+#define ARENA_FIRST 1024       /* A table of many small files has very many small chunks, and each has an arena */
 
 void *brw_alloc_raw(brw_arena *a, size_t bytes)
 {
@@ -83,7 +84,8 @@ void *brw_alloc_raw(brw_arena *a, size_t bytes)
     size_t need = (bytes + 63) & ~(size_t)63;
     brw_arena_block *b = a->head;
     if (!b || b->cap - b->used < need) {
-        size_t cap = need > ARENA_BLOCK / 4 ? need : ARENA_BLOCK;
+        size_t cap = brw_min(brw_max(b ? 2 * b->cap : ARENA_FIRST, 2 * need), ARENA_BLOCK);
+        if (need > ARENA_BLOCK / 4) cap = need;
         void *mem;
         if (posix_memalign(&mem, 64, ARENA_HEAD + cap) != 0) {
             brw_fail("out of memory for %zu bytes", cap);

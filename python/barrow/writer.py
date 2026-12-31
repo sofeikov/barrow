@@ -4,7 +4,7 @@ import ctypes as C
 import errno
 import itertools
 import os
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 
 import pyarrow as pa
 
@@ -38,7 +38,11 @@ def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disabl
         raise ValueError(f"rg_rows is {rg_rows}; it must be positive")
     opts, named = _options(rg_rows, max_depth, disable, threads, text)
     schema, groups = _row_groups(data, rg_rows)
-    _write_all(_open(lib.brw_writer_open, path, schema, opts, named), groups)
+
+    def start(writer):
+        writer.value = _with_schema(lib.brw_writer_open, schema, opts, named, _path(path))
+        return groups
+    _write_all(start)
 
 
 def append_table(data, path, *, max_depth: int = 2, disable: Iterable[str] = (), threads: int = 0, text: str | Mapping[str, str] = "fast") -> None:
@@ -46,11 +50,13 @@ def append_table(data, path, *, max_depth: int = 2, disable: Iterable[str] = (),
 
     `data` can be what write_table takes. It must have the columns of the file, in the same order and of the same types:
     `table.cast(bw.open(path).schema)` may help. The file keeps its rg_rows. It does not keep the other options, so give
-    the same as in write_table. Then the result is the file that write_table makes of all rows at once.
+    the same as in write_table. Then the result is the file that write_table makes of all rows at once. (With zstd, the number of its
+    version may be higher, when only the old last rows needed it.)
 
     The new file takes the place of the old one when all of it is written. Until then, and after an error, the old one stays as it
     was. Who has it open keeps the rows that it had, and has to open it again to see the new ones. When several threads or processes
-    add rows to one file, they do it one after the other.
+    add rows to one file, they do it one after the other. So `data` must not come from a generator that adds rows to the same file: that
+    would wait for itself.
 
     All full row groups stay as they are, and only the last one is written again. So for few rows this costs as much as writing
     131,072. For rows that come in many small portions, collect some first, or write each portion into a file of its own
@@ -59,21 +65,23 @@ def append_table(data, path, *, max_depth: int = 2, disable: Iterable[str] = (),
     opts, named = _options(0, max_depth, disable, threads, text)
     schema, batches = _batches(data)
     tail, tail_schema = ArrowArray(), ArrowSchema()
-    while True:
-        try:
-            writer = _open(lib.brw_writer_append, path, schema, opts, named, C.byref(tail), C.byref(tail_schema))
-            break
-        except BarrowError as error:        # a signal came while it waited for another writer: Python handles it here, and it waits again
-            if not str(error).endswith(f"it cannot be locked: {os.strerror(errno.EINTR)}"):
-                raise
-    _write_all(writer, _behind(writer, tail, tail_schema, schema, batches))
 
-
-def _behind(writer, tail: ArrowArray, tail_schema: ArrowSchema, schema: pa.Schema, data: pa.Table | pa.RecordBatchReader) -> Iterator[pa.RecordBatch]:
-    """Row groups of the last rows of the old file and the new ones. A generator, so that `_write_all` takes care of every error."""
-    last = pa.RecordBatch._import_from_c(C.addressof(tail), C.addressof(tail_schema))
-    batches = data.to_batches() if isinstance(data, pa.Table) else data
-    yield from _of_stream(itertools.chain([last], batches), schema, lib.brw_writer_rg_size(writer))
+    def start(writer):
+        while True:
+            try:
+                _with_schema(lib.brw_writer_append, schema, opts, named, C.byref(writer), _path(path), after=(C.byref(tail), C.byref(tail_schema)))
+                break
+            except BarrowError as error:        # a signal came while it waited for another writer: Python handles it here, and it waits again
+                if not str(error).endswith(f"it cannot be locked: {os.strerror(errno.EINTR)}"):
+                    raise
+        last = pa.RecordBatch._import_from_c(C.addressof(tail), C.addressof(tail_schema))
+        rows = batches.to_batches() if isinstance(batches, pa.Table) else batches
+        return _of_stream(itertools.chain([last], rows), schema, lib.brw_writer_rg_size(writer))
+    try:
+        _write_all(start)
+    finally:
+        release(tail)
+        release(tail_schema)
 
 
 def _options(rg_rows: int, max_depth: int, disable: Iterable[str], threads: int, text: str | Mapping[str, str]) -> tuple[WriteOpts, dict[str, int] | None]:
@@ -85,7 +93,11 @@ def _options(rg_rows: int, max_depth: int, disable: Iterable[str], threads: int,
     return opts, None
 
 
-def _open(function, path, schema: pa.Schema, opts: WriteOpts, named: dict[str, int] | None, *more):
+def _path(path) -> bytes:
+    return c_text(os.fsencode(path))
+
+
+def _with_schema(function, schema: pa.Schema, opts: WriteOpts, named: dict[str, int] | None, *before, after=()):
     if named is not None:
         opts.col_text = (C.c_int32 * len(schema))(*_of_columns(named, schema))
     for name in schema.names:
@@ -93,19 +105,24 @@ def _open(function, path, schema: pa.Schema, opts: WriteOpts, named: dict[str, i
     exported = ArrowSchema()
     schema._export_to_c(C.addressof(exported))
     try:
-        return function(c_text(os.fsencode(path)), C.byref(exported), C.byref(opts), *more)
+        return function(*before, C.byref(exported), C.byref(opts), *after)
     finally:
         release(exported)
 
 
-def _write_all(writer, groups: Iterable[pa.RecordBatch]) -> None:
+def _write_all(start: Callable[[C.c_void_p], Iterable[pa.RecordBatch]]) -> None:
+    """`start` puts a writer into its argument and gives the row groups to write.
+
+    Ctrl-C may come at any moment, also in a call of the library, and is raised right after it. What the call returns is lost then.
+    A writer that is lost would keep its lock on the file, and everybody who adds rows to it would wait for ever."""
+    writer, close = C.c_void_p(), lib.brw_writer_close
     try:
-        for batch in groups:
+        for batch in start(writer):
             _write(writer, batch)
     except BaseException:
         lib.brw_writer_abort(writer)
         raise
-    lib.brw_writer_close(writer)
+    close(writer)
 
 
 def _write(writer, batch: pa.RecordBatch) -> None:
@@ -186,7 +203,7 @@ def _decoded(t: pa.DataType) -> pa.DataType:
     """The type in which a column of this type goes to the library."""
     if pa.types.is_dictionary(t):
         t = _NOT_VIEWS.get(t.value_type, t.value_type)
-    return _WIDE.get(t, t)
+    return t if isinstance(t, pa.BaseExtensionType) else _WIDE.get(t, t)      # some of these types have no hash
 
 
 def _is_text(t: pa.DataType) -> bool:

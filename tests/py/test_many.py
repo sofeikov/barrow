@@ -3,9 +3,11 @@
 The other tests check many files, too, when they run with `--split`. Here is a part of them, and what only many files have. A file
 that grew must have the same bytes as one that was written at once."""
 
+import copy
 import fcntl
 import multiprocessing
 import os
+import pickle
 import random
 import signal
 import subprocess
@@ -98,12 +100,59 @@ def test_paths(logs, given, want):
         assert f.take(range(f.num_rows))["name"].to_pylist() == want.split()
 
 
+def test_links(logs):
+    """With **, a file counts once, also when there are several ways to it."""
+    os.symlink("old", "logs/new")
+    os.symlink(".", "logs/old/self")
+    assert bw.open("logs/**/c.brw").paths == ["logs/new/c.brw"] == bw.open("logs/**/**/c.brw").paths
+    assert bw.open("logs/*/c.brw").paths == ["logs/new/c.brw", "logs/old/c.brw"]
+
+
+def test_unfinished_files(logs):
+    """A pattern may match the file that a writer is making. It is not a part of the table yet."""
+    os.mkdir("new")
+    for i in range(2):
+        bw.write_table(pa.table({"x": range(5000)}), f"new/{i}.brw", rg_rows=1024)
+    seen = []
+
+    def rows():
+        for k in range(3):
+            yield pa.record_batch({"x": range(k * 1000, 2000)})
+            assert len(os.listdir("new")) == 3 and not any(".tmp" in p for p in seen)
+            seen.extend(bw.open("new/*").paths + bw.open(["new/**"]).paths)
+    bw.append_table(pa.RecordBatchReader.from_batches(pa.schema({"x": pa.int64()}), rows()), "new/1.brw")
+    assert seen == ["new/0.brw", "new/1.brw"] * 6 and bw.open("new/*").num_rows == 13_000
+
+
 def test_no_files(logs):
     for given, error in (("logs/z*.brw", FileNotFoundError), ([], ValueError), (["logs/a.brw", "none/*"], FileNotFoundError), (["logs/a.brw", "logs/none.brw"], BarrowError), (["logs/a.brw", 3], TypeError)):
         with pytest.raises(error):
             bw.open(given)
         with pytest.raises(error):
             bw.sql("SELECT count(*) FROM t", t=given)
+
+
+def test_wrong_arguments(logs):
+    with open("logs/a.brw", "rb") as file, bw.open("logs/a.brw") as f:
+        for x, name in ((5, "int"), (None, "NoneType"), (file, "BufferedReader"), (f, "File"), ([f], "File")):
+            with pytest.raises(TypeError, match=f"expected a path, a pattern or a list of these, and not {name}"):
+                bw.open(x)
+    assert bw.sql("SELECT count(*) AS n FROM t", t=b"logs/[ab].brw").to_pydict() == {"n": [2]}
+
+
+def test_copies(logs):
+    """A copy is a file of its own, and closing one does not close the other."""
+    f = bw.open(["logs/a.brw", "logs/b.brw"], verify=False)
+    for copied in (copy.copy(f), copy.deepcopy(f), pickle.loads(pickle.dumps(f))):
+        assert copied.paths == f.paths and copied._verify is False
+        copied.close()
+        assert f.query([bw.count()])["count"].to_pylist() == [2]
+    with multiprocessing.get_context("spawn").Pool(1) as pool:
+        assert pool.apply(count_of, (f,)) == 2
+
+
+def count_of(f) -> int:
+    return f.query([bw.count()])["count"][0].as_py()
 
 
 def test_names_of_a_table(logs):
@@ -141,6 +190,15 @@ def test_files_that_do_not_fit(tmp_path):
         with pytest.raises(BarrowError, match=why.replace("it has ", "")):
             bw.append_table(other, tmp_path / "a.brw")
         assert (tmp_path / "a.brw").read_bytes() == before and sorted(os.listdir(tmp_path)) == ["a.brw", "b.brw"]
+
+
+def test_long_names(tmp_path):
+    """The message is cut between two characters, and says so when the difference comes later."""
+    for i, end in enumerate("ab"):
+        bw.write_table(pa.table({"x" + "ü" * 50 + end: [1]}), tmp_path / f"{i}.brw")
+    name = "x" + "ü" * 39
+    with pytest.raises(BarrowError, match=f"column 0 is '{name}', and in .* it is '{name}': the names differ behind that$"):
+        bw.open(tmp_path / "?.brw")
 
 
 def test_zone_maps_leave_out_files(tmp_path):
@@ -272,6 +330,50 @@ def test_an_error_on_the_way(tmp_path):
     assert sorted(os.listdir(tmp_path)) == ["t.brw", "text"]
 
 
+class Meters(pa.ExtensionType):
+    def __init__(self): super().__init__(pa.int64(), "test.meters")
+    def __arrow_ext_serialize__(self): return b""
+    @classmethod
+    def __arrow_ext_deserialize__(cls, storage, data): return cls()
+
+
+def test_extension_types(tmp_path):
+    """Those of a user have no hash."""
+    table = pa.table({"x": pa.ExtensionArray.from_storage(Meters(), pa.array([1, None]))})
+    bw.write_table(table, tmp_path / "t.brw")
+    bw.append_table(table, tmp_path / "t.brw")
+    assert bw.open(tmp_path / "t.brw").scan().to_arrow()["x"].to_pylist() == [1, None, 1, None]
+
+
+def test_the_file_is_gone(tmp_path):
+    path = tmp_path / "t.brw"
+    for change, why in ((os.remove, "it was removed or renamed"), (lambda p: bw.write_table(pa.table({"x": [7]}), p), "another file took its place")):
+        bw.write_table(pa.table({"x": [1]}), path)
+
+        def rows():
+            yield pa.record_batch({"x": [2]})
+            change(path)
+        with pytest.raises(BarrowError, match=f"t.brw: {why} while rows were added to it"):
+            bw.append_table(pa.RecordBatchReader.from_batches(pa.schema({"x": pa.int64()}), rows()), path)
+        assert os.listdir(tmp_path) == ([] if change is os.remove else ["t.brw"])
+    assert bw.open(path).scan().to_arrow()["x"].to_pylist() == [7]
+
+
+def test_owner(tmp_path):
+    """The group stays, as others may have the right to read the file by it."""
+    path = tmp_path / "t.brw"
+    bw.write_table(pa.table({"x": [1]}), path)
+    groups = [g for g in os.getgroups() if g != path.stat().st_gid]
+    if not groups:
+        pytest.skip("this user has one group only")
+    os.chown(path, -1, groups[0])
+    os.chmod(path, 0o640)
+    before = path.stat()
+    bw.append_table(pa.table({"x": [2]}), path)
+    after = path.stat()
+    assert (after.st_uid, after.st_gid, after.st_mode, bw.open(path).num_rows) == (before.st_uid, groups[0], before.st_mode, 2) and after.st_ino != before.st_ino
+
+
 def test_links_and_modes(tmp_path):
     path, link = tmp_path / "t.brw", tmp_path / "link.brw"
     bw.write_table(pa.table({"x": [1]}), path)
@@ -362,6 +464,31 @@ def test_signals(tmp_path):
         for s, handler in before.items():
             signal.signal(s, handler)
     assert bw.open(path).num_rows == 2 and os.listdir(tmp_path) == ["t.brw"]
+
+
+def test_interrupts(tmp_path):
+    """Ctrl-C at any moment leaves no lock and no file behind."""
+    path, r, done = tmp_path / "t.brw", random.Random(1), 0
+    table = pa.table({f"c{i}": np.random.default_rng(i).integers(0, 1 << 40, 60_000) for i in range(20)})
+    bw.write_table(table, path)
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        for _ in range(150):
+            timer = threading.Timer(r.random() * 0.004, signal.pthread_kill, (threading.main_thread().ident, signal.SIGINT))
+            try:
+                timer.start()
+                bw.append_table(table.slice(0, 1), path)
+                timer.join()
+                time.sleep(0.01)            # it may come after the end
+            except KeyboardInterrupt:
+                done += 1
+            assert os.listdir(tmp_path) == ["t.brw"]
+            with open(path, "rb+") as file:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        signal.signal(signal.SIGINT, before)
+    assert done == 150 and bw.open(path).num_rows < 60_150
+    bw.open(path).verify()
 
 
 @pytest.mark.filterwarnings("ignore:.*fork:DeprecationWarning")

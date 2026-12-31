@@ -116,17 +116,22 @@ brw_writer *brw_writer_open(const char *path, const struct ArrowSchema *schema, 
  *
  * Every row group but the last is full, so a last one that is not full has to be written anew. `tail` gets its rows and
  * `tail_schema` its columns, and the caller writes them first, together with the new rows. Without such rows, `tail` has the
- * length 0. Example: a file of 250,000 rows with groups of 100,000 gives the last 50,000 in `tail`. The caller then writes groups
- * of 100,000 from these and the new rows. brw_writer_close refuses to make a file that has fewer rows than before.
+ * length 0. Example: a file of 300,000 rows with groups of 131,072 gives the last 37,856 in `tail`. The caller then writes groups
+ * of 131,072 from these and the new rows. brw_writer_close refuses to make a file that has fewer rows than before.
+ * Text in `tail` always has the layout of views, "vu" or "vz". So give a `schema` with views, or change the layout before you write it.
  *
  * As with a new file, all is written next to `path`, and takes its place in brw_writer_close. Until then, and after
  * brw_writer_abort, the old file is there as it was. Whoever has it open keeps the old rows. Its full row groups are not read or
  * encoded again. Their bytes are copied, or shared with the old file where the file system can do that, as APFS, XFS and Btrfs can.
  *
  * Two of these for one path go one after the other: the second one waits here until the first is closed. So a thread that has
- * one must not open another one for the same path. A signal can end this waiting with an error (EINTR). brw_writer_close gives an error if somebody else has put another file at `path` meanwhile. */
-brw_writer *brw_writer_append(const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts,
-                              struct ArrowArray *tail, struct ArrowSchema *tail_schema);
+ * one must not open another one for the same path. A signal can end this waiting with an error (EINTR). brw_writer_close gives an error if
+ * the file at `path` is another one by then.
+ *
+ * `w` gets the writer, or NULL after an error. It is not the result, so that a caller who is interrupted in this call still
+ * has it. The new file keeps the owner, the group and the mode of the old one, as far as this process may set them. */
+int brw_writer_append(brw_writer **w, const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts,
+                      struct ArrowArray *tail, struct ArrowSchema *tail_schema);
 
 uint32_t brw_writer_rg_size(const brw_writer *w);              /* rows in every group but the last */
 

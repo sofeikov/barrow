@@ -135,7 +135,7 @@ static int create_tmp(brw_writer *w, bool *cloned)
     do {
         snprintf(w->tmp, cap, "%s.%ld-%u.tmp", w->path, (long)getpid(), k++);
 #ifdef __APPLE__
-        *cloned = w->old >= 0 && fclonefileat(w->old, AT_FDCWD, w->tmp, CLONE_NOOWNERCOPY) == 0;
+        *cloned = w->old >= 0 && fclonefileat(w->old, AT_FDCWD, w->tmp, CLONE_NOOWNERCOPY | CLONE_ACL) == 0;
 #endif
         fd = open(w->tmp, *cloned ? O_WRONLY | O_CLOEXEC : O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
     } while (fd < 0 && !*cloned && errno == EEXIST);
@@ -254,13 +254,25 @@ static int take_tail(const brw_writer *w, const brw_full *old, struct ArrowArray
     return bad;
 }
 
+/* The new file gets the owner, the group and the mode of the old one. When this process may not give it to that group, the
+ * group that it has gets no right that the others do not have. */
+static int same_rights(int old, int new)
+{
+    struct stat a, b;
+    if (fstat(old, &a)) return -1;
+    if (fchown(new, a.st_uid, a.st_gid) && fchown(new, (uid_t)-1, a.st_gid)) errno = 0;     /* only the owner of the system may do all of this */
+    if (fstat(new, &b)) return -1;
+    mode_t mode = a.st_mode & 07777;
+    if (a.st_gid != b.st_gid) mode &= 0707 | (mode & 07) << 3;
+    return fchmod(new, mode);
+}
+
 /* Start with the full row groups of the old file. */
 static int keep_full(brw_writer *w, const brw_full *old)
 {
     bool cloned = false;
-    struct stat st;
     if (create_tmp(w, &cloned)) return -1;
-    if (fstat(w->old, &st) || fchmod(fileno(w->out), st.st_mode & 07777)) return brw_fail("%s: %s", w->tmp, strerror(errno));
+    if (same_rights(w->old, fileno(w->out))) return brw_fail("%s: %s", w->tmp, strerror(errno));
     if (!cloned) {
         if (put(w, old->bytes, old->end)) return -1;
     } else if (ftruncate(fileno(w->out), (off_t)old->end) || fseeko(w->out, (off_t)old->end, SEEK_SET)) {
@@ -291,11 +303,13 @@ static int start_old(brw_writer *w, const char *path, const brw_write_opts *o, s
     return bad;
 }
 
-brw_writer *brw_writer_append(const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts,
-                              struct ArrowArray *tail, struct ArrowSchema *tail_schema)
+int brw_writer_append(brw_writer **out, const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts,
+                      struct ArrowArray *tail, struct ArrowSchema *tail_schema)
 {
     brw_writer *w = writer_new();
-    return !w || (writer_init(w, schema, opts) == 0 && start_old(w, path, opts, tail, tail_schema) == 0) ? w : writer_failed(w);
+    if (w && (writer_init(w, schema, opts) || start_old(w, path, opts, tail, tail_schema))) w = writer_failed(w);
+    *out = w;
+    return w ? 0 : -1;
 }
 
 /* ---- from Arrow to one array of values ---- */
@@ -752,7 +766,8 @@ static int finish(brw_writer *w)
     int closed = fclose(w->out);
     w->out = NULL;
     if (closed != 0) return brw_fail("%s: %s", w->tmp, strerror(errno));
-    if (w->old >= 0 && !same_file(w->old, w->path)) return brw_fail("%s: another file took its place while rows were added to it", w->path);
+    if (w->old >= 0 && !same_file(w->old, w->path))
+        return brw_fail("%s: %s while rows were added to it", w->path, access(w->path, F_OK) ? "it was removed or renamed" : "another file took its place");
     if (rename(w->tmp, w->path) != 0) return brw_fail("%s: %s", w->path, strerror(errno));
     return 0;
 }

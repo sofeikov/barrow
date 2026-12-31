@@ -607,7 +607,8 @@ static brw_writer *append_rows(const column *cols, size_t ncols, size_t from, si
     struct ArrowArray tail;
     struct ArrowSchema tail_schema;
     schema s = make_schema(cols, ncols);
-    brw_writer *w = brw_writer_append(PATH, &s.root, o, &tail, &tail_schema);
+    brw_writer *w;
+    CHECK(brw_writer_append(&w, PATH, &s.root, o, &tail, &tail_schema) == (w ? 0 : -1), "the result is wrong");
     schema_free(&s);
     if (!w) return NULL;
     CHECK(brw_writer_rg_size(w) == rg_rows && (size_t)tail.length == from % rg_rows && tail.n_children == (int64_t)ncols && tail_schema.n_children == (int64_t)ncols,
@@ -691,8 +692,8 @@ static void test_append_errors(void)
     struct ArrowArray tail;
     struct ArrowSchema tail_schema;
     schema s = make_schema(c, 3);
-    brw_writer *w = brw_writer_append(PATH, &s.root, NULL, &tail, &tail_schema);
-    NEED(w && tail.length == 452, "%s", brw_last_error());
+    brw_writer *w;
+    NEED(brw_writer_append(&w, PATH, &s.root, NULL, &tail, &tail_schema) == 0 && tail.length == 452, "%s", brw_last_error());
     tail.release(&tail);
     tail_schema.release(&tail_schema);
     struct ArrowArray batch = make_batch(c, 3, 2500, 100, 0);
@@ -725,7 +726,7 @@ static void test_append_errors(void)
     }
     CHECK(unfinished() == 0, "%zu files", unfinished());
     unlink(PATH);
-    CHECK(!brw_writer_append(PATH, &s.root, NULL, &tail, &tail_schema) && error_has("No such file"), "%s", brw_last_error());
+    CHECK(brw_writer_append(&w, PATH, &s.root, NULL, &tail, &tail_schema) == -1 && !w && error_has("No such file"), "%s", brw_last_error());
     schema_free(&s);
     free(old);
     for (int i = 0; i < 3; i++) column_free(&c[i]);
@@ -738,8 +739,8 @@ static void add_task(void *ctx, size_t task, int worker)
     struct ArrowArray tail;
     struct ArrowSchema tail_schema;
     schema s = make_schema(c, 1);
-    brw_writer *w = brw_writer_append(PATH, &s.root, &(brw_write_opts){ .max_depth = -1, .nthreads = 1 }, &tail, &tail_schema);
-    NEED(w, "%s", brw_last_error());
+    brw_writer *w;
+    NEED(brw_writer_append(&w, PATH, &s.root, &(brw_write_opts){ .max_depth = -1, .nthreads = 1 }, &tail, &tail_schema) == 0, "%s", brw_last_error());
     /* The old rows and one more, a one. */
     int64_t v[1024];
     size_t n = (size_t)tail.length;
@@ -784,6 +785,8 @@ static void test_many_errors(void)
         { "s", "u", 2, NULL }, { "S", "u", 2, "column 1 is 'S', and in " }, { "s", "z", 2, "column 's' is binary, and in " }, { "s", "u", 1, "it has 1 columns, and " },
         { "s", "d:9,2,32", 2, "column 's' is decimal32(9, 2), and in " }, { "s", "tDm", 2, "column 's' is duration[ms], and in " },
     };
+    CHECK(brw_same_column(0, "p", "d:15,2,128", "p", "d:15,2", "x") == 0 && brw_same_column(0, "p", "d:9,2", "p", "d:9,2,128", "x") == 0, "%s", brw_last_error());
+    CHECK(brw_same_column(0, "p", "d:15,2,64", "p", "d:15,2", "x") && brw_same_column(0, "p", "d:38,128", "p", "d:38", "x"), "other decimals");
     for (size_t i = 0; i < sizeof OTHERS / sizeof *OTHERS; i++) {
         column b[2] = { random_column("l", "n", 2000, KIND_WIDE, 0), random_column(OTHERS[i].format, OTHERS[i].name, 2000, KIND_SMALL, 1) };
         write_file(b, OTHERS[i].ncols, 2000, &o, false);

@@ -40,7 +40,7 @@ def sql(text: str, tables: dict | None = None, *, threads: int = 0, engine: str 
     DuckDB reads the text. If barrow's own engine can answer the query, it does. If not, DuckDB answers it over
     bw.dataset. Values, names and types are those of DuckDB in both cases, and `explain` tells who answers.
 
-    tables     by their names in the query, as a dict or as keywords: what bw.open takes, open Files, or bw.dataset. Tables of
+    tables     by their names in the query, as a dict or as keywords: paths, patterns, lists of these, open Files, or bw.dataset. Tables of
                pyarrow, polars or pandas work too, and then DuckDB answers. A name that ends in .brw is a path or a pattern itself
     threads    of the two engines; 0 takes all performance cores in barrow and all cores in DuckDB
     engine     "barrow" raises an error in place of a query by DuckDB, and "duckdb" never asks barrow's engine
