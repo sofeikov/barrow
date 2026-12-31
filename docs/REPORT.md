@@ -345,21 +345,57 @@ New rows for the file with all 4,000,000 rows, in ms on the M1 Pro with APFS:
 
 ## Joins of several tables
 
-The [Star Schema Benchmark](https://www.cs.umb.edu/~poneil/StarSchemaB.PDF) has 13 queries. Each joins a table of 6 million order lines with one to four smaller tables: days, customers, suppliers and parts. `bench/ssb.py` makes the data itself, after the published description. So these are not the rows of the official generator, and the times cannot be compared with published ones. "barrow" is `bw.sql` on open files. DuckDB answers the same text, once on tables of its own in memory, and once on zstd Parquet files. All take 8 threads and give the same answers. The median of nine rounds counts, in ms:
+The [Star Schema Benchmark](https://www.cs.umb.edu/~poneil/StarSchemaB.PDF) has 13 queries. Each joins a table of 6 million order lines with one to four smaller tables: days, customers, suppliers and parts. `bench/ssb.py` makes the data itself, after the published description. So these are not the rows of the official generator, and the times cannot be compared with published ones. "barrow" is `bw.sql` on open files. DuckDB answers the same text, once on tables of its own in memory, and once on zstd Parquet files. All take 8 threads and give the same answers. The median of nine rounds counts:
 
-@table@
+| ms, 8 threads | barrow | DuckDB's tables | zstd Parquet | x86-64: barrow | DuckDB's tables | zstd Parquet |
+|---|---|---|---|---|---|---|
+| 1.1 | 2.9 | 4.8 | 18.4 | 3.6 | 5.3 | 16.5 |
+| 1.2 | 2.1 | 4.2 | 16.9 | 2.8 | 4.4 | 14.8 |
+| 1.3 | 2.1 | 3.7 | 16.4 | 2.5 | 3.9 | 13.1 |
+| 2.1 | 4.7 | 7.7 | 26.4 | 5.8 | 7.5 | 23.3 |
+| 2.2 | 4.1 | 7.4 | 26.3 | 5.0 | 7.5 | 21.0 |
+| 2.3 | 3.9 | 5.7 | 22.9 | 5.1 | 5.7 | 19.4 |
+| 3.1 | 5.9 | 9.8 | 25.5 | 7.2 | 9.3 | 21.0 |
+| 3.2 | 4.1 | 6.2 | 20.1 | 4.8 | 6.2 | 18.3 |
+| 3.3 | 3.5 | 4.9 | 17.1 | 4.2 | 5.3 | 15.9 |
+| 3.4 | 3.1 | 4.7 | 14.0 | 4.0 | 4.9 | 12.5 |
+| 4.1 | 6.5 | 10.9 | 34.7 | 8.8 | 10.4 | 29.4 |
+| 4.2 | 7.5 | 11.8 | 34.8 | 8.0 | 11.4 | 29.5 |
+| 4.3 | 5.3 | 8.3 | 30.7 | 5.7 | 8.2 | 26.6 |
+| all 13 | 55.7 | 90.1 | 304 | 67.4 | 90.0 | 261 |
 
-@points@
+- **barrow is faster in all 13 queries.** On the M1 Pro, DuckDB takes 1.4x to 2.0x as long on tables of its own, and 4.3x to 8.0x on zstd Parquet. On the x86-64 desktop it is 1.1x to 1.6x, and 2.9x to 5.3x.
+- **The SQL text costs about 2 ms for each query.** DuckDB reads it and makes a plan, and barrow translates that. Through `f.query`, all 13 queries take 30 to 34 ms on the M1 Pro, and 55 to 58 as SQL.
+- **The five files have 109 MB**, and 182 as zstd Parquet.
+- **The times vary a little.** In six runs on the M1 Pro, one of them with an earlier version, the sum was 55 to 58 ms for barrow and 87 to 95 for DuckDB. On the x86-64 desktop, other programs ran at the same time. In eight runs it was 67 to 103 ms, and 90 to 140. For each computer, the table has a run of the present version in which DuckDB was among its fastest.
 
 Other kinds of joins, on a made-up table of 2 million rows, with 8 threads:
 
-@kinds@
+| ms | barrow | DuckDB on the barrow files | DuckDB's own tables |
+|---|---|---|---|
+| groups by a column of a table with 280 rows | 2.0 | 31 | 2.9 |
+| the same, and a second table with a filter | 2.2 | 41 | 4.7 |
+| the same as the first, as a `left join` | 2.0 | 30 | 7.8 |
+| groups by a column of a table with 100,000 rows | 4.8 | 50 | 7.9 |
+| the same, with a filter that leaves 1 of 72 of these rows | 1.5 | 15 | 2.8 |
+| a table that is joined to a joined one | 3.2 | 25 | 4.7 |
+| `sum(a.x * b.y)` | 2.3 | 8.5 | 7.9 |
+| `sum(case when b.y = … then a.x end)` | 2.9 | 9.6 | 8.4 |
+| `where x in (select …)` | 1.0 | 4.9 | 2.3 |
+| `where x not in (select …)` | 1.2 | 5.2 | 3.1 |
+| `where exists (…)` | 1.5 | 5.8 | 2.7 |
+| `where not exists (…)` | 1.8 | 5.9 | 3.5 |
+| `left join … where y is null` | 1.0 | 4.9 | 3.1 |
+| 280 rows `left join` the 2 million | DuckDB answers | 25 | 8.1 |
+| 100,000 rows `left join` the 2 million | DuckDB answers | 49 | 14 |
+
+- **A small table that is left joined to a large one is the weak place.** The large one must be in memory, and one thread of barrow builds the table that finds its rows. So `bw.sql` hands it to DuckDB, which reads the barrow file ([decision 146](DECISIONS.md)). On its own tables, DuckDB is more than three times as fast as that.
 
 `bench/ssb.py` measures the first table, and `bench/results/ssb.json` has its numbers. The second one is from single tries during the work.
 
 ## On x86-64
 
-All tables above are from the Apple M1 Pro. The same scripts ran on an x86-64 desktop with AVX2 and Linux, with the same versions of all programs. Other programs used little of it. The runs in this section are older than two changes: the default for long text was `text="auto"` (203 MB for ClickBench), and barrow did not compare checksums. They were not repeated. Only `bench/many.py` ran there with the present version. So do not compare these numbers directly with the tables above. With checksums, the means of all 33 were 1.8x and 1.5x: see "What checksums cost". New file handle, against DuckDB's own file:
+All tables above are from the Apple M1 Pro. The same scripts ran on an x86-64 desktop with AVX2 and Linux, with the same versions of all programs. Other programs used little of it. The runs in this section are older than two changes: the default for long text was `text="auto"` (203 MB for ClickBench), and barrow did not compare checksums. They were not repeated. Only `bench/many.py` and `bench/ssb.py` are newer. So do not compare these numbers directly with the tables above. With checksums, the means of all 33 were 1.8x and 1.5x: see "What checksums cost". New file handle, against DuckDB's own file:
 
 | Data | 1 thread | 8 threads |
 |---|---|---|

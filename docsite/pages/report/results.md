@@ -86,7 +86,7 @@ Both engines get the same SQL here, so the times have the planning in them. barr
 [% endfor %]
 | all 13 | [[ data.ssb.all.barrow | ms ]] | [[ data.ssb.all.duckdb | ms ]] | [[ data.ssb.all.parquet | ms ]] |
 
-barrow plans with the help of DuckDB, and that is about a third to a half of its time here. [Chapter 7](/report/engine/#more-than-two-tables) explains how it joins. The rows are made by [a program of this project](repo:bench/ssb.py) after the published description, and not by the official generator. So do not compare these times with those that others publish.
+barrow plans with the help of DuckDB. That takes about 2 ms for each query, which is more than 40% of its time for all 13. [Chapter 7](/report/engine/#more-than-two-tables) explains how it joins. The rows are made by [a program of this project](repo:bench/ssb.py) after the published description, and not by the official generator. So do not compare these times with those that others publish.
 
 ## From the disk
 
