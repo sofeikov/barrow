@@ -145,7 +145,7 @@ def check(seed: int, folder, large: bool = False) -> None:
     for _ in range(4):
         asked, sql = case.query()
         got = rows(case.files[0].query(**asked))
-        want = rows(case.con.execute(sql).to_arrow_table())
+        want = rows(case.con.sql(sql).to_arrow_table())
         assert got == want, f"seed {seed}: {sql}\n{asked}\n{len(got)} rows, not {len(want)}\n{got[:3]}\n{want[:3]}"
     for f in case.files:
         f.close()
