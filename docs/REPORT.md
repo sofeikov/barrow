@@ -314,17 +314,17 @@ The fast "open file" rows have a price: barrow keeps 97 MB of decompressed Click
 
 | ms, 8 threads | 1 file: open | new | DuckDB | 200 files: open | new | DuckDB | 2,000 files: open | new | DuckDB |
 |---|---|---|---|---|---|---|---|---|---|
-| `sum(fare)` by a text with 500 values | 2.3 | 3.5 | 7.6 | 2.9 | 7.6 | 17.9 | 13.6 | 48 | 123 |
-| count and average by a number, with a filter | 2.2 | 3.8 | 18.0 | 2.6 | 7.6 | 27 | 7.0 | 42 | 134 |
-| `sum(fare)` of one day | 0.5 | 1.0 | 1.8 | 0.5 | 4.8 | 12.6 | 1.2 | 33 | 109 |
-| `count(distinct id)`, all different | 23 | 23 | 38 | 29 | 33 | 44 | 30 | 63 | 138 |
-| the ten dearest trips | 0.9 | 1.8 | 8.9 | 0.8 | 4.7 | 17.2 | 1.6 | 33 | 125 |
-| 12,000 rows by a filter | 1.5 | 3.3 | 25 | 2.4 | 7.8 | 34 | 8.0 | 47 | 149 |
+| `sum(fare)` by a text with 500 values | 2.3 | 3.3 | 7.8 | 2.9 | 7.9 | 18.2 | 14.3 | 49 | 127 |
+| count and average by a number, with a filter | 2.1 | 3.5 | 17.1 | 2.6 | 7.5 | 27 | 7.0 | 42 | 136 |
+| `sum(fare)` of one day | 0.5 | 1.1 | 1.7 | 0.7 | 5.2 | 13.3 | 1.2 | 32 | 108 |
+| `count(distinct id)`, all different | 23 | 24 | 38 | 29 | 34 | 46 | 32 | 64 | 144 |
+| the ten dearest trips | 0.7 | 1.9 | 9.4 | 0.9 | 5.2 | 18.3 | 2.0 | 33 | 131 |
+| 12,000 rows by a filter | 1.6 | 3.5 | 26 | 2.6 | 8.0 | 35 | 8.2 | 47 | 153 |
 
 - **"open"** is `bw.sql` on a table that is open already. **"new"** has the pattern in the query, so it opens all files each time. **DuckDB** reads zstd Parquet files that are cut in the same way, also by a pattern, and keeps their footers in memory.
 - **With the pattern in the query, barrow is 1.3x to 7.5x as fast as DuckDB on Parquet** in this test. DuckDB's times include the planning of its SQL, and so do those of barrow.
-- **The number of files costs little until it is large.** To open one file takes 0.1 ms, 200 files 3.2 ms, and 2,000 files 31 ms. With 2,000 files, a row group has only 2,000 rows, and each needs a look at its own dictionaries. So on an open table the first query takes six times as long as on one file. With the opening, it is 14 times.
-- **Files that cannot have matching rows cost nothing but their footers.** One day is in 10 of the 2,000 files. The sum takes 1.2 ms on the open table, and 33 ms with the opening.
+- **The number of files costs little until it is large.** To open one file takes 0.1 ms, 200 files 3.3 ms, and 2,000 files 31 ms. With 2,000 files, a row group has only 2,000 rows, and each needs a look at its own dictionaries. So on an open table the first query takes six times as long as on one file. With the opening, it is 15 times.
+- **Files that cannot have matching rows cost nothing but their footers.** One day is in 10 of the 2,000 files. The sum takes 1.2 ms on the open table, and 32 ms with the opening.
 - **2,000 files are larger than one.** They have 43 MB and one file has 37, because each has its own dictionaries. zstd Parquet has 70 and 60 MB.
 - **On the x86-64 desktop, DuckDB counts different values faster.** `count(distinct id)` takes 70 to 91 ms in barrow and 27 to 59 in DuckDB. The other five queries take DuckDB 1.0x to 8.2x as long.
 
@@ -332,14 +332,14 @@ New rows for the file with all 4,000,000 rows, in ms on the M1 Pro with APFS:
 
 | New rows | `append_table` | a file of their own | all rows again |
 |---|---|---|---|
-| 1 | 5.1 | 0.6 | 117 |
-| 1,000 | 5.2 | 1.1 | 120 |
-| 100,000 | 8.3 | 3.6 | 149 |
-| 1,000,000 | 35 | 30 | 150 |
+| 1 | 5.2 | 0.6 | 117 |
+| 1,000 | 5.5 | 1.2 | 121 |
+| 100,000 | 8.5 | 3.6 | 121 |
+| 1,000,000 | 34 | 30 | 147 |
 
 - **To add rows, the last row group is written again.** Its rows, here 67,840, are read back, encoded again and written. The other 30 row groups stay as they are.
 - **A file of its own is cheaper for few rows.** But then the table has one more file to open.
-- On a file system that cannot share the bytes of two files, such as ext4, a copy of the old bytes comes on top. On the x86-64 desktop with ext4 it was 19 ms for 1,000 rows, against 0.7 for a file of their own and 100 for all rows again.
+- On a file system that cannot share the bytes of two files, such as ext4, a copy of the old bytes comes on top. On the x86-64 desktop with ext4 it was 19 ms for 1,000 rows, against 0.7 for a file of their own and 100 for all rows again. There, "all rows again" is the mean of two rounds only.
 
 `bench/many.py` measures this, and `bench/results/many.json` has all numbers.
 
