@@ -628,7 +628,7 @@ static void add_row(evaluator *e, const joined_row *row)
 
 static int value_order(const void *a, const void *b) { return compare(a, b); }
 
-static val finish(const acc *a, int kind, bool *overflow)
+static val finish(const acc *a, int kind, bool keys, bool *overflow)
 {
     val v = { .kind = V_INT, .i = a->count };
     if (kind == BRW_AGG_COUNT_DISTINCT) {
@@ -642,7 +642,9 @@ static val finish(const acc *a, int kind, bool *overflow)
     if (kind == BRW_AGG_MIN) return a->min;
     if (kind == BRW_AGG_MAX) return a->max;
     bool ints = a->min.kind == V_INT;
-    if (kind == BRW_AGG_AVG) return (val){ .kind = V_FLOAT, .f = ints ? (double)a->sum / ((double)a->count * brw_pow10[a->min.scale]) : (a->fsum + a->lost) / (double)a->count };
+    double up = ints ? brw_pow10[a->min.scale] : 1;             /* the mean of all rows and that of a group: in DuckDB's two orders */
+    if (kind == BRW_AGG_AVG && ints) return (val){ .kind = V_FLOAT, .f = keys ? (double)a->sum / ((double)a->count * up) : (double)a->sum / up / (double)a->count };
+    if (kind == BRW_AGG_AVG) return (val){ .kind = V_FLOAT, .f = (a->fsum + a->lost) / (double)a->count };
     if (!ints) return (val){ .kind = V_FLOAT, .f = a->fsum + a->lost };
     *overflow |= !a->min.dec && !in_int64(a->sum);
     v.dec = a->min.dec;
@@ -761,7 +763,7 @@ static answer solve(const brw_query *q, const table *const *t)
         val *to = r.cell + g * (size_t)(r.ncols + 1);
         for (int k = 0; k < q->nkeys; k++) to[k] = e.g[g].key[k];
         for (int i = 0; i < q->naggs; i++) {
-            to[q->nkeys + i] = finish(&e.g[g].acc[i], q->aggs[i].kind, &r.overflow);
+            to[q->nkeys + i] = finish(&e.g[g].acc[i], q->aggs[i].kind, q->nkeys > 0, &r.overflow);
             to[r.ncols].f = fmax(to[r.ncols].f, isfinite(e.g[g].acc[i].size) ? e.g[g].acc[i].size : 0);
         }
         free(e.g[g].key);
