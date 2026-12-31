@@ -13,7 +13,7 @@ import pyarrow as pa
 from . import _lib
 from ._lib import Bytes
 from ._lib import Expr as Step
-from .convert import DAY, Type, around, as_decimal, as_double, make_preds, parse_type, type_of
+from .convert import DAY, Nanoseconds, Type, around, as_decimal, as_double, make_preds, parse_type, type_of
 
 _LEAVES = {_lib.X_COL, _lib.X_CONST, _lib.X_NULL}
 _ARITHMETIC = {_lib.X_ADD, _lib.X_SUB, _lib.X_MUL, _lib.X_DIV}
@@ -70,7 +70,7 @@ def _larger(types: list[Type]) -> Type:
 def _type_of_constant(x) -> Type:
     if isinstance(x, (Decimal, Fraction)):
         return Type(pa.decimal128(38, 0), "decimal")
-    return type_of(pa.bool_() if isinstance(x, bool) else pa.int64() if isinstance(x, int) else pa.scalar(x).type)
+    return type_of(pa.bool_() if isinstance(x, bool) else pa.int64() if isinstance(x, int) else x.type if isinstance(x, Nanoseconds) else pa.scalar(x).type)
 
 
 def steps(expr, find: Callable[[str], tuple[int, Type]]) -> list[Step]:

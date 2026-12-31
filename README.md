@@ -29,7 +29,7 @@ Most systems that read a columnar file first decompress it, then rebuild the val
 2. **The query is translated, not the data.** `city = 'Leeds'` becomes a comparison of small codes that are still packed. Only the rows that pass are turned back into values.
 3. **The ideas are measured.** Most can be switched off one at a time, so there is a number for what they are worth. The losses are in the tables too.
 
-It is a proof of concept, and a system to learn from: about 15,000 lines of C, with a [documentation site](https://sofeikov.github.io/barrow/) that explains all of it from the ground up, with figures that you can play with.
+It is a proof of concept, and a system to learn from: about 16,000 lines of C, with a [documentation site](https://sofeikov.github.io/barrow/) that explains all of it from the ground up, with figures that you can play with.
 
 ## Build & quickstart
 
@@ -162,7 +162,7 @@ What the engine does not have: sorted rows without a limit, `having`, conditions
 | **Same results without the tricks** | Each query also runs with each idea switched off, and with 1 and 8 threads. |
 | **Damage is found** | Each chunk and the footer have a checksum. The tests change one byte in every region of a file, and each way to read it gives an error or the right result. |
 | **Memory-safe by test** | The C tests read damaged bytes under AddressSanitizer and UndefinedBehaviorSanitizer. |
-| **Decisions are written down** | [128 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
+| **Decisions are written down** | [126 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
 
 And why not to: AI agents wrote this code and these documents, and no person has reviewed all of it. Do not keep your only copy of any data in a `barrow` file.
 

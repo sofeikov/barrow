@@ -204,7 +204,7 @@ The distance from a start, usually in bytes. A column of text has one offset for
 
 ### Optimizer
 
-The part of a database that changes a query into another one with the same answer and less work, before any data is read. DuckDB has one, barrow has none. [[ see(12) ]]
+The part of a database that changes a query into another one with the same answer and less work, before any data is read. DuckDB has one. barrow only knows single rules of this kind, such as that `sum(x + 1)` needs just the sum of `x` and the number of rows. [[ see(12) ]]
 
 ## P to R
 

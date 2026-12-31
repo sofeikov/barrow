@@ -167,6 +167,7 @@ BARROW = [
     "SELECT k + 1 AS n, count(*) FROM (SELECT k + 1 AS k, y FROM trips) WHERE y > 1 GROUP BY n",
 ]
 BOTH = [
+    "SELECT t.k + z.k, count(*) FROM trips t JOIN zones z ON t.k = z.k GROUP BY 1",
     "SELECT CASE WHEN k > s THEN 1 END AS c, count(*) FROM trips GROUP BY 1",
     "SELECT hour(tz), count(*) FROM trips GROUP BY 1",
     "SELECT k % s, count(*) FROM trips GROUP BY 1",
@@ -204,7 +205,6 @@ DUCKDB = {
     "SELECT ts + INTERVAL 1 MONTH, count(*) FROM trips GROUP BY 1": "a constant of type INTERVAL",
     "SELECT y::INT, count(*) FROM trips GROUP BY 1": "a cast of DOUBLE to INTEGER",
     "SELECT sum((d * 2)::DOUBLE) FROM trips": "a cast of DECIMAL",
-    "SELECT t.k + z.k, count(*) FROM trips t JOIN zones z ON t.k = z.k GROUP BY 1": "columns of both tables",
     "SELECT x, 1 / x, count(*) FROM trips GROUP BY 1, 2": "a calculation on a key of floats",
     "SELECT f::VARCHAR, count(*) FROM trips GROUP BY f": "a calculation on a key of floats",       # x has both zeros, and either may be the first
     "SELECT g, k, count(*) FROM trips GROUP BY g, k, k * 2": "a computed key that the result does not show",
@@ -866,10 +866,51 @@ def test_groups_that_are_nearly_rows(tmp_path):
     moment = pa.array(np.arange(n) // 64 * 10**6, pa.timestamp("us"))
     data = Both(tmp_path, pa.table({"id": mixed, "wide": mixed * 8 + few, "g": pa.array(["a", "b", "c", "d"] * (n // 4)), "ts": moment, "k": mixed % 1000}), rg_rows=n)
     for way, keys in (("duckdb", "round(id / 1000)"), ("duckdb", "round(wide / 1000)"), ("both", "strftime(ts, '%Y-%m-%d')"), ("both", "round(k / 10)"), ("duckdb", "upper(g), id + 1"), ("both", "upper(g), id % 7"),
-                      ("both", "upper(g), hour(ts)"), ("both", "upper(g), date_trunc('day', ts)"), ("duckdb", "upper(g), k, date_trunc('second', ts)"), ("both", "upper(g), CASE WHEN id > 5 THEN 1 ELSE 0 END"), ("both", "upper(g), id > 7")):
+                      ("both", "upper(g), hour(ts)"), ("both", "upper(g), date_trunc('day', ts)"), ("duckdb", "upper(g), k, date_trunc('second', ts)"), ("both", "upper(g), CASE WHEN id > 5 THEN 1 ELSE 0 END"), ("both", "upper(g), id > 7"),
+                      ("both", "k % 7, round(k / 10)"), ("both", "year(ts), month(ts), strftime(ts, '%Y-%m')"), ("both", "CASE WHEN k < 10 THEN 'few' ELSE g END, length(g), upper(g), round(k / 10)"),
+                      ("duckdb", "id % 7, round(id / 10)")):
         text = f"SELECT {keys}, count(*) AS n FROM trips GROUP BY ALL"
         assert data.way(text) == way, text
         data.agree(text, False)
+
+
+def test_too_many_groups_for_a_float(tmp_path):
+    """The number of groups that there could be is larger than any float."""
+    n = 1 << 14
+    values = np.random.default_rng(1).permutation(n)
+    data = Both(tmp_path, pa.table({**{f"u{i}": values + i for i in range(80)}, "s": ["a", "b"] * (n // 2)}), rg_rows=n)
+    text = f"SELECT {', '.join(f'u{i}' for i in range(80))}, upper(s) AS v, count(*) FROM trips GROUP BY ALL"
+    assert "the function upper" in bw.explain(text, data.files)
+
+
+def test_deep_conditions(both):
+    """`explain` knows how deep they can be, for groups and for rows."""
+    for levels, first, way in ((99, "AND", "barrow"), (99, "OR", "barrow"), (100, "OR", "barrow"), (100, "AND", "duckdb"), (101, "OR", "duckdb"), (102, "AND", "duckdb")):
+        where, op = "k > 1", first
+        for i in range(levels):
+            where, op = f"({where} {op} i <> {i + 100})", {"AND": "OR", "OR": "AND"}[op]
+        for text in (f"SELECT k FROM trips WHERE {where}", f"SELECT k FROM trips WHERE {where} ORDER BY k LIMIT 3", f"SELECT k, count(*) FROM trips WHERE {where} GROUP BY k"):
+            assert both.way(text) == way, (levels, first, text[:60])
+            both.agree(text, "LIMIT" in text)
+            if way == "barrow":
+                bw.sql(text, both.files, engine="barrow")
+            else:
+                with pytest.raises(bw.BarrowError, match="more than 100 deep"):
+                    bw.sql(text, both.files, engine="barrow")
+                assert "more than 100 deep" in bw.explain(text, both.files)
+
+
+def test_keys_of_the_smaller_table(both):
+    """They are calculated once for each of its rows that counts, and next to keys of the other table."""
+    join = "FROM trips t JOIN zones z ON t.k = z.k"
+    for keys, way in (("length(z.name)", "both"), ("CASE WHEN z.w > 3 THEN 'far' ELSE z.name END", "both"), ("hour(t.ts), length(z.name)", "both"), ("length(z.name), t.b, t.s + 1", "both"), ("z.w % 2, t.b", "duckdb"), ("t.k + z.k", "both"), ("t.k + z.w", "duckdb"),
+                      ("z.name", "barrow"), ("hour(t.ts)", "barrow")):
+        for text in (f"SELECT {keys}, count(*) AS n, sum(t.s) AS v {join} GROUP BY ALL", f"SELECT {keys}, max(t.x) AS v {join} WHERE t.y > 1 AND z.w < 6 GROUP BY ALL"):
+            assert both.way(text) == way, text
+            both.agree(text, False)
+    for keys in ("length(z.name)", "hour(t.ts)", "length(z.name), hour(t.ts)"):         # with an aggregate of the smaller table
+        both.agree(f"SELECT {keys}, sum(z.w) AS v {join} GROUP BY ALL", False)
+        both.agree(f"SELECT {keys}, count(DISTINCT t.g) AS v {join} GROUP BY ALL", False)
 
 
 def test_keys_that_nobody_sees(both):

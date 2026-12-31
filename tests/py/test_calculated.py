@@ -3,6 +3,7 @@
 import copy
 import datetime as dt
 import math
+import operator
 import pickle
 from decimal import Decimal as D
 
@@ -297,6 +298,32 @@ def test_constants_that_do_not_fit(data):
     got = f.query(bw.count(), group_by=when(col("i") > 0, exact)).column(0)
     assert set(got.cast(pa.int64()).to_pylist()) == {exact.value, None}
     assert f.query(bw.count(), col("ns") == exact).column(0)[0].as_py() == 0 and f.query(bw.count(), col("ns") != exact).column(0)[0].as_py() > 0
+
+
+def test_constants_with_nanoseconds(tmp_path):
+    """Python has no nanoseconds, and numpy has no time zones and no times of day. So these stay scalars of pyarrow, more or less."""
+    moments, times = pa.array([7000000001, 7000000002, None, 7000001000, -5]), pa.array([1, 2, None, 3000, 5])
+    bw.write_table(pa.table({"i": range(5), "z": moments.cast(pa.timestamp("ns", "UTC")), "t": times.cast(pa.time64("ns"))}), tmp_path / "ns.brw")
+    with bw.open(tmp_path / "ns.brw") as f:
+        def rows(where):
+            return f.scan(["i"], where).to_arrow()["i"].to_pylist()
+
+        for name, values, x in (("z", moments, 7000000001), ("z", moments, 7000001000), ("t", times, 2), ("t", times, 3000)):
+            x = pa.scalar(x).cast(f.schema.field(name).type)
+            for op in ("eq", "ne", "lt", "le", "gt", "ge"):
+                test = getattr(operator, op)
+                assert rows(test(col(name), x)) == [i for i, v in enumerate(values.to_pylist()) if v is not None and test(v, x.value)]
+            assert rows(col(name).isin([x])) == rows(col(name).between(x, x)) == rows(col(name) == x)
+            chosen = pickle.loads(pickle.dumps(when(col("i") > 2, x).otherwise(col(name))))
+            got = f.query(bw.max(chosen).alias("v"), group_by="i", order_by="i")["v"]
+            assert got.type == x.type and got.cast(pa.int64()).to_pylist() == [x.value if i > 2 else v for i, v in enumerate(values.to_pylist())]
+            assert f.query(bw.max(when(col("i") > 2, x))).column(0)[0].cast(x.type) == x
+        z, t = (pa.scalar(1).cast(f.schema.field(x).type) for x in "zt")
+        for name, x in (("z", t), ("t", z), ("i", z), ("i", t), ("z", pa.scalar(1).cast(pa.timestamp("ns")))):
+            with pytest.raises((TypeError, ValueError), match=f"column '{name}'"):
+                rows(col(name) == x)
+        with pytest.raises(TypeError, match="an expression has columns and numbers"):
+            col("i") + z
 
 
 def test_copies(data):

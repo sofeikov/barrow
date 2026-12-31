@@ -157,11 +157,20 @@ def _plain(value):
     return value
 
 
+@dataclass(frozen=True)
+class Nanoseconds:
+    """A moment with a time zone, or a time of day. Python has no nanoseconds, and numpy has neither of the two."""
+    value: int
+    type: pa.DataType
+
+
 def _of_arrow(value: pa.Scalar):
     t = value.type
-    if value.is_valid and getattr(t, "unit", None) == "ns" and not getattr(t, "tz", None) and not pa.types.is_time(t):        # Python has no nanoseconds
-        return (np.timedelta64 if pa.types.is_duration(t) else np.datetime64)(value.value, "ns")
-    return value.as_py()
+    if not value.is_valid or getattr(t, "unit", None) != "ns":
+        return value.as_py()
+    if getattr(t, "tz", None) or pa.types.is_time(t):
+        return Nanoseconds(value.value, t) if value.value % 1000 else value.as_py()
+    return (np.timedelta64 if pa.types.is_duration(t) else np.datetime64)(value.value, "ns")
 
 
 def _check_text(value) -> None:
@@ -233,6 +242,8 @@ def _nanoseconds(t: Type, value) -> int:
             return _of_numpy(value)
         raise TypeError(f"{value!r} is not a timedelta")
     if t.kind == "time":
+        if isinstance(value, Nanoseconds) and pa.types.is_time(value.type):
+            return value.value
         if not isinstance(value, dt.time):
             raise TypeError(f"{value!r} is not a time")
         if value.tzinfo is not None:
@@ -246,6 +257,8 @@ def _nanoseconds(t: Type, value) -> int:
         ns = (value - _EPOCH.date()).days * _NS["D"]
     elif isinstance(value, np.datetime64):
         ns = _of_numpy(value)
+    elif isinstance(value, Nanoseconds) and not pa.types.is_time(value.type):
+        aware, ns = True, value.value
     else:
         raise TypeError(f"{value!r} is not a date or datetime")
     if ns is None or aware != t.aware:
@@ -322,7 +335,7 @@ def constant(value):
     """A constant that a value can be chosen from. It takes the type of its neighbour when that is known."""
     if isinstance(value, pa.Scalar):
         value = _of_arrow(value)
-    if isinstance(value, (bool, np.bool_, str, dt.date, dt.time, dt.timedelta, np.datetime64, np.timedelta64)):
+    if isinstance(value, (bool, np.bool_, str, dt.date, dt.time, dt.timedelta, np.datetime64, np.timedelta64, Nanoseconds)):
         if isinstance(value, (np.datetime64, np.timedelta64)):
             return _time_constant(value)
         return bool(value) if isinstance(value, np.bool_) else value

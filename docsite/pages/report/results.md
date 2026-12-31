@@ -135,7 +135,7 @@ On one thread the mean is about the same as on the M1 Pro. On 8 threads it is sm
 - **Not that the choice of queries is neutral.** 11 of the 33 were written for this project. For a neutral view, look at the ClickBench row.
 
 ::: takeaway In one sentence
-A small engine that works on encoded data can be as fast as a very good large one, or faster, for filters, groups and lookups that fit its language, but it can do nothing for the questions that need an optimizer.
+A small engine that works on encoded data can be as fast as a very good large one, or faster, for filters, groups and lookups that fit its language, but it cannot make up for an optimizer where a question needs one.
 :::
 
 ## Run it yourself

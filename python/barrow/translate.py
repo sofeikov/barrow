@@ -193,12 +193,15 @@ class _Query:
 
     def rehearse(self) -> None:
         """Raise Unknown when barrow's engine refuses what `translate` made, for its types or its size. No row is read for that."""
+        rows = self.answer if isinstance(self.answer, Rows) else self.answer.rows
+        if any(_levels(c) > _lib.MAX_NESTED for c in rows.where.values()):
+            raise Unknown(f"conditions are nested more than {_lib.MAX_NESTED} deep")
         if isinstance(self.answer, Groups):
             args = dict(self.answer.arguments)
             file, where = args.pop("file"), args.pop("where")
             never = Column(file.column_names[0]).isin([])
             try:
-                file.query(**args, where=never if where is None else where & never)
+                file.query(**args, where=never if where is None or _levels(where) == _lib.MAX_NESTED else where & never)
             except (BarrowError, TypeError, ValueError, OverflowError) as why:
                 raise Unknown(str(why)) from why
 
@@ -1053,11 +1056,21 @@ class _Translation:
         return g
 
     def _groups(self, r: Rows | Groups, given: list, aggs: list[Call]) -> Groups:
-        """Groups by columns and by values that barrow calculates for each row. A key that is made of other keys, such as x - 1 next to x,
-        is computed later."""
         if isinstance(r, Groups):
             raise Unknown("groups of groups")
         _unsorted(r, "groups of")
+        sizes = [self.query.tables[name].file.num_rows for name in r.tables]
+        small = {side for side, n in enumerate(sizes) if n < max(sizes)}
+        if small and not any(x.side in small for a in aggs for x in _refs(a)) and any(x.side in small for k in given if isinstance(k, Call) for x in _refs(k)):
+            try:
+                return self._grouped(r, given, aggs, small)
+            except Unknown:
+                pass
+        return self._grouped(r, given, aggs, set())
+
+    def _grouped(self, r: Rows, given: list, aggs: list[Call], small: set[int]) -> Groups:
+        """Groups by columns and by values that barrow calculates for each row. A key that is made of other keys, such as x - 1 next to x,
+        is computed later. So is a key that uses a column of a table in `small`: its rows are fewer than those that find a partner in it."""
         keys, columns, parts, reason = [], [k for k in given if isinstance(k, Ref)], [], None
         for k in given:
             if isinstance(k, Hidden):
@@ -1066,6 +1079,8 @@ class _Translation:
                 continue
             if isinstance(k, Call):
                 try:
+                    if any(x.side in small for x in _refs(k)):
+                        raise Unknown("a calculation on columns of the smaller table")
                     _calculated(k)
                 except Unknown as why:
                     if not _refs(k):
@@ -1104,8 +1119,8 @@ class _Translation:
         def in_group(x: Ref, rg: int) -> float:
             return min(whole[x], _in_row_group(main, x.name, rg)[0]) if files[x.side] is main else whole[x]
 
-        parts = sum(min(size, math.prod(_most_values(k, lambda x: in_group(x, rg)) for k in keys)) for rg in sample) / max(1, len(sample)) * main.num_row_groups
-        if min(parts, math.prod(_most_values(k, whole.__getitem__) for k in keys)) > 0.5 * main.num_rows:
+        parts = sum(min(size, _most_groups(keys, lambda x: in_group(x, rg))) for rg in sample) / max(1, len(sample)) * main.num_row_groups
+        if min(parts, _most_groups(keys, whole.__getitem__)) > 0.5 * main.num_rows:
             raise why
 
     def logical_order_by(self, n, child) -> Rows | Groups:
@@ -1169,12 +1184,22 @@ def _different(file: File, name: str) -> float:
         if low.is_valid:
             low, high = (x.as_py() if pa.types.is_integer(t) else x.value for x in (low, high))
             several = min(several, (high - low) // min(d for _, d in found) + 1)
-    return min(file.num_rows, several)
+    return float(min(file.num_rows, several))
 
 
 # Calculated keys that have few values, whatever they are made of
 _FEW = {"year": 50, "isoyear": 50, "quarter": 4, "month": 12, "week": 53, "day": 31, "dayofmonth": 31, "weekofyear": 53, "dayofyear": 366, "dayofweek": 7, "weekday": 7, "isodow": 7,
         "hour": 24, "minute": 60, "second": 60, **dict.fromkeys(_LENGTHS, 256)}
+
+
+def _most_groups(keys: list, of) -> float:
+    """About how many groups there can be by these keys. A calculated key adds none to the columns that it is made of: there are as many pairs of
+    a city and its length as cities. `of` tells how many different values a column has."""
+    made: dict[frozenset, list] = {}
+    for k in keys:
+        if isinstance(k, Ref) or not all(x in keys for x in _refs(k)):
+            made.setdefault(frozenset(_refs(k)), []).append(k)
+    return math.prod(min(math.prod(_most_values(k, of) for k in some), math.prod(map(of, columns))) for columns, some in made.items())
 
 
 def _most_values(e, of) -> float:

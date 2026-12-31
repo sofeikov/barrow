@@ -20,7 +20,7 @@ barrow is a columnar file format and a small query engine, built on the kernels 
 
 All means of speed-ups are geometric means. These limits belong next to the numbers:
 
-- barrow's own functions cannot express 5 of the 43 ClickBench queries. Four more ran in a simpler form, in both systems. DuckDB is a full SQL system, and barrow is not. As SQL all 43 run on barrow files, 4 of them with the help of DuckDB: see "SQL".
+- barrow's own functions cannot express 2 of the 43 ClickBench queries: Q27 and Q28 need `having`, and Q28 a regular expression too. When the times above were taken, it was 5. Four more ran in a simpler form, in both systems. DuckDB is a full SQL system, and barrow is not. As SQL all 43 run on barrow files, 4 of them with the help of DuckDB: see "SQL".
 - 11 of the 33 queries were written for this project: 7 on taxi data and 4 on synthetic sensor data. The sensor data is smooth and suits barrow.
 - The files have 2 to 15 million rows and fit into memory. ClickBench here means 2 of its 100 files.
 - The speeds come from one Apple M1 Pro, except in the part "On x86-64". Other programs used less than 10% of it, except where a section says otherwise. Differences of a few percent are noise.
@@ -37,7 +37,7 @@ All means of speed-ups are geometric means. These limits belong next to the numb
 | 4. Engine | Pruning, filters on encoded data, late materialization, hash group-by, hash join, threads that share row groups and parts of them | Works, with a small query language |
 | 5. Access | `take` by row number, Arrow C data interface. pyarrow, DuckDB and polars read the results | Works |
 
-AI agents wrote the code. No person has reviewed all of it. The core has about 15,000 lines of C, without the kernels and zstd. A thin Python layer sits on top.
+AI agents wrote the code. No person has reviewed all of it. The core has about 16,000 lines of C, without the kernels and zstd. A thin Python layer sits on top.
 
 ## Queries
 
@@ -419,7 +419,7 @@ One wrong result was found and fixed before the reviews. It appeared only with t
 ### Known limits
 
 - **Damage after the check is not noticed.** An open file checks each chunk once. When another program changes the file after that, a result can be wrong without an error.
-- **Queries:** no `having` or `offset`, no computed group keys, and no comparison of two columns. Sorted rows need a limit: `f.top` keeps the first `n`, and sorts them on one thread. A query has at most one inner join on one key.
+- **Queries:** no `having` or `offset`, no conditions on a calculated value, and no comparison of two columns. Sorted rows need a limit: `f.top` keeps the first `n`, and sorts them on one thread. A query has at most one inner join on one key.
 - **Types:** list and struct columns are refused. A decimal must fit into 64 bits without its point, so it may have 18 digits.
 - **Different from DuckDB:** `x > 5` does not find NaN, and a sum of integers beyond 64 bits is an error.
 - **Parallel work:** all 42 queries together get 4.9x faster with 8 threads, with a new handle and with an open file. DuckDB gets 4.7x. One thread adds sums of floats in a row group, so that results do not depend on the threads. Queries with very many groups gain little.
@@ -436,7 +436,7 @@ One wrong result was found and fixed before the reviews. It appeared only with t
 2. Integer encodings and the sampling encoder.
 3. Filters on encoded data. This idea helps queries most.
 4. Strings and FSST.
-5. The engine. It has about 5,500 lines.
+5. The engine. It has about 6,500 lines.
 
 As a product, I would not start one more general file format. Vortex has similar ideas, and it is an established project. Its files are only 1% to 6% larger here. The part worth keeping is narrower: **a small C library that filters, groups and fetches rows from encoded columns without decoding them.** Other tools could call it.
 
@@ -451,7 +451,7 @@ In order of value:
 ## Where things are
 
 - [README](../README.md): build and use.
-- [DECISIONS.md](DECISIONS.md): 128 decisions with reasons.
+- [DECISIONS.md](DECISIONS.md): 126 decisions with reasons.
 - [FORMAT.md](FORMAT.md): the file format.
 - [reviews/](reviews): the full review reports and the list of fixes.
 - `bench/`: all scripts. `bench/results/`: the raw numbers, with those of the x86-64 desktop in `x86-64/`. The files `*_checked.json` are with checksums. `bench/summary.py` computes the means.

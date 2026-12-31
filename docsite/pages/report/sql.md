@@ -347,7 +347,7 @@ One rule keeps this safe: **what barrow does not know, it does not guess.** Ever
 
 ### A function that barrow does not have
 
-DuckDB has hundreds of functions, and barrow has a few dozen steps. Take the most frequent streets, in capital letters:
+DuckDB has hundreds of functions, and barrow calculates a few dozen things. Take the most frequent streets, in capital letters:
 
 ```sql
 select upper(address) as street, count(*) as trips, avg(fare) as fare
@@ -356,7 +356,9 @@ from 'trips.brw' group by street
 
 barrow cannot turn a text into capital letters. But it does not have to. The same address occurs many times, and its capital letters are the same each time. So barrow makes the groups by `address`, and hands these to DuckDB with their counts and sums. DuckDB calculates `upper` once for each address, and puts groups with the same result together: "Main St" and "MAIN ST" become one, their counts are added up, and so are their sums. The average is the sum divided by the count, at the very end. An average of the two averages would be wrong, because one of them may stand for more trips.
 
-This works for each function that always gives the same result for the same input, up to a regular expression. It pays only when the values repeat. With a different address in every row, there would be as many groups as rows, and nothing would be won. So `bw.sql` looks at the encodings in the file first. The size of a dictionary, for example, tells how many different values there are ([decision 126](/decisions/#n126)).
+This works for about 80 common functions, up to regular expressions. All of them always give the same result for the same input. `random()` does not, so it could never be on this list. A function that is not on it goes to DuckDB with the whole query. It pays only when the values repeat. With a different address in every row, there would be as many groups as rows, and nothing would be won. So `bw.sql` looks at the encodings in the file first. The size of a dictionary, for example, tells how many different values there are ([decision 126](/decisions/#n126)).
+
+A join gives a second reason for the same trick. Join 15 million trips with 265 zones, and group by the length of the name of the borough. barrow knows how to calculate a length. But the names are in the small table, and there are only 6 of them. So it makes the groups by name, and DuckDB calculates 6 lengths.
 
 ### Making it look the same
 
