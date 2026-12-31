@@ -1404,13 +1404,15 @@ static bool match_some(x_worker *w, int i, x_vec *out)
     if (at >= in) return false;
     *out = l->in;
     if (d->unique) {
-        for (uint32_t k = 0; k < in; k++) { from[n] = k; l->row[n] = l->id[k]; n += l->id[k] != NONE; }
+        uint32_t lost = 0;
+        for (uint32_t k = 0; k < in; k++) lost |= l->id[k] == NONE;
         l->at = in;
-        if (n == in) {                  /* mostly every row has its match */
+        if (!lost) {                    /* mostly every row has its match */
             *dim_row = l->id;
             for (int j = 0; j < i; j++) w->dim_row[w->x->walks[j] - w->x->dim] = l->before[j];
             return true;
         }
+        for (uint32_t k = 0; k < in; k++) { from[n] = k; l->row[n] = l->id[k]; n += l->id[k] != NONE; }
     }
     for (; !d->unique && at < in && n < VEC; at++) {
         uint32_t id = l->id[at];

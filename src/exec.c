@@ -492,11 +492,7 @@ static bool agg_cell(const x_query *x, const x_agg *a, const x_part *p, size_t g
         *v = brw_f64_bits(a->kind == BRW_AGG_AVG ? d / (double)count : d);
     } else if (op == S_SUM64 || op == S_SUM128) {
         int_sum(x, a, p, g, &sum);
-        if (a->kind == BRW_AGG_AVG) {               /* in the two orders that DuckDB has, for equal last digits */
-            double up = brw_pow10[a->scale];
-            *v = brw_f64_bits(x->nkeys ? (double)sum / ((double)count * up) : (double)sum / up / (double)count);
-            return true;
-        }
+        if (a->kind == BRW_AGG_AVG) { *v = brw_f64_bits((double)sum / ((double)count * brw_pow10[a->scale])); return true; }
         *v = (uint64_t)sum;
         if (a->wide) v[1] = (uint64_t)(sum >> 64);
     } else {
