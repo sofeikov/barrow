@@ -50,9 +50,11 @@ def paths(given) -> list[str]:
 
 @contextmanager
 def split():
+    before = bw.write_table, reader._paths      # with --split, a test may do this inside of the same for all tests
     bw.write_table, reader._paths = write_table, paths
     try:
         yield
     finally:
-        bw.write_table, reader._paths = _write, _paths
-        parts.clear()
+        bw.write_table, reader._paths = before
+        if before[0] is _write:
+            parts.clear()

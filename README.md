@@ -159,7 +159,7 @@ An open file is fast because it keeps text dictionaries in memory. [Chapter 9](h
 | **Encodings** | bit-packing with a base for each block, differences, patches for outliers, decimals, common divisors, runs, one frequent value, sorted dictionaries with shared prefixes, FSST for text, zstd on request. They nest, and the writer chooses |
 | **Filters** | comparisons of a column with constants, `between`, `isin`, nulls, *starts with* and *contains*, joined with *and*, *or* and *not* |
 | **Queries** | `count`, `count(distinct)`, `sum`, `avg`, `min`, `max`, `group by` on several keys, `order by`, `limit`, one join. Keys and aggregates can use values that are calculated for each row: arithmetic, parts of dates, `case`, lengths of texts. The first rows in an order, by several columns |
-| **Many files** | files with the same columns are one table, given by a pattern or a list. The zone maps leave out whole files. Rows can be added to a file: the result has the same bytes as one write of all rows |
+| **Many files** | files with the same columns are one table, given by a pattern or a list. The zone maps leave out whole files. Rows can be added to a file. With the same options, the result is the file that one write of all rows gives |
 | **SQL** | any `select`, through `bw.sql`. barrow answers what it can, and DuckDB the rest. `bw.dataset` is a table for a connection of DuckDB |
 | **Exchange** | Arrow tables and streams, polars, pandas, DuckDB, without a copy where the layout allows it |
 | **Threads** | row groups are shared, and so are parts of a row group. Every value of a result has the same bits for any number of threads |

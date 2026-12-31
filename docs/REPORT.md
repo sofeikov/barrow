@@ -323,10 +323,10 @@ The fast "open file" rows have a price: barrow keeps 97 MB of decompressed Click
 
 - **"open"** is `bw.sql` on a table that is open already. **"new"** has the pattern in the query, so it opens all files each time. **DuckDB** reads zstd Parquet files that are cut in the same way, also by a pattern, and keeps their footers in memory.
 - **With the pattern in the query, barrow is 1.3x to 7.5x as fast as DuckDB on Parquet** in this test. DuckDB's times include the planning of its SQL, and so do those of barrow.
-- **The number of files costs little until it is large.** To open one file takes 0.1 ms, 200 files 3.2 ms, and 2,000 files 31 ms. With 2,000 files, a row group has only 2,000 rows, and each needs a look at its own dictionaries. So the first query takes six times as long as on one file, also on an open table.
+- **The number of files costs little until it is large.** To open one file takes 0.1 ms, 200 files 3.2 ms, and 2,000 files 31 ms. With 2,000 files, a row group has only 2,000 rows, and each needs a look at its own dictionaries. So on an open table the first query takes six times as long as on one file. With the opening, it is 14 times.
 - **Files that cannot have matching rows cost nothing but their footers.** One day is in 10 of the 2,000 files. The sum takes 1.2 ms on the open table, and 33 ms with the opening.
 - **2,000 files are larger than one.** They have 43 MB and one file has 37, because each has its own dictionaries. zstd Parquet has 70 and 60 MB.
-- **On the x86-64 desktop, DuckDB counts different values faster.** `count(distinct id)` takes 71 to 91 ms in barrow and 27 to 59 in DuckDB. The other five queries take DuckDB 1.0x to 8.2x as long.
+- **On the x86-64 desktop, DuckDB counts different values faster.** `count(distinct id)` takes 70 to 91 ms in barrow and 27 to 59 in DuckDB. The other five queries take DuckDB 1.0x to 8.2x as long.
 
 New rows for the file with all 4,000,000 rows, in ms on the M1 Pro with APFS:
 
@@ -337,7 +337,7 @@ New rows for the file with all 4,000,000 rows, in ms on the M1 Pro with APFS:
 | 100,000 | 8.3 | 3.6 | 149 |
 | 1,000,000 | 35 | 30 | 150 |
 
-- **To add rows costs one row group at least.** Its rows are read back, encoded again and written. The other 30 row groups stay as they are.
+- **To add rows, the last row group is written again.** Its rows, here 67,840, are read back, encoded again and written. The other 30 row groups stay as they are.
 - **A file of its own is cheaper for few rows.** But then the table has one more file to open.
 - On a file system that cannot share the bytes of two files, such as ext4, a copy of the old bytes comes on top. On the x86-64 desktop with ext4 it was 19 ms for 1,000 rows, against 0.7 for a file of their own and 100 for all rows again.
 

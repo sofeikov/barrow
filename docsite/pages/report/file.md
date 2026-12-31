@@ -254,7 +254,7 @@ The rest of the engine does not change. It asks for a column in a row group, and
 A file costs time even if a question does not need its rows, because its footer has to be read and checked. In a test with 4,000,000 rows, all in memory, opening them took [[ data.many.files["1"].open | ms ]] as one file, [[ data.many.files["200"].open | ms ]] as 200 files, and [[ data.many.files["2000"].open | ms ]] as 2,000. A file for each day is fine. A file for each minute is not.
 
 ::: aside Three versions
-The number after `BRW1` is 1 for most files. It is 2 when a chunk has text that is compressed with zstd, which happens only when you ask for it. It is 3 when the table has a column of decimals, or one of Arrow's type `null`, which can hold nothing but nulls. The layout is the same in all of them. A reader that is too old can then say “this file is too new for me”, and need not guess why the bytes make no sense (decisions [47](/decisions/#n47) and [91](/decisions/#n91)).
+The number after `BRW1` is 1 for most files. It is 2 when a chunk has text that is compressed with zstd, which happens only when you ask for it. It stays 2 when rows are added to such a file. It is 3 when the table has a column of decimals, or one of Arrow's type `null`, which can hold nothing but nulls. The layout is the same in all of them. A reader that is too old can then say “this file is too new for me”, and need not guess why the bytes make no sense (decisions [47](/decisions/#n47) and [91](/decisions/#n91)).
 :::
 
 ::: takeaway What to remember

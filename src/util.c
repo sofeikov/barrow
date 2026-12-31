@@ -39,6 +39,21 @@ void brw_copy_path(char out[BRW_PATH_SHOWN], const char *path)
     snprintf(out, BRW_PATH_SHOWN, "%s%s", cut ? "..." : "", path);
 }
 
+/* Take out what is not a whole UTF-8 character: a format such as %.80s may have cut one. */
+static void whole_chars(char *s)
+{
+    char *out = s;
+    while (*s) {
+        uint8_t c = (uint8_t)*s;
+        int want = c < 0x80 ? 1 : c < 0xC0 || c >= 0xF8 ? 0 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4, have = 1;
+        while (have < want && inside_char(s[have])) have++;
+        for (int i = 0; have == want && i < want; i++) out[i] = s[i];
+        if (have == want) out += want;
+        s += have;
+    }
+    *out = 0;
+}
+
 int brw_fail(const char *fmt, ...)
 {
     char all[sizeof last_error + 8];
@@ -46,6 +61,7 @@ int brw_fail(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(all, sizeof all, fmt, ap);
     va_end(ap);
+    whole_chars(all);
     brw_copy_text(last_error, sizeof last_error, all);
     return -1;
 }

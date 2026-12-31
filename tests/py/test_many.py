@@ -392,7 +392,7 @@ def test_owner(tmp_path):
     assert (after.st_uid, after.st_gid, after.st_mode, bw.open(path).num_rows) == (before.st_uid, groups[0], before.st_mode, 2) and after.st_ino != before.st_ino
 
 
-def add_and_look(path) -> list[tuple[int, int]]:
+def add_and_look(path, meanwhile=lambda: None) -> list[tuple[int, int]]:
     """The mode of the folder and of the file that are there while rows are added."""
     seen = []
 
@@ -400,6 +400,7 @@ def add_and_look(path) -> list[tuple[int, int]]:
         yield pa.record_batch({"x": range(3000)})
         for p in path.parent.glob("*.tmp"):
             seen.append((stat.S_IMODE(p.stat().st_mode), stat.S_IMODE((p / "new").stat().st_mode)))
+        meanwhile()
     bw.append_table(pa.RecordBatchReader.from_batches(pa.schema({"x": pa.int64()}), rows()), path)
     assert [p.name for p in path.parent.iterdir()] == ["t.brw"]
     return seen
@@ -411,7 +412,13 @@ def test_nobody_reads_it_before(tmp_path, mode):
     path = tmp_path / "t.brw"
     bw.write_table(pa.table({"x": range(200_000)}), path)
     path.chmod(mode)
-    assert add_and_look(path) == [(0o700, mode)] and stat.S_IMODE(path.stat().st_mode) == mode
+    assert add_and_look(path) == [(0o700, 0o600)] and stat.S_IMODE(path.stat().st_mode) == mode
+    before = os.umask(0o177)                    # it may take rights from the owner, too
+    try:
+        assert add_and_look(path) == [(0o700, 0o600)] and stat.S_IMODE(path.stat().st_mode) == mode
+    finally:
+        os.umask(before)
+    assert add_and_look(path, lambda: path.chmod(0o600)) == [(0o700, 0o600)] and stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="these commands are from macOS")
@@ -435,6 +442,12 @@ def test_access_lists(tmp_path):
     with pytest.raises(BarrowError, match="t.brw: "):
         bw.append_table(pa.table({"x": [1]}), path)
     assert os.listdir(path.parent) == ["t.brw"]
+    change(path.parent, "-N")
+    change(path.parent, "+a everyone deny delete,file_inherit")
+    with pytest.raises(BarrowError, match="new.brw: "):
+        bw.write_table(pa.table({"x": [1]}), path.parent / "new.brw")
+    assert os.listdir(path.parent) == ["t.brw"]
+    change(path.parent, "-N")
     change(path, "-N")
     change(path, "+a everyone deny readsecurity")   # whether it is still the same file cannot be found out
     with pytest.raises(BarrowError, match="t.brw: Permission denied"):
@@ -457,7 +470,7 @@ def test_access_lists_of_linux(tmp_path):
     assert add_and_look(path) == [(0o700, 0o600)] and name not in os.listxattr(path)
     os.setxattr(path, name, acl(6, 0, 4, 0))
     before = path.stat().st_mode, os.getxattr(path, name)
-    assert add_and_look(path) == [(0o700, 0o640)] and (path.stat().st_mode, os.getxattr(path, name)) == before
+    assert add_and_look(path) == [(0o700, 0o600)] and (path.stat().st_mode, os.getxattr(path, name)) == before
 
 
 @pytest.mark.skipif(sys.platform != "darwin" or 0 in os.getgroups(), reason="this needs a file of a group that this user is not in")
@@ -485,6 +498,8 @@ def test_long_paths(tmp_path):
     bw.write_table(pa.table({"x": pa.array([1], pa.int32())}), folder / "b.brw")
     with pytest.raises(BarrowError, match=r"^\.\.\.é+/b.brw: column 'x' is int32, and in \.\.\.é+/a.brw it is int64$"):
         bw.open(folder / "*.brw")
+    with pytest.raises(BarrowError, match=f"^column '{'a' * 79}': the Arrow type '\\+l' is not supported$"):
+        bw.write_table(pa.table({"a" * 79 + "€": [[1]]}), folder / "c.brw")
     with pytest.raises(BarrowError, match=r"column 'x' is int32, and in \.\.\.é+/a.brw it is int64$"):
         bw.append_table(pa.table({"x": pa.array([1], pa.int32())}), folder / "a.brw")
 

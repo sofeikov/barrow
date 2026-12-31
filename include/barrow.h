@@ -144,7 +144,7 @@ int brw_writer_write(brw_writer *w, const struct ArrowArray *batch);
 
 /* Write the footer, close the file and free `w`, also after an error. The file appears at `path`
  * only now. Until then it is next to it, under a name of its own that ends in ".tmp", and what was
- * at `path` stays as it was. With two writers for one path, the last to close wins. The data is
+ * at `path` stays as it was. With two writers of brw_writer_open for one path, the last to close wins. The data is
  * not forced to the disk: after a loss of power the file may be damaged. */
 int brw_writer_close(brw_writer *w);
 
@@ -242,7 +242,8 @@ enum {
     BRW_STR_UTF8 = 1,   /* utf8 / binary: 32-bit offsets and bytes */
     BRW_STR_DICT = 2,   /* dictionary<uint32, utf8> where the chunk has a dictionary; same schema for all chunks */
     BRW_STR_AUTO = 3    /* for each column DICT or VIEW. DICT where the rows share few strings: at most 2 bytes of the file for
-                         * each row, in all of the table and in each row group that is not much smaller than the largest one */
+                         * each row, in all of the table and in each row group that is not much smaller than the largest one.
+                         * With more than 4 MB in a row group it is VIEW */
 };
 
 /* A stream with one batch for each row group, of the columns `cols` (all when ncols < 0) of the

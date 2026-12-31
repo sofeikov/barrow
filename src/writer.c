@@ -209,11 +209,14 @@ static brw_writer *writer_new(void)
 #ifdef __APPLE__
 static bool no_lists(void) { return errno == ENOTSUP || errno == EOPNOTSUPP || errno == EINVAL; }      /* what the file system says that has none */
 
-static int clear_list(const char *path)
+/* For a path, or for an open file when `path` is NULL. */
+static int clear_list(const char *path, int fd)
 {
     acl_t none = acl_init(1);
-    int bad = !none || (acl_set_file(path, ACL_TYPE_EXTENDED, none) && !no_lists()) ? -1 : 0;
-    if (none) acl_free(none);
+    if (!none) return -1;
+    int bad = path ? acl_set_file(path, ACL_TYPE_EXTENDED, none) : acl_set_fd_np(fd, none, ACL_TYPE_EXTENDED);
+    bad = bad && !no_lists() ? -1 : 0;
+    acl_free(none);
     return bad;
 }
 #endif
@@ -221,8 +224,10 @@ static int clear_list(const char *path)
 /* Remove what was written so far. */
 static void drop_tmp(brw_writer *w)
 {
+    if (w->out) fclose(w->out);        /* on NFS an open file stays in its folder */
+    w->out = NULL;
 #ifdef __APPLE__
-    if (w->tmp && w->folder) clear_list(w->tmp);       /* it may say that nobody removes the file */
+    if (w->tmp) clear_list(w->tmp, -1);        /* it may say that nobody removes the file */
 #endif
     if (w->tmp) unlink(w->tmp);
     if (w->folder) rmdir(w->folder);
@@ -307,8 +312,9 @@ static int create_private(brw_writer *w, bool *cloned)
         snprintf(folder, cap, "%s.%ld-%u.tmp", w->path, (long)getpid(), k++);
         bad = mkdir(folder, 0700);
     } while (bad && errno == EEXIST);
-    if (bad) {
+    if (bad || chmod(folder, 0700)) {      /* the umask may take rights from this user, too */
         brw_fail("%s: %s", w->name, strerror(errno));
+        if (!bad) rmdir(folder);
         free(folder);
         return -1;
     }
@@ -316,7 +322,7 @@ static int create_private(brw_writer *w, bool *cloned)
     if (!(w->tmp = malloc(cap + 4))) return brw_fail("out of memory");
     snprintf(w->tmp, cap + 4, "%s/new", folder);
 #ifdef __APPLE__
-    if (clear_list(folder)) return brw_fail("%s: %s", w->name, strerror(errno));
+    if (clear_list(folder, -1)) return brw_fail("%s: %s", w->name, strerror(errno));
     *cloned = fclonefileat(w->old, AT_FDCWD, w->tmp, CLONE_NOOWNERCOPY) == 0 && chmod(w->tmp, 0600) == 0;
 #endif
     int fd = open(w->tmp, *cloned ? O_WRONLY | O_CLOEXEC : O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
@@ -336,7 +342,7 @@ static int same_list(int old, int new)
 {
 #ifdef __APPLE__
     acl_t list = acl_get_fd_np(old, ACL_TYPE_EXTENDED);
-    if (!list) return errno == ENOENT || no_lists() ? 0 : -1;       /* and in the folder without a list the new one has none */
+    if (!list) return errno == ENOENT || no_lists() ? clear_list(NULL, new) : -1;
     int bad = acl_set_fd_np(new, list, ACL_TYPE_EXTENDED);
     acl_free(list);
     return bad ? -1 : 1;
@@ -370,7 +376,6 @@ static int keep_full(brw_writer *w, const brw_full *old)
 {
     bool cloned = false;
     if (create_private(w, &cloned)) return -1;
-    if (same_rights(w->old, fileno(w->out))) return brw_fail("%s: %s", w->name, strerror(errno));
     if (!cloned) {
         if (put(w, old->bytes, old->end)) return -1;
     } else if (ftruncate(fileno(w->out), (off_t)old->end) || fseeko(w->out, (off_t)old->end, SEEK_SET)) {
@@ -862,6 +867,8 @@ static int finish(brw_writer *w)
     brw_buf_free(&footer);
     brw_buf_free(&strings);
     if (bad) return -1;
+    /* Not before: until then the file is in its folder, and somebody may take rights from the old one meanwhile. */
+    if (w->old >= 0 && (fflush(w->out) || same_rights(w->old, fileno(w->out)))) return brw_fail("%s: %s", w->name, strerror(errno));
     int closed = fclose(w->out);
     w->out = NULL;
     if (closed != 0) return brw_fail("%s: %s", w->name, strerror(errno));
