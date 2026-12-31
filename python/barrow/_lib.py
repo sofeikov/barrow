@@ -109,17 +109,17 @@ class Join(C.Structure):            # brw_join
     ]
 
 
+class Order(C.Structure):           # brw_order
+    _fields_ = [("col", C.c_int32), ("flags", C.c_int32)]
+
+
 class Query(C.Structure):           # brw_query
     _fields_ = [
         ("file", C.c_void_p), ("preds", C.POINTER(Pred)), ("npreds", C.c_int32), ("nkeys", C.c_int32),
-        ("keys", C.POINTER(Key)), ("aggs", C.POINTER(Agg)), ("naggs", C.c_int32), ("order_by", C.c_int32),
-        ("descending", C.c_int32), ("nthreads", C.c_int32), ("limit", C.c_int64), ("joins", C.POINTER(Join)),
-        ("njoins", C.c_int32), ("flags", C.c_uint32),
+        ("keys", C.POINTER(Key)), ("aggs", C.POINTER(Agg)), ("naggs", C.c_int32), ("norder", C.c_int32),
+        ("order", C.POINTER(Order)), ("limit", C.c_int64), ("joins", C.POINTER(Join)), ("njoins", C.c_int32), ("nthreads", C.c_int32),
+        ("flags", C.c_uint32),
     ]
-
-
-class Order(C.Structure):           # brw_order
-    _fields_ = [("col", C.c_int32), ("flags", C.c_int32)]
 
 
 class QueryStats(C.Structure):      # brw_query_stats

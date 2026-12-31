@@ -128,8 +128,8 @@ int helper_layout(const char *name, uint32_t *out)
            F(brw_join, pad))
     LAYOUT(brw_key, F(brw_key, table), F(brw_key, col), F(brw_key, expr), F(brw_key, nexpr), F(brw_key, pad))
     LAYOUT(brw_query, F(brw_query, file), F(brw_query, preds), F(brw_query, npreds), F(brw_query, nkeys), F(brw_query, keys),
-           F(brw_query, aggs), F(brw_query, naggs), F(brw_query, order_by), F(brw_query, descending), F(brw_query, nthreads),
-           F(brw_query, limit), F(brw_query, joins), F(brw_query, njoins), F(brw_query, flags))
+           F(brw_query, aggs), F(brw_query, naggs), F(brw_query, norder), F(brw_query, order),
+           F(brw_query, limit), F(brw_query, joins), F(brw_query, njoins), F(brw_query, nthreads), F(brw_query, flags))
     LAYOUT(brw_query_stats, F(brw_query_stats, rows_scanned), F(brw_query_stats, rows_passed), F(brw_query_stats, rgs_total),
            F(brw_query_stats, rgs_pruned), F(brw_query_stats, bytes_touched))
 #undef LAYOUT

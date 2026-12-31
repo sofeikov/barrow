@@ -377,7 +377,7 @@ typedef struct {
 #define BRW_Q_NO_LATE 4       /* decode every needed column for all rows before filtering */
 #define BRW_Q_NO_DICT_GROUP 8 /* hash decoded values instead of using dictionary codes as groups */
 
-/* SELECT keys, aggs FROM file [JOIN ...] WHERE preds GROUP BY keys ORDER BY order_by LIMIT limit.
+/* SELECT keys, aggs FROM file [JOIN ...] WHERE preds GROUP BY keys ORDER BY order LIMIT limit.
  *
  * The rows of `file` are read one after the other, and what is needed of the joined tables stays in memory. So `file` is best the
  * largest one. */
@@ -389,12 +389,12 @@ typedef struct {
     const brw_key *keys;
     const brw_agg *aggs;
     int32_t naggs;
-    int32_t order_by;     /* output column to sort by (keys first, then aggregates), or -1 */
-    int32_t descending;
-    int32_t nthreads;     /* 0 = all cores */
+    int32_t norder;
+    const brw_order *order;     /* `col` is an output column: the keys come first, then the aggregates. Groups that are equal go by their keys */
     int64_t limit;        /* -1 = all */
     const brw_join *joins;
     int32_t njoins;
+    int32_t nthreads;     /* 0 = all cores */
     uint32_t flags;       /* BRW_Q_* */
 } brw_query;
 

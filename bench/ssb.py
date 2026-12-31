@@ -12,8 +12,9 @@ answers of all three are compared.
 """
 
 import math
+import re
+import shutil
 import sys
-import time
 
 import common
 import numpy as np
@@ -65,6 +66,8 @@ QUERIES = {
            "where lo_custkey = c_custkey and lo_suppkey = s_suppkey and lo_partkey = p_partkey and lo_orderdate = d_datekey and s_nation = 'UNITED STATES' "
            "and (d_year = 1997 or d_year = 1998) and p_category = 'MFGR#14' group by d_year, s_city, p_brand1 order by d_year, s_city, p_brand1",
 }
+
+FROM = re.compile(" from (.*?) where ")
 
 
 def choose(rng, values: list[str], n: int) -> pa.Array:
@@ -149,30 +152,32 @@ def main() -> None:
 
     import barrow as bw
     scale = float(sys.argv[1]) if len(sys.argv) > 1 else 1
-    with common.scratch() as folder:
-        con, files, sizes, start = duckdb.connect(), {}, {}, time.perf_counter()
-        con.execute("SET threads = 8; SET parquet_metadata_cache = true")
-        for name, table in tables(scale).items():
-            bw.write_table(table, folder / f"{name}.brw")
-            pq.write_table(table, folder / f"{name}.parquet", compression="zstd", row_group_size=122_880)
-            con.execute(f"CREATE TABLE {name} AS SELECT * FROM table")
-            files[name] = bw.open(folder / f"{name}.brw")
-            sizes[name] = {"rows": table.num_rows, **{kind: round((folder / f"{name}.{kind}").stat().st_size / 1e6, 2) for kind in ("brw", "parquet")}}
-        con.execute("CREATE SCHEMA parquet")
-        for name in files:
-            con.execute(f"CREATE VIEW parquet.{name} AS SELECT * FROM '{folder}/{name}.parquet'")
-        print(f"{time.perf_counter() - start:.0f} s to make the tables: {sizes}", flush=True)
-        times = {}
-        for name, text in QUERIES.items():
-            of_parquet = text.split(" from ")[0] + " from " + ", ".join(f"parquet.{t} {t}" for t in text.split(" from ")[1].split(" where ")[0].split(", ")) + " where " + text.split(" where ")[1]
-            ways = {"barrow": lambda: bw.sql(text, files, threads=8), "duckdb": lambda: con.sql(text).to_arrow_table(), "parquet": lambda: con.sql(of_parquet).to_arrow_table()}
-            answers = [plain(f()) for f in ways.values()]
-            assert answers[0] == answers[1] == answers[2], name
-            times[name] = {"by": bw.explain(text, files), "rows": len(answers[0]), **medians(ways)}
-            print(name, times[name], flush=True)
-        total = {way: round(sum(t[way] for t in times.values()), 1) for way in ("barrow", "duckdb", "parquet")}
-        print(total)
-        common.save("ssb", {"scale": scale, "tables": sizes, "queries": times, "total": total})
+    out = common.OUT / "ssb"
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir()
+    con, files, sizes = duckdb.connect(), {}, []
+    con.execute("SET threads = 8; SET parquet_metadata_cache = true; CREATE SCHEMA parquet")
+    for name, table in tables(scale).items():
+        bw.write_table(table, out / f"{name}.brw")
+        pq.write_table(table, out / f"{name}.parquet", compression="zstd", row_group_size=122_880)
+        con.execute(f"CREATE TABLE {name} AS FROM '{out}/{name}.parquet'; CREATE VIEW parquet.{name} AS SELECT * FROM '{out}/{name}.parquet'")
+        files[name] = bw.open(out / f"{name}.brw")
+        sizes.append({"table": name, "rows": table.num_rows, **{f"mb_{kind}": round((out / f"{name}.{kind}").stat().st_size / 1e6, 2) for kind in ("brw", "parquet")}})
+        print(sizes[-1], flush=True)
+    del table
+    times = []
+    for name, text in QUERIES.items():
+        assert bw.explain(text, files).startswith("barrow"), name
+        run = {"barrow": lambda: bw.sql(text, files, threads=8), "duckdb": lambda: con.sql(text).to_arrow_table(),
+               "parquet": lambda: con.sql(FROM.sub(lambda m: f" from {', '.join(f'parquet.{t} {t}' for t in m[1].split(', '))} where ", text)).to_arrow_table()}
+        answers = [plain(f()) for f in run.values()]
+        assert answers[0] == answers[1] == answers[2], name
+        times.append({"query": name, "rows": len(answers[0]), **medians(run)})
+        print(times[-1], flush=True)
+    times.append({"query": "all", **{way: round(sum(t[way] for t in times), 1) for way in run}})
+    print(times[-1])
+    common.save("ssb" if scale == 1 else f"ssb_{scale:g}", sizes + times)
+    shutil.rmtree(out)
 
 
 if __name__ == "__main__":

@@ -311,11 +311,11 @@ class Column(Expr):
     def not_null(self) -> Condition: return self._test(_lib.OP_NOT_NULL)
 
     def asc(self, *, nulls: str = "last") -> "Order":
-        """For File.top: the smallest value first, and nulls 'last' or 'first'."""
+        """For File.top and File.query: the smallest value first, and nulls 'last' or 'first'."""
         return Order(self.name, False, nulls)
 
     def desc(self, *, nulls: str = "last") -> "Order":
-        """For File.top: the largest value first, and nulls 'last' or 'first'."""
+        """For File.top and File.query: the largest value first, and nulls 'last' or 'first'."""
         return Order(self.name, True, nulls)
 
     def __repr__(self):

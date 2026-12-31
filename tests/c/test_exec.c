@@ -651,15 +651,17 @@ static val finish(const acc *a, int kind, bool *overflow)
     return v;
 }
 
-static const brw_query *sort_query;        /* for the comparison below: order_by, or by keys only */
+static const brw_query *sort_query;        /* for the comparison below: by its order, or by keys only */
 static int sort_by;
 static int row_order(const void *a, const void *b)
 {
     const val *x = a, *y = b;
     int c = 0;
-    if (sort_by >= 0) {
-        c = compare(&x[sort_by], &y[sort_by]);
-        if (sort_query->descending && x[sort_by].kind != V_NULL && y[sort_by].kind != V_NULL) c = -c;
+    for (int i = 0; c == 0 && i < sort_by; i++) {
+        const brw_order *o = &sort_query->order[i];
+        bool null = x[o->col].kind == V_NULL || y[o->col].kind == V_NULL;
+        c = compare(&x[o->col], &y[o->col]);
+        if (o->flags & (null ? BRW_ORDER_NULLS_FIRST : BRW_ORDER_DESC)) c = -c;
     }
     for (int k = 0; c == 0 && k < sort_query->nkeys; k++) c = compare(&x[k], &y[k]);
     return c;
@@ -764,7 +766,7 @@ static answer solve(const brw_query *q, const table *const *t)
         free(e.g[g].key);
         free(e.g[g].acc);
     }
-    sort_rows(q, r.cell, e.n, q->order_by);
+    sort_rows(q, r.cell, e.n, q->norder);
     r.n = q->limit >= 0 && (size_t)q->limit < e.n ? (size_t)q->limit : e.n;
     free(e.g);
     free(e.slot);
@@ -835,7 +837,8 @@ static void describe_expr(const brw_query *q, const char *kind, int i, const brw
 
 static void describe(const brw_query *q)
 {
-    printf("  query: threads %d, flags %u, order %d%s, limit %lld;", q->nthreads, q->flags, q->order_by, q->descending ? " desc" : "", (long long)q->limit);
+    printf("  query: threads %d, flags %u, limit %lld;", q->nthreads, q->flags, (long long)q->limit);
+    for (int i = 0; i < q->norder; i++) printf(" order(%d, flags %d)", q->order[i].col, q->order[i].flags);
     for (int i = 0; i < q->npreds; i++) printf(" pred(%s %s op %d, %d values)", brw_col_name(q->file, (uint32_t)q->preds[i].col), brw_col_format(q->file, (uint32_t)q->preds[i].col), q->preds[i].op, q->preds[i].nvals);
     for (int i = 0; i < q->nkeys; i++) if (!q->keys[i].expr) printf(" key(table %d, %d %s)", q->keys[i].table, q->keys[i].col, brw_col_format(file_of(q, q->keys[i].table), (uint32_t)q->keys[i].col));
     for (int i = 0; i < q->naggs; i++) printf(" agg(%d of table %d, %d %s)", q->aggs[i].kind, q->aggs[i].table, q->aggs[i].col, q->aggs[i].col >= 0 ? brw_col_format(file_of(q, q->aggs[i].table), (uint32_t)q->aggs[i].col) : "");
@@ -874,7 +877,7 @@ static val *run_and_check(const brw_query *q, const answer *want, struct ArrowAr
         for (size_t i = 0; i < n; i++) cell[i * (size_t)(nc + 1) + (size_t)c] = cell_of(out->children[c], schema.children[c]->format, i);
     }
     if (n == want->n) {
-        if (q->order_by < 0 && q->limit < 0 && n > 16384) sort_rows(q, cell, n, -1);       /* fewer are in order */
+        if (q->norder == 0 && q->limit < 0 && n > 16384) sort_rows(q, cell, n, 0);       /* fewer are in order */
         for (size_t i = 0; i < n && failures - before < 3; i++) {
             const val *a = cell + i * (size_t)(nc + 1), *b = want->cell + i * (size_t)(nc + 1);
             for (int c = 0; c < nc; c++) {
@@ -1145,7 +1148,7 @@ static void random_query(const table *facts, const table *dims, brw_file *f, brw
     bool sortable[9];
     const table *t[MOST_TABLES] = { facts };
     int seen[MOST_TABLES] = { 0 };                      /* the tables whose columns can be used */
-    brw_query q = { .file = f, .preds = preds, .keys = keys, .aggs = aggs, .joins = joins, .limit = -1, .order_by = -1 };
+    brw_query q = { .file = f, .preds = preds, .keys = keys, .aggs = aggs, .joins = joins, .limit = -1 };
     memset(consts, 0, sizeof consts);
     memset(join_consts, 0, sizeof join_consts);
     q.npreds = random_preds(facts, preds, consts, (int)below(5));
@@ -1186,10 +1189,13 @@ static void random_query(const table *facts, const table *dims, brw_file *f, brw
         }
         sortable[q.nkeys + i] = exact || (kind != BRW_AGG_SUM && kind != BRW_AGG_AVG);
     }
-    int by = (int)below((size_t)(q.nkeys + q.naggs) + 1) - 1;
+    static brw_order order[3];
+    int by = (int)below(4);
     if (q.nkeys + q.naggs == 0) { q.naggs = 1; aggs[0] = (brw_agg){ .kind = BRW_AGG_COUNT_STAR, .col = -1 }; sortable[0] = true; }
-    if (by >= 0 && sortable[by]) q.order_by = by;
-    q.descending = (int)below(2);
+    for (q.order = order; by > 0; by--) {
+        int at = (int)below((size_t)(q.nkeys + q.naggs));
+        if (sortable[at]) order[q.norder++] = (brw_order){ .col = at, .flags = (int32_t)below(4) };
+    }
     if (below(2)) q.limit = (int64_t)below(12);
     check_query(&q, t);
     nleaves = 0;
@@ -1295,7 +1301,7 @@ static void test_failures(void)
     NEED(f, "%s", brw_last_error());
     const brw_key key = { .col = 0 };
     const brw_agg sum = { .kind = BRW_AGG_SUM, .col = 1 }, count = { .kind = BRW_AGG_COUNT_STAR, .col = -1 };
-    brw_query q = { .file = f, .keys = &key, .nkeys = 1, .aggs = &sum, .naggs = 1, .order_by = -1, .limit = -1, .nthreads = 8 };
+    brw_query q = { .file = f, .keys = &key, .nkeys = 1, .aggs = &sum, .naggs = 1, .limit = -1, .nthreads = 8 };
     for (int i = 0; i < 40; i++) {
         brw_fail("an earlier error");
         CHECK(fails(&q, "fit into int64"), "%s", brw_last_error());
@@ -1398,8 +1404,9 @@ static void test_many_groups(void)
     const brw_pred few = { .col = 3, .op = BRW_OP_GT, .nvals = 1, .f64 = (double[]){ 8300 } };       /* about one row in 20 */
     for (int i = 0; i < 9; i++) {
         for (int naggs = i % 3 ? 3 : 1; naggs <= 5; naggs += i % 3 ? 2 : 4) {
-            brw_query q = { .file = f, .preds = &few, .npreds = naggs == 3, .keys = KEYS[i], .nkeys = NKEYS[i], .aggs = aggs, .naggs = naggs, .order_by = -1, .limit = -1 };
-            if (i % 2) { q.order_by = NKEYS[i]; q.descending = 1; q.limit = 1000; }
+            brw_query q = { .file = f, .preds = &few, .npreds = naggs == 3, .keys = KEYS[i], .nkeys = NKEYS[i], .aggs = aggs, .naggs = naggs, .limit = -1 };
+            const brw_order last = { .col = NKEYS[i], .flags = BRW_ORDER_DESC };
+            if (i % 2) { q.norder = 1; q.order = &last; q.limit = 1000; }
             check_query(&q, (const table *[]){ &t });
         }
     }
@@ -1407,18 +1414,19 @@ static void test_many_groups(void)
                                { .kind = BRW_AGG_COUNT_DISTINCT, .col = 4 }, { .kind = BRW_AGG_SUM, .col = 3 }, { .kind = BRW_AGG_COUNT_DISTINCT, .col = 2 },
                                { .kind = BRW_AGG_COUNT_DISTINCT, .col = 6 } };
     for (int i = 0; i < 10; i++) {      /* different values of several columns; the last time without keys */
-        brw_query q = { .file = f, .preds = &few, .npreds = i % 3 == 1, .keys = KEYS[i % 9], .nkeys = i < 9 ? NKEYS[i] : 0, .aggs = values + i % 2, .naggs = i % 4 + 2, .order_by = -1, .limit = -1 };
-        if (i % 2) { q.order_by = q.nkeys; q.descending = 1; q.limit = 1000; }
+        brw_query q = { .file = f, .preds = &few, .npreds = i % 3 == 1, .keys = KEYS[i % 9], .nkeys = i < 9 ? NKEYS[i] : 0, .aggs = values + i % 2, .naggs = i % 4 + 2, .limit = -1 };
+        const brw_order last = { .col = q.nkeys, .flags = BRW_ORDER_DESC };
+        if (i % 2) { q.norder = 1; q.order = &last; q.limit = 1000; }
         check_query(&q, (const table *[]){ &t });
     }
     for (int i = 0; i < 6; i++) {       /* few groups, which keep their numbers from one row group to the next when doubles are added up */
         const brw_key few_keys[] = { { .col = 5 }, { .col = 4 } };
-        brw_query q = { .file = f, .preds = &few, .npreds = i % 3 == 2, .keys = few_keys + i % 2, .nkeys = i < 4, .aggs = values + i % 3, .naggs = 7 - i % 3, .order_by = -1, .limit = -1 };
+        brw_query q = { .file = f, .preds = &few, .npreds = i % 3 == 2, .keys = few_keys + i % 2, .nkeys = i < 4, .aggs = values + i % 3, .naggs = 7 - i % 3, .limit = -1 };
         check_query(&q, (const table *[]){ &t });
     }
     for (int i = 0; i < 10; i++) {      /* one group: the sum of doubles goes row group by row group */
         const brw_pred above = { .col = 3, .op = BRW_OP_GT, .nvals = 1, .f64 = (double[]){ 1000 * i - 9000 } };
-        brw_query q = { .file = f, .preds = &above, .npreds = 1, .aggs = &aggs[3], .naggs = 1, .order_by = -1, .limit = -1 };
+        brw_query q = { .file = f, .preds = &above, .npreds = 1, .aggs = &aggs[3], .naggs = 1, .limit = -1 };
         check_query(&q, (const table *[]){ &t });
     }
     brw_close(f);
@@ -1440,14 +1448,18 @@ static void test_errors(void)
     brw_agg agg = { .kind = BRW_AGG_COUNT_STAR, .col = -1 };
     brw_key key = { .col = 1 };
     brw_pred pred = { .col = 0, .op = BRW_OP_NOT_NULL };
-    const brw_query good = { .file = f, .aggs = &agg, .naggs = 1, .keys = &key, .nkeys = 1, .order_by = -1, .limit = -1 };
+    const brw_query good = { .file = f, .aggs = &agg, .naggs = 1, .keys = &key, .nkeys = 1, .limit = -1 };
     brw_query q = good;
 #define FAILS(CHANGE, WHY) do { q = good; CHANGE; CHECK(fails(&q, WHY), "%s", brw_last_error()); } while (0)
     FAILS(q.file = NULL, "without a file");
     FAILS(q.nkeys = q.naggs = 0, "without output");
     FAILS(q.naggs = -1, "negative");
     FAILS(q.keys = NULL, "without the array");
-    FAILS(q.order_by = 2, "order_by");
+    static const brw_order BY[] = { { .col = 2 }, { .col = -1 }, { .col = 1, .flags = 4 } };
+    FAILS((q.norder = 1, q.order = &BY[0]), "column 2 of the result");
+    FAILS((q.norder = 1, q.order = &BY[1]), "column -1 of the result");
+    FAILS((q.norder = 1, q.order = &BY[2]), "unknown flags 4");
+    FAILS(q.norder = 1, "without the array");
     FAILS(q.limit = -2, "limit");
     FAILS(q.flags = 16, "flags");
     FAILS((q.preds = &pred, q.npreds = 1, pred.col = 9), "column 9");
@@ -1560,7 +1572,7 @@ static void test_errors(void)
     f = brw_open(FACTS, 0);
     NEED(f, "%s", brw_last_error());
     agg = (brw_agg){ .kind = BRW_AGG_SUM, .col = 0 };
-    q = (brw_query){ .file = f, .aggs = &agg, .naggs = 1, .order_by = -1, .limit = -1 };
+    q = (brw_query){ .file = f, .aggs = &agg, .naggs = 1, .limit = -1 };
     check_query(&q, (const table *[]){ &t });
     q.keys = &key;
     q.nkeys = 1;
@@ -1588,7 +1600,7 @@ static void test_calendar(void)
     const brw_key key = { .col = -1, .expr = MONTH, .nexpr = 2 };
     const brw_agg aggs[] = { { .kind = BRW_AGG_MIN, .col = 0 }, { .kind = BRW_AGG_MAX, .col = 0 }, { .kind = BRW_AGG_MIN, .col = -1, .expr = OF_MONTH, .nexpr = 5 },
                              { .kind = BRW_AGG_MAX, .col = -1, .expr = OF_MONTH, .nexpr = 5 }, { .kind = BRW_AGG_COUNT_DISTINCT, .col = -1, .expr = OF_MONTH, .nexpr = 5 } };
-    brw_query q = { .file = f, .keys = &key, .nkeys = 1, .aggs = aggs, .naggs = 5, .order_by = -1, .limit = -1 };
+    brw_query q = { .file = f, .keys = &key, .nkeys = 1, .aggs = aggs, .naggs = 5, .limit = -1 };
     check_query(&q, (const table *[]){ &t });
     brw_close(f);
     table_free(&t);
@@ -1613,7 +1625,7 @@ static void test_memory(void)
     for (int n = MOST - 200; n < MOST; n++) {
         const brw_pred in = { .col = 0, .op = BRW_OP_IN, .nvals = n, .i64 = vals };
         for (int nkeys = 0; nkeys < 2; nkeys++) {
-            brw_query q = { .file = f, .preds = &in, .npreds = 1, .keys = &key, .nkeys = nkeys, .aggs = &count, .naggs = 1, .order_by = -1, .limit = -1 };
+            brw_query q = { .file = f, .preds = &in, .npreds = 1, .keys = &key, .nkeys = nkeys, .aggs = &count, .naggs = 1, .limit = -1 };
             check_query(&q, (const table *[]){ &t });
         }
     }
@@ -1643,7 +1655,7 @@ static void test_corrupt(void)
     const brw_key key = { .col = 1 };
     for (int nkeys = 0; nkeys < 2; nkeys++) {
         for (int threads = 1; threads <= 8; threads += 7) {
-            brw_query q = { .file = f, .aggs = aggs, .naggs = 2, .keys = &key, .nkeys = nkeys, .order_by = -1, .limit = -1, .nthreads = threads };
+            brw_query q = { .file = f, .aggs = aggs, .naggs = 2, .keys = &key, .nkeys = nkeys, .limit = -1, .nthreads = threads };
             CHECK(fails(&q, "checksum"), "%s", brw_last_error());
         }
     }
@@ -1719,7 +1731,7 @@ static void test_rising_text(void)
         disable = 1u << BRW_ENC_DICT | 1u << (round % 2 ? BRW_ENC_FSST : BRW_ENC_ZSTD);
         write_table(&t, FACTS, 32768);
         for (int i = 0; i < 4; i++) {        /* with a sum of floats, the groups are set aside after each row group */
-            brw_query q = { .keys = &key, .nkeys = i % 2, .aggs = aggs, .naggs = 2 + i / 2, .order_by = -1, .limit = -1 };
+            brw_query q = { .keys = &key, .nkeys = i % 2, .aggs = aggs, .naggs = 2 + i / 2, .limit = -1 };
             if (round < 2) {
                 int most = peak_memory(q);
                 CHECK(most < (int)(bytes >> 21), "%d MB for %zu MB of text, %d keys", most, bytes >> 20, q.nkeys);
@@ -1763,7 +1775,7 @@ static void callers(uint32_t rg_rows)
     NEED(f, "%s", brw_last_error());
     const brw_agg agg = { .kind = BRW_AGG_COUNT_STAR, .col = -1 };
     const brw_key key = { .col = 0 };
-    const brw_query q = { .file = f, .aggs = &agg, .naggs = 1, .keys = &key, .nkeys = 1, .order_by = -1, .limit = -1, .nthreads = 8 };
+    const brw_query q = { .file = f, .aggs = &agg, .naggs = 1, .keys = &key, .nkeys = 1, .limit = -1, .nthreads = 8 };
     shared_query = &q;
     pthread_t thread[4];
     int64_t sum[4] = { 0 };
@@ -1828,7 +1840,7 @@ static void test_large_dim(void)
             for (int more = 0; more < 2; more++) {
                 const brw_join join = { .file = d, .col = by, .key = by, .preds = &has, .npreds = more };
                 brw_query q = { .file = f, .preds = &few, .npreds = 1, .joins = &join, .njoins = 1,
-                                .keys = keys, .nkeys = 2, .aggs = aggs, .naggs = 3, .order_by = -1, .limit = -1 };
+                                .keys = keys, .nkeys = 2, .aggs = aggs, .naggs = 3, .limit = -1 };
                 check_query(&q, (const table *[]){ &t, &t });
             }
             for (int kind = 0; kind < 10; kind++) {     /* of every kind, and with a table that is joined to the large one */
@@ -1836,11 +1848,11 @@ static void test_large_dim(void)
                 const brw_join two[] = { { .file = d, .kind = kind % 5, .col = by, .key = by, .preds = &has, .npreds = kind & 1 },
                                          { .file = d, .kind = kind / 2, .table = 1, .col = 1 - by, .key = 1 - by, .preds = &others, .npreds = 1 } };
                 brw_query q = { .file = f, .preds = &few, .npreds = 1, .joins = two, .njoins = 1 + (int)below(2), .keys = kind % 5 > BRW_JOIN_LEFT ? keys + 1 : keys, .nkeys = 1,
-                                .aggs = aggs, .naggs = 3, .order_by = -1, .limit = -1 };
+                                .aggs = aggs, .naggs = 3, .limit = -1 };
                 check_query(&q, (const table *[]){ &t, &t, &t });
             }
             const brw_join join = { .file = d, .col = by, .key = by };
-            brw_query q = { .file = f, .preds = &few, .npreds = 1, .joins = &join, .njoins = 1, .aggs = aggs, .naggs = 3, .order_by = -1, .limit = -1, .nthreads = 8 };
+            brw_query q = { .file = f, .preds = &few, .npreds = 1, .joins = &join, .njoins = 1, .aggs = aggs, .naggs = 3, .limit = -1, .nthreads = 8 };
             struct ArrowArray a;
             struct ArrowSchema s;
             NEED(brw_query_run(&q, &a, &s, &stats[kept][by]) == 0, "%s", brw_last_error());
@@ -1912,7 +1924,7 @@ static void test_damaged_frames(void)
     for (size_t i = 0; i < 2 * (sizeof TRY / sizeof *TRY); i++) {
         brw_query q = TRY[i / 2];
         q.naggs = 1;
-        q.order_by = q.limit = -1;
+        q.limit = -1;
         q.nthreads = i % 2 ? 8 : 1;
         CHECK(fails(&q, "column 1 'c1', row group ") && strstr(brw_last_error(), "does not decompress"), "query %zu: %s", i / 2, brw_last_error());
         if (q.file == bad) q.file = checked;
@@ -1920,7 +1932,7 @@ static void test_damaged_frames(void)
         CHECK(fails(&q, "checksum"), "query %zu: %s", i / 2, brw_last_error());
         for (int k = 0; k < 3; k++) all[k]->file = bad;
     }
-    brw_query q = { .file = bad, .aggs = &count, .naggs = 1, .order_by = -1, .limit = -1, .preds = &few, .npreds = 1 };
+    brw_query q = { .file = bad, .aggs = &count, .naggs = 1, .limit = -1, .preds = &few, .npreds = 1 };
     struct ArrowArray a;
     struct ArrowSchema s;
     CHECK(brw_query_run(&q, &a, &s, NULL) == 0, "a query that reads no text: %s", brw_last_error());

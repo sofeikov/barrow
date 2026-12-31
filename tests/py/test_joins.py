@@ -272,3 +272,160 @@ def check_texts(seed: int, folder, count: int = 12) -> list[str]:
 def test_random_sql(part, tmp_path):
     said = [x for seed in range(part * 1000, part * 1000 + 25) for x in check_texts(seed, tmp_path)]
     assert sum(x.startswith("barrow") for x in said) > 0.6 * len(said)
+
+
+# ---- cases with a name ----
+
+ORDERS = pa.table({"id": range(1, 9), "customer": [1, 1, 2, 3, 3, None, 9, 4], "product": [1, 2, 1, 2, 3, 1, 1, None], "price": [10, 20, 30, 40, 50, 60, 70, 80]})
+CUSTOMERS = pa.table({"id": [1, 2, 3, 4, 5], "nation": [1, 1, 2, None, 2], "name": ["Ann", "Ben", "Cid", "Dot", "Eve"], "since": [2001, 2002, 2003, 2004, 2005]})
+NATIONS = pa.table({"id": [1, 2, 3], "name": ["Peru", "Oman", "Mali"]})
+PRODUCTS = pa.table({"id": [1, 2, 3], "name": ["pen", "ink", "cup"], "since": [2001, 2010, 2020]})
+
+
+@pytest.fixture
+def shop(tmp_path):
+    files = {}
+    for name, table in {"orders": ORDERS, "customers": CUSTOMERS, "nations": NATIONS, "products": PRODUCTS}.items():
+        bw.write_table(table, tmp_path / f"{name}.brw")
+        files[name] = bw.open(tmp_path / f"{name}.brw")
+    yield files
+    for f in files.values():
+        f.close()
+
+
+def values(result) -> list[tuple]:
+    return list(zip(*(c.to_pylist() for c in result.columns)))
+
+
+def test_a_tree_of_joins(shop):
+    nation = bw.Join(shop["nations"], ("nation", "id"))
+    customer = bw.Join(shop["customers"], ("customer", "id"), col("since") > 2001, join=nation)
+    product = bw.Join(shop["products"], ("product", "id"), how="left")
+    f = shop["orders"]
+    assert values(f.query([bw.sum("price"), bw.min(customer["name"])], group_by=nation["name"], join=customer)) == [("Oman", 90, "Cid"), ("Peru", 30, "Ben")]
+    assert values(f.query(bw.count(), group_by=[customer["name"], product["name"]], join=[customer, product])) == [("Ben", "pen", 1), ("Cid", "cup", 1), ("Cid", "ink", 1)]
+    # a column by its name only, when one table has it, and in the result under two names when both are there
+    assert values(f.query(bw.count(), group_by=bw.dim("nation"), join=[customer, product])) == [(1, 1), (2, 2)]
+    assert f.query(group_by=[customer["name"], product["name"], "id"], join=[customer, product]).column_names == ["name", "name_2", "id"]
+    # one table for two purposes
+    first, second = (bw.Join(shop["products"], (c, "id")) for c in ("product", "customer"))
+    assert values(f.query(bw.count(), group_by=[first["name"], second["name"]], join=[first, second])) == [("cup", "cup", 1), ("ink", "cup", 1), ("ink", "pen", 1), ("pen", "ink", 1), ("pen", "pen", 1)]
+    # a calculation on columns of several tables
+    assert f.query(bw.sum(col("price") * (product["since"] - customer["since"])), join=[customer, product]).column(0).to_pylist() == [30 * -1 + 40 * 7 + 50 * 17]
+
+
+def test_kinds(shop):
+    f, few = shop["orders"], col("id") < 3
+    def orders(how, on=("customer", "id"), where=few, join=None, table="customers"):
+        return [i for i, in values(f.query(group_by="id", join=bw.Join(shop[table], on, where, how, join)))]
+    assert orders("inner") == orders("semi") == [1, 2, 3]
+    assert orders("left") == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert orders("anti") == [4, 5, 6, 7, 8]                    # the null has no match
+    assert orders("not in") == [4, 5, 7, 8]                     # the null may be one of them
+    assert orders("not in", where=col("id") > 99) == [1, 2, 3, 4, 5, 6, 7, 8]       # of nothing, it is not
+    assert orders("anti", ("customer", "nation"), None) == [4, 5, 6, 7, 8]
+    assert orders("not in", ("customer", "nation"), None) == []                     # one of the nations is null, and may be any
+    assert orders("not in", ("customer", "nation"), col("nation").not_null()) == [4, 5, 7, 8]
+    # what is joined to the customers decides which of them there are
+    assert orders("semi", where=None, join=bw.Join(shop["nations"], ("nation", "id"), col("name") == "Oman")) == [4, 5]
+    assert orders("anti", where=None, join=bw.Join(shop["nations"], ("nation", "id"), col("name") == "Oman")) == [1, 2, 3, 6, 7, 8]
+    assert orders("semi", where=None, join=bw.Join(shop["nations"], ("nation", "id"), how="anti")) == [8]
+    # several matches: a semi join keeps one row
+    twice = bw.Join(shop["customers"], ("product", "nation"), how="inner"), bw.Join(shop["customers"], ("product", "nation"), how="semi")
+    assert [f.query(bw.count(), join=j)["count"][0].as_py() for j in twice] == [4 * 2 + 2 * 2, 6]
+    left = bw.Join(shop["customers"], ("customer", "id"), few, "left")
+    assert values(f.query([bw.count(), bw.count(left["name"]), bw.sum(left["since"])], group_by=left["name"], join=left)) == [("Ann", 2, 2, 4002), ("Ben", 1, 1, 2002), (None, 5, 0, None)]
+
+
+def test_order(shop):
+    f, customer = shop["orders"], bw.Join(shop["customers"], ("customer", "id"), how="left")
+    def by(*order, **more):
+        return [(a, b) for a, b, _ in values(f.query(bw.sum("price").alias("total"), group_by=[customer["nation"], "product"], join=customer, order_by=list(order), **more))]
+    assert by("nation", col("total").desc()) == [(1, 1), (1, 2), (2, 3), (2, 2), (None, 1), (None, None)]
+    assert by(col("nation").desc(nulls="first"), "product") == [(None, 1), (None, None), (2, 2), (2, 3), (1, 1), (1, 2)]
+    assert by(col("product").asc(nulls="first"), col("nation").desc()) == [(None, None), (1, 1), (None, 1), (2, 2), (1, 2), (2, 3)]
+    assert by(col("product").desc(nulls="first"), limit=2) == [(None, None), (2, 3)]
+    assert by("nation", "product", descending=True, limit=3) == [(2, 3), (2, 2), (1, 2)]
+    assert by(0, descending=True, limit=2) == by(col("total").desc(), limit=2) == [(None, 1), (None, None)]
+    assert by() == by("nation", "product")
+
+
+def test_wrong_joins(shop):
+    f = shop["orders"]
+    customer, product = bw.Join(shop["customers"], ("customer", "id")), bw.Join(shop["products"], ("product", "id"))
+    tested = bw.Join(shop["customers"], ("customer", "id"), how="semi")
+    for error, text, wrong in [
+            (ValueError, "how is 'outer'; it can be inner, left, semi, anti, not in", lambda: bw.Join(f, "id", how="outer")),
+            (ValueError, "twice", lambda: f.query(bw.count(), join=[customer, customer])),
+            (ValueError, "2 of the joined tables have a column 'name': take it from its Join", lambda: f.query(bw.count(), group_by=bw.dim("name"), join=[customer, product])),
+            (ValueError, "none of the joined tables has a column 'color'", lambda: f.query(bw.count(), group_by=bw.dim("color"), join=[customer, product])),
+            (ValueError, "a Join that the query does not have", lambda: f.query(bw.count(), group_by=product["name"], join=customer)),
+            (ValueError, "there is no join", lambda: f.query(bw.count(), group_by=product["name"])),
+            (TypeError, "goes to `where` of its Join", lambda: customer["name"] == "Ann"), (TypeError, "goes to `where` of its Join", lambda: customer["since"] > 2001),
+            (bw.BarrowError, "only tells which rows stay", lambda: f.query(bw.count(), group_by=tested["name"], join=tested)),
+            (bw.BarrowError, "do not go together", lambda: f.query(bw.count(), join=bw.Join(shop["customers"], ("customer", "id"), join=bw.Join(shop["nations"], ("name", "id"))))),
+            (TypeError, "barrow.Join", lambda: f.query(bw.count(), join=bw.Join(shop["customers"], ("customer", "id"), join=shop["nations"]))),
+            (TypeError, "not iterable", lambda: list(customer))]:
+        with pytest.raises(error, match=text.replace("(", r"\(")):
+            wrong()
+
+
+def test_joined_tables_of_many_files(shop, tmp_path):
+    for i in range(3):
+        bw.write_table(CUSTOMERS[2 * i:2 * i + 2], tmp_path / f"part{i}.brw")
+        bw.write_table(ORDERS[3 * i:3 * i + 3], tmp_path / f"orders{i}.brw")
+    with bw.open(tmp_path / "part*.brw") as customers, bw.open(tmp_path / "orders?.brw") as orders:
+        results = []
+        for facts, others in ((shop["orders"], shop["customers"]), (orders, customers)):
+            join = bw.Join(others, ("customer", "id"), how="left", join=bw.Join(shop["nations"], ("nation", "id"), how="left"))
+            results.append(facts.query([bw.sum("price"), bw.count(join["name"])], group_by=join.join["name"], join=join))
+        assert results[0].equals(results[1])
+        text = "SELECT name, sum(price) FROM orders JOIN customers c ON customer = c.id GROUP BY 1 ORDER BY 2 DESC"
+        assert bw.explain(text, {"orders": orders, "customers": customers}).startswith("barrow")
+        assert values(bw.sql(text, {"orders": orders, "customers": customers})) == [("Cid", 90), ("Dot", 80), ("Ann", 30), ("Ben", 30)]
+
+
+def test_keys_of_different_types(tmp_path):
+    """The types of the two sides differ, as DuckDB allows it in a condition with casts."""
+    day, texts = datetime.date(2024, 5, 1), []
+    left = pa.table({"i32": pa.array([1, 2, None, 4], pa.int32()), "u8": pa.array([1, 200, 3, None], pa.uint8()), "dec": pa.array([Decimal("1.00"), Decimal("2.50"), None, Decimal("4.00")], pa.decimal128(9, 2)),
+                     "day": [day, day + datetime.timedelta(1), None, day], "f": [1.0, 2.0, None, 4.0]})
+    right = pa.table({"i64": [1, 4, 200, None], "i16": pa.array([1, 4, 200, None], pa.int16()), "dec3": pa.array([Decimal("1.000"), Decimal("2.500"), Decimal("2.501"), None], pa.decimal128(9, 3)),
+                      "ts": [datetime.datetime(2024, 5, 1), datetime.datetime(2024, 5, 2, 1), None, None], "g": [1.0, 4.0, 4.0, None]})
+    con, files = duckdb.connect(), {}
+    for name, table in {"a": left, "b": right}.items():
+        bw.write_table(table, tmp_path / f"{name}.brw")
+        files[name] = bw.open(tmp_path / f"{name}.brw")
+        con.register(name, table)
+    for x in left.column_names:
+        for y in right.column_names:
+            if (x == "day") == (y == "ts"):
+                texts += [f"SELECT {x}, count(*) FROM a {how} JOIN b ON {x} = {y} GROUP BY 1" for how in ("", "LEFT", "SEMI", "ANTI")] + [f"SELECT count(*) FROM a WHERE {x} NOT IN (SELECT {y} FROM b WHERE {y} IS NOT NULL)"]
+    said = {}
+    for text in texts:
+        assert rows(bw.sql(text, files)) == rows(con.sql(text).to_arrow_table()), text
+        said[text] = bw.explain(text, files).split(".")[0]
+    assert sum(x.startswith("barrow") for x in said.values()) >= 10, said
+    for f in files.values():
+        f.close()
+
+
+def test_a_sum_that_does_not_fit(tmp_path):
+    """barrow adds integers of a file in 64 bits, and DuckDB in 128. A join may repeat a row so often that this matters."""
+    for name, table in {"a": pa.table({"k": [1, 2], "x": [2**62, 5]}), "b": pa.table({"k": [1, 1, 1, 2]})}.items():
+        bw.write_table(table, tmp_path / f"{name}.brw")
+    with bw.open(tmp_path / "a.brw") as a, bw.open(tmp_path / "b.brw") as b:
+        with pytest.raises(bw.BarrowError, match="the sum of column 'x' does not fit into int64"):
+            b.query(bw.sum((j := bw.Join(a, "k"))["x"]), join=j)
+        assert values(bw.sql("SELECT sum(x) FROM b JOIN a USING (k)", {"a": a, "b": b})) == [(3 * 2**62 + 5,)]
+
+
+def test_too_many_matches(tmp_path):
+    """Tables that are joined to a joined table are merged into it. This can make more rows than there is room for."""
+    n = 70_000
+    for name in "ab":
+        bw.write_table(pa.table({"k": np.ones(n, "int64")}), tmp_path / f"{name}.brw")
+    with bw.open(tmp_path / "a.brw") as a, bw.open(tmp_path / "b.brw") as b:
+        with pytest.raises(bw.BarrowError, match="too many rows of the joined tables match each other"):
+            a.query(bw.count(), join=bw.Join(b, "k", join=bw.Join(a, "k")))
+        assert values(a.query(bw.count(), join=bw.Join(b, "k", join=bw.Join(a, "k", how="semi")))) == [(n * n,)]

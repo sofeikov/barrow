@@ -86,12 +86,15 @@ const brw_col *brw_x_decimal(x_query *x, int scale)
 static int check_shape(const brw_query *q)
 {
     if (!q->file) return brw_fail("a query without a file");
-    if (q->npreds < 0 || q->nkeys < 0 || q->naggs < 0 || q->njoins < 0) return brw_fail("a query with a negative count");
-    if ((q->npreds && !q->preds) || (q->nkeys && !q->keys) || (q->naggs && !q->aggs) || (q->njoins && !q->joins))
+    if (q->npreds < 0 || q->nkeys < 0 || q->naggs < 0 || q->njoins < 0 || q->norder < 0) return brw_fail("a query with a negative count");
+    if ((q->npreds && !q->preds) || (q->nkeys && !q->keys) || (q->naggs && !q->aggs) || (q->njoins && !q->joins) || (q->norder && !q->order))
         return brw_fail("a query with a count, but without the array for it");
     if (q->nkeys + q->naggs == 0) return brw_fail("a query without output: it has no keys and no aggregates");
-    if (q->order_by < -1 || q->order_by >= q->nkeys + q->naggs)
-        return brw_fail("order_by is %d, and there are %d output columns", q->order_by, q->nkeys + q->naggs);
+    for (int i = 0; i < q->norder; i++) {
+        if (q->order[i].col < 0 || q->order[i].col >= q->nkeys + q->naggs)
+            return brw_fail("an order by column %d of the result, which has %d", q->order[i].col, q->nkeys + q->naggs);
+        if (q->order[i].flags & ~(BRW_ORDER_DESC | BRW_ORDER_NULLS_FIRST)) return brw_fail("unknown flags %d in the order", q->order[i].flags);
+    }
     if (q->limit < -1) return brw_fail("the limit is %lld", (long long)q->limit);
     if (q->flags & ~(uint32_t)(BRW_Q_NO_ZONEMAP | BRW_Q_NO_PUSHDOWN | BRW_Q_NO_LATE | BRW_Q_NO_DICT_GROUP))
         return brw_fail("unknown flags %#x", q->flags);
@@ -505,12 +508,18 @@ static int check_sums(const x_query *x, const x_part *p)
 
 #define MOST_BEST 16384         /* with a larger limit, the tasks share no bound */
 
-/* A group, with what mostly decides its place: numbers that sort like `order_by` and like the
- * first key, each with nulls last. */
+/* An output column that decides about the order. */
+typedef struct {
+    int col;
+    bool desc, nulls_first;
+    bool rounded;               /* `ref` has only 64 bits of a longer value */
+} x_order;
+
+/* A group, with what mostly decides its place: numbers that sort like the first two columns of the order, the smallest first. */
 typedef struct {
     uint64_t key[2];
     uint32_t task, g;
-    uint8_t null[2];
+    uint8_t side[2];            /* 1 for the values after which the nulls come, or for the nulls: those with 0 come first */
 } ref;
 
 /* The groups that a task of the merge found worth keeping. */
@@ -523,7 +532,8 @@ typedef struct {
 typedef struct {
     x_query *x;
     bool sorted;
-    bool rounded;               /* the keys of `order_by` are only 64 bits of a longer value */
+    x_order *by;                /* those of the query, and then the other keys, so that the result does not depend on the threads */
+    int nby;
     size_t ntasks, n;
     /* The best `limit` places by key[0] of all groups that the tasks found so far, with the last one on top. When there are so many,
      * no group whose place is behind `bound` can be in the result. Many groups may have the same count, and this saves most
@@ -560,41 +570,49 @@ static uint64_t sort_key(const brw_col *type, uint64_t v, const brw_sv *s)
     return v ^ UINT64_C(1) << 63;
 }
 
-/* By output column o, with nulls last. */
-static int compare_cells(const result *r, int o, const ref *a, const ref *b)
+/* By r->by[i]. */
+static int compare_cells(const result *r, int i, const ref *a, const ref *b)
 {
     const x_query *x = r->x;
+    int o = r->by[i].col, c;
     const brw_col *type = output_type(x, o);
     uint64_t v[2] = { 0 }, u[2] = { 0 };
     brw_sv s, t;
     bool has = cell(x, o, &r->task[a->task].p, a->g, v, &s), had = cell(x, o, &r->task[b->task].p, b->g, u, &t);
-    if (!has || !had) return had - has;
-    if (type->cls == BRW_CLS_STR) return brw_sv_cmp(&s, &t);
-    if (is_wide(x, o)) return (to_i128(v) > to_i128(u)) - (to_i128(v) < to_i128(u));
-    uint64_t p = sort_key(type, v[0], NULL), q = sort_key(type, u[0], NULL);
-    return (p > q) - (p < q);
+    if (!has || !had) return r->by[i].nulls_first ? has - had : had - has;
+    if (type->cls == BRW_CLS_STR) {
+        c = brw_sv_cmp(&s, &t);
+    } else if (is_wide(x, o)) {
+        c = (to_i128(v) > to_i128(u)) - (to_i128(v) < to_i128(u));
+    } else {
+        uint64_t p = sort_key(type, v[0], NULL), q = sort_key(type, u[0], NULL);
+        c = (p > q) - (p < q);
+    }
+    return r->by[i].desc ? -c : c;
 }
 
-/* Whether a comes before b. Groups that are equal in `order_by` go by their keys, so that the
- * result does not depend on the threads. */
+/* Whether a comes before b. */
 static bool before(const result *r, const ref *a, const ref *b)
 {
-    const x_query *x = r->x;
-    int o = x->q->order_by, c;
-    if (a->null[0] != b->null[0]) return b->null[0];
-    if (a->key[0] != b->key[0]) return a->key[0] < b->key[0];
-    if (r->rounded && !a->null[0] && (c = compare_cells(r, o, a, b)) != 0)
-        return x->q->descending ? c > 0 : c < 0;
-    if (a->null[1] != b->null[1]) return b->null[1];
-    if (a->key[1] != b->key[1]) return a->key[1] < b->key[1];
-    for (int k = 0; k < x->nkeys; k++) if (k != o && (c = compare_cells(r, k, a, b)) != 0) return c < 0;
+    for (int i = 0, c; i < r->nby; i++) {
+        if (i < 2) {
+            if (a->side[i] != b->side[i]) return b->side[i];
+            if (a->key[i] != b->key[i]) return a->key[i] < b->key[i];
+            if (!r->by[i].rounded) continue;
+        }
+        if ((c = compare_cells(r, i, a, b)) != 0) return c < 0;
+    }
     return false;
 }
 
-/* Set key[i] and null[i] of the groups from .. from + n by output column o. */
-static void set_order(const result *r, size_t task, int i, int o, size_t from, size_t n, uint64_t flip, ref *e)
+/* Set key[i] and side[i] of the groups from .. from + n. */
+static void set_order(const result *r, size_t task, int i, size_t from, size_t n, ref *e)
 {
+    if (i >= r->nby) return;
     const x_query *x = r->x;
+    const int o = r->by[i].col;
+    const bool nulls_first = r->by[i].nulls_first;
+    const uint64_t flip = r->by[i].desc ? ~UINT64_C(0) : 0;
     const x_part *p = &r->task[task].p;
     const brw_col *type = output_type(x, o);
     uint64_t v[2] = { 0 };
@@ -602,27 +620,22 @@ static void set_order(const result *r, size_t task, int i, int o, size_t from, s
     int slot = o < x->nkeys ? -1 : x->agg[o - x->nkeys].value;
     if (slot >= 0 && is_count(x->slot[slot].op)) {
         const uint64_t *count = (const uint64_t *)p->state[slot] + from;
-        for (size_t g = 0; g < n; g++) { e[g].key[i] = count[g] ^ flip; e[g].null[i] = 0; }
+        for (size_t g = 0; g < n; g++) { e[g].key[i] = count[g] ^ flip; e[g].side[i] = nulls_first; }
         return;
     }
     bool wide = is_wide(x, o);
     for (size_t g = 0; g < n; g++) {
-        e[g].null[i] = !cell(x, o, p, from + g, v, &s);
-        e[g].key[i] = e[g].null[i] ? 0 : sort_key(type, wide ? clamp_i128(v) : v[0], &s) ^ flip;
+        bool has = cell(x, o, p, from + g, v, &s);
+        e[g].side[i] = has == nulls_first;
+        e[g].key[i] = has ? sort_key(type, wide ? clamp_i128(v) : v[0], &s) ^ flip : 0;
     }
 }
 
 /* With only the first of the two numbers. */
 static void make_refs(const result *r, size_t task, size_t from, size_t n, ref *e)
 {
-    const brw_query *q = r->x->q;
     for (size_t g = 0; g < n; g++) e[g] = (ref){ .task = (uint32_t)task, .g = (uint32_t)(from + g) };
-    if (q->order_by >= 0) set_order(r, task, 0, q->order_by, from, n, q->descending ? ~UINT64_C(0) : 0, e);
-}
-
-static void add_second(const result *r, size_t task, ref *e, size_t n)
-{
-    if (r->x->nkeys > 0 && r->x->q->order_by != 0) set_order(r, task, 1, 0, e->g, n, 0, e);
+    if (r->sorted) set_order(r, task, 0, from, n, e);
 }
 
 /* Move v[i] down to its place in a heap whose first element is the last in order, or the first. */
@@ -639,7 +652,12 @@ static void sift(const result *r, ref *v, size_t n, size_t i, bool last_on_top)
 #undef ABOVE
 }
 
-static uint64_t place(const ref *e) { return e->null[0] ? UINT64_MAX : e->key[0]; }
+/* A number that never falls in the order of the groups. */
+static uint64_t place(const result *r, const ref *e)
+{
+    if (r->by[0].nulls_first) return e->key[0];             /* that of a null is 0 */
+    return e->side[0] ? UINT64_MAX : e->key[0];
+}
 
 /* The first `want` of the n groups of a task, in any order, without those behind the bound. Returns how many there are. */
 static size_t select_first(const result *r, size_t task, size_t n, size_t want, ref *out)
@@ -649,7 +667,7 @@ static size_t select_first(const result *r, size_t task, size_t n, size_t want, 
     size_t have = 0;
     if (want == n && bound == UINT64_MAX) {
         make_refs(r, task, 0, n, out);
-        if (r->sorted && n) add_second(r, task, out, n);
+        if (r->sorted) set_order(r, task, 1, 0, n, out);
         return n;
     }
     for (size_t from = 0, m; want > 0 && from < n; from += m) {
@@ -657,8 +675,8 @@ static size_t select_first(const result *r, size_t task, size_t n, size_t want, 
         make_refs(r, task, from, m, some);
         for (size_t g = 0; g < m; g++) {
             ref *e = &some[g];
-            if (place(e) > bound || (have == want && place(e) > place(out))) continue;
-            add_second(r, task, e, 1);              /* of few, as it may read a string */
+            if (place(r, e) > bound || (have == want && place(r, e) > place(r, out))) continue;
+            set_order(r, task, 1, e->g, 1, e);              /* of few, as it may read a string */
             if (have < want) {
                 out[have++] = *e;
                 if (have == want) for (size_t i = want / 2; i-- > 0;) sift(r, out, want, i, true);
@@ -678,7 +696,7 @@ static void tighten(result *r, const ref *e, size_t n)
     uint64_t *v = r->best;
     pthread_mutex_lock(&r->lock);
     for (size_t k = 0; k < n; k++) {
-        uint64_t at = place(&e[k]);
+        uint64_t at = place(r, &e[k]);
         size_t i = 0;
         if (r->nbest < want) {                      /* up from the end */
             for (i = r->nbest++; i > 0 && v[(i - 1) / 2] < at; i = (i - 1) / 2) v[i] = v[(i - 1) / 2];
@@ -754,14 +772,14 @@ static int begin_result(x_query *x, size_t ntasks, void *ctx)
 {
     result *r = ctx;
     r->ntasks = ntasks;
-    r->sorted = x->q->order_by >= 0 || x->q->limit >= 0;
+    r->sorted = x->q->norder > 0 || x->q->limit >= 0;
     r->task = brw_alloc(&x->arena, ntasks * sizeof *r->task);
     int64_t limit = x->q->limit;
-    if (ntasks > 1 && x->q->order_by >= 0 && limit > 0 && limit <= MOST_BEST && !(r->best = brw_alloc_raw(&x->arena, (size_t)limit * sizeof *r->best))) return -1;
+    if (ntasks > 1 && x->q->norder > 0 && limit > 0 && limit <= MOST_BEST && !(r->best = brw_alloc_raw(&x->arena, (size_t)limit * sizeof *r->best))) return -1;
     return r->task ? 0 : -1;
 }
 
-/* Without `order_by` and `limit`, a result with so many groups or fewer goes by its keys. */
+/* Without an order and a limit, a result with so many groups or fewer goes by its keys. */
 #define SORTED_GROUPS 16384
 
 /* Sort the groups of a task, all of which were kept, by their keys. */
@@ -772,7 +790,7 @@ static void sort_task(void *ctx, size_t task, int worker)
     size_t n = f->p.n;
     ref *tmp = brw_alloc_raw(&f->arena, n * sizeof *tmp);
     if (!tmp) { brw_x_fail(r->x); return; }
-    if (n) add_second(r, task, f->ref, n);
+    for (int i = 0; i < 2; i++) set_order(r, task, i, 0, n, f->ref);
     merge_sort(r, f->ref, tmp, n);
 }
 
@@ -1024,10 +1042,27 @@ static void run_task(void *ctx, size_t task, int worker)
     brw_x_done(w);
 }
 
+/* Set r->by. A column that is there twice counts once. */
+static int choose_order(result *r)
+{
+    const x_query *x = r->x;
+    const brw_query *q = x->q;
+    if (!(r->by = brw_alloc(&r->x->arena, (size_t)(q->norder + q->nkeys + 1) * sizeof *r->by))) return -1;
+    for (int i = 0; i < q->norder + q->nkeys; i++) {
+        brw_order o = i < q->norder ? q->order[i] : (brw_order){ .col = i - q->norder };
+        bool again = false;
+        for (int k = 0; k < r->nby; k++) again |= r->by[k].col == o.col;
+        if (again) continue;
+        r->by[r->nby++] = (x_order){ .col = o.col, .desc = o.flags & BRW_ORDER_DESC, .nulls_first = o.flags & BRW_ORDER_NULLS_FIRST,
+                                     .rounded = output_type(x, o.col)->cls == BRW_CLS_STR || is_wide(x, o.col) };
+    }
+    return 0;
+}
+
 static int run(x_query *x, struct ArrowArray *out, struct ArrowSchema *schema)
 {
-    int o = x->q->order_by;
-    result r = { .x = x, .bound = UINT64_MAX, .lock = PTHREAD_MUTEX_INITIALIZER, .rounded = o >= 0 && (output_type(x, o)->cls == BRW_CLS_STR || is_wide(x, o)) };
+    result r = { .x = x, .bound = UINT64_MAX, .lock = PTHREAD_MUTEX_INITIALIZER };
+    if (choose_order(&r)) return -1;
     x->nthreads = x->q->nthreads;
     x->nworkers = brw_workers(x->nthreads);
     x->worker = brw_alloc(&x->arena, (size_t)x->nworkers * sizeof *x->worker);

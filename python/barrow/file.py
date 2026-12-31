@@ -164,13 +164,15 @@ class File:
         return pa.Table.from_batches([_import(out, schema)])
 
     def query(self, select: Iterable[Agg] | Agg = (), where: Condition | None = None, group_by: Iterable[str | Expr] = (), *,
-              order_by: int | str | None = None, descending: bool = False, limit: int | None = None, join: Join | list[Join] | None = None,
-              threads: int = 0, zonemap: bool = True, pushdown: bool = True, late: bool = True, dict_group: bool = True) -> pa.Table:
+              order_by: int | str | Order | list[int | str | Order] | None = None, descending: bool = False, limit: int | None = None,
+              join: Join | list[Join] | None = None, threads: int = 0, zonemap: bool = True, pushdown: bool = True, late: bool = True, dict_group: bool = True) -> pa.Table:
         """Aggregates of the rows that satisfy `where`, for each group: first the keys, then `select`.
 
         group_by   names of columns, and values that are calculated, such as col("time").hour().alias("hour")
-        order_by   the index of an aggregate in `select`, or the name of a column of the result.
-                   Nulls come last in both directions, and ties go by the keys.
+        order_by   the name of a column of the result, or the index of an aggregate in `select`. For several, a list, the first
+                   one first: ["year", col("n").desc()]. Groups that are equal in all of them go by their keys. Nulls come last,
+                   except by col("n").desc(nulls="first")
+        descending the direction of the names and indexes in `order_by`, but not of col("n").asc()
         join       another table, or several: see Join. This file is best the largest one
         threads    0 takes all performance cores
 
@@ -180,7 +182,7 @@ class File:
         """
         select = [select] if isinstance(select, Agg) else list(select)
         group_by = [group_by] if isinstance(group_by, (str, Expr, Condition)) else list(group_by)
-        q = _lib.Query(file=self._handle(), nthreads=threads, descending=descending, limit=-1 if limit is None else _limit(limit))
+        q = _lib.Query(file=self._handle(), nthreads=threads, limit=-1 if limit is None else _limit(limit))
         q.flags = (not zonemap) * _lib.Q_NO_ZONEMAP | (not pushdown) * _lib.Q_NO_PUSHDOWN \
             | (not late) * _lib.Q_NO_LATE | (not dict_group) * _lib.Q_NO_DICT_GROUP
         q.preds, q.npreds = self._preds(where)
@@ -197,7 +199,8 @@ class File:
         q.keys = (_lib.Key * len(group_by))(*[_key(k, find) for k in group_by])
         q.aggs = (_lib.Agg * len(select))(*[_agg(a, find) for a in select])
         names = _distinct([k if isinstance(k, str) else getattr(k, "name", None) or "expr" for k in group_by] + [a.name for a in select])
-        q.order_by = -1 if order_by is None else _order(order_by, names, len(group_by))
+        orders = [] if order_by is None else order_by if isinstance(order_by, (list, tuple)) else [order_by]
+        q.norder, q.order = len(orders), (_lib.Order * len(orders))(*[_order(o, descending, names, len(group_by)) for o in orders])
         out, schema, stats = ArrowArray(), ArrowSchema(), _lib.QueryStats()
         lib.brw_query_run(q, out, schema, stats)
         self._stats = stats
@@ -231,8 +234,7 @@ class File:
 
     def _order(self, order) -> _lib.Order:
         order = order if isinstance(order, Order) else Order(_name(order))
-        flags = order.descending * _lib.ORDER_DESC | (order.nulls == "first") * _lib.ORDER_NULLS_FIRST
-        return _lib.Order(self._column(order.name)[0], flags)
+        return _lib.Order(self._column(order.name)[0], _order_flags(order))
 
     def _preds(self, where: Condition | None):
         if where is not None and not isinstance(where, Condition):
@@ -433,12 +435,17 @@ def _limit(limit: int, name: str = "limit") -> int:
     return min(limit, (1 << 63) - 1)
 
 
-def _order(order_by: int | str, names: list[str], nkeys: int) -> int:
-    """The output column to sort by."""
-    if isinstance(order_by, str):
-        if order_by not in names:
-            raise ValueError(f"order_by is {order_by!r}; the result has {', '.join(names)}")
-        return names.index(order_by)
-    if not 0 <= order_by < len(names) - nkeys:
-        raise ValueError(f"order_by is {order_by}, and there are {len(names) - nkeys} aggregates")
-    return nkeys + order_by
+def _order_flags(order: Order) -> int:
+    return order.descending * _lib.ORDER_DESC | (order.nulls == "first") * _lib.ORDER_NULLS_FIRST
+
+
+def _order(order_by: int | str | Column | Order, descending: bool, names: list[str], nkeys: int) -> _lib.Order:
+    """An output column to sort by."""
+    if not isinstance(order_by, (str, Expr, Order)):        # the number of an aggregate
+        if not 0 <= order_by < len(names) - nkeys:
+            raise ValueError(f"order_by is {order_by}, and there are {len(names) - nkeys} aggregates")
+        return _lib.Order(nkeys + order_by, descending * _lib.ORDER_DESC)
+    order = order_by if isinstance(order_by, Order) else Order(_name(order_by), descending)
+    if order.name not in names:
+        raise ValueError(f"order_by is {order.name!r}; the result has {', '.join(names)}")
+    return _lib.Order(names.index(order.name), _order_flags(order))

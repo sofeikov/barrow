@@ -304,12 +304,12 @@ class _Query:
                     group_by=[_calculated(k).alias(f"k{i}") if isinstance(k, Call) else _calculated(k) for i, k in enumerate(keys)])
         if joins:
             args["join"] = joins
-        order = None if g.distinct else _native_order(g)
-        if order:
-            (by, down, _), = order
-            args |= dict(order_by=by.name if by.side == "a" else _distinct([f"k{i}" if isinstance(k, Call) else k.name for i, k in enumerate(keys)])[by.name], descending=down)
-        if order is not None and g.limit is not None:
-            args["limit"] = g.limit + g.offset
+        if not g.distinct and _native_order(g):
+            names = _distinct([f"k{i}" if isinstance(k, Call) else k.name for i, k in enumerate(keys)] + [f"a{i}" for i in range(len(aggs))])
+            if g.orders:
+                args["order_by"] = [expr.Order(names[e.name + len(keys) * (e.side == "a")], down, nulls.lower()) for e, down, nulls in g.orders]
+            if g.limit is not None:
+                args["limit"] = g.limit + g.offset
         return args
 
     def _facts(self, r: "Rows", files: dict[int, File], used: list) -> int:
@@ -343,7 +343,7 @@ class _Query:
     def above(self) -> str | None:
         """SQL for what comes after the groups, or None if there is nothing for DuckDB to do."""
         g = self.answer
-        native = _native_order(g) is not None
+        native = _native_order(g)
         if native and all(isinstance(c, Ref) for c in g.cols):
             return None
         # barrow has its own types for sums, and those of DuckDB decide what an expression gives
@@ -1489,19 +1489,9 @@ def _unsorted(r: Rows | Groups, what: str) -> None:
         raise Unknown(f"{what} sorted or limited {'rows' if isinstance(r, Rows) else 'groups'}")
 
 
-def _native_order(g: Groups) -> list | None:
-    """The one order that File.query needs for the same result, [] if it needs none, or None if it cannot give that.
-    It puts nulls last, and equal ones in the order of the keys."""
-    if g.having or g.larger:
-        return None
-    if not g.orders:
-        return []
-    (first, _, _), *rest = g.orders
-    keys = [Ref("k", i, k.type) for i, k in enumerate(g.keys)]
-    then = [k for k in keys if k != first]
-    if isinstance(first, Ref) and all(nulls == "LAST" for *_, nulls in g.orders) and not any(down for _, down, _ in rest) and [e for e, *_ in rest] == then[:len(rest)]:
-        return g.orders[:1]
-    return None
+def _native_order(g: Groups) -> bool:
+    """Whether File.query sorts and limits the groups. It can when nothing changes them before, and when the order has no expressions."""
+    return not g.having and not g.larger and all(isinstance(e, Ref) for e, *_ in g.orders)
 
 
 def _folded(name: str) -> bytes:
