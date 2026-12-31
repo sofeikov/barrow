@@ -21,7 +21,7 @@ from barrow._lib import lib
 
 def barrow_columns(path) -> list[tuple[int, str]]:
     """Bytes of each column, and its encoding in the first row group."""
-    file = lib.brw_open(os.fsencode(path), 0)
+    file = lib.brw_open_many((C.c_char_p * 1)(os.fsencode(path)), 1, 0)
     rgs = range(lib.brw_num_rgs(file))
     out = [(sum(lib.brw_chunk_bytes(file, rg, c) for rg in rgs), _lib.describe(file, 0, c)) for c in range(lib.brw_num_cols(file))]
     lib.brw_close(file)

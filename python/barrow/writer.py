@@ -35,9 +35,9 @@ def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disabl
     """
     if rg_rows <= 0:
         raise ValueError(f"rg_rows is {rg_rows}; it must be positive")
+    opts, named = _options(rg_rows, max_depth, disable, threads, text)
     schema, groups = _row_groups(data, rg_rows)
-    opts = _options(schema, rg_rows, max_depth, disable, threads, text)
-    _write_all(_open(lib.brw_writer_open, path, schema, opts), groups)
+    _write_all(_open(lib.brw_writer_open, path, schema, opts, named), groups)
 
 
 def append_table(data, path, *, max_depth: int = 2, disable: Iterable[str] = (), threads: int = 0, text: str | Mapping[str, str] = "fast") -> None:
@@ -55,10 +55,10 @@ def append_table(data, path, *, max_depth: int = 2, disable: Iterable[str] = (),
     131,072. For rows that come in many small portions, collect some first, or write each portion into a file of its own
     and open them as one table: bw.open("logs/*.brw").
     """
+    opts, named = _options(0, max_depth, disable, threads, text)
     schema, batches = _batches(data)
-    opts = _options(schema, 0, max_depth, disable, threads, text)
     tail, tail_schema = ArrowArray(), ArrowSchema()
-    writer = _open(lib.brw_writer_append, path, schema, opts, C.byref(tail), C.byref(tail_schema))
+    writer = _open(lib.brw_writer_append, path, schema, opts, named, C.byref(tail), C.byref(tail_schema))
     _write_all(writer, _behind(writer, tail, tail_schema, schema, batches))
 
 
@@ -69,17 +69,18 @@ def _behind(writer, tail: ArrowArray, tail_schema: ArrowSchema, schema: pa.Schem
     yield from _of_stream(itertools.chain([last], batches), schema, lib.brw_writer_rg_size(writer))
 
 
-def _options(schema: pa.Schema, rg_rows: int, max_depth: int, disable: Iterable[str], threads: int, text: str | Mapping[str, str]) -> WriteOpts:
+def _options(rg_rows: int, max_depth: int, disable: Iterable[str], threads: int, text: str | Mapping[str, str]) -> tuple[WriteOpts, dict[str, int] | None]:
+    """The options, and `text` by column. This comes before the data is touched, which may be there for one time only."""
     opts = WriteOpts(rg_rows, max_depth, _mask(disable), threads)
     if isinstance(text, Mapping):
-        named = {column: _profile(f"text[{column!r}]", name) for column, name in text.items()}
+        return opts, {column: _profile(f"text[{column!r}]", name) for column, name in text.items()}
+    opts.text = _profile("text", text, ", or a dict from names of columns to these")
+    return opts, None
+
+
+def _open(function, path, schema: pa.Schema, opts: WriteOpts, named: dict[str, int] | None, *more):
+    if named is not None:
         opts.col_text = (C.c_int32 * len(schema))(*_of_columns(named, schema))
-    else:
-        opts.text = _profile("text", text, ", or a dict from names of columns to these")
-    return opts
-
-
-def _open(function, path, schema: pa.Schema, opts: WriteOpts, *more):
     for name in schema.names:
         c_text(name)
     exported = ArrowSchema()

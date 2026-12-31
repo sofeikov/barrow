@@ -123,7 +123,7 @@ def every_encoding(n: int = 20000) -> pa.Table:
 
 
 def encodings(path) -> str:
-    file = lib.brw_open(bytes(path), 0)
+    file = lib.brw_open_many((C.c_char_p * 1)(bytes(path)), 1, 0)
     out = " ".join(_lib.describe(file, 0, c) for c in range(lib.brw_num_cols(file)))
     lib.brw_close(file)
     return out
@@ -202,7 +202,7 @@ def test_text_of_other_types(tmp_path):
 
     def small(table, text) -> list[bool]:
         barrow.write_table(table, path, text=text)
-        file = lib.brw_open(bytes(path), 0)
+        file = lib.brw_open_many((C.c_char_p * 1)(bytes(path)), 1, 0)
         shown = ["zstd" in _lib.describe(file, 0, c) for c in range(lib.brw_num_cols(file))]
         lib.brw_close(file)
         return shown
@@ -322,8 +322,9 @@ def test_errors(tmp_path):
         with pytest.raises(ValueError, match="the column has no text"):
             barrow.write_table(pa.table({"a": column}), path, text={"a": "small"})
     once = Once(words)
-    with pytest.raises(ValueError, match="'tiny'"):
-        barrow.write_table(once, path, text={"b": "tiny"})
+    for write in (barrow.write_table, barrow.append_table):
+        with pytest.raises(ValueError, match="'tiny'"):
+            write(once, path, text={"b": "tiny"})
     assert not once.taken                   # so a typing error does not cost the data, or the time of a query
     with pytest.raises(TypeError):
         barrow.write_table([1, 2], path)
