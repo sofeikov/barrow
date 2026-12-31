@@ -83,17 +83,16 @@ def new_rows(table: pa.Table, out) -> list[dict]:
     bw.write_table(table, whole)
     for n in NEW:
         some, times = table.slice(0, n), {"append_table": [], "a file of their own": [], "all rows again": []}
-        for i in range(9 if n < NEW[-1] else 3):
+        for _ in range(9):
             path = shutil.copy(whole, out / "copy.brw")
             for name, fn in (("append_table", lambda: bw.append_table(some, path)), ("a file of their own", lambda: bw.write_table(some, out / "own.brw"))):
                 start = time.perf_counter()
                 fn()
                 times[name].append(time.perf_counter() - start)
-            if i < 2:
-                all_rows = pa.concat_tables([table, some])
-                start = time.perf_counter()
-                bw.write_table(all_rows, out / "again.brw")
-                times["all rows again"].append(time.perf_counter() - start)
+            all_rows = pa.concat_tables([table, some])
+            start = time.perf_counter()
+            bw.write_table(all_rows, out / "again.brw")
+            times["all rows again"].append(time.perf_counter() - start)
         assert (out / "copy.brw").read_bytes() == (out / "again.brw").read_bytes()
         result.append({"new rows": n, **{name: round(statistics.median(t) * 1e3, 2) for name, t in times.items()}})
         print(result[-1], flush=True)

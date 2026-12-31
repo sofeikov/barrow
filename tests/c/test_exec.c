@@ -43,6 +43,7 @@ static uint64_t rnd(void)
 }
 static size_t below(size_t n) { return (size_t)((rnd() >> 16) % n); }
 #include "conditions.h"
+#include "open_writer.h"
 static void *mem(size_t n) { void *p = calloc(n ? n : 1, 1); NEED(p, "memory"); return p; }
 
 /* ---- tables ---- */
@@ -216,7 +217,7 @@ static void write_rows(const table *t, size_t first, size_t count, const char *p
         ap[c] = &arrays[c];
     }
     struct ArrowSchema schema = { .format = "+s", .n_children = (int64_t)nc, .children = fp };
-    brw_writer *w = brw_writer_open(path, &schema, &(brw_write_opts){ .rg_rows = rg_rows, .max_depth = -1, .disable = disable, .text = text });
+    brw_writer *w = open_writer(path, &schema, &(brw_write_opts){ .rg_rows = rg_rows, .max_depth = -1, .disable = disable, .text = text });
     NEED(w, "%s", brw_last_error());
     size_t step = rg_rows ? rg_rows : BRW_DEFAULT_RG;
     for (size_t at = first; at < first + count; at += step) {

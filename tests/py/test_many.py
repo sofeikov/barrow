@@ -10,6 +10,8 @@ import os
 import pickle
 import random
 import signal
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -120,8 +122,10 @@ def test_unfinished_files(logs):
             yield pa.record_batch({"x": range(k * 1000, 2000)})
             assert len(os.listdir("new")) == 3 and not any(".tmp" in p for p in seen)
             seen.extend(bw.open("new/*").paths + bw.open(["new/**"]).paths)
-    bw.append_table(pa.RecordBatchReader.from_batches(pa.schema({"x": pa.int64()}), rows()), "new/1.brw")
-    assert seen == ["new/0.brw", "new/1.brw"] * 6 and bw.open("new/*").num_rows == 13_000
+    for write, path, n in ((bw.append_table, "new/1.brw", 13_000), (bw.write_table, "new/2.brw", 16_000)):
+        seen.clear()
+        write(pa.RecordBatchReader.from_batches(pa.schema({"x": pa.int64()}), rows()), path)
+        assert seen == ["new/0.brw", "new/1.brw"] * 6 and bw.open("new/*").num_rows == n
 
 
 def test_no_files(logs):
@@ -144,11 +148,25 @@ def test_copies(logs):
     """A copy is a file of its own, and closing one does not close the other."""
     f = bw.open(["logs/a.brw", "logs/b.brw"], verify=False)
     for copied in (copy.copy(f), copy.deepcopy(f), pickle.loads(pickle.dumps(f))):
-        assert copied.paths == f.paths and copied._verify is False
+        assert copied.paths == [os.path.abspath(p) for p in f.paths] and copied.path == f.path and copied._verify is False
         copied.close()
         assert f.query([bw.count()])["count"].to_pylist() == [2]
     with multiprocessing.get_context("spawn").Pool(1) as pool:
-        assert pool.apply(count_of, (f,)) == 2
+        assert pool.apply_async(count_of, (f,)).get(timeout=60) == 2
+
+
+def test_copies_of_names(logs):
+    """A copy has the same files, wherever the program is now, and a name does not become a pattern."""
+    os.mkdir("other")
+    bw.write_table(pa.table({"x": [1]}), "x[1].brw")
+    bw.write_table(pa.table({"x": [2, 2]}), "other/x[1].brw")
+    f = bw.open("x[1].brw")
+    os.chdir("other")
+    assert copy.copy(f).scan().to_arrow()["x"].to_pylist() == [1]
+    os.remove("../x[1].brw")
+    bw.write_table(pa.table({"x": [3, 3, 3]}), "../x1.brw")
+    with pytest.raises(BarrowError, match=r"x\[1\].brw: No such file"):
+        copy.copy(f)
 
 
 def count_of(f) -> int:
@@ -374,6 +392,103 @@ def test_owner(tmp_path):
     assert (after.st_uid, after.st_gid, after.st_mode, bw.open(path).num_rows) == (before.st_uid, groups[0], before.st_mode, 2) and after.st_ino != before.st_ino
 
 
+def add_and_look(path) -> list[tuple[int, int]]:
+    """The mode of the folder and of the file that are there while rows are added."""
+    seen = []
+
+    def rows():
+        yield pa.record_batch({"x": range(3000)})
+        for p in path.parent.glob("*.tmp"):
+            seen.append((stat.S_IMODE(p.stat().st_mode), stat.S_IMODE((p / "new").stat().st_mode)))
+    bw.append_table(pa.RecordBatchReader.from_batches(pa.schema({"x": pa.int64()}), rows()), path)
+    assert [p.name for p in path.parent.iterdir()] == ["t.brw"]
+    return seen
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o640, 0o644, 0o664])
+def test_nobody_reads_it_before(tmp_path, mode):
+    """The file is in a folder that only its owner may enter, until all of it is written."""
+    path = tmp_path / "t.brw"
+    bw.write_table(pa.table({"x": range(200_000)}), path)
+    path.chmod(mode)
+    assert add_and_look(path) == [(0o700, mode)] and stat.S_IMODE(path.stat().st_mode) == mode
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="these commands are from macOS")
+def test_access_lists(tmp_path):
+    def change(p, what): subprocess.run(["chmod", *what.split(" ", 1), p], check=True)
+    def entries(p): return [line.split(": ", 1)[1] for line in subprocess.run(["ls", "-led", p], capture_output=True, text=True, check=True).stdout.splitlines()[1:]]
+    path, own = tmp_path / "in" / "t.brw", tmp_path / "t.brw"
+    path.parent.mkdir()
+    change(path.parent, "+a guest allow read,file_inherit,directory_inherit")
+    for entry in (None, "guest deny read"):
+        bw.write_table(pa.table({"x": [1]}), own)
+        own.chmod(0o600)
+        if entry:
+            change(own, f"+a {entry}")
+        os.rename(own, path)
+        before = entries(path)
+        assert len(before) == bool(entry) and add_and_look(path) == [(0o700, 0o600)]
+        assert entries(path) == before and bw.open(path).num_rows == 3001
+    change(path, "-N")
+    change(path, "+a everyone deny delete")         # so the new file cannot take its place
+    with pytest.raises(BarrowError, match="t.brw: "):
+        bw.append_table(pa.table({"x": [1]}), path)
+    assert os.listdir(path.parent) == ["t.brw"]
+    change(path, "-N")
+    change(path, "+a everyone deny readsecurity")   # whether it is still the same file cannot be found out
+    with pytest.raises(BarrowError, match="t.brw: Permission denied"):
+        bw.append_table(pa.table({"x": [1]}), path)
+    change(path, "-N")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="these attributes are from Linux")
+def test_access_lists_of_linux(tmp_path):
+    def acl(user, group, mask, other):
+        entries = (1, user, -1), (2, 4, 1), (4, group, -1), (16, mask, -1), (32, other, -1)        # user 1 may read
+        return struct.pack("<I", 2) + b"".join(struct.pack("<HHi", *e) for e in entries)
+    path, name = tmp_path / "t.brw", "system.posix_acl_access"
+    bw.write_table(pa.table({"x": [1]}), path)
+    path.chmod(0o600)
+    try:
+        os.setxattr(tmp_path, "system.posix_acl_default", acl(7, 5, 5, 0))
+    except OSError:
+        pytest.skip("this file system has no access lists")
+    assert add_and_look(path) == [(0o700, 0o600)] and name not in os.listxattr(path)
+    os.setxattr(path, name, acl(6, 0, 4, 0))
+    before = path.stat().st_mode, os.getxattr(path, name)
+    assert add_and_look(path) == [(0o700, 0o640)] and (path.stat().st_mode, os.getxattr(path, name)) == before
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or 0 in os.getgroups(), reason="this needs a file of a group that this user is not in")
+def test_another_group(tmp_path):
+    """When the file cannot keep its group, nobody gets a right by that."""
+    path = tmp_path / "t.brw"
+    for mode in range(64):
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as folder:
+            bw.write_table(pa.table({"x": [1]}), f"{folder}/t.brw")
+            os.rename(f"{folder}/t.brw", path)
+        path.chmod(0o600 | mode)
+        before = path.stat()
+        bw.append_table(pa.table({"x": [2]}), path)
+        after = path.stat()
+        assert before.st_gid == 0 != after.st_gid and after.st_mode & 0o700 == 0o600
+        both = mode & mode >> 3
+        assert after.st_mode & 0o77 == both << 3 | both, oct(mode)
+
+
+def test_long_paths(tmp_path):
+    """The end of a message is there, also when the path is long and has letters of several bytes."""
+    folder = tmp_path / ("ü" * 100) / ("é" * 100)
+    folder.mkdir(parents=True)
+    bw.write_table(pa.table({"x": pa.array([1], pa.int64())}), folder / "a.brw")
+    bw.write_table(pa.table({"x": pa.array([1], pa.int32())}), folder / "b.brw")
+    with pytest.raises(BarrowError, match=r"^\.\.\.é+/b.brw: column 'x' is int32, and in \.\.\.é+/a.brw it is int64$"):
+        bw.open(folder / "*.brw")
+    with pytest.raises(BarrowError, match=r"column 'x' is int32, and in \.\.\.é+/a.brw it is int64$"):
+        bw.append_table(pa.table({"x": pa.array([1], pa.int32())}), folder / "a.brw")
+
+
 def test_links_and_modes(tmp_path):
     path, link = tmp_path / "t.brw", tmp_path / "link.brw"
     bw.write_table(pa.table({"x": [1]}), path)
@@ -442,7 +557,8 @@ def test_a_writer_that_is_killed(tmp_path):
 
 def test_signals(tmp_path):
     """While a writer waits for another one, Python handles signals. Ctrl-C ends the waiting, and others do not."""
-    path, seen = tmp_path / "t.brw", []
+    path, seen = tmp_path / ("a" * 200) / ("b" * 200) / "t.brw", []
+    path.parent.mkdir(parents=True)
     bw.write_table(pa.table({"x": [1]}), path)
     before = {s: signal.signal(s, handler) for s, handler in ((signal.SIGALRM, lambda *_: seen.append(1)), (signal.SIGINT, signal.default_int_handler))}
     try:
@@ -463,10 +579,11 @@ def test_signals(tmp_path):
     finally:
         for s, handler in before.items():
             signal.signal(s, handler)
-    assert bw.open(path).num_rows == 2 and os.listdir(tmp_path) == ["t.brw"]
+    assert bw.open(path).num_rows == 2 and os.listdir(path.parent) == ["t.brw"]
 
 
-def test_interrupts(tmp_path):
+@pytest.mark.parametrize("append", [True, False])
+def test_interrupts(tmp_path, append):
     """Ctrl-C at any moment leaves no lock and no file behind."""
     path, r, done = tmp_path / "t.brw", random.Random(1), 0
     table = pa.table({f"c{i}": np.random.default_rng(i).integers(0, 1 << 40, 60_000) for i in range(20)})
@@ -477,7 +594,10 @@ def test_interrupts(tmp_path):
             timer = threading.Timer(r.random() * 0.004, signal.pthread_kill, (threading.main_thread().ident, signal.SIGINT))
             try:
                 timer.start()
-                bw.append_table(table.slice(0, 1), path)
+                if append:
+                    bw.append_table(table.slice(0, 1), path)
+                else:
+                    bw.write_table(table.slice(0, 1), tmp_path / "t.brw")
                 timer.join()
                 time.sleep(0.01)            # it may come after the end
             except KeyboardInterrupt:
@@ -487,7 +607,7 @@ def test_interrupts(tmp_path):
                 fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
     finally:
         signal.signal(signal.SIGINT, before)
-    assert done == 150 and bw.open(path).num_rows < 60_150
+    assert done == 150 and bw.open(path).num_rows < 60_150 and (append or bw.open(path).num_rows == 1)
     bw.open(path).verify()
 
 

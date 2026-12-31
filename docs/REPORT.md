@@ -345,7 +345,7 @@ New rows for the file with all 4,000,000 rows, in ms on the M1 Pro with APFS:
 
 ## On x86-64
 
-All tables above are from the Apple M1 Pro. The same scripts ran on an x86-64 desktop with AVX2 and Linux, with the same versions of all programs. Other programs used little of it. These runs are older than two changes: the default for long text was `text="auto"` (203 MB for ClickBench), and barrow did not compare checksums. They could not be repeated, because the computer was not reachable. So do not compare these numbers directly with the tables above. With checksums, the means of all 33 were 1.8x and 1.5x: see "What checksums cost". New file handle, against DuckDB's own file:
+All tables above are from the Apple M1 Pro. The same scripts ran on an x86-64 desktop with AVX2 and Linux, with the same versions of all programs. Other programs used little of it. The runs in this section are older than two changes: the default for long text was `text="auto"` (203 MB for ClickBench), and barrow did not compare checksums. They were not repeated. Only `bench/many.py` ran there with the present version. So do not compare these numbers directly with the tables above. With checksums, the means of all 33 were 1.8x and 1.5x: see "What checksums cost". New file handle, against DuckDB's own file:
 
 | Data | 1 thread | 8 threads |
 |---|---|---|
@@ -488,7 +488,7 @@ In order of value:
 ## Where things are
 
 - [README](../README.md): build and use.
-- [DECISIONS.md](DECISIONS.md): 138 decisions with reasons.
+- [DECISIONS.md](DECISIONS.md): 137 decisions with reasons.
 - [FORMAT.md](FORMAT.md): the file format.
 - [reviews/](reviews): the full review reports and the list of fixes.
 - `bench/`: all scripts. `bench/results/`: the raw numbers, with those of the x86-64 desktop in `x86-64/`. The files `*_checked.json` are with checksums. `bench/summary.py` computes the means.

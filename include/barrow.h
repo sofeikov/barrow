@@ -108,8 +108,10 @@ enum {
  * A decimal is stored as an integer, the value times 10^scale: 12.50 with two digits behind the point is
  * 1250. This integer must fit into int64, whatever the precision of the type is. Up to 18 digits always
  * do. brw_writer_write refuses larger ones. The scale is 0 to 38. A file with decimals or a column of
- * type null needs a library that knows version 3 of the format. */
-brw_writer *brw_writer_open(const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts);
+ * type null needs a library that knows version 3 of the format.
+ *
+ * `w` gets the writer, or NULL after an error. It is not the result, so that a caller who is interrupted in this call still has it. */
+int brw_writer_open(brw_writer **w, const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts);
 
 /* Continue the file at `path`: it gets the rows that are written now behind its own. `schema` must have the columns of
  * the file, in the same order and of the same types, and opts->rg_rows must be 0 or that of the file.
@@ -128,8 +130,8 @@ brw_writer *brw_writer_open(const char *path, const struct ArrowSchema *schema, 
  * one must not open another one for the same path. A signal can end this waiting with an error (EINTR). brw_writer_close gives an error if
  * the file at `path` is another one by then.
  *
- * `w` gets the writer, or NULL after an error. It is not the result, so that a caller who is interrupted in this call still
- * has it. The new file keeps the owner, the group and the mode of the old one, as far as this process may set them. */
+ * The new file is written in a folder that only this user may enter. It keeps the owner, the group, the mode and the access list
+ * of the old one, as far as this process may set them. Where it may not, others get fewer rights and never more. */
 int brw_writer_append(brw_writer **w, const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts,
                       struct ArrowArray *tail, struct ArrowSchema *tail_schema);
 
@@ -239,7 +241,8 @@ enum {
     BRW_STR_VIEW = 0,   /* utf8_view / binary_view: 16-byte views; dictionary values are not copied per row */
     BRW_STR_UTF8 = 1,   /* utf8 / binary: 32-bit offsets and bytes */
     BRW_STR_DICT = 2,   /* dictionary<uint32, utf8> where the chunk has a dictionary; same schema for all chunks */
-    BRW_STR_AUTO = 3    /* for each column DICT, where its rows share few strings in every chunk, or VIEW */
+    BRW_STR_AUTO = 3    /* for each column DICT or VIEW. DICT where the rows share few strings: at most 2 bytes of the file for
+                         * each row, in all of the table and in each row group that is not much smaller than the largest one */
 };
 
 /* A stream with one batch for each row group, of the columns `cols` (all when ncols < 0) of the

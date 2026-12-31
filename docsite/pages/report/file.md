@@ -232,7 +232,7 @@ One thing is *not* promised. The system writes files to the disk when it finds t
 
 All row groups but the last are full, and the whole arithmetic of this chapter needs that. So what happens when a table with 300,000 rows gets 1,000 more? Its third row group has 37,856 rows, and the new ones must fill it up first.
 
-`bw.append_table(more, "trips.brw")` makes a new file, by the same trick as above. It keeps the bytes of the two full row groups. It reads the 37,856 rows of the last one back, and writes them again together with the new rows. Then come the footer and the tail, and the rename. The result has the same bytes as a file that was written with all 301,000 rows at once.
+`bw.append_table(more, "trips.brw")` makes a new file, by the same trick as above. It keeps the bytes of the two full row groups. It reads the 37,856 rows of the last one back, and writes them again together with the new rows. Then come the footer and the tail, and the rename. Until then the new file is in a folder that only you may open, because it must not be easier to read than the old one ([decision 139](/decisions/#n139)). The result has the same bytes as a file that was written with all 301,000 rows at once.
 
 But is it not slow to copy a large file for a few rows? The file systems of the Mac (APFS), and some of Linux (XFS and Btrfs), can make a copy without copying. The new file gets a list of the same places on the disk. Only what is written later gets a place of its own. For a file with 4,000,000 rows, 1,000 new rows took [[ data.many.new["1000"].append_table | ms ]] on the Mac, and to write all rows again [[ data.many.new["1000"]["all rows again"] | ms ]]. On ext4, the usual file system of Linux, barrow has to copy the bytes.
 

@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "open_writer.h"
 
 static int failures;
 static char PATH[600];         /* a file next to this program */
@@ -297,7 +298,7 @@ static struct ArrowArray make_batch(const column *cols, size_t ncols, size_t fro
 static void write_file(const column *cols, size_t ncols, size_t n, const brw_write_opts *o, bool offsets)
 {
     schema s = make_schema(cols, ncols);
-    brw_writer *w = brw_writer_open(PATH, &s.root, o);
+    brw_writer *w = open_writer(PATH, &s.root, o);
     NEED(w, "%s", brw_last_error());
     size_t step = o && o->rg_rows ? o->rg_rows : BRW_DEFAULT_RG;
     for (size_t at = 0; at < n; at += step) {
@@ -472,7 +473,7 @@ static void test_col_text(void)
         int32_t each[COLS];
         for (int c = 0; c < COLS; c++) each[c] = (c + shift) % 3;
         schema s = make_schema(cols, COLS);
-        brw_writer *w = brw_writer_open(PATH, &s.root, &(brw_write_opts){ .rg_rows = 4096, .max_depth = -1, .disable = NO_DICT_OR_FSST, .text = shift, .col_text = each });
+        brw_writer *w = open_writer(PATH, &s.root, &(brw_write_opts){ .rg_rows = 4096, .max_depth = -1, .disable = NO_DICT_OR_FSST, .text = shift, .col_text = each });
         NEED(w, "%s", brw_last_error());
         memset(each, 0x7f, sizeof each);
         for (size_t at = 0; at < N; at += 4096) {
@@ -577,7 +578,7 @@ static void test_two_writers(void)
     column a = random_column("l", "n", 5000, KIND_WIDE, 0), b = random_column("l", "n", 5000, KIND_WIDE, 0);
     schema s = make_schema(&a, 1);
     brw_write_opts o = { .rg_rows = 1024, .max_depth = -1 };
-    brw_writer *w[2] = { brw_writer_open(PATH, &s.root, &o), brw_writer_open(PATH, &s.root, &o) };
+    brw_writer *w[2] = { open_writer(PATH, &s.root, &o), open_writer(PATH, &s.root, &o) };
     NEED(w[0] && w[1], "%s", brw_last_error());
     CHECK(unfinished() == 3 && !exists(PATH), "%zu files", unfinished());
     for (size_t at = 0; at < 5000; at += 1024) {
@@ -923,29 +924,29 @@ static void test_refusals(void)
     for (size_t i = 0; i < sizeof BAD / sizeof *BAD; i++) {
         column c = { .name = "odd one", .format = BAD[i] };
         schema s = make_schema(&c, 1);
-        CHECK(!brw_writer_open(PATH, &s.root, NULL) && error_has("odd one"), "'%s': %s", BAD[i], brw_last_error());
+        CHECK(!open_writer(PATH, &s.root, NULL) && error_has("odd one"), "'%s': %s", BAD[i], brw_last_error());
         schema_free(&s);
     }
     column c = random_column("vu", "text", 3000, KIND_SPECIAL, 0);
     schema s = make_schema(&c, 1);
-    CHECK(!brw_writer_open(PATH, &s.kids[0], NULL), "not a struct");
-    CHECK(!brw_writer_open(PATH, &s.root, &(brw_write_opts){ .rg_rows = 1000 }), "group size");
-    CHECK(!brw_writer_open(PATH, &s.root, &(brw_write_opts){ .max_depth = 99 }), "depth");
+    CHECK(!open_writer(PATH, &s.kids[0], NULL), "not a struct");
+    CHECK(!open_writer(PATH, &s.root, &(brw_write_opts){ .rg_rows = 1000 }), "group size");
+    CHECK(!open_writer(PATH, &s.root, &(brw_write_opts){ .max_depth = 99 }), "depth");
     for (int32_t text = -1; text <= 3; text += 4)
-        CHECK(!brw_writer_open(PATH, &s.root, &(brw_write_opts){ .text = text }) && error_has("profile"), "profile %d", text);
+        CHECK(!open_writer(PATH, &s.root, &(brw_write_opts){ .text = text }) && error_has("profile"), "profile %d", text);
     schema two = make_schema((column[]){ { .name = "number", .format = "l" }, c }, 2);
     for (int i = 0; i < 4; i++) {
         int32_t each[2] = { BRW_TEXT_SMALL, BRW_TEXT_SMALL };
         each[i % 2] = i / 2 ? -1 : 3;
-        CHECK(!brw_writer_open(PATH, &two.root, &(brw_write_opts){ .col_text = each }) && error_has(i % 2 ? "column 'text': unknown profile" : "column 'number': unknown profile"),
+        CHECK(!open_writer(PATH, &two.root, &(brw_write_opts){ .col_text = each }) && error_has(i % 2 ? "column 'text': unknown profile" : "column 'number': unknown profile"),
               "column %d: %s", i % 2, brw_last_error());
     }
     schema_free(&two);
     CHECK(unfinished() == 0, "a file from a refused option");
-    CHECK(!brw_writer_open("/nonexistent directory/x", &s.root, NULL) && error_has("nonexistent"), "%s", brw_last_error());
+    CHECK(!open_writer("/nonexistent directory/x", &s.root, NULL) && error_has("nonexistent"), "%s", brw_last_error());
     struct ArrowSchema dict = { .format = "u" };
     s.kids[0].dictionary = &dict;
-    CHECK(!brw_writer_open(PATH, &s.root, NULL) && error_has("text"), "dictionary");
+    CHECK(!open_writer(PATH, &s.root, NULL) && error_has("text"), "dictionary");
     s.kids[0].dictionary = NULL;
 
     /* Decimals that need more than 64 bits, right at the limit. In the slot of a null they do no harm. */
@@ -964,7 +965,7 @@ static void test_refusals(void)
             if (null) bits[row / 8] &= (uint8_t)~(1u << (row % 8));
             struct ArrowArray kid = { .length = ROWS, .null_count = null, .n_buffers = 2, .buffers = (const void *[]){ null ? bits : NULL, data } };
             struct ArrowArray batch = { .length = ROWS, .n_buffers = 1, .buffers = (const void *[]){ NULL }, .n_children = 1, .children = (struct ArrowArray *[]){ &kid } };
-            brw_writer *t = brw_writer_open(PATH, &one.root, NULL);
+            brw_writer *t = open_writer(PATH, &one.root, NULL);
             NEED(t, "%s", brw_last_error());
             bool fits = brw_writer_write(t, &batch) == 0;
             CHECK(fits == (null || i / 4 % 2), "%d, null %d: %s", i, null, brw_last_error());
@@ -981,7 +982,7 @@ static void test_refusals(void)
     column keep = random_column("l", "keep", 10, KIND_SMALL, 0);
     write_file(&keep, 1, 10, NULL, false);
     for (int i = 0; i < 8; i++) {
-        brw_writer *w = brw_writer_open(PATH, &s.root, &(brw_write_opts){ .rg_rows = 1024, .max_depth = -1 });
+        brw_writer *w = open_writer(PATH, &s.root, &(brw_write_opts){ .rg_rows = 1024, .max_depth = -1 });
         NEED(w && unfinished() == 1, "%s", brw_last_error());
         struct ArrowArray batch = make_batch(&c, 1, 0, i == 1 ? 1025 : 100, 0);
         const char *why = "";
@@ -1011,7 +1012,7 @@ static void test_refusals(void)
         check_file(&keep, 1, 10, BRW_DEFAULT_RG, BRW_OPEN_VERIFY);
     }
     /* Given up after a good row group: nothing is left of it either. */
-    brw_writer *half = brw_writer_open(PATH, &s.root, NULL);
+    brw_writer *half = open_writer(PATH, &s.root, NULL);
     struct ArrowArray good = make_batch(&c, 1, 0, 100, 0);
     NEED(half && brw_writer_write(half, &good) == 0, "%s", brw_last_error());
     brw_writer_abort(half);
@@ -1026,7 +1027,7 @@ static void test_refusals(void)
     column many[40];
     for (int i = 0; i < 40; i++) many[i] = random_column("vz", i == 33 ? "broken" : "fine", 1000, KIND_CONST, 0);
     s = make_schema(many, 40);
-    brw_writer *w = brw_writer_open(PATH, &s.root, &(brw_write_opts){ .max_depth = -1, .nthreads = 8 });
+    brw_writer *w = open_writer(PATH, &s.root, &(brw_write_opts){ .max_depth = -1, .nthreads = 8 });
     struct ArrowArray batch = make_batch(many, 40, 0, 1000, 0);
     int32_t far = 1 << 30;
     memcpy((uint8_t *)batch.children[33]->buffers[1] + (size_t)(batch.children[33]->offset + 500) * 16 + 12, &far, 4);

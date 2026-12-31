@@ -706,7 +706,7 @@ static int finish_slot(scan *s, slot *t, struct ArrowArray *out)
 /* Keep the message: the stream may be asked for it on another thread. */
 static int stream_fail(scan *s)
 {
-    snprintf(s->error, sizeof s->error, "%s", brw_last_error());
+    brw_copy_text(s->error, sizeof s->error, brw_last_error());
     return EIO;
 }
 

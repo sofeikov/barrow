@@ -36,16 +36,23 @@ class File:
 
     Chunks stay open once they were used, so later queries on the same columns are faster.
 
+    A copy, also one that goes to another process, opens the files again, and sees what they have then.
+
     path       as it was given
     paths      of all files, in the order of their rows
     """
 
+    _file = None
+
     def __init__(self, path, *, verify: bool = True):
-        self._file, self._verify = None, verify
+        paths = _paths(path)
+        self._open(os.fspath(path) if isinstance(path, (str, bytes, os.PathLike)) else paths[0] if len(paths) == 1 else f"{paths[0]} and {len(paths) - 1} more", paths, verify)
+
+    def _open(self, path, paths: list[str], verify: bool) -> None:
+        self.path, self.paths, self._verify = path, paths, verify
+        self._folder = "" if all(p.startswith("/") for p in paths) else _folder()
         self._columns: dict[str, tuple[int, Type]] = {}
         self._stats = None
-        self.paths = _paths(path)
-        self.path = os.fspath(path) if isinstance(path, (str, bytes, os.PathLike)) else self.paths[0] if len(self.paths) == 1 else f"{self.paths[0]} and {len(self.paths) - 1} more"
         names = [_lib.c_text(os.fsencode(p)) for p in self.paths]
         self._file = lib.brw_open_many((C.c_char_p * len(names))(*names), len(names), 0 if verify else _lib.OPEN_NO_VERIFY)
         self.num_rows: int = lib.brw_num_rows(self._file)
@@ -59,12 +66,9 @@ class File:
             lib.brw_close(file)
 
     def __del__(self): self.close()
-    def __reduce__(self): return File._again, (self.paths, self._verify)       # a copy, also in another process, opens the files itself
+    def __reduce__(self): return _again, (type(self), self.path, [os.path.join(self._folder, p) for p in self.paths], self._verify)
     def __enter__(self): return self
     def __exit__(self, *error): self.close()
-
-    @staticmethod
-    def _again(paths: list[str], verify: bool) -> "File": return File(paths, verify=verify)
 
     def __repr__(self):
         files = f"{len(self.paths)} files, " if len(self.paths) > 1 else ""
@@ -281,7 +285,21 @@ class Scan:
             raise BarrowError(str(e)) from None
 
 
-_UNFINISHED = re.compile(r"\.\d+-\d+\.tmp$")          # the end of the names that writers use until a file is complete
+_UNFINISHED = re.compile(r"\.\d+-\d+\.tmp(/new)?$")    # the end of the names that writers use until a file is complete
+
+
+def _folder() -> str:
+    try:
+        return os.getcwd()
+    except OSError:                 # somebody removed it
+        return ""
+
+
+def _again(cls: type[File], path, paths: list[str], verify: bool) -> File:
+    """Open exactly these files. A name such as x[1].brw must not become a pattern when its file is gone."""
+    file = cls.__new__(cls)
+    file._open(path, paths, verify)
+    return file
 
 
 def _paths(given) -> list[str]:

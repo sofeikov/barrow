@@ -413,7 +413,7 @@ logs.num_rows, bw.open("logs/*.brw").num_rows
 (1000000, 1001000)
 ```
 
-A table that is open keeps the rows that it had. Open it again to see the new ones. `append_table` writes only the last row group again. So it takes a few milliseconds, also for a large file, on a disk where two files can share their bytes ([chapter 2](/report/file/#more-rows)). When you have only a few rows at a time, collect some first, or give each portion a file of its own.
+A table that is open keeps the rows that it had. Open it again to see the new ones. `append_table` writes only the last row group again. So the time does not grow with the file, on a disk where two files can share their bytes ([chapter 2](/report/file/#more-rows)). Here it is about 10 milliseconds. When you have only a few rows at a time, collect some first, or give each portion a file of its own.
 
 ## Which one to use
 

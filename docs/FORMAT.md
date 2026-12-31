@@ -30,7 +30,7 @@ A reader maps the file, reads the tail, checks the footer, and then touches only
 
 Every byte is covered. The footer and the chunks have checksums. The magic number, the version and the tail are compared with what they must be. The other bytes are the zeros before the first chunk and between chunks. No reader needs them, and a check of the whole file can test that they are zero.
 
-The version is the lowest one that has all the file needs:
+The version of a new file is the lowest one that has all it needs. It never gets lower when rows are added to the file.
 
 | Version | The file has |
 |---|---|
@@ -38,7 +38,7 @@ The version is the lowest one that has all the file needs:
 | 2 | a ZSTD node |
 | 1 | neither |
 
-It is the same in the head and in the tail. Everything else is equal in all versions. So an old reader says that a file is too new for it, instead of that it is damaged. And files that need nothing new stay readable for it.
+It is the same in the head and in the tail. Everything else is equal in all versions. So an old reader says that a file is too new for it, instead of that it is damaged. And a new file that needs nothing new stays readable for it.
 
 ## Footer
 

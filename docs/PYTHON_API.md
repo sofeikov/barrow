@@ -242,8 +242,8 @@ bw.scan_polars("logs/*.brw")
 bw.dataset("logs/*.brw")
 ```
 
-- In a pattern, `*` stands for any text without a `/`, `?` for one character, `[ab]` for one of these, and `**` for any number of folders. Hidden files, which begin with a dot, do not match, and neither does a file that `write_table` or `append_table` has not finished. With `**`, a file counts once, also when links lead to it in several ways. A file whose own name is `x[1].brw` is found by this name. For a folder with such a name and a pattern in it, use `glob.escape(folder) + "/*.brw"`.
-- The files must have the same columns: number, names, order and types. If not, `bw.open` raises a `BarrowError` that names the file and the column.
+- In a pattern, `*` stands for any text without a `/`, `?` for one character, `[ab]` for one of these, and `**` for any number of folders. Hidden files, which begin with a dot, do not match, and neither does a file that `write_table` or `append_table` has not finished. With `**`, a file counts once, also when symbolic links lead to it in several ways. A file whose own name is `x[1].brw` is found by this name. For a folder with such a name and a pattern in it, use `glob.escape(folder) + "/*.brw"`.
+- The files must have the same columns: number, names, order and types. If not, `bw.open` raises a `BarrowError` that names the file and what is different.
 - The rows are in the order of the files, and `f.take` and `f.top` count them in this order. Paths are sorted as text, so `10.brw` comes before `9.brw`. A list keeps its own order.
 - The files are looked up once, in `bw.open`. Open the table again to see new files and new rows. `bw.sql` with a pattern in its text does that each time.
 - The smallest and largest values of each row group are known without reading it. So a condition on a column such as `day` leaves out all files of other days.
@@ -258,12 +258,12 @@ bw.append_table(more, "trips.brw")                   # `more` is anything that w
 ```
 
 - The new rows come behind the old ones. They must have the columns of the file, in the same order and of the same types. `more.cast(bw.open("trips.brw").schema)` may help.
-- The result is the same file, byte for byte, that `write_table` makes of all rows at once. That holds if the options are the same. `append_table` has the options of `write_table`, without `rg_rows`, and the file does not remember them. So a file that was written with `text="small"` needs that again.
+- The result is the same file, byte for byte, that `write_table` makes of all rows at once. That holds if the options are the same. One number may differ: with zstd, the version of the file can be higher, when only the old last rows needed it. `append_table` has the options of `write_table`, without `rg_rows`, and the file does not remember them. So a file that was written with `text="small"` needs that again.
 - The new file takes the place of the old one when it is complete. After an error, the old one is there as it was. Who has it open keeps the old rows, and has to open it again to see the new ones.
 - Threads and programs that add rows to the same file wait for each other, so no rows are lost. `write_table` does not wait. When it replaces the file in the meantime, `append_table` raises a `BarrowError`. New rows must not come from a generator that adds rows to the same file: this would wait for itself.
 - Full row groups stay as they are. The last one is written again, with the new rows. So one new row costs as much as up to 131,072. For rows that come in small portions, write each portion into a file of its own, and open all of them as one table.
 - On APFS, XFS and Btrfs, the old and the new file share their bytes on the disk until the old one is gone. On other file systems, such as ext4, the bytes are copied, so a large file takes longer.
-- The file must exist. `write_table` makes a new one. A symbolic link stays, and the file that it leads to gets the rows. The owner, the group and the mode of the file stay, as far as you may set them. A second hard link keeps the old rows.
+- The file must exist. `write_table` makes a new one. A symbolic link stays, and the file that it leads to gets the rows. The owner, the group, the access list and the mode of the file stay, as far as you may set them. When you may not, others get fewer rights and never more. Until the file is complete, only you can read it. A second hard link keeps the old rows.
 - The options and the type of the data are checked first. After that the data is used up, also when an error comes later.
 
 ## Joins
@@ -291,7 +291,7 @@ A constant is converted to the type of the column, and the meaning of the compar
 | `"view"` | `string_view` | mostly the fastest, and the default when polars, DuckDB or pyarrow read a scan |
 | `"utf8"` | `string` | the default of `to_arrow()`, `take()` and `top()`, because pyarrow 27 cannot sort or filter views |
 | `"dict"` | `dictionary<uint32, string>` | each batch has a dictionary of its own |
-| `"auto"` | either | `"dict"` for columns that take at most 2 bytes for each row in every row group, `"view"` for the others. `bw.dataset` uses it |
+| `"auto"` | either | `"dict"` for columns that take at most 2 bytes for each row, in the whole table and in every row group, `"view"` for the others. A row group that is much smaller than the largest one counts only in the sum. `bw.dataset` uses it |
 
 Results of `query` have `string` columns.
 

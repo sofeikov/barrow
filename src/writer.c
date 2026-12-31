@@ -10,9 +10,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <sys/acl.h>
 #include <sys/clonefile.h>
-#elif !defined(FICLONE)
+#else
+#include <sys/xattr.h>
+#ifndef FICLONE
 #define FICLONE _IOW(0x94, 9, int)
+#endif
 #endif
 
 /* The deepest cascade: every leaf may need one more level, and node.c opens 8. */
@@ -40,7 +44,10 @@ typedef struct {
 
 struct brw_writer {
     FILE *out;
-    char *path, *tmp;
+    char *path;
+    char name[BRW_PATH_SHOWN]; /* the path for messages */
+    char *tmp;                 /* the file that is written, or NULL as long as there is none */
+    char *folder;              /* that it is in, when an old file is continued */
     uint64_t at;               /* bytes written */
     uint64_t rows;
     uint32_t rg_rows, ncols, nrgs;
@@ -113,41 +120,43 @@ static void writer_free(brw_writer *w)
     free(w->scratch);
     free(w->path);
     free(w->tmp);
+    free(w->folder);
     brw_buf_free(&w->chunks);
     free(w);
 }
 
 static int put(brw_writer *w, const void *p, size_t n)
 {
-    if (n && fwrite(p, 1, n, w->out) != n) return brw_fail("%s: %s", w->tmp, strerror(errno));
+    if (n && fwrite(p, 1, n, w->out) != n) return brw_fail("%s: %s", w->name, strerror(errno));
     w->at += n;
     return 0;
 }
 
-/* Create the file to write to, next to `path`. No other writer has it, and it was not there before. It is empty, or a clone
- * of the old file, which shares its bytes on the disk, where the file system can do that. */
-static int create_tmp(brw_writer *w, bool *cloned)
+/* `path` is kept as long as the writer lives. */
+static int set_path(brw_writer *w, char *path, const char *given)
+{
+    w->path = path;
+    brw_copy_path(w->name, path ? path : given);
+    return path ? 0 : brw_fail("%s: %s", w->name, strerror(errno));
+}
+
+/* Create the file to write to, next to `path`. No other writer has it, and it was not there before. */
+static int create_tmp(brw_writer *w)
 {
     size_t cap = strlen(w->path) + 40;
-    if (!(w->tmp = malloc(cap))) return brw_fail("out of memory");
+    char *tmp = malloc(cap);
+    if (!tmp) return brw_fail("out of memory");
     int fd;
     unsigned k = 0;
     do {
-        snprintf(w->tmp, cap, "%s.%ld-%u.tmp", w->path, (long)getpid(), k++);
-#ifdef __APPLE__
-        *cloned = w->old >= 0 && fclonefileat(w->old, AT_FDCWD, w->tmp, CLONE_NOOWNERCOPY | CLONE_ACL) == 0;
-#endif
-        fd = open(w->tmp, *cloned ? O_WRONLY | O_CLOEXEC : O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
-    } while (fd < 0 && !*cloned && errno == EEXIST);
-    if (fd >= 0 && (w->out = fdopen(fd, "wb"))) {
-#ifndef __APPLE__
-        *cloned = w->old >= 0 && ioctl(fd, FICLONE, w->old) == 0;
-#endif
-        return 0;
-    }
-    brw_fail("%s: %s", w->tmp, strerror(errno));
+        snprintf(tmp, cap, "%s.%ld-%u.tmp", w->path, (long)getpid(), k++);
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    } while (fd < 0 && errno == EEXIST);
+    if (fd >= 0) w->tmp = tmp;
+    if (fd >= 0 && (w->out = fdopen(fd, "wb"))) return 0;
+    brw_fail("%s: %s", w->name, strerror(errno));
     if (fd >= 0) close(fd);
-    if (fd >= 0 || *cloned) unlink(w->tmp);
+    else free(tmp);
     return -1;
 }
 
@@ -183,9 +192,7 @@ static int writer_init(brw_writer *w, const struct ArrowSchema *schema, const br
 
 static int start_new(brw_writer *w, const char *path)
 {
-    bool cloned = false;
-    if (!(w->path = strdup(path))) return brw_fail("out of memory");
-    if (create_tmp(w, &cloned)) return -1;
+    if (set_path(w, strdup(path), path) || create_tmp(w)) return -1;
     uint32_t head[FILE_HEAD / 4] = { MAGIC, w->version };       /* `finish` corrects the version */
     w->head_version = w->version;
     return put(w, head, sizeof head);
@@ -199,45 +206,77 @@ static brw_writer *writer_new(void)
     return w;
 }
 
-static brw_writer *writer_failed(brw_writer *w)
+#ifdef __APPLE__
+static bool no_lists(void) { return errno == ENOTSUP || errno == EOPNOTSUPP || errno == EINVAL; }      /* what the file system says that has none */
+
+static int clear_list(const char *path)
 {
-    if (w->out) unlink(w->tmp);
-    writer_free(w);
-    return NULL;
+    acl_t none = acl_init(1);
+    int bad = !none || (acl_set_file(path, ACL_TYPE_EXTENDED, none) && !no_lists()) ? -1 : 0;
+    if (none) acl_free(none);
+    return bad;
+}
+#endif
+
+/* Remove what was written so far. */
+static void drop_tmp(brw_writer *w)
+{
+#ifdef __APPLE__
+    if (w->tmp && w->folder) clear_list(w->tmp);       /* it may say that nobody removes the file */
+#endif
+    if (w->tmp) unlink(w->tmp);
+    if (w->folder) rmdir(w->folder);
 }
 
-brw_writer *brw_writer_open(const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts)
+static int writer_failed(brw_writer *w)
+{
+    drop_tmp(w);
+    writer_free(w);
+    return -1;
+}
+
+int brw_writer_open(brw_writer **out, const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts)
 {
     brw_writer *w = writer_new();
-    return !w || (writer_init(w, schema, opts) == 0 && start_new(w, path) == 0) ? w : writer_failed(w);
+    *out = NULL;
+    if (!w) return -1;
+    if (writer_init(w, schema, opts) || start_new(w, path)) return writer_failed(w);
+    *out = w;
+    return 0;
 }
 
 /* ---- continuing a file ---- */
 
-static bool same_file(int fd, const char *path)
+/* 1: `path` leads to this file, 0: to another one or to none, -1: that cannot be found out. */
+static int same_file(int fd, const char *path)
 {
     struct stat a, b;
-    return fstat(fd, &a) == 0 && stat(path, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+    if (fstat(fd, &a)) return -1;
+    if (stat(path, &b)) return errno == ENOENT ? 0 : -1;
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
 
 /* Open the file and lock it. Who had it before may have put a new one at `path`. The lock would then be on a file that is gone. */
 static int lock_old(brw_writer *w)
 {
-    for (;;) {
-        if ((w->old = open(w->path, O_RDWR | O_CLOEXEC)) < 0) return brw_fail("%s: %s", w->path, strerror(errno));
-        if (flock(w->old, LOCK_EX)) return brw_fail("%s: it cannot be locked: %s", w->path, strerror(errno));
-        if (same_file(w->old, w->path)) return 0;
+    for (int i = 0; i < 10000; i++) {      /* some file systems give a file another number each time */
+        if ((w->old = open(w->path, O_RDWR | O_CLOEXEC)) < 0) return brw_fail("%s: %s", w->name, strerror(errno));
+        if (flock(w->old, LOCK_EX)) return brw_fail("%s: it cannot be locked: %s", w->name, strerror(errno));
+        int same = same_file(w->old, w->path);
+        if (same) return same > 0 ? 0 : brw_fail("%s: %s", w->name, strerror(errno));
         flock(w->old, LOCK_UN);
         close(w->old);
+        w->old = -1;
     }
+    return brw_fail("%s: there is another file at this path each time", w->name);
 }
 
 static int check_schema(const brw_writer *w, const brw_file *f)
 {
-    if (w->ncols != brw_num_cols(f)) return brw_fail("%u columns, and %s has %u", w->ncols, w->path, brw_num_cols(f));
+    if (w->ncols != brw_num_cols(f)) return brw_fail("%u columns, and %s has %u", w->ncols, w->name, brw_num_cols(f));
     for (uint32_t c = 0; c < w->ncols; c++) {
         const brw_col *a = &w->cols[c].col, *b = brw_file_col(f, c);
-        if (brw_same_column(c, a->name, a->format, b->name, b->format, w->path)) return -1;
+        if (brw_same_column(c, a->name, a->format, b->name, b->format, w->name)) return -1;
     }
     return 0;
 }
@@ -254,16 +293,75 @@ static int take_tail(const brw_writer *w, const brw_full *old, struct ArrowArray
     return bad;
 }
 
-/* The new file gets the owner, the group and the mode of the old one. When this process may not give it to that group, the
- * group that it has gets no right that the others do not have. */
+/* Create the file to write to, for a file that is continued. It gets a folder that only this user may enter. Without one, somebody
+ * who may not read the old file could open the new one before it has the same rights, and read what is in it now and later.
+ * It is empty, or a clone of the old file, which shares its bytes on the disk, where the file system can do that. */
+static int create_private(brw_writer *w, bool *cloned)
+{
+    size_t cap = strlen(w->path) + 40;
+    char *folder = malloc(cap);
+    if (!folder) return brw_fail("out of memory");
+    int bad;
+    unsigned k = 0;
+    do {
+        snprintf(folder, cap, "%s.%ld-%u.tmp", w->path, (long)getpid(), k++);
+        bad = mkdir(folder, 0700);
+    } while (bad && errno == EEXIST);
+    if (bad) {
+        brw_fail("%s: %s", w->name, strerror(errno));
+        free(folder);
+        return -1;
+    }
+    w->folder = folder;
+    if (!(w->tmp = malloc(cap + 4))) return brw_fail("out of memory");
+    snprintf(w->tmp, cap + 4, "%s/new", folder);
+#ifdef __APPLE__
+    if (clear_list(folder)) return brw_fail("%s: %s", w->name, strerror(errno));
+    *cloned = fclonefileat(w->old, AT_FDCWD, w->tmp, CLONE_NOOWNERCOPY) == 0 && chmod(w->tmp, 0600) == 0;
+#endif
+    int fd = open(w->tmp, *cloned ? O_WRONLY | O_CLOEXEC : O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0 || !(w->out = fdopen(fd, "wb"))) {
+        brw_fail("%s: %s", w->name, strerror(errno));
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+#ifndef __APPLE__
+    *cloned = ioctl(fd, FICLONE, w->old) == 0;
+#endif
+    return 0;
+}
+
+/* Give the new file the access list of the old one, which names single users and groups. 1: it has one, 0: it has none. */
+static int same_list(int old, int new)
+{
+#ifdef __APPLE__
+    acl_t list = acl_get_fd_np(old, ACL_TYPE_EXTENDED);
+    if (!list) return errno == ENOENT || no_lists() ? 0 : -1;       /* and in the folder without a list the new one has none */
+    int bad = acl_set_fd_np(new, list, ACL_TYPE_EXTENDED);
+    acl_free(list);
+    return bad ? -1 : 1;
+#else
+    static const char NAME[] = "system.posix_acl_access";
+    char list[4096];
+    ssize_t n = fgetxattr(old, NAME, list, sizeof list);
+    if (n >= 0) return fsetxattr(new, NAME, list, (size_t)n, 0) ? -1 : 1;
+    if (errno != ENODATA && errno != ENOTSUP) return -1;
+    return fremovexattr(new, NAME) && errno != ENODATA && errno != ENOTSUP ? -1 : 0;       /* it may have got one from its folder */
+#endif
+}
+
+/* The new file gets the owner, the group, the access list and the mode of the old one. When this process may not give it to that
+ * group, both this group and the others get only what both had before. Nobody may do more with the new file than with the old one. */
 static int same_rights(int old, int new)
 {
     struct stat a, b;
     if (fstat(old, &a)) return -1;
     if (fchown(new, a.st_uid, a.st_gid) && fchown(new, (uid_t)-1, a.st_gid)) errno = 0;     /* only the owner of the system may do all of this */
     if (fstat(new, &b)) return -1;
-    mode_t mode = a.st_mode & 07777;
-    if (a.st_gid != b.st_gid) mode &= 0707 | (mode & 07) << 3;
+    int list = same_list(old, new);
+    if (list < 0) return -1;
+    mode_t mode = a.st_mode & 07777, both = list ? 0 : mode & mode >> 3 & 07;
+    if (a.st_gid != b.st_gid) mode = (mode & 0700) | both << 3 | both;
     return fchmod(new, mode);
 }
 
@@ -271,12 +369,12 @@ static int same_rights(int old, int new)
 static int keep_full(brw_writer *w, const brw_full *old)
 {
     bool cloned = false;
-    if (create_tmp(w, &cloned)) return -1;
-    if (same_rights(w->old, fileno(w->out))) return brw_fail("%s: %s", w->tmp, strerror(errno));
+    if (create_private(w, &cloned)) return -1;
+    if (same_rights(w->old, fileno(w->out))) return brw_fail("%s: %s", w->name, strerror(errno));
     if (!cloned) {
         if (put(w, old->bytes, old->end)) return -1;
     } else if (ftruncate(fileno(w->out), (off_t)old->end) || fseeko(w->out, (off_t)old->end, SEEK_SET)) {
-        return brw_fail("%s: %s", w->tmp, strerror(errno));
+        return brw_fail("%s: %s", w->name, strerror(errno));
     }
     w->at = old->end;
     w->rows = old->rows;
@@ -291,12 +389,11 @@ static int start_old(brw_writer *w, const char *path, const brw_write_opts *o, s
 {
     brw_full old;
     /* What a link points to is continued, and not the link replaced by a file. */
-    if (!(w->path = realpath(path, NULL))) return brw_fail("%s: %s", path, strerror(errno));
-    if (lock_old(w) || brw_file_full(w->old, w->path, &old)) return -1;
+    if (set_path(w, realpath(path, NULL), path) || lock_old(w) || brw_file_full(w->old, w->path, &old)) return -1;
     w->old_rows = brw_num_rows(old.file);
     int bad = check_schema(w, old.file);
     if (!bad && o && o->rg_rows && o->rg_rows != brw_rg_size(old.file))
-        bad = brw_fail("row groups of %u rows, and %s has groups of %u", o->rg_rows, w->path, brw_rg_size(old.file));
+        bad = brw_fail("row groups of %u rows, and %s has groups of %u", o->rg_rows, w->name, brw_rg_size(old.file));
     w->rg_rows = brw_rg_size(old.file);
     if (!bad && !(bad = keep_full(w, &old))) bad = take_tail(w, &old, tail, tail_schema);
     brw_close(old.file);
@@ -307,9 +404,11 @@ int brw_writer_append(brw_writer **out, const char *path, const struct ArrowSche
                       struct ArrowArray *tail, struct ArrowSchema *tail_schema)
 {
     brw_writer *w = writer_new();
-    if (w && (writer_init(w, schema, opts) || start_old(w, path, opts, tail, tail_schema))) w = writer_failed(w);
+    *out = NULL;
+    if (!w) return -1;
+    if (writer_init(w, schema, opts) || start_old(w, path, opts, tail, tail_schema)) return writer_failed(w);
     *out = w;
-    return w ? 0 : -1;
+    return 0;
 }
 
 /* ---- from Arrow to one array of values ---- */
@@ -659,7 +758,7 @@ static void encode_task(void *ctx, size_t task, int worker)
     if (atomic_load_explicit(&j->failed, memory_order_relaxed)) return;
     if (encode_chunk(j->w, c, j->batch->children[task], j->batch, &j->w->scratch[worker]) == 0) return;
     c->failed = true;
-    snprintf(c->error, sizeof c->error, "%s", brw_last_error());     /* errors belong to a thread */
+    brw_copy_text(c->error, sizeof c->error, brw_last_error());     /* errors belong to a thread */
     atomic_store_explicit(&j->failed, true, memory_order_relaxed);
 }
 
@@ -710,7 +809,7 @@ int brw_writer_write(brw_writer *w, const struct ArrowArray *batch)
     if (w->failed) return brw_fail("an earlier row group could not be written: %s", w->error);
     if (write_batch(w, batch) == 0) return 0;
     w->failed = true;
-    snprintf(w->error, sizeof w->error, "%s", brw_last_error());
+    brw_copy_text(w->error, sizeof w->error, brw_last_error());
     return -1;
 }
 
@@ -747,9 +846,9 @@ static int build_footer(const brw_writer *w, brw_buf *out, brw_buf *strings)
 
 static int finish(brw_writer *w)
 {
-    if (w->failed) return brw_fail("%s was not written: %s", w->path, w->error);
+    if (w->failed) return brw_fail("%s was not written: %s", w->name, w->error);
     if (w->rows < w->old_rows)
-        return brw_fail("%s: it had %llu rows, and now it would have %llu: its last rows must be written again before the new ones", w->path,
+        return brw_fail("%s: it had %llu rows, and now it would have %llu: its last rows must be written again before the new ones", w->name,
                         (unsigned long long)w->old_rows, (unsigned long long)w->rows);
     brw_buf footer = { 0 }, strings = { 0 };
     int bad = build_footer(w, &footer, &strings);
@@ -757,7 +856,7 @@ static int finish(brw_writer *w)
         rec_tail t = { w->at, footer.len, brw_xxh64(footer.p, footer.len, 0), w->version, MAGIC };
         bad = put(w, footer.p, footer.len) || put(w, &t, sizeof t) ? -1 : 0;
         if (!bad && w->version != w->head_version) {
-            bad = fseek(w->out, 4, SEEK_SET) ? brw_fail("%s: %s", w->tmp, strerror(errno)) : put(w, &w->version, 4);
+            bad = fseek(w->out, 4, SEEK_SET) ? brw_fail("%s: %s", w->name, strerror(errno)) : put(w, &w->version, 4);
         }
     }
     brw_buf_free(&footer);
@@ -765,10 +864,11 @@ static int finish(brw_writer *w)
     if (bad) return -1;
     int closed = fclose(w->out);
     w->out = NULL;
-    if (closed != 0) return brw_fail("%s: %s", w->tmp, strerror(errno));
-    if (w->old >= 0 && !same_file(w->old, w->path))
-        return brw_fail("%s: %s while rows were added to it", w->path, access(w->path, F_OK) ? "it was removed or renamed" : "another file took its place");
-    if (rename(w->tmp, w->path) != 0) return brw_fail("%s: %s", w->path, strerror(errno));
+    if (closed != 0) return brw_fail("%s: %s", w->name, strerror(errno));
+    int same = w->old < 0 ? 1 : same_file(w->old, w->path);
+    if (!same) return brw_fail("%s: %s while rows were added to it", w->name, access(w->path, F_OK) ? "it was removed or renamed" : "another file took its place");
+    if (same < 0 || rename(w->tmp, w->path) != 0) return brw_fail("%s: %s", w->name, strerror(errno));
+    if (w->folder) rmdir(w->folder);
     return 0;
 }
 
@@ -776,7 +876,7 @@ int brw_writer_close(brw_writer *w)
 {
     if (!w) return 0;
     int bad = finish(w);
-    if (bad) unlink(w->tmp);
+    if (bad) drop_tmp(w);
     writer_free(w);
     return bad;
 }
@@ -784,6 +884,6 @@ int brw_writer_close(brw_writer *w)
 void brw_writer_abort(brw_writer *w)
 {
     if (!w) return;
-    unlink(w->tmp);
+    drop_tmp(w);
     writer_free(w);
 }

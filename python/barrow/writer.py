@@ -40,7 +40,7 @@ def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disabl
     schema, groups = _row_groups(data, rg_rows)
 
     def start(writer):
-        writer.value = _with_schema(lib.brw_writer_open, schema, opts, named, _path(path))
+        _with_schema(lib.brw_writer_open, schema, opts, named, writer, path)
         return groups
     _write_all(start)
 
@@ -69,7 +69,7 @@ def append_table(data, path, *, max_depth: int = 2, disable: Iterable[str] = (),
     def start(writer):
         while True:
             try:
-                _with_schema(lib.brw_writer_append, schema, opts, named, C.byref(writer), _path(path), after=(C.byref(tail), C.byref(tail_schema)))
+                _with_schema(lib.brw_writer_append, schema, opts, named, writer, path, C.byref(tail), C.byref(tail_schema))
                 break
             except BarrowError as error:        # a signal came while it waited for another writer: Python handles it here, and it waits again
                 if not str(error).endswith(f"it cannot be locked: {os.strerror(errno.EINTR)}"):
@@ -93,11 +93,7 @@ def _options(rg_rows: int, max_depth: int, disable: Iterable[str], threads: int,
     return opts, None
 
 
-def _path(path) -> bytes:
-    return c_text(os.fsencode(path))
-
-
-def _with_schema(function, schema: pa.Schema, opts: WriteOpts, named: dict[str, int] | None, *before, after=()):
+def _with_schema(function, schema: pa.Schema, opts: WriteOpts, named: dict[str, int] | None, writer: C.c_void_p, path, *more) -> None:
     if named is not None:
         opts.col_text = (C.c_int32 * len(schema))(*_of_columns(named, schema))
     for name in schema.names:
@@ -105,7 +101,7 @@ def _with_schema(function, schema: pa.Schema, opts: WriteOpts, named: dict[str, 
     exported = ArrowSchema()
     schema._export_to_c(C.addressof(exported))
     try:
-        return function(*before, C.byref(exported), C.byref(opts), *after)
+        function(C.byref(writer), c_text(os.fsencode(path)), C.byref(exported), C.byref(opts), *more)
     finally:
         release(exported)
 
@@ -114,13 +110,14 @@ def _write_all(start: Callable[[C.c_void_p], Iterable[pa.RecordBatch]]) -> None:
     """`start` puts a writer into its argument and gives the row groups to write.
 
     Ctrl-C may come at any moment, also in a call of the library, and is raised right after it. What the call returns is lost then.
-    A writer that is lost would keep its lock on the file, and everybody who adds rows to it would wait for ever."""
-    writer, close = C.c_void_p(), lib.brw_writer_close
+    A writer that is lost would keep its lock on the file, and everybody who adds rows to it would wait for ever. To look up a function
+    for the first time runs Python code, where a second Ctrl-C could come before the call."""
+    writer, close, abort = C.c_void_p(), lib.brw_writer_close, lib.brw_writer_abort
     try:
         for batch in start(writer):
             _write(writer, batch)
     except BaseException:
-        lib.brw_writer_abort(writer)
+        abort(writer)
         raise
     close(writer)
 

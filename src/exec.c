@@ -6,7 +6,7 @@
 void brw_x_fail(x_query *x)
 {
     pthread_mutex_lock(&x->lock);
-    if (!atomic_load(&x->failed)) snprintf(x->error, sizeof x->error, "%s", brw_last_error());
+    if (!atomic_load(&x->failed)) brw_copy_text(x->error, sizeof x->error, brw_last_error());
     atomic_store(&x->failed, 1);
     pthread_mutex_unlock(&x->lock);
 }

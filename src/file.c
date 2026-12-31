@@ -95,7 +95,7 @@ typedef struct {
 struct brw_file {
     atomic_int refs;
     int flags;
-    char path[204];            /* for messages: of a long one the end */
+    char path[BRW_PATH_SHOWN]; /* for messages */
     const uint8_t *map;
     size_t size;
     uint64_t rows, footer_at, strings_len;
@@ -140,27 +140,9 @@ __attribute__((constructor)) static void at_load(void) { pthread_atfork(before_f
  * entries in a chunk. */
 #define KEEP_TEXT ((uint64_t)256 << 20)
 
-/* The second or a later byte of a UTF-8 character. Messages are not cut in front of one: DuckDB drops a
- * message that is not UTF-8, and its user does not learn what happened. */
-static bool inside_char(char c) { return (c & 0xC0) == 0x80; }
-
 /* The bytes of a name that a message shows. */
 #define NAME_SHOWN 80
-static int shown(const char *name)
-{
-    size_t n = brw_min(strlen(name), NAME_SHOWN);
-    while (n > 0 && inside_char(name[n])) n--;
-    return (int)n;
-}
-
-static void keep_path(brw_file *f, const char *path)
-{
-    size_t len = strlen(path), most = sizeof f->path - 4;
-    bool cut = len > most;
-    if (cut) path += len - most;
-    while (cut && inside_char(*path)) path++;
-    snprintf(f->path, sizeof f->path, "%s%s", cut ? "..." : "", path);
-}
+typedef char name_text[NAME_SHOWN + 1];
 
 /* What no chunk holds: both ends of the file, and the footer. */
 static int check_ends(const brw_file *f, rec_tail *t)
@@ -263,7 +245,7 @@ static brw_file *open_from(int fd, const char *path, int flags)
     atomic_init(&f->refs, 1);
     f->flags = flags;
     f->most_text = KEEP_TEXT;
-    keep_path(f, path);
+    brw_copy_path(f->path, path);
     if (fd < 0) brw_fail("%s: %s", f->path, strerror(errno));
     if (fd < 0 || map_file(f, fd) || check_file(f)) { file_free(f); return NULL; }
     /* calloc takes large arrays as fresh pages, which cost nothing until they are used. */
@@ -320,13 +302,15 @@ static size_t format_len(const char *format)
 int brw_same_column(uint32_t col, const char *name, const char *format, const char *name2, const char *format2, const char *where2)
 {
     char a[80], b[80];
+    name_text x, y;
     size_t n = format_len(format);
+    brw_copy_text(x, sizeof x, name);
+    brw_copy_text(y, sizeof y, name2);
     if (!*format || !*format2) return brw_fail("the description of column %u is damaged, or there is no memory to read it", col);
     if (strcmp(name, name2) != 0)
-        return brw_fail("column %u is '%.*s', and in %s it is '%.*s'%s", col, shown(name), name, where2, shown(name2), name2,
-                        shown(name) == shown(name2) && memcmp(name, name2, (size_t)shown(name)) == 0 ? ": the names differ behind that" : "");
+        return brw_fail("column %u is '%s', and in %s it is '%s'%s", col, x, where2, y, strcmp(x, y) == 0 ? ": the names differ behind that" : "");
     if (n == format_len(format2) && memcmp(format, format2, n) == 0) return 0;
-    return brw_fail("column '%.*s' is %s, and in %s it is %s", shown(name), name, type_name(format, a, sizeof a), where2, type_name(format2, b, sizeof b));
+    return brw_fail("column '%s' is %s, and in %s it is %s", x, type_name(format, a, sizeof a), where2, type_name(format2, b, sizeof b));
 }
 
 /* Files of one table have the same columns, in the same order and of the same types. */
@@ -338,8 +322,8 @@ static int same_columns(const brw_file *a, const brw_file *b)
     for (uint32_t c = 0; c < a->ncols; c++) {
         const brw_col *x = brw_file_col(a, c), *y = brw_file_col(b, c);
         if (brw_same_column(c, y->name, y->format, x->name, x->format, a->path) == 0) continue;
-        char why[400];
-        snprintf(why, sizeof why, "%s", brw_last_error());
+        char why[640];
+        brw_copy_text(why, sizeof why, brw_last_error());
         return brw_fail("%s: %s", b->path, why);
     }
     return 0;
@@ -625,9 +609,10 @@ static int open_chunk(const brw_file *f, uint32_t rg, uint32_t col, brw_chunk *c
 static void locate_error(const brw_file *f, uint32_t rg, uint32_t col)
 {
     char why[160];
-    const char *name = brw_file_col(f, col)->name;
-    snprintf(why, sizeof why, "%s", brw_last_error());
-    brw_fail("%s: column %u '%.*s', row group %u: %s", f->path, col, shown(name), name, rg, why);
+    name_text name;
+    brw_copy_text(name, sizeof name, brw_file_col(f, col)->name);
+    brw_copy_text(why, sizeof why, brw_last_error());
+    brw_fail("%s: column %u '%s', row group %u: %s", f->path, col, name, rg, why);
 }
 
 static _Atomic(opened *) *slot_of(brw_file *f, uint32_t rg, uint32_t col) { return &f->slots[(size_t)rg * f->ncols + col]; }

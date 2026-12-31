@@ -189,7 +189,7 @@ _i32s, _i64s = C.POINTER(C.c_int32), C.POINTER(C.c_int64)
 # name: (result, error check, arguments)
 _FUNCTIONS = {
     "brw_last_error": (C.c_char_p, None, []),
-    "brw_writer_open": (_writer, _pointer, [C.c_char_p, C.POINTER(ArrowSchema), C.POINTER(WriteOpts)]),
+    "brw_writer_open": (C.c_int, _status, [C.POINTER(_writer), C.c_char_p, C.POINTER(ArrowSchema), C.POINTER(WriteOpts)]),
     "brw_writer_append": (C.c_int, _status, [C.POINTER(_writer), C.c_char_p, C.POINTER(ArrowSchema), C.POINTER(WriteOpts), C.POINTER(ArrowArray), C.POINTER(ArrowSchema)]),
     "brw_writer_rg_size": (C.c_uint32, None, [_writer]),
     "brw_writer_write": (C.c_int, _status, [_writer, C.POINTER(ArrowArray)]),

@@ -12,16 +12,41 @@
 
 /* ---- errors ---- */
 
-static _Thread_local char last_error[512];
+static _Thread_local char last_error[1024];
 
 const char *brw_last_error(void) { return last_error; }
 
+/* The second or a later byte of a UTF-8 character. */
+static bool inside_char(char c) { return (c & 0xC0) == 0x80; }
+
+void brw_copy_text(char *out, size_t cap, const char *text)
+{
+    size_t n = strlen(text);
+    if (n >= cap) {
+        n = cap - 1;
+        while (n > 0 && inside_char(text[n])) n--;
+    }
+    memmove(out, text, n);
+    out[n] = 0;
+}
+
+void brw_copy_path(char out[BRW_PATH_SHOWN], const char *path)
+{
+    size_t len = strlen(path), most = BRW_PATH_SHOWN - 4;
+    bool cut = len > most;
+    if (cut) path += len - most;
+    while (cut && inside_char(*path)) path++;
+    snprintf(out, BRW_PATH_SHOWN, "%s%s", cut ? "..." : "", path);
+}
+
 int brw_fail(const char *fmt, ...)
 {
+    char all[sizeof last_error + 8];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(last_error, sizeof last_error, fmt, ap);
+    vsnprintf(all, sizeof all, fmt, ap);
     va_end(ap);
+    brw_copy_text(last_error, sizeof last_error, all);
     return -1;
 }
 

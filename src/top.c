@@ -637,7 +637,7 @@ static void one_group(top *t, size_t task, int worker_id)
     if (w->heap.cur) brw_heap_free(&w->heap);
     if (!bad) return;
     pthread_mutex_lock(&t->lock);
-    if (!atomic_exchange(&t->failed, true)) snprintf(t->error, sizeof t->error, "%s", brw_last_error());
+    if (!atomic_exchange(&t->failed, true)) brw_copy_text(t->error, sizeof t->error, brw_last_error());
     pthread_mutex_unlock(&t->lock);
 }
 

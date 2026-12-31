@@ -69,6 +69,14 @@ static inline uint64_t brw_mix(uint64_t x)  /* a strong 64-bit hash of an intege
 /* Record a message for this thread and return -1. */
 int brw_fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
+/* Copy a text for a message, or as much of it as fits. It is not cut inside of a UTF-8 character: DuckDB drops a message that
+ * is not UTF-8, and its user does not learn what happened. */
+void brw_copy_text(char *out, size_t cap, const char *text);
+
+/* The same for a path. Of a long one the end is shown. */
+#define BRW_PATH_SHOWN 204
+void brw_copy_path(char out[BRW_PATH_SHOWN], const char *path);
+
 /* ---- util.c: growing buffer, for writing ---- */
 
 typedef struct {

@@ -33,6 +33,7 @@ static uint64_t rnd(void)
 }
 static size_t below(size_t n) { return (size_t)((rnd() >> 16) % n); }
 #include "conditions.h"
+#include "open_writer.h"
 static void *mem(size_t n) { void *p = calloc(n ? n : 1, 1); NEED(p, "memory"); return p; }
 
 /* ---- data ---- */
@@ -168,7 +169,7 @@ static void write_rows(const char *path, const column *cols, size_t ncols, size_
         at[i] = &kids[i];
     }
     struct ArrowSchema root = { .format = "+s", .n_children = (int64_t)ncols, .children = at };
-    brw_writer *w = brw_writer_open(path, &root, o);
+    brw_writer *w = open_writer(path, &root, o);
     NEED(w, "%s", brw_last_error());
     struct ArrowArray *arrays = mem(ncols * sizeof *arrays), **ptrs = mem(ncols * sizeof *ptrs);
     const void *(*buffers)[3] = mem(ncols * sizeof *buffers), *none = NULL;
