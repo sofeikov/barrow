@@ -62,18 +62,49 @@ f.top(10, where=col("fare_amount") > 100)                                 # with
 
 ## Queries
 
-- Group keys from the joined table are written `bw.dim("borough")`.
+- `group_by` takes the name of a column, a [calculated value](#calculated-values), a condition, or a list of these. Group keys from the joined table are written `bw.dim("borough")`.
 - Conditions: `>`, `>=`, `<`, `<=`, `==`, `!=`, `.between(lo, hi)`, `.isin(list)`, `.startswith(s)`, `.contains(s)`, `.not_contains(s)`, `.is_null()`, `.not_null()`, joined by `&` (and), `|` (or) and `~` (not). Constants may be Python numbers, `str`, `bytes`, `bool`, `date`, `datetime` and `timedelta`; they are converted to the type of the column.
 - Put each comparison in brackets: `(col("x") > 5) | ~(col("y") == 2)`. `a < x < b`, `and`, `or` and `not` raise `TypeError`, because Python would drop a part of them without a word.
 - A null passes neither a condition nor its opposite, as in SQL. `~(col("x") > 5)` leaves out the rows where `x` is null. To have them too, write `~(col("x") > 5) | col("x").is_null()`. NaN is not a null: `~(col("x") > 5)` finds it.
 - `|` between equalities of one column makes a list: `(x == 1) | (x == 2)` is `x.isin([1, 2])`. `&` and `|` may be nested 100 deep, and `a | b | c` is not nested.
 - `query(..., zonemap=False, pushdown=False, late=False, dict_group=False)` turns off one idea at a time, to measure what it is worth.
-- Aggregates: `count()` (rows), `count("x")` (not null), `sum`, `min`, `max`, `avg`, each of a column name or an expression of `col`, numbers and `+ - * /`. `.alias("name")` names the output; the default is like `sum_x`.
-- `count_distinct("x")` is the number of different values of a column in each group, as `count(distinct x)` in SQL. It takes a column of any type, but no expression. A null is not counted, NaN is one value, and `0.0` and `-0.0` are the same one. A query may count several columns.
+- Aggregates: `count()` (rows), `count("x")` (not null), `sum`, `min`, `max`, `avg`, each of a column name or a [calculated value](#calculated-values). `.alias("name")` names the output; the default is like `sum_x`.
+- `count_distinct("x")` is the number of different values in each group, as `count(distinct x)` in SQL. It takes a column of any type, or a calculated value. A null is not counted, NaN is one value, and `0.0` and `-0.0` are the same one. A query may count several of them.
 - Names in a result are unique: a second `sum_x` is called `sum_x_2`.
 - Nulls come last in both directions, and ties go by the keys. Without `order_by` and `limit`, up to 16,384 groups go by their keys, on any number of threads. The order of more groups is not defined.
 - `sum` of integers that does not fit into int64 raises `BarrowError`. Sums of [decimals](#decimals) have 128 bits.
-- `query` has no `having` and no `offset`: use [SQL](#sql) for these. There is also no comparison between two columns.
+- `query` has no `having` and no `offset`: use [SQL](#sql) for these. There is also no comparison between two columns, and no condition on a calculated value.
+
+## Calculated values
+
+A group key or an aggregate can use a value that barrow calculates for each row:
+
+```python
+from barrow import col, when
+
+t = col("pickup_datetime")
+f.query(bw.count(), group_by=t.hour().alias("hour"))                         # trips for each hour of the day
+f.query([bw.count(), bw.avg("fare_amount")], group_by=t.trunc("month"))      # and for each month
+
+size = when(col("passenger_count") <= 1, "alone").when(col("passenger_count") <= 4, "some").otherwise("many")
+f.query([bw.count(), bw.sum(col("fare_amount") * 100 + 5)], group_by=[size.alias("size"), col("extra") > 0])
+```
+
+| To calculate | Write |
+|---|---|
+| with numbers | `+ - * /`, and `x // 7` and `x % 7` for an integer and a positive constant. These two round down, as in Python: `-7 // 2` is -4 |
+| parts of a date or a time | `.year()`, `.quarter()`, `.month()`, `.day()`, `.dayofyear()`, `.isoweekday()` (Monday is 1), `.week()` and `.isoyear()` (ISO 8601), `.hour()`, `.minute()`, `.second()`. The result is an int64 |
+| the start of a period | `.trunc("month")`, or `"year"`, `"quarter"`, `"week"`, `"day"`, `"hour"`, `"minute"`, `"second"`. The type stays the same |
+| the length of a text | `.length()` in characters, `.byte_length()` in bytes of UTF-8. Binary data has bytes only, so both give the same |
+| one of several values | `when(condition, value).when(condition, value).otherwise(value)`. The first condition that is true decides. Without `otherwise`, the rest is null. There can be thousands of conditions |
+| another type | `.cast("float64")`, `"date32"`, `"timestamp[ms]"` and so on. Integers and conditions can also become another integer type, but not `"uint64"`. Floats and decimals cannot become integers. A finer time becomes a coarser one by rounding down |
+
+- `.alias("name")` names a key. Without it, a calculated key is called `expr`. A condition as a key is true, false or null, and `(col("extra") > 0).alias("paid")` gives it a name.
+- A value is null when a value that it needs is null. `when` only needs the value that it takes.
+- **Integers and decimals are calculated exactly**, in 64 bits, and floats in `float64`. A value is a `float64` as a whole when it has a float column, a Python `float`, or a division with `/`. So `* 1.0` asks for floats, and `bw.sum(col("x") + 1)` of an integer column is an int64. For decimals, see [below](#decimals).
+- A row that needs more than 64 bits raises `BarrowError`, and so does a cast to a type that is too small. Rows that the filter leaves out do not count, and neither does the value that `when` does not take. `.cast("float64")` or `* 1.0` helps.
+- Times are those that are stored. For a column with a time zone, only UTC works.
+- Columns of the joined table cannot be part of a calculated value.
 - An expression may keep at most 64 values at once. Only a chain nested to the right gets there: `a - (b - (c - ...))`. More raise `BarrowError`.
 
 ## Decimals
@@ -95,7 +126,7 @@ f.query(bw.count(), col("price") == Decimal("19.99"))                         # 
 - **A value must fit into 64 bits without its point.** Up to 18 digits always do, before and behind the point together. The precision of the type may be larger: only the values count. A value that is too large stops the write, and the error names its row and column. There can be 0 to 38 digits behind the point.
 - `sum` gives `decimal128(38, s)`, where `s` is the number of digits behind the point. `min` and `max` keep the type of the column. `avg` is a `float64`.
 - An expression with a decimal column is computed exactly, and its result is a `decimal128(38, s)`. A product has the digits behind the point of both sides together: `price * discount` above has four. A sum has as many as the longer side. Zeros at the end of a constant do not count: `Decimal("1.10")` has one digit behind the point. Integer columns, `int`, `Decimal` and `Fraction` may be in it.
-- The whole expression is computed in `float64` when it has a float column, a Python `float`, or a division. So `col("price") * 1.0` is the way to ask for floats. Each decimal then becomes the nearest `float64`. Every constant in it must then be exact as a `float64`: write `col("price") / 1.19`, because `/ Decimal("1.19")` raises `ValueError`.
+- As for all [calculated values](#calculated-values), the whole expression is computed in `float64` when it has a float column, a Python `float`, or a division. So `col("price") * 1.0` is the way to ask for floats. Each decimal then becomes the nearest `float64`. Every constant in it must then be exact as a `float64`: write `col("price") / 1.19`, because `/ Decimal("1.19")` raises `ValueError`.
 - Each step of an exact expression must fit into 64 bits, for each row that counts. Otherwise the query raises `BarrowError`. Example: the product of two prices with 11 digits each. The result can have at most 38 digits behind the point, and the two sides of a `+` or `-` may differ by at most 18 of them. `* 1.0` helps in all these cases.
 - **Compare with a `Decimal` or an `int`.** Python's `19.99` is really 19.989999999999998436805981327779591083526611328125, and no price is equal to that. So `col("price") == 19.99` raises `ValueError`, and the message shows what to write. Floats that are what they seem to be work, such as `2.5`.
 - In a join, both keys need the same number of digits behind the point. An integer has none.
@@ -126,17 +157,18 @@ DuckDB reads the text and makes a plan of it. barrow's own engine answers as muc
 | barrow makes the groups, and DuckDB works on them | the second one, for its `having` | `barrow makes the groups, and DuckDB does the rest: SELECT …` |
 | DuckDB answers the query, over `bw.dataset` | `select median(extra) from trips` | `DuckDB answers it. barrow does not do this: …` |
 
-- **The result is the one of DuckDB in all three cases**: values, names, types, and the order that `order by` asks for. Sums and averages of floats can differ in the last digits, because the two add in another order. Without `order by`, and among equal rows, the order can differ too. So with a `limit`, the two may also keep other rows, where several are equal in the `order by` or where there is none. barrow keeps those that come first in the file.
-- **barrow answers** groups by plain columns, `distinct`, the aggregates `count`, `sum`, `avg`, `min` and `max`, also of a calculation such as `sum(fare * (1 - tax))`, `count(distinct x)` of plain columns, one join on one key, plain rows, and the first rows with `limit`, with or without an `order by` of plain columns. Subqueries and `with` are fine, as long as the whole is one of these.
-- **DuckDB works on the groups** for `having`, for calculations on aggregates such as `sum(a) / count(*)`, and for an `order by` with several keys.
-- **DuckDB answers the rest**: `median`, `sum(distinct x)`, groups by a calculated value, `case`, windows, `union`, rows with a calculated column, rows of a join without groups, sorted rows without a `limit` or with more than 100,000 (those of the `offset` count), outer joins, more than one join. When such a query reads a file once, barrow still tests the whole `where` that it knows, with `like '%a%'`, `like 'a%'` and `>` on floats. DuckDB alone would not hand these over.
+- **The result is the one of DuckDB in all three cases**: values, names, types, and the order that `order by` asks for. Sums and averages of floats can differ in the last digits, because the two add in another order. Without `order by`, and among equal rows, the order can differ too. So with a `limit`, the two may also keep other rows, where several are equal in the `order by` or where there is none. barrow keeps those that come first in the file. When a group has both `0.0` and `-0.0`, `min` and `max` may give either.
+- **barrow answers** groups by columns and by calculated values, `distinct`, the aggregates `count`, `sum`, `avg`, `min`, `max` and `count(distinct x)`, also of a calculated value such as `sum(fare * (1 - tax))`, one join on one key, plain rows, and the first rows with `limit`, with or without an `order by` of plain columns. Subqueries and `with` are fine, as long as the whole is one of these.
+- **It calculates** arithmetic, `case`, `coalesce`, `filter (where …)`, `year`, `extract`, `date_trunc` and `time_bucket`, a date plus or minus days, a timestamp plus or minus an interval without months (but not one in nanoseconds), `length` and `strlen`, and casts from one integer type to another except `ubigint`, from an integer, a float or a decimal column with up to 15 digits to `double`, and between dates and timestamps.
+- **DuckDB works on the groups** for `having`, for calculations on aggregates such as `sum(a) / count(*)`, and for an `order by` with several keys. It also does this for keys with about 50 common functions that barrow does not have, such as `upper(city)` or `regexp_replace(…)`: barrow groups by `city`, and DuckDB makes larger groups of these. Then the function runs once for each city and not for each row. The same holds for a key that is calculated from the smaller table of a join, when that is much smaller or the query also calculates something from the larger one. This happens only when the file shows that the values repeat.
+- **DuckDB answers the rest**: `median`, `sum(distinct x)`, all other functions, functions of columns whose values hardly repeat and most functions of floats, aggregates that use columns of both tables of a join, aggregates of the smaller table by a key that is calculated from the larger one, windows, `union`, rows with a calculated column, rows of a join without groups, sorted rows without a `limit` or with more than 100,000 (those of the `offset` count), outer joins, more than one join. When such a query reads a file once, barrow still tests the whole `where` that it knows, with `like '%a%'`, `like 'a%'` and `>` on floats. DuckDB alone would not hand these over.
 - `tables` can also be a dict: `bw.sql(text, {"trips": f})`. A name in quotes that ends in `.brw` is a path. It needs no entry.
 - A table can be a `bw.dataset` with a condition. A table of pyarrow, polars or pandas works too, and then DuckDB answers the query. Python variables are not looked up.
 - `threads` is for both engines. 0 takes all performance cores in barrow, and all cores in DuckDB.
 - `engine="barrow"` raises a `BarrowError` with the reason where DuckDB would help. `engine="duckdb"` never asks barrow's engine.
 - The meaning is the one of SQL and DuckDB: `x > 5` finds NaN, which `f.query` does not. `trips` and `TRIPS` are the same name.
 - Each query has a fixed price for its plan, because DuckDB reads the text. See the [report](REPORT.md#sql) for times. `f.query` does not have it.
-- DuckDB stops with an error when a product of decimals has more digits than its type can hold. barrow may still give the number.
+- DuckDB stops with an error in four cases where barrow gives the result. The first is a product of decimals with more digits than its type can hold, which still fits into 64 bits. The second is an error in a row that `filter (where …)` leaves out. The third is a step that overflows in a row whose value is null in the end. The fourth is a change of type for a date or time near the year 294,247 or after it.
 - `bw.sql` has connections of DuckDB of its own. Tables that you create elsewhere are not visible in them. Several threads can call it at the same time. If a program makes new processes with `fork`, the new ones can use it as well.
 - DuckDB has a limit of its own for very long conditions. With thousands of parts such as `a = 1 and b = 2 or …`, it can end the process. A list, `a in (…)`, has no such limit.
 

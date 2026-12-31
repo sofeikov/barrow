@@ -1,5 +1,6 @@
 """bw.sql gives the values, names and types of DuckDB, whichever of the two answers, and barrow answers what it can."""
 
+import contextlib
 import datetime as dt
 import functools
 import math
@@ -78,7 +79,7 @@ class Both:
     def agree(self, text: str, ordered: bool = True, **options) -> pa.Table:
         got, want = bw.sql(text, self.files, **options), self.con.sql(text).to_arrow_table()
         assert got.schema == want.schema and got.num_rows == want.num_rows, text
-        rows, right = (list(zip(*(c.to_pylist() for c in t.columns))) for t in (got, want))
+        rows, right = (list(zip(*((c.cast(pa.int64()) if pa.types.is_timestamp(c.type) and c.type.unit == "ns" else c).to_pylist() for c in t.columns))) for t in (got, want))
         if not ordered:
             rows, right = sorted(rows, key=place), sorted(right, key=place)
         for a, b in zip(rows, right):
@@ -142,34 +143,74 @@ BARROW = [
     "FROM zones LIMIT 100",
     "SELECT k, name FROM trips LIMIT 700",                      # the first rows of the file, in both
     "SELECT k, name FROM trips WHERE y > 1 LIMIT 900 OFFSET 20",
+    # values that are calculated for each row
+    "SELECT k % 3, count(*) FROM trips GROUP BY 1",
+    "SELECT count(DISTINCT k % 3), count(DISTINCT length(name)), count(DISTINCT s > 2) FROM trips",
+    "SELECT sum(strlen(name)), avg(length(name)), max(len(name)), sum(k) FROM trips",
+    "SELECT g, CASE WHEN k > 1 THEN 1 END AS c, count(*) FROM trips GROUP BY 1, 2",
+    "SELECT CASE WHEN k > 5 AND b THEN name WHEN g LIKE 'p%' THEN g ELSE '' END AS c, count(*), sum(k) FROM trips GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 5",
+    "SELECT sum(CASE WHEN k > 3 THEN s ELSE 0 END), avg(CASE k WHEN 1 THEN y WHEN 2 THEN -y END), max(CASE WHEN b THEN ts END), min(if(k > 3, da, DATE '2020-05-05')) FROM trips",
+    "SELECT sum(k * s), sum(k + 1), sum(-k), avg(k - s), min(s - 1), max(i // 3), sum(big % 10), sum(s::BIGINT * 100000) FROM trips",
+    "SELECT sum(s * 1.5), sum(d * k), avg(s / 4), sum(y / k), sum(k::DOUBLE * i::DOUBLE), sum((k * 2)::DOUBLE), sum(b::INT) FROM trips",
+    "SELECT count(*) FILTER (WHERE k > 3), sum(y) FILTER (WHERE g = 'p' OR b), count(DISTINCT g) FILTER (WHERE NOT b), g FROM trips GROUP BY g",
+    "SELECT year(ts), month(ts), count(*) FROM trips GROUP BY ALL ORDER BY 1, 2",
+    "SELECT date_trunc('month', ts) AS m, extract(hour FROM ms) AS h, dayofweek(da), count(*) FROM trips GROUP BY ALL ORDER BY 4 DESC, 1, 2, 3 LIMIT 7",
+    "SELECT epoch_ms(k::BIGINT * 100000000000) AS t, minute(epoch_ms(i * 1000)), count(*) FROM trips WHERE i < 1000 GROUP BY ALL",
+    "SELECT ts::DATE, da::TIMESTAMP, count(*) FROM trips GROUP BY ALL",
+    "SELECT da + 1, da - DATE '2020-01-01', ts - INTERVAL '1 day 3 seconds', time_bucket(INTERVAL '15 minutes', ts), count(*) FROM trips GROUP BY ALL",
+    "SELECT coalesce(k, 0), coalesce(name, g, '?'), coalesce(k % 5, s), count(*) FROM trips GROUP BY ALL",
+    "SELECT b AND k > 3, name IS NULL, name LIKE '%a%', k IN (1, 2), count(*) FROM trips GROUP BY ALL",
+    "SELECT nullif(k, 3), count(nullif(g, 'p')) FROM trips GROUP BY 1",
+    "SELECT DISTINCT k % 2, g FROM trips",
+    "SELECT z.name, t.k // 5, sum(t.k * 2) FROM trips t JOIN zones z ON t.k = z.k GROUP BY ALL",
+    "SELECT z.w * 2, count(*) FROM trips t JOIN zones z ON t.k = z.k GROUP BY ALL",
+    "SELECT k + 1 AS n, count(*) FROM (SELECT k + 1 AS k, y FROM trips) WHERE y > 1 GROUP BY n",
 ]
 BOTH = [
+    "SELECT t.k + z.k, count(*) FROM trips t JOIN zones z ON t.k = z.k GROUP BY 1",
+    "SELECT CASE WHEN k > s THEN 1 END AS c, count(*) FROM trips GROUP BY 1",
+    "SELECT hour(tz), count(*) FROM trips GROUP BY 1",
+    "SELECT k % s, count(*) FROM trips GROUP BY 1",
+    "SELECT coalesce(CASE WHEN b THEN 1 END, 2), count(*) FROM trips GROUP BY 1",
     "SELECT g, count(*) AS n FROM trips GROUP BY g HAVING n > 100 AND min(k) = 0",
     "SELECT g, sum(k) / count(*), round(avg(y), 1), count(*) + 1, coalesce(sum(y), 0) FROM trips GROUP BY g ORDER BY 2 DESC LIMIT 2",
     "SELECT g, count(*) FROM trips GROUP BY g ORDER BY count(*) DESC NULLS FIRST, g DESC",
     "SELECT k, k - 1, 'x', count(*) FROM trips GROUP BY 1, 2, 3 ORDER BY 1",
+    "SELECT 7, k, count(*) + 1 FROM trips GROUP BY 1, 2 ORDER BY 1, 2",
     "SELECT max(ts) - min(ts) IS NULL, max(k) - min(k), sum(y) > 1 AND min(b) IS NOT NULL FROM trips",
     "SELECT g FROM trips GROUP BY g HAVING g IN ('p', 'q') OR g IS NULL",
     "SELECT x, f, count(*) FROM trips GROUP BY x, f HAVING x > 0 AND f < 2.5 OR f IN (0, 1) OR x IS NULL",
     "SELECT count(DISTINCT x) + 1, count(DISTINCT x) > 5 FROM trips WHERE k > 1 HAVING count(DISTINCT x) > 2",
     "SELECT g, count(*) / count(DISTINCT name) FROM trips GROUP BY g HAVING count(DISTINCT k) > 2 ORDER BY 2, 1",
+    "SELECT k % 3 + 1, k % 3, count(*) + 1 FROM trips GROUP BY k % 3 ORDER BY 2",
+    # DuckDB calculates the key once for each group of barrow
+    "SELECT upper(g), count(*), sum(k), avg(y), min(name), max(ts), count(k), avg(k), count(DISTINCT g), avg(strlen(g)), sum(length(g)), count(g), min(g), sum(d) FROM trips GROUP BY 1",
+    "SELECT regexp_replace(name, '^(.)b$', '\\1') AS n, k % 2, count(*) AS c FROM trips WHERE name <> '' GROUP BY ALL HAVING c > 3 ORDER BY c DESC, 1, 2 LIMIT 5",
+    "SELECT concat(g, '-', name), count(*) FROM trips GROUP BY 1",
+    "SELECT DISTINCT substring(name, 1, 1) FROM trips",
+    "SELECT upper(z.name), sum(t.k) FROM trips t JOIN zones z ON t.k = z.k GROUP BY 1",
+    "SELECT lower(g) || 'x' AS a, count(*) FILTER (WHERE k > 3), sum(k) FILTER (WHERE g <> 'p') FROM trips GROUP BY 1",
     "SELECT sum(d) * 1.1, sum(d) - min(d), -sum(d), sum(s) * 1.5, sum(k) // 3, count(*) % 7, sum(y)::float, max(name) || 'x', upper(min(g)) FROM trips",
 ]
 DUCKDB = {
     "SELECT median(k) FROM trips": "the aggregate median",
-    "SELECT count(DISTINCT k % 3) FROM trips": "count(DISTINCT) of an expression",
     "SELECT count(DISTINCT t.g), count(DISTINCT z.name) FROM trips t JOIN zones z ON t.k = z.k": "columns of both tables",
     "SELECT sum(DISTINCT k) FROM trips": "sum(DISTINCT)",
     "SELECT DISTINCT g FROM trips LIMIT 10": "the first different values",
-    "SELECT sum(strlen(name)), sum(k) FROM trips": "sum of strlen",
-    "SELECT g, CASE WHEN k > 1 THEN 1 END AS c, count(*) FROM trips GROUP BY 1, 2": "CASE",
+    "SELECT sum(length(upper(name))) FROM trips": "the function upper",
+    "SELECT upper(g), count(DISTINCT k) FROM trips GROUP BY 1": "count(DISTINCT) by a key that DuckDB calculates",
+    "SELECT upper(g), avg(d) FROM trips GROUP BY 1": "avg by a key that DuckDB calculates",
+    "SELECT round(y), count(*) FROM trips GROUP BY 1": "the function round",         # -0.0 and 0.0 may give two results
+    "SELECT max(u // 2 + 1) FROM trips": "arithmetic on UBIGINT",
+    "SELECT ts + INTERVAL 1 MONTH, count(*) FROM trips GROUP BY 1": "a constant of type INTERVAL",
+    "SELECT y::INT, count(*) FROM trips GROUP BY 1": "a cast of DOUBLE to INTEGER",
+    "SELECT sum((d * 2)::DOUBLE) FROM trips": "a cast of DECIMAL",
     "SELECT x, 1 / x, count(*) FROM trips GROUP BY 1, 2": "a calculation on a key of floats",
     "SELECT f::VARCHAR, count(*) FROM trips GROUP BY f": "a calculation on a key of floats",       # x has both zeros, and either may be the first
     "SELECT g, k, count(*) FROM trips GROUP BY g, k, k * 2": "a computed key that the result does not show",
     "SELECT g, n FROM (SELECT g, count(*) AS n FROM trips GROUP BY g ORDER BY g OFFSET 2) LIMIT 2": "a limit of a limit",
     "SELECT count(*) FROM trips WHERE ts::date = '9999-12-31'": "a time outside of the years 1 to 9999",
     "SELECT count(*) FROM trips WHERE k < current_setting('threads')::int * 0 + 4": "depends on the connection",
-    "SELECT k % 3, count(*) FROM trips GROUP BY 1": "a computed key",
     "SELECT count(*) FROM trips WHERE x > y": "> of two columns",
     "SELECT count(*) FROM trips WHERE k % 3 = 1": "= of an expression",
     "SELECT count(*) FROM trips WHERE i = 1e2": "= of an expression",        # not every int64 is a float64
@@ -186,10 +227,7 @@ DUCKDB = {
     "SELECT k, y FROM (SELECT k, y FROM trips ORDER BY y, k LIMIT 50) ORDER BY k, y LIMIT 3": "another order for sorted or limited rows",
     "SELECT k FROM (SELECT k FROM trips ORDER BY k LIMIT 50) LIMIT 3 OFFSET 2": "a limit of a limit",
     "SELECT count(*) FROM trips t JOIN (SELECT k FROM zones ORDER BY k LIMIT 3) z ON t.k = z.k": "a join of sorted or limited rows",
-    "SELECT sum(k * s) FROM trips": "sum of arithmetic on INTEGER",          # DuckDB stops at an int32 that overflows
-    "SELECT sum(s * 1.5) FROM trips": "exact arithmetic without a decimal column",
-    "SELECT sum(f + 1) FROM trips": "an aggregate of cast",                 # of a FLOAT, which has 24 bits
-    "SELECT count(*) FILTER (WHERE k > 3) FROM trips": "BOUND_AGGREGATE with filter",
+    "SELECT sum(f + 1) FROM trips": "+ on FLOAT",                           # which has 24 bits
     "SELECT string_agg(g, ',' ORDER BY g) FROM trips": "the aggregate string_agg",
     "SELECT g, count(*) FROM trips GROUP BY ROLLUP (g)": "GROUPING SETS",
     "SELECT avg(n) FROM (SELECT count(*) AS n FROM trips GROUP BY g)": "groups of groups",
@@ -263,6 +301,46 @@ def test_large_sums(both):
     assert abs(both.agree(text)["sum(big)"][0].as_py()) > 2**64
     with pytest.raises(bw.BarrowError, match="barrow does not answer this query: the sum of column 'big' does not fit"):
         bw.sql(text, both.files, engine="barrow")
+
+
+def test_numbers_that_do_not_fit(both):
+    """What is an error in DuckDB is one here, and not another number."""
+    for x in ("s * 2", "s + 30000::SMALLINT", "(k * 4000)::SMALLINT", "big + 4611686018427387904", "big * 2", "-(big - 9223372036854775807) + 9223372036854775807", "big::INTEGER", "s::UTINYINT", "k::TINYINT * 100::TINYINT",
+              "epoch_ms(big)", "epoch_us(epoch_ms(big))", "da + 2147483647", "CASE WHEN b THEN k ELSE big + big END::INTEGER"):
+        for text in (f"SELECT {x} AS v, count(*) FROM trips GROUP BY 1", f"SELECT max({x}) FROM trips", f"SELECT count(DISTINCT {x}) FROM trips"):
+            with pytest.raises(duckdb.Error) as want:
+                both.con.sql(text).fetchall()
+            with pytest.raises(want.type):
+                both.agree(text)
+            assert both.way(text) != "duckdb", x
+            with pytest.raises(bw.BarrowError, match="does not fit|more than int64"):
+                bw.sql(text, both.files, engine="barrow")
+    # An error of the branch that CASE does not take is none.
+    for text in ("SELECT CASE WHEN s < 100 THEN s * 100 ELSE 0 END AS v, count(*) FROM trips GROUP BY 1", "SELECT sum(CASE WHEN abs(big) < 100 THEN 1 END), max(CASE WHEN big = 5 THEN big * big ELSE 1 END) FROM trips"):
+        both.agree(text, False)
+    # DuckDB has 128 bits for these. barrow has 64, and hands over.
+    for text in ("SELECT sum(big::HUGEINT * 4) FROM trips", "SELECT big::HUGEINT + big AS v, count(*) FROM trips GROUP BY 1"):
+        assert both.way(text) == "barrow"
+        both.agree(text, False)
+
+
+def test_units_of_time(tmp_path):
+    """DuckDB rounds to the nearest millisecond or second in some functions and casts, and down in others."""
+    near = [s * 10**9 + sign * v for s in (0, 1, -1, 86400, -86400, 10**9, 1577836800) for sign in (1, -1) for v in (0, 1, 499, 500, 501, 499_999, 500_000, 500_001, 1_500_000, 499_999_999, 500_000_000, 500_000_001, 999_999_500, 999_999_999)]
+    table = pa.table({"ns": pa.array(near, pa.timestamp("ns")), "us": pa.array([v // 1000 for v in near], pa.timestamp("us")), "ms": pa.array([v // 10**6 for v in near], pa.timestamp("ms")), "da": pa.array([v // (86400 * 10**9) for v in near], pa.int32()).cast(pa.date32())})
+    data = Both(tmp_path, table)
+    ways = set()
+    for x in ("ns", "us", "ms", "da", "us::TIMESTAMP_S", "us::TIMESTAMP_MS", "ms::TIMESTAMP_NS"):
+        for f in ("({})::TIMESTAMP_S", "({})::TIMESTAMP_MS", "({})::TIMESTAMP", "({})::TIMESTAMP_NS", "({})::DATE", "epoch({})", "epoch_ms({})", "epoch_us({})", "epoch_ns({})", "second({})", "minute({})", "hour({})", "year({})", "week({})", "dayofweek({})",
+                  "date_trunc('second', {})", "date_trunc('day', {})", "date_trunc('week', {})", "time_bucket(INTERVAL '7 seconds', {})", "({})::TIMESTAMP + INTERVAL '1 second'"):
+            text = f"SELECT {f.format(x)} AS v, count(*), min({x}) FROM trips GROUP BY 1 ORDER BY 1"
+            try:
+                data.con.sql(text).fetchall()
+            except duckdb.Error:            # it does not have all of these
+                continue
+            ways.add((data.way(text), "bucket" if "bucket" in f else f))
+            data.agree(text)
+    assert {f for way, f in ways if way != "barrow"} <= {"bucket"}, ways
 
 
 def test_types_and_names(both):
@@ -357,6 +435,47 @@ PATTERNS = ["'%a%'", "'a%'", "'%b'", "'a_b'", "'%'", "''", "'%oo%'", "'%.%'", "'
 OTHER_TESTS = ["b", "NOT b", "y + 1 > 3", "i + 1 > 3", "year(ts) = 2020", "ts::date = '2020-01-01'", "date_trunc('month', ts) = '2020-01-01'", "length(name) > 1", "x > y", "k % 2 = 0", "1 = 1", "coalesce(s, 0) > 1", "f > x"]
 
 
+def value(r: random.Random, kind: str, depth: int = 0) -> str:
+    """A value that is calculated for each row: of kind int, double, decimal, text, time or bool."""
+    def of(kind): return value(r, kind, depth + 1)
+    def one(*some): return r.choice(some)
+    if kind == "bool":
+        return f"({condition(r, 2)})"
+    if depth > 2 or r.random() < 0.25:
+        return one(*{"int": ["s", "k", "i", "k", "s", "big", "b::INT", str(r.randint(0, 9))], "double": ["y", "x", "k::DOUBLE", "f::DOUBLE", "2.0::DOUBLE"], "decimal": ["d", "d4", "1.25", "s::DECIMAL(7,1)"],
+                     "text": ["name", "g", "'a'", "''"], "time": ["ts", "ms", "da", "ts::TIMESTAMP_S", "ts::TIMESTAMP_NS"]}[kind])
+    if r.random() < 0.25:
+        if kind == "time":              # of one type
+            a, b = one(("ts", "ms"), ("da", "ts::DATE"), ("ts", "TIMESTAMP '2020-02-02 03:04:05'"), ("da", "DATE '1969-01-01'"), ("ts", "da"))
+        else:
+            a, b = of(kind), one(of(kind), "NULL")
+        return one(f"CASE WHEN {condition(r, 2)} THEN {a} ELSE {b} END", f"CASE WHEN {condition(r, 2)} THEN {a} WHEN {condition(r, 2)} THEN {b} END", f"coalesce({one('k', 's') if kind == 'int' else a}, {b})")
+    if kind == "text":
+        return one(f"upper({one('name', 'g')})", f"substring({one('name', 'g')}, {r.randint(1, 2)}, 1)", "name || g", "regexp_replace(name, 'a.*', 'z')", of(kind))
+    if kind == "time":
+        t = one("ts", "ms", "da", "da::TIMESTAMP", "ts::TIMESTAMP_S", "ts::DATE")
+        return one(f"date_trunc('{one('year', 'quarter', 'month', 'week', 'day', 'hour', 'minute', 'second')}', {t})", f"{one('ts', 'ms')} {one('+', '-')} INTERVAL {one('3 HOUR', '2 DAY', '1 SECOND')}", f"da {one('+', '-')} {one('k', '3')}",
+                   f"time_bucket(INTERVAL '{one('7 minutes', '2 days', '1 week')}', {one('ts', 'da')})", "epoch_ms(k * 86399000::BIGINT)", "epoch_ms(i * 1000)", f"{t}::{one('DATE', 'TIMESTAMP')}")
+    if kind == "int" and r.random() < 0.4:
+        t = one("ts", "ms", "da", of("time"))
+        return one(f"{one('year', 'quarter', 'month', 'week', 'day', 'dayofweek', 'isodow', 'dayofyear', 'isoyear', 'hour', 'minute', 'second', 'epoch_ms', 'epoch_us', 'weekofyear')}({t})", f"{one('strlen', 'length')}({of('text')})", "da - DATE '2019-12-31'", f"extract(hour FROM {t})")
+    if kind == "int":
+        return one(f"({of(kind)} {one('+', '-', '*')} {of(kind)})", f"({of(kind)} {one('//', '%')} {r.randint(1, 7)})", f"(-{of(kind)})", f"({of(kind)})::{one('BIGINT', 'INTEGER', 'SMALLINT', 'BIGINT', 'HUGEINT')}")
+    if kind == "double":                # sums stay exact
+        return one(f"({of(kind)} {one('+', '-', '*')} {one('2::DOUBLE', '0.5::DOUBLE', 'y')})", f"({of(kind)} / 4)", f"(-{of(kind)})", f"({one('k', 's', 'k * 3', 's // 2', 'length(name)', 'year(da)')})::DOUBLE", f"({one('k', 's')} / 8)")
+    return one(f"({of(kind)} {one('+', '-', '*')} {of(kind)})", f"({one('s', 'k')} * {one('d', '1.5')})", f"(-{of(kind)})")
+
+
+def calculated(r: random.Random) -> str:
+    """An aggregate of such a value."""
+    kind = r.choice(["int", "int", "double", "decimal", "text", "time", "bool"])
+    x = value(r, kind)
+    some = [f"min({x})", f"max({x})", f"count({x})", f"count(DISTINCT {x})", f"min({x}) FILTER (WHERE {condition(r, 2)})"]
+    if kind in ("int", "double", "decimal"):
+        some += [f"sum({x})", f"avg({x})", f"sum({x})", f"sum({x}) FILTER (WHERE {condition(r, 2)})"]
+    return r.choice(some)
+
+
 def condition(r: random.Random, depth: int = 0) -> str:
     kind = r.random()
     if depth < 3 and kind < 0.25:
@@ -417,7 +536,8 @@ def simple(r: random.Random) -> str:
     keys = r.sample(["g", "name", "k", "b", "da", "ts", "d", "x", "s", "ms", "tz", "f"], r.choice([0, 0, 1, 1, 1, 2]))
     if r.random() < 0.15:
         keys.append(r.choice(["k + 1", "year(ts)", "upper(g)", "1", "date_trunc('month', ts)", "k % 3", "-k"]))
-    aggs = [aggregate(r, i) for i in range(r.randint(1, 3))]
+    keys += [value(r, r.choice(["int", "int", "text", "time", "bool", "double", "decimal"])) for _ in range(r.choice([0, 0, 1, 1, 2]))]
+    aggs = [calculated(r) if r.random() < 0.4 else aggregate(r, i) for i in range(r.randint(1, 3))]
     text = f"SELECT {', '.join(keys + aggs)} FROM trips{where}" if kind < 0.9 else f"WITH a AS (SELECT * FROM trips{where}) SELECT {', '.join(keys + aggs)} FROM a"
     having = r.choice([" HAVING count(*) > 100", " HAVING min(k) = 0 AND count(*) > 5", " HAVING sum(y) > 1"]) if r.random() < 0.25 else ""
     if not keys:
@@ -439,8 +559,11 @@ def check(random_tables, r, seed, threads):
     data, text = random_tables(seed), statement(r)
     try:
         data.con.sql(text).fetchall()
+        bw.sql(text, data.files, engine="duckdb")       # its statistics on its own tables may tell DuckDB that it needs no row
     except duckdb.Error as error:           # such as a sum that does not fit
-        with pytest.raises(type(error)):
+        # barrow may have no error: for a row that FILTER leaves out, for a part of a value that is null, and for a decimal of 19 digits
+        # that int64 holds. See test_numbers_that_do_not_fit for those that must be there.
+        with contextlib.suppress(type(error)):
             bw.sql(text, data.files, threads=threads)
         return
     data.agree(text, "ORDER BY" in text, threads=threads)
@@ -448,7 +571,7 @@ def check(random_tables, r, seed, threads):
         try:
             data.agree(text, "ORDER BY" in text, engine="barrow")
         except bw.BarrowError as error:     # only a number that does not fit may bring DuckDB in later
-            assert "does not fit" in str(error), (text, error)
+            assert "does not fit" in str(error) or "more than int64" in str(error), (text, error)
 
 
 queries = given(r=st.randoms(use_true_random=True), seed=st.integers(0, 5), threads=st.sampled_from([1, 4]))
@@ -650,6 +773,163 @@ def test_two_zeros(tmp_path):
     for text in ("SELECT 1 / x AS v, count(*) FROM trips GROUP BY x ORDER BY v", "SELECT count(*) FROM trips GROUP BY x HAVING 1 / x < 0", "SELECT x::VARCHAR AS v FROM (SELECT DISTINCT x FROM trips) ORDER BY v",
                  "SELECT count(*) FROM trips GROUP BY x ORDER BY 1 / x", "SELECT count(*) FROM trips GROUP BY x HAVING x >= 0 ORDER BY 1"):
         data.agree(text)
+
+
+def test_two_zeros_in_smaller_groups(tmp_path):
+    """The same when DuckDB makes larger groups of barrow's."""
+    n = 5000
+    data = Both(tmp_path, pa.table({"g": ["a", "b"] * n, "y": [0.0, 0.0, -0.0, -0.0, 1.0] * (2 * n // 5)}))
+    for text in ("SELECT upper(g) AS u, y, 1 / y AS v, count(*) FROM trips GROUP BY 1, 2, 3", "SELECT upper(g) AS u, y::VARCHAR AS v, count(*) FROM trips GROUP BY 1, 2",
+                 "SELECT upper(g) AS u, y::VARCHAR AS v, y, count(*) FROM trips GROUP BY 1, 2, 3"):
+        got, want = bw.sql(text, data.files), data.con.sql(text).to_arrow_table()
+        assert sorted(map(str, got.drop(["y"] if "y" in got.column_names else []).to_pylist())) == sorted(map(str, want.drop(["y"] if "y" in want.column_names else []).to_pylist())), bw.explain(text, data.files)
+    for text in ("SELECT upper(g) AS u, y + 0 AS z, min(1 / y), max(1 / y) FROM trips GROUP BY upper(g), y ORDER BY 1, 2", "SELECT upper(g) AS u, sum(CASE WHEN 1 / y > 0 THEN 1 ELSE 0 END) FROM trips GROUP BY upper(g), y ORDER BY 1, 2",
+                 "SELECT upper(g) AS u, min(y::VARCHAR), max(y::VARCHAR) FROM trips GROUP BY upper(g), y ORDER BY 1, 2"):
+        data.agree(text)
+    assert data.way("SELECT upper(g) AS u, y, count(*) FROM trips GROUP BY 1, 2") == "both"         # as they are, they do no harm
+
+
+def test_intervals(tmp_path):
+    """A day of an interval may have 23 hours, and 24 hours are not a day."""
+    begin = time(2024, 3, 29, 14, tzinfo=UTC)               # the clocks change in the night to the 31st
+    data = Both(tmp_path, pa.table({"tz": pa.array([begin + dt.timedelta(hours=h) for h in range(24)], pa.timestamp("us", "UTC")), "ts": pa.array([time(2024, 3, 30) + dt.timedelta(hours=h) for h in range(24)], pa.timestamp("us")), "k": [1, 2] * 12}))
+    for text in ("SELECT k, max(tz) + INTERVAL 24 HOUR AS a, max(tz) + INTERVAL 1 DAY AS b, max(tz) - INTERVAL '1 day -1 hours' AS c FROM trips GROUP BY k ORDER BY k",
+                 "SELECT k, (max(tz) - min(tz) + INTERVAL 25 HOUR)::VARCHAR AS v, (INTERVAL (-1) HOUR)::VARCHAR AS w FROM trips GROUP BY k ORDER BY k"):
+        assert data.way(text) == "both"
+        data.agree(text)
+    code = f"""if True:
+        import barrow as bw, duckdb, pyarrow as pa
+        text = "SELECT max(tz) + INTERVAL 24 HOUR AS a, max(tz) + INTERVAL 1 DAY AS b, (max(tz) + INTERVAL 1 DAY)::VARCHAR AS c FROM trips"
+        con = duckdb.connect()
+        con.register("trips", bw.open({str(tmp_path / "trips.brw")!r}).scan().to_arrow())
+        got, want = bw.sql(text, {{"trips": {str(tmp_path / "trips.brw")!r}}}, engine="barrow"), con.sql(text).to_arrow_table()
+        assert got.to_pylist() == want.to_pylist() and got["a"][0].value - got["b"][0].value == 3600 * 10**6, (got, want)"""
+    subprocess.run([sys.executable, "-c", code], env={**os.environ, "TZ": "Europe/London", "PYTHONPATH": os.pathsep.join(sys.path)}, check=True)
+    for text in ("SELECT max(ts + INTERVAL 25 HOUR), min(ts - INTERVAL '1 day -1 hours'), max(ts + INTERVAL '-1 hour') FROM trips", "SELECT time_bucket(INTERVAL 36 HOUR, ts) AS b, count(*) FROM trips GROUP BY 1 ORDER BY 1",
+                 "SELECT time_bucket(INTERVAL '1 day 12 hours', ts) AS b, count(*) FROM trips GROUP BY 1 ORDER BY 1"):
+        assert data.way(text) == "barrow"
+        data.agree(text)
+
+
+def test_values_of_several_units(tmp_path):
+    """DuckDB has one TIME and one TIMESTAMPTZ, and a file has columns with several units of them."""
+    n = 100
+    data = Both(tmp_path, pa.table({"i": pa.array(range(n)), "a": pa.array(range(n), pa.time32("s")), "b": pa.array([7 * i for i in range(n)], pa.time64("us")),
+                                    "c": pa.array(range(n), pa.timestamp("ms", "UTC")), "d": pa.array([None if i % 3 else i for i in range(n)], pa.timestamp("us", "UTC")),
+                                    "e": pa.array([None if i % 3 else i for i in range(n)], pa.timestamp("ns", "UTC")), "f": pa.array(range(n), pa.timestamp("ns", "America/New_York"))}))
+    for text in ("SELECT CASE WHEN i < 50 THEN a ELSE b END AS v, count(*) FROM trips GROUP BY 1 ORDER BY 1", "SELECT max(CASE WHEN i < 50 THEN b ELSE a END), min(coalesce(d, c)), max(coalesce(d, c)) FROM trips",
+                 "SELECT coalesce(d, c) AS v, count(*) FROM trips GROUP BY 1 ORDER BY 1", "SELECT max(coalesce(e, f)) FROM trips"):
+        assert data.way(text) == "barrow"
+        data.agree(text)
+
+
+def test_a_long_case(both):
+    """Its time is linear, and the engine keeps no more than two values at once."""
+    for n in (70, 3000):
+        text = f"SELECT CASE {' '.join(f'WHEN i = {j} THEN {j % 7}' for j in range(n))} ELSE -1 END AS c, count(*) FROM trips GROUP BY 1 ORDER BY 1"
+        if n == 70:
+            assert both.way(text) == "barrow"
+        both.agree(text)
+
+
+def test_a_deep_case(both):
+    for text in ("CASE WHEN i < {0} THEN {1} END", "CASE WHEN i > {0} THEN {0} ELSE {1} END"):
+        x = "i"
+        for k in range(100):
+            x = text.format(k, x)
+        text = f"SELECT count({x}), sum({x}) FROM trips"
+        assert both.way(text) == "barrow"
+        both.agree(text)
+
+
+def test_what_only_the_engine_refuses(tmp_path):
+    """`explain` tries the query on no rows, so it knows what the types forbid."""
+    data = Both(tmp_path, pa.table({"i": [1, 2], "p": pa.array([Decimal(1), Decimal(2)], pa.decimal128(18, 0)), "q": pa.array([Decimal("0.5"), None], pa.decimal128(19, 19))}))
+    deep = "i"
+    for _ in range(70):
+        deep = f"(i - {deep})"
+    for text, why in (("SELECT min(CASE WHEN i < 2 THEN p ELSE q END) AS v FROM trips", "too far apart"), (f"SELECT sum({deep}) AS v FROM trips", "more than 64 values at once")):
+        assert why in bw.explain(text, data.files) and data.way(text) == "duckdb"
+        data.agree(text)
+        with pytest.raises(bw.BarrowError, match=why):
+            bw.sql(text, data.files, engine="barrow")
+
+
+def test_groups_that_are_nearly_rows(tmp_path):
+    """Smaller groups help only when they are few: a and b have few values, and the pairs of them are many."""
+    r = random.Random(3)
+    data = Both(tmp_path, pa.table({"a": [f"a{r.randrange(200)}" for _ in range(8192)], "b": [f"b{r.randrange(200)}" for _ in range(8192)], "c": ["x", "y"] * 4096}), rg_rows=8192)
+    assert data.way("SELECT upper(a) AS v, count(*) FROM trips GROUP BY 1") == data.way("SELECT upper(a) AS v, c, count(*) FROM trips GROUP BY 1, 2") == "both"
+    assert data.way("SELECT upper(a) AS v, b, count(*) FROM trips GROUP BY 1, 2") == data.way("SELECT a || b AS v, count(*) FROM trips GROUP BY 1") == "duckdb"
+    n, few = 1 << 17, np.arange(1 << 17) // 1024 * 1024
+    mixed = np.random.default_rng(1).permuted(np.arange(n).reshape(-1, 1024), axis=1).ravel()       # each block has a small range of its own
+    moment = pa.array(np.arange(n) // 64 * 10**6, pa.timestamp("us"))
+    data = Both(tmp_path, pa.table({"id": mixed, "wide": mixed * 8 + few, "g": pa.array(["a", "b", "c", "d"] * (n // 4)), "ts": moment, "k": mixed % 1000}), rg_rows=n)
+    for way, keys in (("duckdb", "round(id / 1000)"), ("duckdb", "round(wide / 1000)"), ("both", "strftime(ts, '%Y-%m-%d')"), ("both", "round(k / 10)"), ("duckdb", "upper(g), id + 1"), ("both", "upper(g), id % 7"),
+                      ("both", "upper(g), hour(ts)"), ("both", "upper(g), date_trunc('day', ts)"), ("duckdb", "upper(g), k, date_trunc('second', ts)"), ("both", "upper(g), CASE WHEN id > 5 THEN 1 ELSE 0 END"), ("both", "upper(g), id > 7"),
+                      ("both", "k % 7, round(k / 10)"), ("both", "year(ts), month(ts), strftime(ts, '%Y-%m')"), ("both", "CASE WHEN k < 10 THEN 'few' ELSE g END, length(g), upper(g), round(k / 10)"),
+                      ("duckdb", "id % 7, round(id / 10)")):
+        text = f"SELECT {keys}, count(*) AS n FROM trips GROUP BY ALL"
+        assert data.way(text) == way, text
+        data.agree(text, False)
+
+
+def test_too_many_groups_for_a_float(tmp_path):
+    """The number of groups that there could be is larger than any float."""
+    n = 1 << 14
+    values = np.random.default_rng(1).permutation(n)
+    data = Both(tmp_path, pa.table({**{f"u{i}": values + i for i in range(80)}, "s": ["a", "b"] * (n // 2)}), rg_rows=n)
+    text = f"SELECT {', '.join(f'u{i}' for i in range(80))}, upper(s) AS v, count(*) FROM trips GROUP BY ALL"
+    assert "the function upper" in bw.explain(text, data.files)
+
+
+def test_deep_conditions(both):
+    """`explain` knows how deep they can be, for groups and for rows."""
+    for levels, first, way in ((99, "AND", "barrow"), (99, "OR", "barrow"), (100, "OR", "barrow"), (100, "AND", "duckdb"), (101, "OR", "duckdb"), (102, "AND", "duckdb")):
+        where, op = "k > 1", first
+        for i in range(levels):
+            where, op = f"({where} {op} i <> {i + 100})", {"AND": "OR", "OR": "AND"}[op]
+        for text in (f"SELECT k FROM trips WHERE {where}", f"SELECT k FROM trips WHERE {where} ORDER BY k LIMIT 3", f"SELECT k, count(*) FROM trips WHERE {where} GROUP BY k"):
+            assert both.way(text) == way, (levels, first, text[:60])
+            both.agree(text, "LIMIT" in text)
+            if way == "barrow":
+                bw.sql(text, both.files, engine="barrow")
+            else:
+                with pytest.raises(bw.BarrowError, match="more than 100 deep"):
+                    bw.sql(text, both.files, engine="barrow")
+                assert "more than 100 deep" in bw.explain(text, both.files)
+    where = "x > 0.5"           # that is NOT (x <= 0.5) here, and a NOT is no level
+    for i in range(99):
+        where = f"({where} {('OR', 'AND')[i % 2]} i <> {i + 100})"
+    for text in (f"SELECT k FROM trips WHERE {where}", f"SELECT k, count(*) FROM trips WHERE {where} GROUP BY k"):
+        assert both.way(text) == "barrow"
+        both.agree(text, False, engine="barrow")
+
+
+def test_keys_of_the_smaller_table(both):
+    """They are calculated once for each of its rows that counts, and next to keys of the other table."""
+    join = "FROM trips t JOIN zones z ON t.k = z.k"
+    for keys, way in (("length(z.name)", "both"), ("CASE WHEN z.w > 3 THEN 'far' ELSE z.name END", "both"), ("hour(t.ts), length(z.name)", "both"), ("length(z.name), t.b, t.s + 1", "both"), ("z.w % 2, t.b", "duckdb"), ("t.k + z.k", "both"), ("t.k + z.w", "duckdb"),
+                      ("z.name", "barrow"), ("hour(t.ts)", "barrow")):
+        for text in (f"SELECT {keys}, count(*) AS n, sum(t.s) AS v {join} GROUP BY ALL", f"SELECT {keys}, max(t.x) AS v {join} WHERE t.y > 1 AND z.w < 6 GROUP BY ALL"):
+            assert both.way(text) == way, text
+            both.agree(text, False)
+    for keys in ("length(z.name)", "hour(t.ts)", "length(z.name), hour(t.ts)"):         # with an aggregate of the smaller table
+        both.agree(f"SELECT {keys}, sum(z.w) AS v {join} GROUP BY ALL", False)
+        both.agree(f"SELECT {keys}, count(DISTINCT t.g) AS v {join} GROUP BY ALL", False)
+
+
+def test_keys_of_a_table_that_is_hardly_smaller(tmp_path):
+    """Then barrow reads this one row by row and needs no help, unless something is calculated from the other one too."""
+    n = 3000
+    bw.write_table(pa.table({"k": np.arange(n) % 100, "a": np.arange(n) % 7}), tmp_path / "t.brw")
+    for rows, way in ((n - 1, "barrow answers it."), (n // 10, "barrow answers it."), (n // 10 - 1, "barrow makes the groups")):
+        bw.write_table(pa.table({"k": np.arange(rows), "name": [f"{'x' * (i % 5)}" for i in range(rows)]}), tmp_path / "s.brw")
+        files = {x: tmp_path / f"{x}.brw" for x in "ts"}
+        for text, said in (("SELECT length(s.name) AS v, count(*) AS n FROM t JOIN s ON t.k = s.k GROUP BY 1 ORDER BY 1", way),
+                           ("SELECT length(s.name) AS v, sum(t.a) AS n FROM t JOIN s ON t.k = s.k GROUP BY 1 ORDER BY 1", "barrow makes the groups")):
+            assert bw.explain(text, files).startswith(said), (rows, text)
+            assert bw.sql(text, files) == bw.sql(text, files, engine="duckdb")
 
 
 def test_keys_that_nobody_sees(both):

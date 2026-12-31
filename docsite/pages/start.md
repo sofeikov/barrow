@@ -203,6 +203,33 @@ shape: (3, 3)
 └──────┴───────┴──────────┘
 ```
 
+**Group by a value that is not in the file.** barrow calculates the month of each trip, and whether more than two people were in the car:
+
+```python
+pl.DataFrame(f.query(
+    [bw.count(), bw.avg("fare")],
+    group_by=[col("pickup").trunc("month").alias("month"),
+              (col("passengers") > 2).alias("group")]))
+```
+
+```text
+shape: (6, 4)
+┌─────────────────────┬───────┬────────┬───────────┐
+│ month               ┆ group ┆ count  ┆ avg_fare  │
+│ ---                 ┆ ---   ┆ ---    ┆ ---       │
+│ datetime[ms]        ┆ bool  ┆ i64    ┆ f64       │
+╞═════════════════════╪═══════╪════════╪═══════════╡
+│ 2024-01-01 00:00:00 ┆ false ┆ 310440 ┆ 10.983808 │
+│ 2024-01-01 00:00:00 ┆ true  ┆ 34646  ┆ 10.969239 │
+│ 2024-02-01 00:00:00 ┆ false ┆ 289743 ┆ 10.999487 │
+│ 2024-02-01 00:00:00 ┆ true  ┆ 32232  ┆ 10.996153 │
+│ 2024-03-01 00:00:00 ┆ false ┆ 299533 ┆ 11.006917 │
+│ 2024-03-01 00:00:00 ┆ true  ┆ 33406  ┆ 10.979652 │
+└─────────────────────┴───────┴────────┴───────────┘
+```
+
+There are more of these, such as `.hour()`, `.length()` for a text, `x // 10`, and `when(condition, value).otherwise(other)`. The [Python reference](/api/#calculated-values) lists them.
+
 **Join.** A second file says in which area each zone is. `on` names the two columns that must be equal: `zone` of the trips and `id` of the zones. `bw.dim` names a column of the second file, and the `where` of the join filters that file:
 
 ```python

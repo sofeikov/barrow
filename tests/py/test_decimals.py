@@ -266,7 +266,8 @@ def test_float64_on_request(tmp_path):
     assert one(f, bw.sum(col("big") * col("big") * 1.0)) == 81e34 + 1
     # An error is only for rows that count.
     assert one(f, bw.sum(col("big") * col("big")), where=col("big") < 2) == 1
-    assert one(f, bw.count(col("big") * col("big"))) == 2
+    with pytest.raises(bw.BarrowError, match="more than int64"):
+        f.query(bw.count(col("big") * col("big")))
     for wrong, why in ((D("0.1") * D("1e-40"), "38 digits"), (Fraction(1, 3), "38 digits"), (10**19, "18 digits"), (D("nan"), "no decimal"), (D("inf"), "no decimal")):
         with pytest.raises(ValueError, match=why):
             f.query(bw.sum(col("p") * wrong))

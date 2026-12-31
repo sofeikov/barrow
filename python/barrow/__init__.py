@@ -1,7 +1,7 @@
 """barrow: a columnar file format that is scanned without decoding it first."""
 
 from ._lib import BarrowError
-from .expr import Agg, Column, Condition, Expr, Join, avg, col, count, count_distinct, dim, max, min, sum
+from .expr import Agg, Column, Condition, Expr, Join, avg, col, count, count_distinct, dim, max, min, sum, when
 from .file import File, Scan, Stats, open
 from .writer import write_table
 
@@ -49,13 +49,14 @@ def sql(text: str, tables: dict | None = None, *, threads: int = 0, engine: str 
 
 
 def explain(text: str, tables: dict | None = None, **more) -> str:
-    """Who answers a query of `sql`, and what keeps barrow from it. Nothing runs. Two things can still change the
-    answer: a sum of integers that needs more than 64 bits, and more than 2 GB of text in one part of a column."""
+    """Who answers a query of `sql`, and what keeps barrow from it. Nothing runs. Three things can still change
+    the answer: a sum of integers that needs more than 64 bits, a calculated value that does in some row, and more than 2 GB of text in one part
+    of a column."""
     from .translate import explain
     return explain(text, tables, **more)
 
 
 __all__ = [
     "Agg", "BarrowError", "Column", "Condition", "Expr", "File", "Join", "Scan", "Stats", "avg", "col", "count", "count_distinct", "dataset", "dim",
-    "explain", "max", "min", "open", "scan_polars", "sql", "sum", "write_table",
+    "explain", "max", "min", "open", "scan_polars", "sql", "sum", "when", "write_table",
 ]

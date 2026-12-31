@@ -584,7 +584,7 @@ int brw_x_dim_load(x_query *x)
     d->str = brw_alloc(&x->arena, (size_t)x->nkeys * sizeof *d->str);
     d->null = brw_alloc(&x->arena, (size_t)x->nkeys * sizeof *d->null);
     if (!d->num || !d->str || !d->null) return -1;
-    l.bounded = l.fact->cls == BRW_CLS_I64 && brw_x_int_range(x, (uint32_t)q->fact_col, &l.min, &l.max);
+    l.bounded = l.fact->cls == BRW_CLS_I64 && brw_x_int_range(x, x->join_col, &l.min, &l.max);
     int bad = load(&l);
     for (uint32_t rg = 0; l.piece && rg < d->nheaps; rg++) brw_arena_free(&l.piece[rg].arena);
     for (size_t u = 0; x->dim_used && u < (size_t)d->nheaps * (size_t)x->ndim_uses; u++)

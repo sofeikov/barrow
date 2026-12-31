@@ -4,13 +4,19 @@ DuckDB binds and simplifies the query over empty tables with the columns of the 
 File.query, File.scan or File.top can do that plan, barrow does it. DuckDB may still do what is above the groups, such
 as HAVING. If not, DuckDB answers the query over bw.dataset.
 
+A key may have a function that barrow does not know, such as upper(city). Then barrow groups by city, and DuckDB calculates
+upper once for each group and makes larger groups of them: see Groups.larger. The aggregates are put together from those of
+the smaller groups, so avg(fare) needs the sums and the counts of these.
+
 What this module does not know raises Unknown, and the query goes to DuckDB. This holds for each function, type and
 field of the plan. The plan leaves out fields that have their default value, so a new field of a later DuckDB is noticed.
 """
 
 import ctypes
 import json
+import math
 import os
+import re
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -26,7 +32,7 @@ from . import _lib, expr
 from ._lib import BarrowError
 from .duckdb import Dataset
 from .duckdb import _shown as _shown_type
-from .expr import Column, Condition, Expr, Join, all_of, any_of
+from .expr import Column, Condition, Expr, Join, all_of, any_of, as_value, when
 from .file import File, _distinct, open
 
 
@@ -58,6 +64,7 @@ def explain(text: str, tables: dict | None = None, **more) -> str:
     with _Query(text, tables, more, 0) as query:
         try:
             query.translate()
+            query.rehearse()
         except Unknown as why:
             with query.duckdb({}):          # it raises what is wrong with the text
                 pass
@@ -112,7 +119,7 @@ class _Query:
         self.text, self.threads, self.opened = text, threads, []
         self.answer: Rows | Groups | None = None
         self.where: dict[str, Condition] = {}       # what is known about the rows that the query needs from each table
-        self.reads: Counter = Counter()             # how often it reads each table
+        self.plan: dict = {}
         try:
             self.on = _free.pop()
         except IndexError:
@@ -173,9 +180,8 @@ class _Query:
                 raise Unknown(f"{name} has columns whose names DuckDB takes for the same")
         try:
             self._declare()
-            plan = self._plan()
-            self.reads.update(x.get("function_data", {}).get("table") for x in _dicts(plan) if x.get("type") == "LOGICAL_GET")
-            self.answer = _Translation(self).node(plan)
+            self.plan = self._plan()
+            self.answer = _Translation(self).node(self.plan)
             if isinstance(self.answer, Rows):
                 self._check_rows(self.answer)
             else:
@@ -185,14 +191,36 @@ class _Query:
         except (LookupError, TypeError, ValueError, ArithmeticError, AttributeError, RecursionError, duckdb.Error) as why:      # a plan of a form that is not known here
             raise Unknown(f"{type(why).__name__}: {why}") from why
 
+    def rehearse(self) -> None:
+        """Raise Unknown when barrow's engine refuses what `translate` made, for its types or its size. No row is read for that."""
+        rows = self.answer if isinstance(self.answer, Rows) else self.answer.rows
+        if any(_levels(c) > _lib.MAX_NESTED for c in rows.where.values()):
+            raise Unknown(f"conditions are nested more than {_lib.MAX_NESTED} deep")
+        if isinstance(self.answer, Groups):
+            args = dict(self.answer.arguments)
+            file, where = args.pop("file"), args.pop("where")
+            never = Column(file.column_names[0]).isin([])
+            try:
+                file.query(**args, where=never if where is None or _levels(where) == _lib.MAX_NESTED else where & never)
+            except (BarrowError, TypeError, ValueError, OverflowError) as why:
+                raise Unknown(str(why)) from why
+
     def run_barrow(self) -> pa.Table:
         self.translate()
         try:
-            shape = self.on.plans.sql(self.text).to_arrow_table().schema       # the names and types that DuckDB gives
+            shape = self._shape()
             columns = self._run_rows(self.answer) if isinstance(self.answer, Rows) else self._run_groups(self.answer)
-            return pa.Table.from_arrays([c if c.type == t else c.cast(t) for c, t in zip(columns, shape.types, strict=True)], schema=shape)
+            return pa.Table.from_arrays([c if c.type == t else _in_type(c, t) for c, t in zip(columns, shape.types, strict=True)], schema=shape)
         except (BarrowError, TypeError, ValueError, OverflowError, pa.ArrowException, duckdb.Error) as why:     # such as a sum beyond 64 bits
             raise Unknown(str(why)) from why
+
+    def _shape(self) -> pa.Schema:
+        """The names and types that DuckDB gives."""
+        found = self.on.plans.sql(self.text)
+        try:
+            return pa.schema([pa.field(name, _arrow(str(t))) for name, t in zip(found.columns, found.types, strict=True)])
+        except KeyError:                # a type that is rare: now it runs the query on the empty tables
+            return found.to_arrow_table().schema
 
     def _declare(self) -> None:
         """Make an empty table for each file. They stay, so the next query on the same file finds them."""
@@ -259,23 +287,23 @@ class _Query:
             raise Unknown("the first different values")         # DuckDB stops when it has them
         if r.on:            # the key is never null
             aggs = [Call("count_star", a.type, []) if a.op == "count" and _column(a.args[0]) in r.on else a for a in aggs]
-        sides = {x.side for a in aggs for x in _refs(a)}
+        sides = {x.side for a in [*aggs, *(k for k in keys if isinstance(k, Call))] for x in _refs(a)}
         if len(sides) > 1:
-            raise Unknown("aggregates of columns of both tables")
+            raise Unknown("calculations on columns of both tables")
         files = [self.tables[name].file for name in r.tables]
         # The rows of `fact` are read one by one. With nothing to add up, that is the larger table.
         fact = min(sides) if sides else max(range(len(files)), key=lambda side: files[side].num_rows)
-        if len(files) > 1 and files[1 - fact].num_rows > max(1_000_000, 10 * files[fact].num_rows) and any(k.side != fact for k in keys):
+        if len(files) > 1 and files[1 - fact].num_rows > max(1_000_000, 10 * files[fact].num_rows) and any(isinstance(k, Ref) and k.side != fact for k in keys):
             raise Unknown("aggregates of a small table by groups of a large one")       # the large one would have to stay in memory
         args = dict(file=files[fact], select=[_aggregate(a).alias(f"a{i}") for i, a in enumerate(aggs)], where=r.where.get(fact), threads=self.threads,
-                    group_by=[k.name if k.side == fact else expr.dim(k.name) for k in keys])
+                    group_by=[_calculated(k).alias(f"k{i}") if isinstance(k, Call) else k.name if k.side == fact else expr.dim(k.name) for i, k in enumerate(keys)])
         if r.on:
             a, b = r.on if r.on[0].side == fact else r.on[::-1]
             args["join"] = Join(files[b.side], (a.name, b.name), r.where.get(b.side))
         order = None if g.distinct else _native_order(g)
         if order:
             (by, down, _), = order
-            args |= dict(order_by=by.name if by.side == "a" else _distinct([k.name for k in g.keys])[by.name], descending=down)
+            args |= dict(order_by=by.name if by.side == "a" else _distinct([f"k{i}" if isinstance(k, Call) else k.name for i, k in enumerate(keys)])[by.name], descending=down)
         if order is not None and g.limit is not None:
             args["limit"] = g.limit + g.offset
         return args
@@ -304,7 +332,12 @@ class _Query:
             return None
         # barrow has its own types for sums, and those of DuckDB decide what an expression gives
         inner = [f"{x}::{t} AS {x}" for x, t in [*((f"k{i}", k.type) for i, k in enumerate(g.keys)), *((f"a{i}", a.type) for i, a in enumerate(g.aggs))]]
-        text = f"SELECT {', '.join(f'{_text(c)} AS c{i}' for i, c in enumerate(g.cols))} FROM (SELECT {', '.join(inner)} FROM groups)"
+        groups = f"(SELECT {', '.join(inner)} FROM groups)"
+        if g.larger:
+            keys, aggs = g.larger
+            some = [*(f"{_text(k)} AS k{i}" for i, k in enumerate(keys)), *(f"{a} AS a{i}" for i, a in enumerate(aggs))]
+            groups = f"(SELECT {', '.join(some)} FROM {groups} GROUP BY {', '.join(str(i + 1) for i in range(len(keys)))})"
+        text = f"SELECT {', '.join(f'{_text(c)} AS c{i}' for i, c in enumerate(g.cols))} FROM {groups}"
         if g.having:
             text += f" WHERE {' AND '.join(map(_text, g.having))}"
         if g.orders and not native:
@@ -317,7 +350,8 @@ class _Query:
 
     def hints(self) -> dict[str, Condition]:
         """Conditions that DuckDB would not hand over, such as LIKE, for the tables that it reads once."""
-        return {name: c for name, c in self.where.items() if self.reads[name] == 1 and any(op in _KEPT for _, op, _ in c.steps) and _levels(c) < _lib.MAX_NESTED}
+        reads = Counter(x.get("function_data", {}).get("table") for x in _dicts(self.plan) if x.get("type") == "LOGICAL_GET") if self.where else {}
+        return {name: c for name, c in self.where.items() if reads[name] == 1 and any(op in _KEPT for _, op, _ in c.steps) and _levels(c) < _lib.MAX_NESTED}
 
     @contextmanager
     def duckdb(self, hints: dict[str, Condition]):
@@ -382,6 +416,26 @@ def _only(node: dict, *known: str, what: str | None = None) -> None:
     for name, value in node.items():
         if value and name not in known:
             raise Unknown(f"{what or node['type']} with {name}")
+
+
+_ARROW = {"TINYINT": "int8", "SMALLINT": "int16", "INTEGER": "int32", "BIGINT": "int64", "UTINYINT": "uint8", "USMALLINT": "uint16", "UINTEGER": "uint32",
+          "DATE": "date32", "TIMESTAMP": "timestamp[us]", "TIMESTAMP_S": "timestamp[s]", "TIMESTAMP_MS": "timestamp[ms]", "TIMESTAMP_NS": "timestamp[ns]"}
+_OTHER_ARROW = {"UBIGINT": pa.uint64(), "HUGEINT": pa.decimal128(38, 0), "BOOLEAN": pa.bool_(), "FLOAT": pa.float32(), "DOUBLE": pa.float64(), "VARCHAR": pa.string(),
+                "BLOB": pa.binary(), "TIME": pa.time64("us")}
+
+
+def _arrow(t: str) -> pa.DataType:
+    """The type in Arrow of what DuckDB gives, or a KeyError."""
+    if t.startswith("DECIMAL("):
+        before, scale = _decimal(t)
+        return pa.decimal128(before + scale, scale)
+    return pa.type_for_alias(_ARROW[t]) if t in _ARROW else _OTHER_ARROW[t]
+
+
+def _in_type(c: pa.ChunkedArray, t: pa.DataType) -> pa.ChunkedArray:
+    if pa.types.is_decimal(t) and pa.types.is_integer(c.type):          # pyarrow wants room for every int64, and here each value counts
+        c = c.cast(pa.decimal128(20, 0)).cast(pa.decimal128(38, t.scale))
+    return c.cast(t)
 
 
 def _type(t: dict) -> str:
@@ -452,7 +506,11 @@ def _bind(e: dict, env: list):
     if kind in _COMPARE or kind in _OTHERS:
         _only(e, *_FUNCTION)
         return Call(_COMPARE.get(kind, kind), _type(e.get("return_type", {"id": "BOOLEAN"})), [_bind(x, env) for x in e["children"]])
-    raise Unknown({"CASE_EXPR": "CASE"}.get(kind, kind))
+    if kind == "CASE_EXPR":         # conditions and values in turn, and what holds for all other rows
+        _only(e, "return_type", "case_checks", "else_expr")
+        parts = [_bind(x[name], env) for x in e["case_checks"] for name in ("when_expr", "then_expr") if not _only(x, "when_expr", "then_expr", what="CASE")]
+        return Call(kind, _type(e["return_type"]), [*parts, _bind(e["else_expr"], env)])
+    raise Unknown(kind)
 
 
 def _refs(e) -> list[Ref]:
@@ -476,6 +534,18 @@ def _sign_matters(e) -> bool:
     compares = e.op in _TURNED or e.op.startswith(("COMPARE_", "OPERATOR_IS_"))
     keys = [x for x in (_column(a) if compares else a for a in e.args) if isinstance(x, Ref) and x.side == "k" and x.type in _FLOATS]
     return bool(keys) and not compares or any(_sign_matters(a) for a in e.args if not (compares and _column(a) is not None))
+
+
+class _Interval(timedelta):
+    """A constant of type INTERVAL. DuckDB keeps days and time apart: a day may have 23 hours where the clocks change."""
+
+    def __new__(cls, days: int, micros: int):
+        new = super().__new__(cls, days, microseconds=micros)
+        new.parts = days, micros
+        return new
+
+    def __eq__(self, other): return self.parts == other.parts if isinstance(other, _Interval) else super().__eq__(other)
+    __hash__ = timedelta.__hash__
 
 
 _INTS = {f"{'U' * (not low)}{name}": (-low << bits - 1, (1 << bits - low) - 1)
@@ -510,6 +580,8 @@ def _value(v, t: str):
             return _EPOCH.replace(tzinfo=None if t == "TIMESTAMP" else timezone.utc) + timedelta(microseconds=v)
         except OverflowError:
             raise Unknown("a time outside of the years 1 to 9999") from None
+    if t == "INTERVAL" and isinstance(v, dict) and set(v) <= {"days", "micros"}:        # those with months are not all of one length
+        return _Interval(v.get("days", 0), v.get("micros", 0))
     raise Unknown(f"a constant of type {t}")
 
 
@@ -590,17 +662,17 @@ def _compare(x: Ref, op: str, value) -> Condition:
 
 
 def _levels(c: Condition) -> int:
-    """How deep AND, OR and NOT are nested in it."""
+    """How deep AND and OR are nested in it, as the engine counts it: a NOT is no level."""
     levels = []
-    for name, _, n in c.steps:
-        inner = [levels.pop() for _ in range(n)] if name is None else [-1]
-        levels.append(max(inner, default=0) + 1)
+    for name, op, n in c.steps:
+        inner = [levels.pop() for _ in range(n)] if name is None else []
+        levels.append(max(inner, default=0) + (name is None and op != _lib.OP_NOT))
     return levels[0]
 
 
 def _shown(op: str) -> str:
     """An operation for a message."""
-    return {"~~": "LIKE with a pattern inside the text", "~~*": "ILIKE", "suffix": "LIKE that tests the end of the text"}.get(op, op.split("_", 1)[1].replace("_", " ") if op.isupper() else op)
+    return {"CASE_EXPR": "CASE", "~~": "LIKE with a pattern inside the text", "~~*": "ILIKE", "suffix": "LIKE that tests the end of the text"}.get(op, op.split("_", 1)[1].replace("_", " ") if op.isupper() else op)
 
 
 # ---- aggregates ----
@@ -612,45 +684,164 @@ def _aggregate(a: Call) -> expr.Agg:
     e, = a.args
     if a.op == "count" and isinstance(e, Const) and e.value is not None:
         return expr.count()
-    x, t = _column(e), e.type
-    if a.op in ("sum", "avg") and t not in _INTS and t not in _FLOATS and not t.startswith("DECIMAL("):
-        raise Unknown(f"{a.op} of {t}")
+    if a.op in ("sum", "avg") and e.type not in _INTS and e.type not in _FLOATS and not e.type.startswith("DECIMAL("):
+        raise Unknown(f"{a.op} of {e.type}")
+    if not _refs(e):
+        raise Unknown(f"{a.op} of a constant")
     make = {"count": expr.count, "count_distinct": expr.count_distinct, "sum": expr.sum, "avg": expr.avg, "min": expr.min, "max": expr.max}[a.op]
-    if x is not None:
-        return make(Column(x.name))
-    if a.op not in ("sum", "avg"):
-        raise Unknown(f"{'count(DISTINCT)' if a.op == 'count_distinct' else a.op} of an expression")
-    if t.startswith("DECIMAL("):        # barrow is exact too, but only when one of the columns is a decimal
-        if not any(r.type.startswith("DECIMAL(") for r in _refs(e)):
-            raise Unknown(f"{a.op} of exact arithmetic without a decimal column")
-        return make(_number(e, True))
-    if t != "DOUBLE":                   # DuckDB stops when an integer does not fit its type, and a FLOAT has 24 bits
-        what = "a constant" if isinstance(e, Const) else f"a cast to {t}" if e.op == "cast" else f"arithmetic on {t}" if e.op in ("+", "-", "*", "//", "%") else _shown(e.op)
-        raise Unknown(f"{a.op} of {what}")
-    return make(_number(e, False))
+    return make(_calculated(e))
 
 
-def _number(e, exact: bool) -> Expr | float | Decimal:
-    x = _column(e)
-    if x is not None:
-        return Column(x.name)
-    if isinstance(e, Const) and e.value is not None:
+# ---- values that are calculated for each row ----
+
+_DAYS = {x for x in _ARROW if x not in _INTS}           # what a date part can be taken of
+_PARTS = {"dayofmonth": "day", "weekofyear": "week", "isodow": "isoweekday",
+          **{x: x for x in ("year", "quarter", "month", "week", "day", "dayofyear", "isoyear", "hour", "minute", "second")}}
+_LENGTHS = {"strlen": "byte_length", **dict.fromkeys(("length", "len", "char_length", "character_length"), "length")}
+_OTHER_UNITS = {"TIME": pa.time64("us"), "TIMESTAMP WITH TIME ZONE": pa.timestamp("us", "UTC"), "TIMESTAMPTZ_NS": pa.timestamp("ns", "UTC")}
+_SECOND = {"TIMESTAMP_S": 1, "TIMESTAMP_MS": 10**3, "TIMESTAMP": 10**6, "TIMESTAMP_NS": 10**9}
+_BUCKETS = datetime(2000, 1, 3) - _EPOCH                # time_bucket counts from this Monday
+
+
+def _calculated(e) -> Any:
+    """The Expr with the same value for each row, or a constant. Where DuckDB has an error, such as 200 + 100 in a TINYINT, barrow has one too."""
+    if isinstance(e, Hidden):
+        raise Unknown(e.why)
+    if isinstance(e, Const):
         return e.value
-    if isinstance(e, Call):
-        if e.op == "cast" and exact and _keeps(e.args[0].type, e.type):
-            return _number(e.args[0], exact)
-        if (e.type.startswith("DECIMAL(") and e.op in ("+", "-", "*") if exact else e.type == "DOUBLE" and e.op in ("+", "-", "*", "/")):
-            a, *b = (_number(x, exact) for x in e.args)
-            if not b:
-                return -a if e.op == "-" else a
-            return {"+": lambda: a + b[0], "-": lambda: a - b[0], "*": lambda: a * b[0], "/": lambda: a / b[0]}[e.op]()
-    raise Unknown(f"an aggregate of {_shown(e.op) if isinstance(e, Call) else 'NULL'}")
+    if isinstance(e, Ref):
+        return Column(e.name)
+    op, t, args, types = e.op, e.type, e.args, [a.type for a in e.args]
+    if op == "cast":
+        return _cast(args[0], t)
+    if op in ("CASE_EXPR", "OPERATOR_COALESCE"):
+        def value(e):               # the columns may have several units
+            x = _cast(e, t)
+            return x.cast(_OTHER_UNITS[t]) if t in _OTHER_UNITS and isinstance(x, Expr) else x
+
+        given = zip(args[:-1:2], args[1:-1:2]) if op == "CASE_EXPR" else ((None, a) for a in args[:-1])
+        return expr.When(tuple(case for c, x in given for case in when(_condition(c)[1] if c else _present(x), value(x)).cases)).otherwise(value(args[-1]))
+    if t == "BOOLEAN":
+        return as_value(_condition(e)[1])
+    if op in ("+", "-", "*", "/", "//", "%"):
+        return _arithmetic(op, t, args, types)
+    if op in _LENGTHS and types == ["VARCHAR"]:
+        return getattr(_calculated(args[0]), _LENGTHS[op])()
+    if op == "epoch_ms" and types[0] in ("TIMESTAMP", "DATE"):          # this one rounds, and the others round down
+        return _cast(args[0], "TIMESTAMP_MS").cast("int64")
+    if op in ("epoch_us", "epoch_ns", "epoch") and types[0] in ("TIMESTAMP", "TIMESTAMP_NS", "DATE"):
+        x = _calculated(args[0]).cast("timestamp[ns]" if op == "epoch_ns" else "timestamp[us]").cast("int64")
+        return x.cast("float64") / 1e6 if op == "epoch" else x
+    if op == "epoch_ms" and types == ["BIGINT"]:
+        return (_calculated(args[0]) * 1000).cast("timestamp[us]")
+    if op == "time_bucket" and len(args) == 2 and isinstance(args[0], Const) and types[1] in ("DATE", "TIMESTAMP") and args[0].value > timedelta():
+        size, begin = (x // timedelta(microseconds=1) for x in (args[0].value, _BUCKETS))
+        return ((_cast(args[1], "TIMESTAMP").cast("int64") - begin) // size * size + begin).cast("timestamp[us]").cast(_ARROW[t])
+    x = args[-1] if args else None
+    if isinstance(x, Call) and x.op == "cast" and x.args[0].type == "DATE":         # a date has the parts of its midnight
+        x = x.args[0]
+    if op == "date_trunc" and isinstance(args[0], Const) and args[0].value in expr.UNITS and x.type in _DAYS and t in _DAYS:
+        return _calculated(x).trunc(args[0].value).cast(_ARROW[t])
+    if len(args) == 1 and (x.type in _DAYS or x.type == "TIME" and op in ("hour", "minute", "second")):
+        if op in _PARTS:
+            return getattr(_calculated(x), _PARTS[op])()
+        if op in ("dayofweek", "weekday"):                  # 0 is Sunday
+            return _calculated(x).isoweekday() % 7
+    raise Unknown(f"the function {op}" if op.islower() else _shown(op))
+
+
+def _cast(e, t: str) -> Any:
+    """The value in another type. That of a column may change even if DuckDB gives it the same name: TIMESTAMP stands for seconds in a file too."""
+    x, given = _calculated(e), e.type
+    if isinstance(e, Const) and given == t or x is None:
+        return x
+    if given in _DAYS and t in _DAYS:
+        coarser = _SECOND[given] // _SECOND[t] if "DATE" not in (given, t) else 1000 if given == "TIMESTAMP_NS" else 1
+        if coarser == 10**9:                # DuckDB does not have this cast
+            raise Unknown(f"a cast of {given} to {t}")
+        if coarser > 1:                     # DuckDB rounds to the nearest, and a half away from 0
+            x = x.cast(_ARROW[given]).cast("int64")
+            x = x._then(_lib.X_IDIV, (coarser, 1)) + x._then(_lib.X_MOD, (coarser, 1))._then(_lib.X_IDIV, (coarser // 2, 1))
+            x = x.cast("timestamp[us]" if t == "DATE" else _ARROW[t])
+        return x.cast(_ARROW[t])
+    if given == t:
+        return x
+    if t == "DOUBLE" and given in _INTS:                    # what is below the cast stays exact
+        return x.cast("float64") if isinstance(e, Ref) else x.cast("int64").cast("float64")
+    if t == "DOUBLE" and (given == "FLOAT" or isinstance(e, Ref) and _decimal(given) and sum(_decimal(given)) <= 15):
+        return x.cast("float64")
+    if t in _INTS and given in _INTS or t.startswith("DECIMAL(") and _decimal(given):
+        if _keeps(given, t):
+            return x
+        if t in _ARROW:
+            return x.cast(_ARROW[t])
+    if given == "BOOLEAN" and t in _INTS and t in _ARROW:
+        return x.cast(_ARROW[t])
+    raise Unknown(f"a cast of {given} to {t}")
+
+
+def _arithmetic(op: str, t: str, args: list, types: list[str]) -> Any:
+    if t in _INTS and set(types) <= set(_INTS):
+        if op in ("//", "%"):               # DuckDB rounds toward 0, and gives NULL for a division by 0
+            x, n = args
+            if not isinstance(n, Const) or n.value is None or not 0 < n.value < 1 << 63:
+                raise Unknown("a division by something other than a positive constant")
+            return _calculated(x)._then(_lib.X_IDIV if op == "//" else _lib.X_MOD, (n.value, 1))
+        if t in ("UBIGINT", "UHUGEINT"):
+            raise Unknown(f"arithmetic on {t}")
+        x = _joined(op, [_calculated(a) for a in args])
+        return x if t in ("BIGINT", "HUGEINT") else x.cast(_ARROW[t])         # both need no more than int64, or it is an error here
+    if t.startswith("DECIMAL(") and op in ("+", "-", "*"):
+        return _joined(op, [_calculated(a) for a in args])
+    if t == "DOUBLE" and op != "//" and op != "%":
+        return _joined(op, [_calculated(a) if isinstance(a, Const) else _cast(a, t).cast("float64") for a in args])
+    if len(args) == 2:                      # DATE + INTEGER, DATE - DATE, TIMESTAMP - INTERVAL
+        (a, b), (left, right) = args, types
+        if left == "DATE" and op in ("+", "-") and (right in ("INTEGER", "BIGINT") and t == "DATE" or right == "DATE" and op == "-" and t == "BIGINT"):
+            a, b = (_as_integer(x) for x in args)
+            x = _joined(op, [a, b])
+            return x.cast("date32") if t == "DATE" else x
+        if left == t == "TIMESTAMP" and right == "INTERVAL" and op in ("+", "-") and isinstance(b, Const):
+            return _joined(op, [_as_integer(a), b.value // timedelta(microseconds=1)]).cast("timestamp[us]")
+    raise Unknown(f"{op} on {' and '.join(types)}")
+
+
+def _as_integer(e) -> Any:
+    """What is stored for a date or a time."""
+    x = _calculated(e)
+    if isinstance(e, Const):
+        return x if type(x) is int else (x - _EPOCH.date()).days
+    return x.cast("timestamp[us]").cast("int64") if e.type == "TIMESTAMP" else x.cast("int64")
+
+
+def _joined(op: str, args: list) -> Expr:
+    a, *b = args
+    if not b:
+        return -a if op == "-" else a
+    b, = b
+    return a + b if op == "+" else a - b if op == "-" else a * b if op == "*" else a / b
+
+
+def _present(e) -> Condition:
+    """That an expression is not null."""
+    if isinstance(e, Call) and e.op in ("CASE_EXPR", "OPERATOR_COALESCE") or isinstance(e, Call) and e.type == "BOOLEAN":
+        raise Unknown(f"coalesce of {_shown(e.op)}")
+    if isinstance(e, Call):         # all other operations are null when one of their arguments is
+        some = [_present(a) for a in e.args if not isinstance(a, Const)]
+        return all_of(some)
+    if isinstance(e, Ref):
+        return Column(e.name).not_null()
+    raise Unknown("coalesce of a constant")
 
 
 # ---- SQL for what DuckDB does with the groups ----
 
-_SAFE = {"round", "floor", "ceil", "ceiling", "abs", "trunc", "sqrt", "ln", "log10", "exp", "pow", "power", "greatest", "least", "upper", "lower", "length",
-         "year", "month", "day", "hour", "minute", "quarter", "week", "dayofweek", "date_trunc", "strftime", "concat"}
+# Functions that always give the same for the same arguments
+_SAFE = set("""round floor ceil ceiling abs trunc sqrt cbrt ln log log2 log10 exp pow power sign greatest least
+               upper lower length len strlen char_length character_length concat substring substr left right trim ltrim rtrim replace reverse lpad rpad instr strpos md5
+               contains prefix suffix starts_with regexp_extract regexp_replace regexp_matches regexp_full_match
+               year month day hour minute second quarter week dayofweek weekday isodow dayofyear dayofmonth weekofyear isoyear yearweek decade century
+               millisecond microsecond epoch epoch_ms epoch_us epoch_ns dayname monthname date_trunc time_bucket strftime""".split())
 
 
 def _text(e) -> str:
@@ -662,6 +853,8 @@ def _text(e) -> str:
     if isinstance(e, Const):
         if e.value is None:
             return f"NULL::{e.type}"
+        if e.type == "INTERVAL":
+            return f"INTERVAL '{e.value.parts[0]} days {e.value.parts[1]} microseconds'"
         return f"({e.value})" if e.type == "INTEGER" else f"'{str(e.value).replace("'", "''")}'::{e.type}"
     op, args = e.op, [_text(a) for a in e.args]
     match op, args:
@@ -672,10 +865,12 @@ def _text(e) -> str:
         case "COMPARE_DISTINCT_FROM", [x, y]: text = f"{x} IS DISTINCT FROM {y}"
         case "COMPARE_NOT_DISTINCT_FROM", [x, y]: text = f"{x} IS NOT DISTINCT FROM {y}"
         case "COMPARE_IN", [x, *some]: text = f"{x} IN ({', '.join(some)})"
+        case "CASE_EXPR", _: text = f"CASE {' '.join(f'WHEN {a} THEN {b}' for a, b in zip(args[:-1:2], args[1:-1:2]))} ELSE {args[-1]} END"
         case "OPERATOR_COALESCE", _: text = f"coalesce({', '.join(args)})"
         case ("CONJUNCTION_AND" | "CONJUNCTION_OR"), _: text = f" {op[12:]} ".join(args)
         case ("+" | "-"), [x]: text = op + x
-        case ("+" | "-" | "*" | "/" | "//" | "%" | "||" | "=" | "<>" | "<" | ">" | "<=" | ">="), [x, y]: text = f"{x} {op} {y}"
+        case ("~~" | "~~*"), [x, y]: text = f"{x} {'LIKE' if op == '~~' else 'ILIKE'} {y}"
+        case ("+" | "-" | "*" | "/" | "//" | "%" | "||" | "&" | "|" | "<<" | ">>" | "=" | "<>" | "<" | ">" | "<=" | ">="), [x, y]: text = f"{x} {op} {y}"
         case _ if op in _SAFE: text = f"{op}({', '.join(args)})"
         case _: raise Unknown(f"the function {op}")
     return f"CAST(({text}) AS {e.type})"
@@ -709,13 +904,16 @@ class Rows(_Sorted):
 class Groups(_Sorted):
     """What File.query gives, and what happens to it."""
     rows: Rows
-    keys: list[Ref]
+    keys: list                                  # expressions on the columns of the files
     aggs: list[Call]
     cols: list                                  # expressions on the keys and the aggregates, like those that follow
     having: list = field(default_factory=list)
     computed: list[Call] = field(default_factory=list)      # the keys that are made of others
     distinct: Ref | None = None                 # the one aggregate is count(DISTINCT this), and there are no keys: then this is a key
     arguments: dict | None = None
+    # DuckDB makes larger groups of these, by a key that barrow cannot calculate: the keys on `keys`, and the aggregates as SQL.
+    # Then `cols` and the others are expressions on them.
+    larger: tuple[list, list[str]] | None = None
 
 
 class _Translation:
@@ -841,12 +1039,16 @@ class _Translation:
                 raise Unknown(f"the aggregate {name}")
             if e["type"] != "BOUND_AGGREGATE" or e.get("aggregate_type") not in ("NON_DISTINCT", "DISTINCT"):
                 raise Unknown(f"{e['type']} of type {e.get('aggregate_type')}")
-            _only(e, *_FUNCTION, "aggregate_type")
+            _only(e, *_FUNCTION, "aggregate_type", "filter")
             if e["aggregate_type"] == "DISTINCT" and name not in ("min", "max"):
                 if name != "count":
                     raise Unknown(f"{name}(DISTINCT)")
                 name = "count_distinct"
-            aggs.append(Call(name, _type(e["return_type"]), [_bind(x, r.cols) for x in e["children"]]))
+            args = [_bind(x, r.cols) for x in e["children"]]
+            if e.get("filter"):         # FILTER (WHERE c): the others are null
+                x = args[0] if args else Const(1, "INTEGER")
+                name, args = "count" if name == "count_star" else name, [Call("CASE_EXPR", x.type, [_bind(e["filter"], r.cols), x, Const(None, x.type)])]
+            aggs.append(Call(name, _type(e["return_type"]), args))
         if not keys and len(aggs) == 1 and aggs[0].op == "count_distinct":
             distinct = _column(aggs[0].args[0])
         g = self._groups(r, [_bind(e, r.cols) for e in keys], aggs)
@@ -854,23 +1056,75 @@ class _Translation:
         return g
 
     def _groups(self, r: Rows | Groups, given: list, aggs: list[Call]) -> Groups:
-        """Groups by the keys that are columns. A key that is made of others, such as x - 1 next to x, is computed later."""
         if isinstance(r, Groups):
             raise Unknown("groups of groups")
         _unsorted(r, "groups of")
-        keys = list(dict.fromkeys(k for k in given if isinstance(k, Ref)))
-        if given and not keys or any(x not in keys for k in given for x in _refs(k)):
-            raise Unknown("a computed key")
+        sizes = [self.query.tables[name].file.num_rows for name in r.tables]
+        needed = {x.side for e in [*aggs, *(k for k in given if isinstance(k, Call))] for x in _refs(e)}
+        # When nothing is calculated from the larger table, the engine can also read the smaller one row by row. That is as fast if it is not so small.
+        times = 1 if any(sizes[side] == max(sizes) for side in needed) else 10
+        small = {side for side, n in enumerate(sizes) if n * times < max(sizes)}
+        if small and not any(x.side in small for a in aggs for x in _refs(a)) and any(x.side in small for k in given if isinstance(k, Call) for x in _refs(k)):
+            try:
+                return self._grouped(r, given, aggs, small)
+            except Unknown:
+                pass
+        return self._grouped(r, given, aggs, set())
+
+    def _grouped(self, r: Rows, given: list, aggs: list[Call], small: set[int]) -> Groups:
+        """Groups by columns and by values that barrow calculates for each row. A key that is made of other keys, such as x - 1 next to x,
+        is computed later. So is a key that uses a column of a table in `small`: most likely it has fewer rows than the join gives."""
+        keys, columns, parts, reason = [], [k for k in given if isinstance(k, Ref)], [], None
+        for k in given:
+            if isinstance(k, Hidden):
+                raise Unknown(k.why)
+            if k in keys or isinstance(k, Const) or isinstance(k, Call) and _refs(k) and all(x in columns for x in _refs(k)):
+                continue
+            if isinstance(k, Call):
+                try:
+                    if any(x.side in small for x in _refs(k)):
+                        raise Unknown("a calculation on columns of the smaller table")
+                    _calculated(k)
+                except Unknown as why:
+                    if not _refs(k):
+                        raise
+                    parts += _refs(k)
+                    reason = reason or why
+                    continue
+            keys.append(k)
+        if given and not keys and not parts:
+            raise Unknown("groups by a constant")
+        keys += [k for k in dict.fromkeys(parts) if k not in keys]
 
         def later(e):
-            if isinstance(e, Ref):
+            if e in keys:
                 return Ref("k", keys.index(e), e.type)
-            if isinstance(e, Hidden):
-                raise Unknown(e.why)
             return e if isinstance(e, Const) else Call(e.op, e.type, [later(a) for a in e.args])
 
         out = [later(k) for k in given]
+        if reason:
+            self._check_repeated(r, keys, reason)
+            if any(_sign_matters(k) for k in out):
+                raise reason
+            smaller: list[Call] = []
+            larger = out, [_of_smaller(a, keys, smaller, later) for a in aggs]
+            return Groups(r, keys, smaller, [Ref(x, i, e.type) for x, some in (("k", out), ("a", aggs)) for i, e in enumerate(some)], larger=larger)
         return Groups(r, keys, aggs, [*out, *(Ref("a", i, a.type) for i, a in enumerate(aggs))], computed=[k for k in out if isinstance(k, Call)])
+
+    def _check_repeated(self, r: Rows, keys: list, why: Unknown) -> None:
+        """Raise Unknown unless there are far fewer groups by these keys than rows: then it is faster to calculate something for each of them than
+        for each row. The encodings in the file tell how many there can be in a row group."""
+        files = [self.query.tables[name].file for name in r.tables]
+        main = max(files, key=lambda f: f.num_rows)
+        size, sample = main.num_rows / max(1, main.num_row_groups), _sample(main)
+        whole = {x: _different(files[x.side], x.name) for k in keys for x in _refs(k)}
+
+        def in_group(x: Ref, rg: int) -> float:
+            return min(whole[x], _in_row_group(main, x.name, rg)[0]) if files[x.side] is main else whole[x]
+
+        parts = sum(min(size, _most_groups(keys, lambda x: in_group(x, rg))) for rg in sample) / max(1, len(sample)) * main.num_row_groups
+        if min(parts, _most_groups(keys, whole.__getitem__)) > 0.5 * main.num_rows:
+            raise why
 
     def logical_order_by(self, n, child) -> Rows | Groups:
         _only(n, "orders", "projection_map")
@@ -879,7 +1133,9 @@ class _Translation:
         for o in n["orders"]:
             _only(o, "type", "null_order", "expression", what="an order")
             down, nulls = {"ASCENDING": False, "DESCENDING": True}[o["type"]], {"NULLS FIRST": "FIRST", "NULLS LAST": "LAST"}[o["null_order"]]
-            r.orders.append((_bind(o["expression"], r.cols), down, nulls))
+            e = _bind(o["expression"], r.cols)
+            if not isinstance(e, Const):        # and in SQL a number would be the place of a column
+                r.orders.append((e, down, nulls))
         return self._select(r, n.get("projection_map"))
 
     def logical_limit(self, n, child) -> Rows | Groups:
@@ -907,6 +1163,95 @@ class _Translation:
         return r
 
 
+def _sample(file: File) -> range:
+    return range(0, file.num_row_groups, max(1, file.num_row_groups // 16))
+
+
+def _in_row_group(file: File, name: str, rg: int) -> tuple[float, int]:
+    """About how many different values a column can have in a row group, by its encoding, and a divisor of their distances."""
+    found = re.match(r"(?:scale\[(\d+)\]\()?(?:(const)|(?:dict|rle|sparse)\[(\d+)\]|raw(8|16)\b|bitpack<for:([\d.]+))?", file.describe(name, rg))
+    scale, const, count, bits, width = found.groups()
+    blocks = math.ceil(file.num_rows / file.num_row_groups / 1024)          # each one has a smallest value of its own
+    return 1 if const else int(count) + 1 if count else 2 ** int(bits) if bits else blocks * 2 ** float(width) if width else math.inf, int(scale or 1)
+
+
+def _different(file: File, name: str) -> float:
+    """The same for the whole file. There can be no more values than numbers between the smallest and the largest, which the zone maps tell."""
+    found = [_in_row_group(file, name, rg) for rg in _sample(file)]
+    if not found:
+        return 0
+    several = sum(n for n, _ in found) / len(found) * file.num_row_groups           # values that several row groups have count for each of them
+    t = file.schema.field(name).type
+    if several > 256 and (pa.types.is_integer(t) or pa.types.is_temporal(t)):
+        low, high = (c[0] for c in file.query([expr.min(name), expr.max(name)]).columns)
+        if low.is_valid:
+            low, high = (x.as_py() if pa.types.is_integer(t) else x.value for x in (low, high))
+            several = min(several, (high - low) // min(d for _, d in found) + 1)
+    return float(min(file.num_rows, several))
+
+
+# Calculated keys that have few values, whatever they are made of
+_FEW = {"year": 50, "isoyear": 50, "quarter": 4, "month": 12, "week": 53, "day": 31, "dayofmonth": 31, "weekofyear": 53, "dayofyear": 366, "dayofweek": 7, "weekday": 7, "isodow": 7,
+        "hour": 24, "minute": 60, "second": 60, **dict.fromkeys(_LENGTHS, 256)}
+
+
+def _most_groups(keys: list, of) -> float:
+    """About how many groups there can be by these keys. A calculated key adds none to the columns that it is made of: there are as many pairs of
+    a city and its length as cities. `of` tells how many different values a column has."""
+    made: dict[frozenset, list] = {}
+    for k in keys:
+        if isinstance(k, Ref) or not all(x in keys for x in _refs(k)):
+            made.setdefault(frozenset(_refs(k)), []).append(k)
+    return math.prod(min(math.prod(_most_values(k, of) for k in some), math.prod(map(of, columns))) for columns, some in made.items())
+
+
+def _most_values(e, of) -> float:
+    """About how many different values a key can have. `of` tells it for a column."""
+    if not isinstance(e, Call):
+        return of(e) if isinstance(e, Ref) else 1
+    if e.type == "BOOLEAN":
+        return 3
+    if e.op == "CASE_EXPR":
+        return sum(_most_values(x, of) for x in {str(x): x for x in (*e.args[1:-1:2], e.args[-1])}.values())
+    most = math.prod(of(x) for x in set(_refs(e)))
+    if e.op == "%" and isinstance(e.args[1], Const) and e.args[1].value:
+        return min(most, 2 * abs(e.args[1].value))
+    if e.op == "date_trunc" and isinstance(e.args[0], Const) and e.args[0].value in ("year", "quarter", "month", "week", "day"):
+        return min(most, 3660)
+    return min(most, _FEW.get(e.op, math.inf))
+
+
+def _of_smaller(a: Call, keys: list, smaller: list[Call], later) -> str:
+    """SQL for an aggregate of a larger group. It uses the keys and the aggregates of the smaller ones, and adds to these."""
+    def of(op: str, t: str, *args) -> str:
+        x = Call(op, t, [*args])
+        if x not in smaller:
+            smaller.append(x)
+        return f"a{smaller.index(x)}"
+
+    e = a.args[0] if a.args else None
+    if e is None or isinstance(e, Const) and e.value is not None and a.op == "count":
+        text = f"sum({of('count_star', 'BIGINT')})"
+    elif _refs(e) and all(x in keys for x in _refs(e)) and (a.op not in ("sum", "avg") or e.type in _INTS) and not _sign_matters(later(e)):
+        # it is the same for all rows of a smaller one
+        x = _text(later(e))
+        if a.op in ("min", "max"):
+            text = f"{a.op}({x})"
+        elif a.op == "count_distinct":
+            text = f"count(DISTINCT {x})"
+        else:
+            n = of("count_star", "BIGINT")
+            count, total = f"sum({n}) FILTER (WHERE {x} IS NOT NULL)", f"sum({x}::HUGEINT * {n})"
+            text = f"coalesce({count}, 0)" if a.op == "count" else total if a.op == "sum" else f"{total}::DOUBLE / {count}"
+    elif a.op == "count_distinct" or a.op == "avg" and _decimal(e.type) and e.type not in _INTS:
+        raise Unknown(f"{'count(DISTINCT)' if a.op == 'count_distinct' else a.op} by a key that DuckDB calculates")
+    elif a.op == "avg":
+        text = f"sum({of('sum', 'HUGEINT' if e.type in _INTS else 'DOUBLE', e)})::DOUBLE / sum({of('count', 'BIGINT', e)})"
+    else:
+        text = f"{'sum' if a.op == 'count' else a.op}({of(a.op, a.type, e)})"
+    return f"({text})::{a.type}"
+
+
 def _unsorted(r: Rows | Groups, what: str) -> None:
     if r.orders or r.cut:
         raise Unknown(f"{what} sorted or limited {'rows' if isinstance(r, Rows) else 'groups'}")
@@ -915,7 +1260,7 @@ def _unsorted(r: Rows | Groups, what: str) -> None:
 def _native_order(g: Groups) -> list | None:
     """The one order that File.query needs for the same result, [] if it needs none, or None if it cannot give that.
     It puts nulls last, and equal ones in the order of the keys."""
-    if g.having:
+    if g.having or g.larger:
         return None
     if not g.orders:
         return []

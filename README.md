@@ -29,7 +29,7 @@ Most systems that read a columnar file first decompress it, then rebuild the val
 2. **The query is translated, not the data.** `city = 'Leeds'` becomes a comparison of small codes that are still packed. Only the rows that pass are turned back into values.
 3. **The ideas are measured.** Most can be switched off one at a time, so there is a number for what they are worth. The losses are in the tables too.
 
-It is a proof of concept, and a system to learn from: about 15,000 lines of C, with a [documentation site](https://sofeikov.github.io/barrow/) that explains all of it from the ground up, with figures that you can play with.
+It is a proof of concept, and a system to learn from: about 16,000 lines of C, with a [documentation site](https://sofeikov.github.io/barrow/) that explains all of it from the ground up, with figures that you can play with.
 
 ## Build & quickstart
 
@@ -106,7 +106,8 @@ Some of them in ms, on one thread. The full table is on the [results page](https
 What you should know about these numbers:
 
 - They come from an Apple M1 Pro, with the files in memory, a new file handle for each query, and checksums compared. DuckDB's times include the planning of its SQL. Without that, the means would be about 0.2x and 0.4x lower.
-- `barrow`'s own functions cannot express 5 of the 43 ClickBench queries. **As SQL, with `bw.sql`, all 43 run.** barrow answers 35 of them alone and makes the groups for 2 more, and DuckDB answers 6 over the barrow file. The means are 1.20x on one thread and 1.00x on eight against DuckDB's own file, and 2.72x and 2.17x against zstd Parquet.
+- **As SQL, with `bw.sql`, all 43 ClickBench queries run.** barrow answers 39 of them alone, and makes the groups for the other 4. The means are 1.36x on one thread and 1.16x on eight against DuckDB's own file, and 3.05x and 2.51x against zstd Parquet. `barrow`'s own functions cannot express some of these queries, because they have no `having` and no regular expressions.
+- Q29 is a loss from before `barrow` could calculate less. Now it needs one sum as well, and takes 2.5 ms and not 43.8.
 - On 9 more queries that were written to hurt it, `barrow` loses 3 on one thread and 1 on eight.
 - On an x86-64 desktop the means are 1.8x and 1.5x, and `barrow` loses most of the 9 hard queries. That was measured with an older version.
 - The files for these runs were written with `text="auto"`, an earlier default. With the present one, `"fast"`, the first query on long text is faster: in a test of its own, without checksums, Q38 went from 0.75x to 1.13x.
@@ -146,12 +147,12 @@ An open file is fast because it keeps text dictionaries in memory. [Chapter 9](h
 | **Types** | integers of 8 to 64 bits, `float32`, `float64`, exact decimals of up to 18 digits, booleans, strings, binary, dates, times, timestamps, durations, each with nulls |
 | **Encodings** | bit-packing with a base for each block, differences, patches for outliers, decimals, common divisors, runs, one frequent value, sorted dictionaries with shared prefixes, FSST for text, zstd on request. They nest, and the writer chooses |
 | **Filters** | comparisons of a column with constants, `between`, `isin`, nulls, *starts with* and *contains*, joined with *and*, *or* and *not* |
-| **Queries** | `count`, `count(distinct)`, `sum`, `avg`, `min`, `max`, also of expressions such as `fare * (1 - extra)`, `group by` on several keys, `order by`, `limit`, one join. The first rows in an order, by several columns |
+| **Queries** | `count`, `count(distinct)`, `sum`, `avg`, `min`, `max`, `group by` on several keys, `order by`, `limit`, one join. Keys and aggregates can use values that are calculated for each row: arithmetic, parts of dates, `case`, lengths of texts. The first rows in an order, by several columns |
 | **SQL** | any `select`, through `bw.sql`. barrow answers what it can, and DuckDB the rest. `bw.dataset` is a table for a connection of DuckDB |
 | **Exchange** | Arrow tables and streams, polars, pandas, DuckDB, without a copy where the layout allows it |
 | **Threads** | row groups are shared, and so are parts of a row group. Every value of a result has the same bits for any number of threads |
 
-What the engine does not have: sorted rows without a limit, `having`, groups by a calculated value, and more than one join in a query. DuckDB fills these gaps. What nothing fills: updates of a file, and columns of the types list and struct.
+What the engine does not have: sorted rows without a limit, `having`, conditions on a calculated value, and more than one join in a query. DuckDB fills these gaps. What nothing fills: updates of a file, and columns of the types list and struct.
 
 ## Why trust it
 
@@ -161,7 +162,7 @@ What the engine does not have: sorted rows without a limit, `having`, groups by 
 | **Same results without the tricks** | Each query also runs with each idea switched off, and with 1 and 8 threads. |
 | **Damage is found** | Each chunk and the footer have a checksum. The tests change one byte in every region of a file, and each way to read it gives an error or the right result. |
 | **Memory-safe by test** | The C tests read damaged bytes under AddressSanitizer and UndefinedBehaviorSanitizer. |
-| **Decisions are written down** | [115 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
+| **Decisions are written down** | [126 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
 
 And why not to: AI agents wrote this code and these documents, and no person has reviewed all of it. Do not keep your only copy of any data in a `barrow` file.
 

@@ -524,10 +524,10 @@ int brw_x_open_keys(x_worker *w)
     for (int k = 0; k < x->nkeys + x->ndistinct; k++) {
         x_reader *r = &w->reader[k];
         if (x->key[k].dim) continue;
-        const brw_chunk *c = brw_x_chunk(w, x->key[k].col);
-        if (!c) return -1;
-        const brw_node *nd = c->root;
+        if (brw_x_open(w, x->key[k].col)) return -1;
         *r = (x_reader){ .map = r->map };
+        if (x->col[x->key[k].col].calc) continue;
+        const brw_node *nd = w->chunk[x->key[k].col]->root;
         if (!nd) { r->size = 1; r->null = YES; r->val = ZERO; r->sv = EMPTY; }
         else if (x->q->flags & BRW_Q_NO_DICT_GROUP) continue;
         else if (nd->enc == BRW_ENC_CONST) { r->size = 1; r->val = &nd->u.cst.bits; r->sv = &nd->u.cst.sv; }
@@ -537,12 +537,13 @@ int brw_x_open_keys(x_worker *w)
     return 0;
 }
 
-void brw_x_read_key(x_worker *w, int k, const x_vec *v, const uint32_t *dim_row, x_raw *raw)
+int brw_x_read_key(x_worker *w, int k, const x_vec *v, const uint32_t *dim_row, x_raw *raw)
 {
     const x_key *key = &w->x->key[k];
     const x_reader *r = &w->reader[k];
     *raw = (x_raw){ 0 };
-    if (key->dim) { raw->code = dim_row; return; }
+    if (key->dim) { raw->code = dim_row; return 0; }
+    if (brw_x_ready(w, key->col, v)) return -1;
     raw->null = w->null[k];
     raw->nnull = r->null ? 0 : brw_x_nulls(w, key->col, v, w->null[k]);
     if (r->size) {
@@ -557,12 +558,13 @@ void brw_x_read_key(x_worker *w, int k, const x_vec *v, const uint32_t *dim_row,
     } else {
         raw->val = brw_x_num(w, key->col, v);
     }
+    return 0;
 }
 
 static int group_vector(x_worker *w, const x_vec *v, const uint32_t *dim_row)
 {
     if (set_aside_if_large(w)) return -1;
-    for (int k = 0; k < w->x->nkeys; k++) brw_x_read_key(w, k, v, dim_row, &w->raw[k]);
+    for (int k = 0; k < w->x->nkeys; k++) if (brw_x_read_key(w, k, v, dim_row, &w->raw[k])) return -1;
     return find_groups(w, w->raw, v->n, w->gid) || brw_x_update(w, v, w->gid) ? -1 : 0;
 }
 
@@ -595,6 +597,7 @@ static uint32_t runs_of_sparse(const brw_node *nd, uint32_t *end, uint64_t *val)
 static bool runs_of(x_worker *w, int k, size_t limit, runs *out, size_t *count)
 {
     static const uint64_t ZERO[1];
+    if (w->x->col[w->x->key[k].col].calc) return false;
     const brw_chunk *c = w->chunk[w->x->key[k].col];
     const x_reader *r = &w->reader[k];
     const brw_node *nd = r->size ? r->codes : c->root;

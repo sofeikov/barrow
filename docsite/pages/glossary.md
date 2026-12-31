@@ -62,6 +62,10 @@ A small and very fast memory inside the processor. It keeps the bytes that were 
 
 The piece in which the processor moves bytes between memory and cache: 64 bytes on most computers, 128 on the Apple M1 Pro. Who reads one byte pays for the whole line. [[ see(1) ]]
 
+### Calculated value
+
+A value that is not in the file, and that a query makes for each row from what is there. Example: the hour of a time. [[ see(7) ]]
+
 ### Cascade
 
 An encoding inside an encoding. Example: a dictionary turns texts into codes, bit-packing makes the codes small, and FSST makes the entries of the dictionary small. [[ see(4) ]]
@@ -200,7 +204,7 @@ The distance from a start, usually in bytes. A column of text has one offset for
 
 ### Optimizer
 
-The part of a database that changes a query into another one with the same answer and less work, before any data is read. DuckDB has one, barrow has none. [[ see(12) ]]
+The part of a database that changes a query into another one with the same answer and less work, before any data is read. DuckDB has one. barrow only knows single rules of this kind, such as that `sum(x + 1)` needs just the sum of `x` and the number of rows. [[ see(12) ]]
 
 ## P to R
 

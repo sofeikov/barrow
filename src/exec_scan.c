@@ -32,8 +32,8 @@ int brw_x_scan_init(x_worker *w)
     for (int c = 0; c < x->ncols; c++) {
         const x_col *col = &x->col[c];
         bool str = col->type->cls == BRW_CLS_STR;
+        if ((!col->codes && !col->values) || col->calc) continue;
         if (col->codes && !(w->full[c].code = brw_alloc_raw(&w->arena, rows * 4))) return -1;
-        if (!col->codes && !col->values) continue;
         if (str && !(w->full[c].str = brw_alloc_raw(&w->arena, rows * sizeof(brw_sv)))) return -1;
         if (!str && !(w->full[c].num = brw_alloc_raw(&w->arena, rows * 8))) return -1;
     }
@@ -84,7 +84,13 @@ static int heap_reset(x_worker *w)
 }
 
 /* The heap is used again for the next vector, and a chunk that is not kept goes with its row group. */
-bool brw_x_str_fades(const x_worker *w, int c) { return w->chunk[c]->root->enc == BRW_ENC_FSST || !w->chunk[c]->kept; }
+bool brw_x_str_fades(const x_worker *w, int c)
+{
+    const x_calc *k = w->x->col[c].calc;
+    if (!k) return w->chunk[c]->root && (w->chunk[c]->root->enc == BRW_ENC_FSST || !w->chunk[c]->kept);
+    for (int i = 0; i < k->n; i++) if (k->step[i].op == BRW_X_COL && k->step[i].form == X_STR && brw_x_str_fades(w, k->step[i].col)) return true;
+    return false;
+}
 
 /* ---- filter ---- */
 
@@ -112,16 +118,20 @@ static int mask_decoded(x_worker *w, const brw_chunk *c, const brw_fpred *p, con
     return 0;
 }
 
+int brw_x_test_rows(x_worker *w, const brw_filter *f, const int *test_col, int test, const uint64_t *sel, uint64_t *out)
+{
+    const brw_fpred *p = &f->test[test];
+    const brw_chunk *c = brw_x_chunk(w, test_col[test]);
+    if (!c) return -1;
+    if (w->x->q->flags & BRW_Q_NO_PUSHDOWN) return mask_decoded(w, c, p, sel, out);
+    brw_chunk_mask(c, p, 0, w->blocks, sel, out);
+    return 0;
+}
+
 static int test_rows(void *ctx, int test, const uint64_t *sel, uint64_t *out)
 {
     x_worker *w = ctx;
-    const x_query *x = w->x;
-    const brw_fpred *p = &x->filter.test[test];
-    const brw_chunk *c = brw_x_chunk(w, x->test_col[test]);
-    if (!c) return -1;
-    if (x->q->flags & BRW_Q_NO_PUSHDOWN) return mask_decoded(w, c, p, sel, out);
-    brw_chunk_mask(c, p, 0, w->blocks, sel, out);
-    return 0;
+    return brw_x_test_rows(w, &w->x->filter, w->x->test_col, test, sel, out);
 }
 
 /* NO_LATE: every column that is read after the filter, decoded before it. */
@@ -129,7 +139,7 @@ static int decode_all(x_worker *w)
 {
     for (int c = 0; c < w->x->ncols; c++) {
         const x_col *col = &w->x->col[c];
-        if (!col->values && !col->codes) continue;
+        if ((!col->values && !col->codes) || col->calc) continue;
         const brw_chunk *ch = brw_x_chunk(w, c);
         if (!ch) return -1;
         const brw_node *nd = ch->root;
@@ -292,8 +302,13 @@ void brw_x_codes(x_worker *w, int c, const x_vec *v, uint32_t *out)
 
 size_t brw_x_nulls(x_worker *w, int c, const x_vec *v, uint16_t *out)
 {
-    const uint64_t *valid = w->chunk[c]->valid;
     size_t n = 0;
+    if (w->x->col[c].calc) {
+        const uint8_t *flag = w->flag[c];
+        for (size_t i = 0; flag && i < v->n; i++) { out[n] = (uint16_t)i; n += flag[i] != 0; }
+        return n;
+    }
+    const uint64_t *valid = w->chunk[c]->valid;
     if (!valid) return 0;
     if (v->idx) {
         for (size_t i = 0; i < v->n; i++) {

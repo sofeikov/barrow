@@ -88,7 +88,10 @@ class Pred(C.Structure):            # brw_pred
 
 
 class Expr(C.Structure):            # brw_expr
-    _fields_ = [("op", C.c_int32), ("col", C.c_int32), ("value", C.c_double), ("i64", C.c_int64)]
+    _fields_ = [
+        ("op", C.c_int32), ("col", C.c_int32), ("value", C.c_double), ("i64", C.c_int64), ("str", Bytes),
+        ("type", C.c_char_p), ("preds", C.POINTER(Pred)), ("npreds", C.c_int32), ("pad", C.c_int32),
+    ]
 
 
 class Agg(C.Structure):             # brw_agg
@@ -96,7 +99,7 @@ class Agg(C.Structure):             # brw_agg
 
 
 class Key(C.Structure):             # brw_key
-    _fields_ = [("dim", C.c_int32), ("col", C.c_int32)]
+    _fields_ = [("dim", C.c_int32), ("col", C.c_int32), ("expr", C.POINTER(Expr)), ("nexpr", C.c_int32), ("pad", C.c_int32)]
 
 
 class Query(C.Structure):           # brw_query
@@ -133,7 +136,7 @@ OP_AND, OP_OR, OP_NOT = range(13, 16)
 MAX_NESTED = 100
 STR_VIEW, STR_UTF8, STR_DICT, STR_AUTO = range(4)
 AGG_COUNT_STAR, AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_AVG, AGG_COUNT_DISTINCT = range(7)
-X_COL, X_CONST, X_ADD, X_SUB, X_MUL, X_DIV, X_DEC = range(7)
+X_COL, X_CONST, X_ADD, X_SUB, X_MUL, X_DIV, X_DEC, X_NULL, X_IDIV, X_MOD, X_MONTHS, X_MONTH_START, X_BYTES, X_CHARS, X_IF, X_STR, X_TYPE = range(17)
 ORDER_DESC, ORDER_NULLS_FIRST = 1, 2
 Q_NO_ZONEMAP, Q_NO_PUSHDOWN, Q_NO_LATE, Q_NO_DICT_GROUP = 1, 2, 4, 8
 

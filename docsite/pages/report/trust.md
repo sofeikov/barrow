@@ -177,7 +177,7 @@ flowchart TD
 
 An oracle has gaps, too. barrow can compare itself with itself, in ways where the answer must not change:
 
-- **Switch an idea off.** `f.query(..., zonemap=False)` reads row groups that the zone maps would skip. `late=False` decodes everything first. There are four such switches ([decision 26](/decisions/#n26)). Each benchmark query runs with each of them off, and once with all of them off. If skipping lost a row, this would show it. The one wrong result that is known from the work on the engine appeared only with two switches off.
+- **Switch an idea off.** `f.query(..., zonemap=False)` reads row groups that the zone maps would skip. `late=False` decodes everything first. There are four such switches ([decision 26](/decisions/#n26)). Each benchmark query runs with each of them off, and once with all of them off. If skipping lost a row, this would show it. The first wrong result that was found in the engine appeared only with two switches off.
 - **Change the number of threads.** One thread and eight must give the same result **to the last bit**, also for sums of floats, and in the same order. (Only a result with more than 16,384 groups and no `order_by` may come in another order.) This is stricter than the comparison with DuckDB. It finds mistakes that show only when two threads meet.
 
 The second rule has a price. One thread must add the floats of a row group in order, even when others are free. [Chapter 8](/report/threads/) explains it.
@@ -208,7 +208,7 @@ The number of tests says little by itself. One of the Python tests may contain h
 
 ## What the reviews found
 
-Tests find what their author thought of. So separate AI agents read the code afterwards, with the task to break it. They found no wrong query result in an undamaged file. They did find real bugs, and these teach more than the tests that passed. The five below are fixed. [The list of fixes](repo:docs/reviews/fixes.md) also has what was left open.
+Tests find what their author thought of. So separate AI agents read the code afterwards, with the task to break it. The first reviews found no wrong query result in an undamaged file. They did find real bugs, and these teach more than the tests that passed. The five below are fixed. [The list of fixes](repo:docs/reviews/fixes.md) also has what was left open. Later, each new part of the engine got reviews of its own before it was added. These did find wrong results, such as rows that got lost between threads. Each of them has a test now.
 
 **1 MB of data became a file of 401 MB.** A null has no value, but it still takes a place in the column. barrow fills this place with the value before it, because repeated numbers compress well ([decision 12](/decisions/#n12)). For text, that rule was a trap. One text of 1 MB, followed by 400 nulls, was stored 401 times. Every test had passed, because every value came back right. Nobody had asked how large the file was. Now a null in such a column stores an empty text, and the file has 1 MB.
 
