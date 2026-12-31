@@ -295,6 +295,15 @@ def test_constants(tmp_path):
     assert [f.scan(where=w).to_arrow().num_rows for w in (col("p") < Fraction(10**400), col("p") > D("1E+400"), col("p") < 1e300, col("p") == D("sNaN"), col("p") == math.nan)] == [3, 0, 3, 0, 0]
 
 
+def test_mean(tmp_path):
+    """The last digit is that of DuckDB, which calculates the mean of a whole table and that of a group in two orders."""
+    for price in ([D("0.05")] + 6 * [D("0.00")], [D("1183506.66")] + 2342 * [D(0)]):
+        prices = pa.table({"price": pa.array(price, pa.decimal128(9, 2)), "k": [1] * len(price)})
+        f = write(tmp_path / "mean.brw", price=prices["price"], k=prices["k"])
+        for text in ("SELECT avg(price) FROM f", "SELECT k, avg(price) FROM f GROUP BY k"):
+            assert bw.sql(text, {"f": f}, engine="barrow") == duckdb.sql(text.replace("FROM f", "FROM prices")).to_arrow_table()
+
+
 def test_join(tmp_path):
     """Equal numbers join, so both sides need the same scale. An integer has the scale 0."""
     keys = [D(1), D(2), None, D(5), D(2)]

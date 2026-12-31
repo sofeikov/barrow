@@ -51,7 +51,7 @@ enum { X_I64, X_F64, X_STR };
 typedef struct {
     int op;                     /* BRW_X_* */
     int col;                    /* of COL, and of BYTES and CHARS when they read a column, or else -1: the index of an x_col;
-                                 * the scale of DEC; of IF: which x_cond, or when `joined`, the x_col that is 1 where the conditions hold;
+                                 * the scale of DEC; of IF: which x_cond, or when `joined`, which x_joined has the conditions;
                                  * of IDIV and MOD: how they round */
     bool joined;                /* of IF: the conditions are on columns of a joined table */
     uint8_t form;               /* of its result. X_I64: int64, X_F64: doubles, X_STR: views */
@@ -145,8 +145,8 @@ typedef struct {
     int tok, null_tok;
 } x_key;
 
-/* A column of a joined table that keys, aggregates or expressions read. The conditions of an IF on such a table are a column too: 1 for the
- * rows that satisfy them, and 0 for others. So they are tested once for each row of that table and not for each row of facts. */
+/* A column of a joined table that keys, aggregates or expressions read. The conditions of an IF on such a table are here
+ * too: they are tested once for each row of that table, and not for each row of facts. */
 typedef struct {
     int table;                  /* which x_dim has it */
     int top;                    /* and which one has it for the rows of facts: see x_dim */
@@ -175,6 +175,7 @@ typedef struct {
     uint64_t **num;             /* values of each x_joined, one of the two, or none when it does not have it */
     brw_sv **str;
     uint8_t **null;             /* NULL when there are none. After a LEFT join, row n is null */
+    uint8_t **holds;            /* 1 for the rows that satisfy the conditions of an x_joined, and 0 for others */
     int64_t min, max;           /* of the join key, when it is a number */
     uint32_t nkeys;             /* different join keys */
     uint32_t *direct;           /* join key - min -> number of the key, or NONE */
@@ -510,8 +511,8 @@ struct x_worker {
 void brw_x_fail(x_query *x);
 /* The index of a column in x->col, or -1. `table` as in brw_key. */
 int brw_x_use_column(x_query *x, int32_t table, int32_t col, const char *what);
-/* The same for conditions on a joined table. */
-int brw_x_use_condition(x_query *x, int32_t table, const brw_pred *in, int n);
+/* The place of conditions on a joined table in x->joined, or -1. */
+int brw_x_find_conditions(const x_query *x, int32_t table, const brw_pred *in, int n);
 /* The smallest and the largest int64 of an x_col in the row groups that are read. False when there is none. */
 bool brw_x_int_range(const x_query *x, int c, int64_t *min, int64_t *max);
 /* int64 and float64, and decimal(38, scale), or NULL. */

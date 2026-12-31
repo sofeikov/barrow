@@ -195,7 +195,7 @@ static int plan_step(planner *p, int i, const brw_expr *given)
         if (given->npreds < 0 || (given->npreds > 0 && !given->preds)) return brw_fail("%s: an IF with a wrong number of conditions", p->what);
         e->i64 = given->col;
         e->joined = given->table != 0;
-        e->col = e->joined ? brw_x_use_condition(p->x, given->table, given->preds, given->npreds) : add_conditions(p, given->preds, given->npreds);
+        e->col = e->joined ? brw_x_find_conditions(p->x, given->table, given->preds, given->npreds) : add_conditions(p, given->preds, given->npreds);
         return e->col < 0 ? -1 : plan_choice(p, i);
     case BRW_X_TYPE: return plan_type(p, i, given->type);
     default:
@@ -516,7 +516,7 @@ void brw_x_use_values(x_query *x, int c)
     const x_calc *k = x->col[c].calc;
     x->col[c].values = true;
     for (int i = 0; k && i < k->n; i++)
-        if (k->step[i].op == BRW_X_COL || k->step[i].joined || ((k->step[i].op == BRW_X_BYTES || k->step[i].op == BRW_X_CHARS) && k->step[i].col >= 0))
+        if (k->step[i].op == BRW_X_COL || ((k->step[i].op == BRW_X_BYTES || k->step[i].op == BRW_X_CHARS) && k->step[i].col >= 0))
             x->col[k->step[i].col].values = true;
 }
 
@@ -1005,13 +1005,16 @@ static operand choose_values(const place *p, const x_step *e, const operand *a, 
     const x_vec *v = p->v;
     size_t n = p->n;
     uint8_t other = e->i64 != 0;                    /* then b is for the rows that satisfy the conditions */
-    const uint64_t *holds = e->joined ? brw_x_num(p->w, e->col, v) : NULL;
     const x_choice *c = e->joined ? NULL : &p->w->choice[e->col];
     if (c && (other ? c->none : c->all)) return only_one(p, e, a, e->up_a, false);
     if (c && (other ? c->all : c->none)) return only_one(p, e, b, e->up_b, true);
     uint8_t first[VEC];
-    if (holds) for (size_t i = 0; i < n; i++) first[i] = (uint8_t)holds[i] ^ other;
-    else if (v->idx) for (size_t i = 0; i < n; i++) first[i] = (c->mask[v->idx[i] / 64] >> (v->idx[i] % 64) & 1) ^ other;
+    if (e->joined) {
+        int table = p->w->x->joined[e->col].top;
+        const uint8_t *holds = p->w->x->dim[table].holds[e->col];
+        const uint32_t *row = p->w->dim_row[table];
+        for (size_t i = 0; i < n; i++) first[i] = holds[row[i]] ^ other;
+    } else if (v->idx) for (size_t i = 0; i < n; i++) first[i] = (c->mask[v->idx[i] / 64] >> (v->idx[i] % 64) & 1) ^ other;
     else for (size_t i = 0; i < n; i++) first[i] = (c->mask[(size_t)v->block * BRW_BLOCK_WORDS + i / 64] >> (i % 64) & 1) ^ other;
     operand r = { 0 };
     if (a->flag || b->flag || (e->form == X_I64 && e->check)) {

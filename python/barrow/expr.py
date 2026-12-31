@@ -408,7 +408,8 @@ class Join:
              has it for NOT IN (SELECT ...): nothing stays when `file` has a null there, and a null goes. If `where` leaves no row
              of `file`, all rows stay
     join     one Join, or a list of them, that are joined to this table. This comes first: what they leave of `file` is joined then.
-             The rows that `file` has after that may need 256 MB. If there are more, query `file` and join the others to it
+             When several matches for each row make `file` longer, its rows may need 256 MB. If they need more, query `file` and join the
+             others to it
 
     The two columns of `on` are integers, decimals with the same digits behind the point, dates, times, booleans or text.
 

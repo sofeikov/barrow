@@ -384,13 +384,13 @@ static int read_own(const loader *l, uint32_t rg, int use, int j, uint64_t **num
     return 0;
 }
 
-/* Which rows of a piece satisfy the conditions of an IF, as a column. */
+/* Which rows of a piece satisfy the conditions of an IF. */
 static int read_condition(const loader *l, uint32_t rg, int worker, int k, int use)
 {
     const x_dim *d = l->d;
     const piece *p = &l->piece[rg];
     const brw_filter *f = &l->x->joined[l->cond[k]].cond;
-    uint64_t *out = d->num[l->cond[k]] + p->at;
+    uint8_t *out = d->holds[l->cond[k]] + p->at;
     brw_arena a = { 0 };
     size_t words = brw_blocks(brw_rg_rows(l->f, rg)) * BRW_BLOCK_WORDS;
     uint64_t *sel = brw_alloc(&a, words * 8), *mask = brw_alloc(&a, words * 8);
@@ -426,6 +426,7 @@ static int read_values(const loader *l, uint32_t rg, int worker)
             if (kid->str[j]) for (uint32_t i = 0; i < p->n; i++) d->str[j][p->at + i] = kid->str[j][row[i]];
             if (kid->num[j]) for (uint32_t i = 0; i < p->n; i++) d->num[j][p->at + i] = kid->num[j][row[i]];
             if (kid->null[j]) for (uint32_t i = 0; i < p->n; i++) d->null[j][p->at + i] = kid->null[j][row[i]];
+            if (kid->holds[j]) for (uint32_t i = 0; i < p->n; i++) d->holds[j][p->at + i] = kid->holds[j][row[i]];
         }
     }
     return 0;
@@ -445,9 +446,9 @@ static int alloc_column(const loader *l, int j, bool nulls)
     x_dim *d = l->d;
     bool left = d->join->kind == BRW_JOIN_LEFT;
     size_t n = (size_t)d->n + 1;
-    if (x->joined[j].col == NONE) {         /* conditions are never null */
-        if (!(d->num[j] = brw_alloc(&x->arena, n * 8))) return -1;
-        d->num[j][d->n] = brw_filter_nulls(&x->joined[j].cond);
+    if (x->joined[j].col == NONE) {
+        if (!(d->holds[j] = brw_alloc_raw(&x->arena, n))) return -1;
+        d->holds[j][d->n] = brw_filter_nulls(&x->joined[j].cond);
         return 0;
     }
     if ((nulls || left) && !(d->null[j] = brw_alloc(&x->arena, n))) return -1;
@@ -468,7 +469,7 @@ static int alloc_columns(const loader *l)
     for (int k = 0; k < l->nconds; k++) if (alloc_column(l, l->cond[k], false)) return -1;
     for (int k = 0; k < l->nkids; k++)
         for (int j = 0; j < l->x->njoined; j++)
-            if ((l->kid[k]->num[j] || l->kid[k]->str[j]) && alloc_column(l, j, l->kid[k]->null[j] != NULL)) return -1;
+            if ((l->kid[k]->num[j] || l->kid[k]->str[j] || l->kid[k]->holds[j]) && alloc_column(l, j, l->kid[k]->null[j] != NULL)) return -1;
     return 0;
 }
 
@@ -864,7 +865,7 @@ static int plan_table(loader *l, bool rows_matter)
     for (int j = 0; j < x->njoined; j++) {
         int t = x->joined[j].table;
         while (t >= 0 && t != me) t = x->dim[t].up;
-        if (t == me) l->width += x->joined[j].type->cls == BRW_CLS_STR ? sizeof(brw_sv) : 8;
+        if (t == me) l->width += x->joined[j].col == NONE ? 1 : x->joined[j].type->cls == BRW_CLS_STR ? sizeof(brw_sv) : 8;
     }
     return 0;
 }
@@ -982,7 +983,8 @@ static int read_table(loader *l, bool rows_matter)
     d->num = brw_alloc(&x->arena, nj * sizeof *d->num);
     d->str = brw_alloc(&x->arena, nj * sizeof *d->str);
     d->null = brw_alloc(&x->arena, nj * sizeof *d->null);
-    if (!d->heap || !d->num || !d->str || !d->null) return -1;
+    d->holds = brw_alloc(&x->arena, nj * sizeof *d->holds);
+    if (!d->heap || !d->num || !d->str || !d->null || !d->holds) return -1;
     if (brw_filter_compile(&d->filter, l->f, d->join->preds, d->join->npreds, &x->arena) || plan_table(l, rows_matter)) return -1;
     if (x->nrgs == 0) return 0;         /* no fact is left that could have a match */
     if (d->up < 0 && look_at_facts(l)) return -1;
@@ -1094,11 +1096,12 @@ int brw_x_join_load(x_query *x)
         for (int i = x->ndims; i-- > 0;)                /* a table comes after the one that it is joined to */
             if (&x->dim[top_of(x, i)] == top[t] && load_table(x, &x->dim[i], rows_matter(x, i))) return -1;
     for (int j = 0; j < x->njoined; j++) set_range(x, j);
-    /* When a fact has several matches in one table, those that have none in another go first. */
+    /* When a fact may have several matches in a table, facts without any there go before others are looked up. Tables with one match at
+     * most come first in the walks, and a filter would only look up the same key twice. */
     bool several = false;
     for (int i = 0; i < x->nwalks; i++) several |= !x->walks[i]->unique;
     for (int i = 0; several && x->nwalks > 1 && i < x->nwalks; i++)
-        if (!x->walks[i]->filters && x->walks[i]->join->kind == BRW_JOIN_INNER && add_filter(x, x->walks[i])) return -1;
+        if (!x->walks[i]->unique && !x->walks[i]->filters && x->walks[i]->join->kind == BRW_JOIN_INNER && add_filter(x, x->walks[i])) return -1;
     sort_filters(x);
     if (x->nwalks) qsort(x->walks, (size_t)x->nwalks, sizeof *x->walks, by_growth);
     return 0;

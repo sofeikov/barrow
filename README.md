@@ -29,7 +29,7 @@ Most systems that read a columnar file first decompress it, then rebuild the val
 2. **The query is translated, not the data.** `city = 'Leeds'` becomes a comparison of small codes that are still packed. Only the rows that pass are turned back into values.
 3. **The ideas are measured.** Most can be switched off one at a time, so there is a number for what they are worth. The losses are in the tables too.
 
-It is a proof of concept, and a system to learn from: about 16,000 lines of C, with a [documentation site](https://sofeikov.github.io/barrow/) that explains all of it from the ground up, with figures that you can play with.
+It is a proof of concept, and a system to learn from: about 17,500 lines of C, with a [documentation site](https://sofeikov.github.io/barrow/) that explains all of it from the ground up, with figures that you can play with.
 
 ## Build & quickstart
 
@@ -159,7 +159,7 @@ An open file is fast because it keeps text dictionaries in memory. [Chapter 9](h
 | **Encodings** | bit-packing with a base for each block, differences, patches for outliers, decimals, common divisors, runs, one frequent value, sorted dictionaries with shared prefixes, FSST for text, zstd on request. They nest, and the writer chooses |
 | **Filters** | comparisons of a column with constants, `between`, `isin`, nulls, *starts with* and *contains*, joined with *and*, *or* and *not* |
 | **Queries** | `count`, `count(distinct)`, `sum`, `avg`, `min`, `max`, `group by` on several keys, `order by` several columns, `limit`. Keys and aggregates can use values that are calculated for each row: arithmetic, parts of dates, `case`, lengths of texts. The first rows in an order, by several columns |
-| **Joins** | any number of tables, also those that are joined to a joined one: `inner`, `left`, `right`, `semi`, `anti`, `in (select …)`, `not in`, `exists`. Each join compares one pair of columns, and all tables but the largest stay in memory |
+| **Joins** | any number of tables, also those that are joined to a joined one: `inner`, `left`, `right`, `semi`, `anti`, `in (select …)`, `not in`, `exists`. Each join compares one pair of columns, and in most joins all tables but the largest stay in memory |
 | **Many files** | files with the same columns are one table, given by a pattern or a list. The zone maps leave out whole files. Rows can be added to a file. With the same options, the result is the file that one write of all rows gives |
 | **SQL** | any `select`, through `bw.sql`. barrow answers what it can, and DuckDB the rest. `bw.dataset` is a table for a connection of DuckDB |
 | **Exchange** | Arrow tables and streams, polars, pandas, DuckDB, without a copy where the layout allows it |
@@ -175,7 +175,7 @@ What the engine does not have: sorted rows without a limit, `having`, conditions
 | **Same results without the tricks** | Each query also runs with each idea switched off, and with 1 and 8 threads. |
 | **Damage is found** | Each chunk and the footer have a checksum. The tests change one byte in every region of a file, and each way to read it gives an error or the right result. |
 | **Memory-safe by test** | The C tests read damaged bytes under AddressSanitizer and UndefinedBehaviorSanitizer. |
-| **Decisions are written down** | [150 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
+| **Decisions are written down** | [148 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
 
 And why not to: AI agents wrote this code and these documents, and no person has reviewed all of it. Do not keep your only copy of any data in a `barrow` file.
 

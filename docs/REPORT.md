@@ -37,7 +37,7 @@ All means of speed-ups are geometric means. These limits belong next to the numb
 | 4. Engine | Pruning, filters on encoded data, late materialization, hash group-by, hash join, threads that share row groups and parts of them | Works, with a small query language |
 | 5. Access | `take` by row number, Arrow C data interface. pyarrow, DuckDB and polars read the results | Works |
 
-AI agents wrote the code. No person has reviewed all of it. The core has about 16,000 lines of C, without the kernels and zstd. A thin Python layer sits on top.
+AI agents wrote the code. No person has reviewed all of it. The core has about 17,500 lines of C, without the kernels and zstd. A thin Python layer sits on top.
 
 ## Queries
 
@@ -379,8 +379,8 @@ Other kinds of joins, on a made-up table of 2 million rows, with 8 threads:
 | groups by a column of a table with 100,000 rows | 4.8 | 50 | 7.9 |
 | the same, with a filter that leaves 1 of 72 of these rows | 1.5 | 15 | 2.8 |
 | a table that is joined to a joined one | 3.2 | 25 | 4.7 |
-| `sum(a.x * b.y)` | 2.3 | 8.5 | 7.9 |
-| `sum(case when b.y = … then a.x end)` | 2.9 | 9.6 | 8.4 |
+| `sum(a.x * b.y)`, by a text of `a` with 500 values | 2.3 | 8.5 | 7.9 |
+| `sum(case when b.y = … then a.x end)`, by the same text | 2.9 | 9.6 | 8.4 |
 | `where x in (select …)` | 1.0 | 4.9 | 2.3 |
 | `where x not in (select …)` | 1.2 | 5.2 | 3.1 |
 | `where exists (…)` | 1.5 | 5.8 | 2.7 |
@@ -523,7 +523,7 @@ One wrong result was found and fixed before the reviews. It appeared only with t
 2. Integer encodings and the sampling encoder.
 3. Filters on encoded data. This idea helps queries most.
 4. Strings and FSST.
-5. The engine. It has about 6,500 lines.
+5. The engine. It has about 7,500 lines.
 
 As a product, I would not start one more general file format. Vortex has similar ideas, and it is an established project. Its files are only 1% to 6% larger here. The part worth keeping is narrower: **a small C library that filters, groups and fetches rows from encoded columns without decoding them.** Other tools could call it.
 

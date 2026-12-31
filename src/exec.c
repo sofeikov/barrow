@@ -130,8 +130,7 @@ static int add_joined(x_query *x, int32_t table, int32_t col, const char *what)
     return 0;
 }
 
-/* The place of conditions on a joined table in x->joined, or -1. */
-static int find_conditions(const x_query *x, int32_t table, const brw_pred *in, int n)
+int brw_x_find_conditions(const x_query *x, int32_t table, const brw_pred *in, int n)
 {
     for (int j = 0; j < x->njoined; j++)
         if (x->joined[j].table == table - 1 && x->joined[j].col == NONE && brw_x_same_conditions(x->q->joins[table - 1].file, in, n, x->joined[j].in, x->joined[j].nin)) return j;
@@ -145,16 +144,8 @@ static int add_conditions_on(x_query *x, int32_t table, const brw_pred *in, int 
     x_joined *c = &x->joined[x->njoined];
     *c = (x_joined){ .table = table - 1, .col = NONE, .type = brw_x_type(x, "b"), .in = in, .nin = n };
     if (!c->type || brw_filter_compile(&c->cond, x->q->joins[table - 1].file, in, n, &x->arena)) return -1;
-    x->njoined += find_conditions(x, table, in, n) < 0;
+    x->njoined += brw_x_find_conditions(x, table, in, n) < 0;
     return 0;
-}
-
-int brw_x_use_condition(x_query *x, int32_t table, const brw_pred *in, int n)
-{
-    int j = find_conditions(x, table, in, n);
-    for (int c = 0; c < x->ncols; c++) if (!x->col[c].calc && x->col[c].joined == j + 1) return c;
-    x->col[x->ncols] = (x_col){ .col = NONE, .joined = j + 1, .type = x->joined[j].type };
-    return x->ncols++;
 }
 
 static int add_joined_of(x_query *x, const brw_expr *e, int n)
@@ -429,7 +420,7 @@ static void count_steps(const brw_expr *e, int n, size_t *cols, int *conds)
 {
     for (int i = 0; e && i < n; i++) {
         bool choice = e[i].op == BRW_X_IF;
-        *cols += 2 + (choice && e[i].npreds > 0 ? (size_t)e[i].npreds : 0);
+        *cols += 1 + (choice && e[i].npreds > 0 ? (size_t)e[i].npreds : 0);
         *conds += choice;
     }
 }
@@ -501,7 +492,11 @@ static bool agg_cell(const x_query *x, const x_agg *a, const x_part *p, size_t g
         *v = brw_f64_bits(a->kind == BRW_AGG_AVG ? d / (double)count : d);
     } else if (op == S_SUM64 || op == S_SUM128) {
         int_sum(x, a, p, g, &sum);
-        if (a->kind == BRW_AGG_AVG) { *v = brw_f64_bits((double)sum / ((double)count * brw_pow10[a->scale])); return true; }
+        if (a->kind == BRW_AGG_AVG) {               /* in the two orders that DuckDB has, for equal last digits */
+            double up = brw_pow10[a->scale];
+            *v = brw_f64_bits(x->nkeys ? (double)sum / ((double)count * up) : (double)sum / up / (double)count);
+            return true;
+        }
         *v = (uint64_t)sum;
         if (a->wide) v[1] = (uint64_t)(sum >> 64);
     } else {

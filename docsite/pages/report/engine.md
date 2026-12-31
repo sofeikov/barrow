@@ -358,7 +358,7 @@ with bw.open("trips.brw") as t, bw.open("zones.brw") as z, bw.open("boroughs.brw
 
 **A star.** A shop has a table of order lines, and each line has the number of a part, a supplier, a customer and a day. A typical question is: how much of the parts in category 12 did suppliers in America sell in each year? Three tables are joined, and most of their work is to say *no*. Of 1,000 order lines, 40 have a part in this category, and 8 of these come from America.
 
-So barrow does not see such a table as something to look up, but as a **filter**, like `quantity < 25`. It makes one bit for each key: 1 for a part in category 12, and 0 for the others. The bits of 200,000 parts have 25 KB, and this fits into the fastest memory of the processor. The table that leaves the fewest rows goes first. Only for the 8 lines that are left does barrow read the price and look up the year.
+So barrow does not see such a table as something to look up, but as a **filter**, like `quantity < 25`. It makes one bit for each key: 1 for a part in category 12, and 0 for the others. The bits of 200,000 parts have 25 KB, and this fits into the fastest memory of the processor. For a key that is a text, the test is a look into the hash table. The table that leaves the fewest rows goes first. Only for the 8 lines that are left does barrow read the price and look up the year.
 
 ```mermaid A star of tables. Each filter reads only the blocks in which the one before has left something.
 flowchart LR

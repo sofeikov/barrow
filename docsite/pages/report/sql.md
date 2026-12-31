@@ -358,7 +358,7 @@ barrow cannot turn a text into capital letters. But it does not have to. The sam
 
 This works for about 50 common functions that barrow does not have, up to regular expressions. All of them always give the same result for the same input. `random()` does not, so it could never be on this list. A function that is not on it goes to DuckDB with the whole query, and so does one like `round(x)` of a column of floats. It pays only when the values repeat. With a different address in every row, there would be as many groups as rows, and nothing would be won. So `bw.sql` looks at the encodings in the file first. The size of a dictionary, for example, tells how many different values there are ([decision 126](/decisions/#n126)).
 
-A join gives a second reason for the same trick. Join 15 million trips with 265 zones, and group by the length of the name of the borough. barrow knows how to calculate a length. But the names are in the small table, and there are only 6 of them. So it makes the groups by name, and DuckDB calculates 6 lengths. barrow does this when one table is at least ten times as large as the other, or when the query calculates something from both.
+A join gives a second reason for the same trick. Join 15 million trips with 265 zones, and group by the length of the name of the borough. barrow knows how to calculate a length. But the names are in the small table, and there are only 6 of them. So it makes the groups by name, and DuckDB calculates 6 lengths. barrow does this when one table has more than ten times the rows of the other. Otherwise it calculates the lengths itself.
 
 ### Making it look the same
 
@@ -451,7 +451,7 @@ con.sql("""
 
 In a test with 2,000,000 rows and 1,999 names, that brought a join from 50 ms down to 5 ([decision 67](/decisions/#n67)). For the 15 million trips and 265 zones it helped less: from 433 to 275 ms on one thread, and from 251 to 45 ms on eight ([report](repo:docs/REPORT.md)). It is a setting for the whole connection, so other queries on it lose the choice as well.
 
-barrow knows the number of rows of its files. So a join of files needs no setting in `bw.sql`: [[ time("taxi7", 1, "sql") ]] and [[ time("taxi7", 8, "sql") ]] for the trips and the zones.
+barrow knows the number of rows of its files. So a join that barrow answers needs no setting in `bw.sql`: [[ time("taxi7", 1, "sql") ]] and [[ time("taxi7", 8, "sql") ]] for the trips and the zones. When `bw.explain` says that DuckDB answers a join, the setting can still help, on a connection of your own.
 
 The table [Which one to use](/start/#which-one-to-use) says when SQL is the right way, and when it is not.
 
