@@ -827,12 +827,13 @@ def test_intervals(tmp_path):
                  "SELECT k, (max(tz) - min(tz) + INTERVAL 25 HOUR)::VARCHAR AS v, (INTERVAL (-1) HOUR)::VARCHAR AS w FROM trips GROUP BY k ORDER BY k"):
         assert data.way(text) == "both"
         data.agree(text)
+    files = barrow.file._paths(str(tmp_path / "trips.brw"))      # with --split there are several, and a new process does not know this
     code = f"""if True:
         import barrow as bw, duckdb, pyarrow as pa
         text = "SELECT max(tz) + INTERVAL 24 HOUR AS a, max(tz) + INTERVAL 1 DAY AS b, (max(tz) + INTERVAL 1 DAY)::VARCHAR AS c FROM trips"
         con = duckdb.connect()
-        con.register("trips", bw.open({str(tmp_path / "trips.brw")!r}).scan().to_arrow())
-        got, want = bw.sql(text, {{"trips": {str(tmp_path / "trips.brw")!r}}}, engine="barrow"), con.sql(text).to_arrow_table()
+        con.register("trips", bw.open({files!r}).scan().to_arrow())
+        got, want = bw.sql(text, {{"trips": bw.open({files!r})}}, engine="barrow"), con.sql(text).to_arrow_table()
         assert got.to_pylist() == want.to_pylist() and got["a"][0].value - got["b"][0].value == 3600 * 10**6, (got, want)"""
     subprocess.run([sys.executable, "-c", code], env={**os.environ, "TZ": "Europe/London", "PYTHONPATH": os.pathsep.join(sys.path)}, check=True)
     for text in ("SELECT max(ts + INTERVAL 25 HOUR), min(ts - INTERVAL '1 day -1 hours'), max(ts + INTERVAL '-1 hour') FROM trips", "SELECT time_bucket(INTERVAL 36 HOUR, ts) AS b, count(*) FROM trips GROUP BY 1 ORDER BY 1",
