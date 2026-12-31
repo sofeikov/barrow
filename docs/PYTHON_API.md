@@ -106,7 +106,7 @@ f.query([bw.count(), bw.sum(col("fare_amount") * 100 + 5)], group_by=[size.alias
 - **Integers and decimals are calculated exactly**, in 64 bits, and floats in `float64`. A value is a `float64` as a whole when it has a float column, a Python `float`, or a division with `/`. So `* 1.0` asks for floats, and `bw.sum(col("x") + 1)` of an integer column is an int64. For decimals, see [below](#decimals).
 - A row that needs more than 64 bits raises `BarrowError`, and so does a cast to a type that is too small. Rows that the filter leaves out do not count, and neither does the value that `when` does not take. `.cast("float64")` or `* 1.0` helps.
 - Times are those that are stored. For a column with a time zone, only UTC works.
-- Columns of joined tables work as well: `bw.sum(col("fare_amount") * zone["factor"])`. But a condition in `when` can only test columns of the queried file.
+- Columns of joined tables work as well: `bw.sum(col("fare_amount") * zone["factor"])`. So do conditions on them: `bw.sum(bw.when(zone["borough"] == "Queens", col("fare_amount")))`. But the columns of one condition must all come from the same file.
 - An expression may keep at most 64 values at once. Only a chain nested to the right gets there: `a - (b - (c - ...))`. More raise `BarrowError`.
 
 ## Decimals
@@ -169,7 +169,7 @@ DuckDB reads the text and makes a plan of it. barrow's own engine answers as muc
 - `threads` is for both engines. 0 takes all performance cores in barrow, and all cores in DuckDB.
 - `engine="barrow"` raises a `BarrowError` with the reason where DuckDB would help. `engine="duckdb"` never asks barrow's engine.
 - The meaning is the one of SQL and DuckDB: `x > 5` finds NaN, which `f.query` does not. `trips` and `TRIPS` are the same name.
-- In joins, barrow reads the largest table row by row and keeps what it needs of the others in memory, whatever their order in the text. When this would be columns of more than 4,000,000 rows, and also more than ten times the rows of the other table, DuckDB answers. This can only happen when the largest table must not come first, as in `small left join large`.
+- In joins, barrow reads the largest table row by row and keeps what it needs of the others in memory, whatever their order in the text. In `small left join large`, it must read the small one row by row. It does so when the large table has at most 1,000,000 rows, or ten times those of the small one. When a condition leaves at most a quarter of the small table, 4,000,000 rows are fine as well. With more, DuckDB answers, if the query needs a column of the large table.
 - Each query has a fixed price for its plan, because DuckDB reads the text. See the [report](REPORT.md#sql) for times. `f.query` does not have it.
 - DuckDB stops with an error in four cases where barrow gives the result. The first is a product of decimals with more digits than its type can hold, which still fits into 64 bits. The second is an error in a row that `filter (where …)` leaves out. The third is a step that overflows in a row whose value is null in the end. The fourth is a change of type for a date or time near the year 294,247 or after it.
 - `bw.sql` has connections of DuckDB of its own. Tables that you create elsewhere are not visible in them. Several threads can call it at the same time. If a program makes new processes with `fork`, the new ones can use it as well.
@@ -296,13 +296,13 @@ f.query(bw.count(), group_by=borough["name"], join=zone)
 | `"not in"` | The same as SQL has it for `NOT IN (SELECT …)`: no row stays when `file` has a null in this column, and a row with a null goes, unless `file` has no rows |
 
 - `zone["borough"]` is a column of the joined file, for `group_by`, aggregates and calculated values. `bw.dim("borough")` is shorter, and works when only one of the joined files has a column of this name. The columns of `"semi"`, `"anti"` and `"not in"` cannot be used.
-- `where` tests rows of the joined file before the join. A condition such as `zone["borough"] == "Queens"` raises `TypeError`: it belongs there.
+- `where` of the `Join` tests rows of the joined file before the join, with `col`. `where` of the query takes only columns of the queried file. `zone["borough"] == "Queens"` is a condition for `when` and `group_by`.
 - What is joined to a joined table comes first. With `bw.Join(zones, …, how="left", join=borough)`, a zone without a borough is no match, and its trips stay with nulls.
 - A null is equal to nothing, not even to another null.
 - The keys may be integers of any two types, decimals with equally many digits behind the point, or text and binary, or two columns of the same kind of time. Both times have a time zone or none has. Which zone does not matter: it changes how a time is shown, not when it is. All other pairs raise `BarrowError`, floats too.
 - **Query the largest file, and join the smaller ones to it.** Its rows are read one after the other. Of the others, the keys and the columns that the query uses stay in memory, for the rows that pass `where`. When few rows of the queried file can count, only rows that can have a match are kept.
 - Each `Join` stands for one use of a table. To join the zones twice, for the start and the end of a trip, make two.
-- A table that is joined to a joined table is merged into it. When its rows make the other one much longer, by several matches for each, this can need too much memory. Then barrow raises `BarrowError`, above 4 times the rows and 4 million more.
+- A table that is joined to a joined table is merged into it. When its rows make the other one much longer, by several matches for each, this can need too much memory. Above 256 MB barrow raises `BarrowError`. Then query that table, and join the others to it.
 
 ## Constants
 

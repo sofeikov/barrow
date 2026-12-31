@@ -165,7 +165,7 @@ An open file is fast because it keeps text dictionaries in memory. [Chapter 9](h
 | **Exchange** | Arrow tables and streams, polars, pandas, DuckDB, without a copy where the layout allows it |
 | **Threads** | row groups are shared, and so are parts of a row group. Every value of a result has the same bits for any number of threads |
 
-What the engine does not have: sorted rows without a limit, `having`, conditions on a calculated value, full joins, and joins on two pairs of columns. DuckDB fills these gaps. What nothing fills: changing or deleting rows, and columns of the types list and struct.
+What the engine does not have: sorted rows without a limit, `having`, conditions on a calculated value or on columns of two tables, full joins, and joins on two pairs of columns. DuckDB fills these gaps. What nothing fills: changing or deleting rows, and columns of the types list and struct.
 
 ## Why trust it
 
@@ -175,7 +175,7 @@ What the engine does not have: sorted rows without a limit, `having`, conditions
 | **Same results without the tricks** | Each query also runs with each idea switched off, and with 1 and 8 threads. |
 | **Damage is found** | Each chunk and the footer have a checksum. The tests change one byte in every region of a file, and each way to read it gives an error or the right result. |
 | **Memory-safe by test** | The C tests read damaged bytes under AddressSanitizer and UndefinedBehaviorSanitizer. |
-| **Decisions are written down** | [148 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
+| **Decisions are written down** | [150 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
 
 And why not to: AI agents wrote this code and these documents, and no person has reviewed all of it. Do not keep your only copy of any data in a `barrow` file.
 

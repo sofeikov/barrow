@@ -350,7 +350,8 @@ typedef struct {
  * Two rows match when `col` of that table equals `key` of this one. These are integers, booleans, decimals of the same scale, times
  * of the same kind and unit, both with a time zone or both without, or strings. A null matches nothing.
  *
- * A table that is joined to a joined one is merged into it. The query fails when the merged rows would need more than 256 MB.
+ * A table that is joined to a joined one is merged into it. The query fails when this repeats its rows so often
+ * that they would need more than 256 MB.
  *
  * Example: orders have the number of a customer, and customers have that of a country. To group orders by the name of the country,
  * joins[0] has the customers with table = 0, and joins[1] the countries with table = 1. */

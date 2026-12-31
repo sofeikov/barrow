@@ -373,6 +373,8 @@ flowchart LR
 
 This idea made the 13 queries of a well-known test for such tables 1.7 times as fast as before ([decision 141](/decisions/#n141)). [Chapter 12](/report/results/#joins-of-several-tables) has the times.
 
+**A condition inside of a sum.** How much of the fares comes from Queens? `sum(case when borough = 'Queens' then fare end)` gives the answer, and here the condition is about a zone and not about a trip. The answer is the same for all trips of one zone. So barrow tests each of the 265 zones once, when it reads them, and writes a 1 or a 0 beside it. For the 15 million trips, this number is one more column of the zones ([decision 149](/decisions/#n149)).
+
 ### Rows without a match
 
 What happens to a trip whose zone is not in the list? There are several good answers, and each one is a kind of join:
@@ -386,7 +388,7 @@ What happens to a trip whose zone is not in the list? There are several good ans
 
 There is a fifth kind, `"not in"`. It is `anti` with the strange rule of SQL for nulls. In SQL, `5 not in (1, 2, null)` is not true, because the null stands for an unknown number, and that might be 5. So a single null in the second table removes every row. barrow has both kinds, because you probably want `anti`, and SQL asks for the other one ([decision 143](/decisions/#n143)).
 
-What a join cannot do: it compares one pair of columns, and they must be equal. There is no full join, which would also keep the zones without a trip. DuckDB does all of these [in SQL](/report/sql/).
+What a join cannot do: it compares one pair of columns, and they must be equal. A condition cannot use columns of two tables, such as `fare > limit_of_zone`. There is no full join, which would also keep the zones without a trip. DuckDB does all of these [in SQL](/report/sql/).
 
 ## The same answer as a database
 

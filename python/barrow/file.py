@@ -221,7 +221,7 @@ class File:
 
     def _column(self, name: str | Joined) -> tuple[int, Type]:
         if isinstance(name, Joined):
-            raise TypeError(f"{name!r} is a column of a joined table. A condition on it goes to `where` of its Join, where it is col({name.name!r})")
+            raise TypeError(f"{name!r} is a column of a joined table, and only those of the queried file can be used here. A condition on it goes to `where` of its Join, where it is col({name.name!r})")
         found = self._columns.get(name)
         if found is None:
             file, index = self._handle(), lib.brw_col_index(self._handle(), _lib.c_text(name))

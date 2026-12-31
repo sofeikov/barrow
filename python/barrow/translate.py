@@ -325,7 +325,12 @@ class _Query:
         return fact
 
     def _leaves_few(self, file: File, where: Condition | None) -> bool:
-        return where is not None and 4 * file.query(expr.count(), where, threads=self.threads).column(0)[0].as_py() <= file.num_rows
+        if where is None:
+            return False
+        try:
+            return 4 * file.query(expr.count(), where, threads=self.threads).column(0)[0].as_py() <= file.num_rows
+        except (BarrowError, TypeError, ValueError, OverflowError) as why:
+            raise Unknown(str(why)) from why
 
     def _run_groups(self, g: "Groups") -> list[pa.ChunkedArray]:
         args = dict(g.arguments)
