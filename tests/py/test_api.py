@@ -4,6 +4,7 @@ import datetime as dt
 import functools
 import gc
 import operator
+import os
 import threading
 import time
 from pathlib import Path
@@ -59,8 +60,17 @@ def test_documentation(tmp_path, monkeypatch):
                      | {"payment_type": ["Cash", "Credit"] * (n // 2), "passenger_count": rng.integers(0, 6, n), "pickup_location_id": rng.integers(1, 4, n)})
     bw.write_table(pa.table({"zone_id": [1, 2, 3], "borough": ["EWR", "Bronx", "Queens"]}), "zones.brw")
     text = (Path(__file__).parents[2] / "docs" / "PYTHON_API.md").read_text()
-    code = text.split("```python\n")[1].split("```")[0].replace("1_000_000", "1_000")
-    exec(code, {"table": table, "zones": bw.open("zones.brw"), "polars": pl, "duckdb": duckdb})
+    examples = [x.split("```")[0].replace("1_000_000", "1_000") for x in text.split("```python\n")[1:]]
+    many, more = [x for x in examples if "2026-*" in x or "`more`" in x]
+    os.mkdir("logs")
+    for name in ("logs/2026-01.brw", "logs/2026-02.brw", "old.brw"):
+        bw.write_table(pa.table({"city": ["Rome", "Oslo"]}), name)
+    exec(examples[0], {"table": table, "zones": bw.open("zones.brw"), "polars": pl, "duckdb": duckdb})
+    names = {"bw": bw, "more": table}
+    exec(many, names)
+    assert names["f"].num_rows == 6 and names["f"].paths == ["old.brw", "logs/2026-01.brw", "logs/2026-02.brw"]
+    exec(more, names)
+    assert bw.open("trips.brw").num_rows == 3 * n
 
 
 def test_file(f, trips, path):

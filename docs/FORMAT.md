@@ -70,6 +70,21 @@ Zone bounds cover the values that are not null:
 - **Floats:** the bits of a float64. NaNs are left out and set flag 2.
 - **Strings:** the first 8 bytes as a big-endian number, padded with zeros. The maximum stands for every string that starts with it. Example: for `["apple", "watermelon"]` the maximum is `"watermel"`, so a search for `"watermelons"` must still read the chunk.
 
+## Adding rows
+
+A file never changes in place. To add rows, a writer makes a new file from the old one:
+
+1. It copies the bytes of all full row groups, from the start of the file to the end of the last chunk that belongs to one of them. The chunks keep their offsets and checksums.
+2. It writes the rows of the last row group again if that one is not full, together with the new rows.
+3. It writes a footer, with the old records for the chunks that it kept, and the tail.
+4. It renames the new file to the name of the old one.
+
+Example: a file of 300,000 rows has three row groups. Two of them are full, and the third has 37,856 rows. With 1,000 new rows, the first two stay, and the third is written again with 38,856.
+
+The version of the new file is not lower than that of the old one. A reader does not see that rows were added.
+
+A table may also have several files with the same columns. The format does not know about that. The reader puts the row groups of the files one after the other. See "Several files as one table" in the [Python interface](PYTHON_API.md).
+
 ## Logical types
 
 The type of a column is its Arrow format string, such as `l` for int64, `tsu:UTC` for a timestamp, or `u` for text. Three classes of values are stored:

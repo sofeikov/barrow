@@ -3,9 +3,9 @@
     python bench/many.py
 
 The table is made up: 200 days of trips, in order of time. "barrow" is bw.sql on the open files, and "barrow, new" opens them
-by a pattern in the query. "duckdb" is DuckDB on zstd Parquet files that are cut in the same way, also by a pattern. It does not have
-to read their footers again. "take" gets 200,000 random rows of two columns. All take 8 threads, and the files are in the page cache. The median of nine rounds counts, and
-the engines take turns.
+by a pattern in the query. "duckdb" is DuckDB on zstd Parquet files that are cut in the same way, also by a pattern. It does not
+have to read their footers again. "take" gets 200,000 random rows of two columns. All take 8 threads, and the files are in the
+page cache. The median of nine rounds counts, and the engines take turns.
 
 For new rows there are three ways: append_table, a file of their own, and a new file of all rows.
 """

@@ -308,6 +308,41 @@ Median ms for 1 / 100 / 10,000 random rows of 4 columns.
 
 The fast "open file" rows have a price: barrow keeps 97 MB of decompressed ClickBench data in memory. With the present default it is more, because a dictionary without zstd gets room for 8 times its compressed size. With a new handle, Vortex wins in all three ClickBench cases, and Lance wins for 1 and 100 rows.
 
+## Many files and new rows
+
+`bw.open("logs/*.brw")` opens many files as one table, and `bw.append_table` adds rows to a file. This test has a made-up table of 4,000,000 rows, 200 days of trips in the order of time. It is cut into 1, 4, 200 and 2,000 files. Each engine takes 8 threads, the files are in memory, and the median of nine rounds counts.
+
+| ms, 8 threads | 1 file: open | new | DuckDB | 200 files: open | new | DuckDB | 2,000 files: open | new | DuckDB |
+|---|---|---|---|---|---|---|---|---|---|
+| `sum(fare)` by a text with 500 values | 2.3 | 3.5 | 7.6 | 2.9 | 7.6 | 17.9 | 13.6 | 48 | 123 |
+| count and average by a number, with a filter | 2.2 | 3.8 | 18.0 | 2.6 | 7.6 | 27 | 7.0 | 42 | 134 |
+| `sum(fare)` of one day | 0.5 | 1.0 | 1.8 | 0.5 | 4.8 | 12.6 | 1.2 | 33 | 109 |
+| `count(distinct id)`, all different | 23 | 23 | 38 | 29 | 33 | 44 | 30 | 63 | 138 |
+| the ten dearest trips | 0.9 | 1.8 | 8.9 | 0.8 | 4.7 | 17.2 | 1.6 | 33 | 125 |
+| 12,000 rows by a filter | 1.5 | 3.3 | 25 | 2.4 | 7.8 | 34 | 8.0 | 47 | 149 |
+
+- **"open"** is `bw.sql` on a table that is open already. **"new"** has the pattern in the query, so it opens all files each time. **DuckDB** reads zstd Parquet files that are cut in the same way, also by a pattern, and keeps their footers in memory.
+- **With the pattern in the query, barrow is 1.3x to 7.5x as fast as DuckDB on Parquet** in this test. DuckDB's times include the planning of its SQL, and so do those of barrow.
+- **The number of files costs little until it is large.** To open one file takes 0.1 ms, 200 files 3.2 ms, and 2,000 files 31 ms. With 2,000 files, a row group has only 2,000 rows, and each needs a look at its own dictionaries. So the first query takes six times as long as on one file, also on an open table.
+- **Files that cannot have matching rows cost nothing but their footers.** One day is in 10 of the 2,000 files. The sum takes 1.2 ms on the open table, and 33 ms with the opening.
+- **2,000 files are larger than one.** They have 43 MB and one file has 37, because each has its own dictionaries. zstd Parquet has 70 and 60 MB.
+- **On the x86-64 desktop, DuckDB counts different values faster.** `count(distinct id)` takes 71 to 91 ms in barrow and 27 to 59 in DuckDB. The other five queries take DuckDB 1.0x to 8.2x as long.
+
+New rows for the file with all 4,000,000 rows, in ms on the M1 Pro with APFS:
+
+| New rows | `append_table` | a file of their own | all rows again |
+|---|---|---|---|
+| 1 | 5.1 | 0.6 | 117 |
+| 1,000 | 5.2 | 1.1 | 120 |
+| 100,000 | 8.3 | 3.6 | 149 |
+| 1,000,000 | 35 | 30 | 150 |
+
+- **To add rows costs one row group at least.** Its rows are read back, encoded again and written. The other 30 row groups stay as they are.
+- **A file of its own is cheaper for few rows.** But then the table has one more file to open.
+- On a file system that cannot share the bytes of two files, such as ext4, a copy of the old bytes comes on top. On the x86-64 desktop with ext4 it was 19 ms for 1,000 rows, against 0.7 for a file of their own and 100 for all rows again.
+
+`bench/many.py` measures this, and `bench/results/many.json` has all numbers.
+
 ## On x86-64
 
 All tables above are from the Apple M1 Pro. The same scripts ran on an x86-64 desktop with AVX2 and Linux, with the same versions of all programs. Other programs used little of it. These runs are older than two changes: the default for long text was `text="auto"` (203 MB for ClickBench), and barrow did not compare checksums. They could not be repeated, because the computer was not reachable. So do not compare these numbers directly with the tables above. With checksums, the means of all 33 were 1.8x and 1.5x: see "What checksums cost". New file handle, against DuckDB's own file:
@@ -425,6 +460,8 @@ One wrong result was found and fixed before the reviews. It appeared only with t
 - **Parallel work:** all 42 queries together get 4.9x faster with 8 threads, with a new handle and with an open file. DuckDB gets 4.7x. One thread adds sums of floats in a row group, so that results do not depend on the threads. Queries with very many groups gain little.
 - **Order of groups:** without `order_by` and `limit`, up to 16,384 groups go by their keys, on any number of threads. The sort makes a query with 3,000 to 16,384 groups 9% to 70% slower on 8 threads, by up to 1 ms.
 - **Memory:** queries keep decompressed chunks until the file is closed or `drop_cache()` is called. After all benchmark queries that is 442 MB with `text="auto"`, against 766 MB in DuckDB. Without zstd it was 884 MB in an older version. About half of that is reserved and never filled. Only the rows of zstd text have a limit (256 MB). Dictionaries have none.
+- **Many files:** their columns must be equal in number, names, order and types. There is no column with the name of the file.
+- **New rows:** rows can be added, but not changed or deleted. Each `append_table` writes the last row group again, so a few rows cost as much as up to 131,072.
 - **Small text chunks** are written slower than pyarrow writes them.
 - **Hostile data:** the hash tables of groups and joins have no guard against chosen keys.
 
@@ -451,7 +488,7 @@ In order of value:
 ## Where things are
 
 - [README](../README.md): build and use.
-- [DECISIONS.md](DECISIONS.md): 126 decisions with reasons.
+- [DECISIONS.md](DECISIONS.md): 138 decisions with reasons.
 - [FORMAT.md](FORMAT.md): the file format.
 - [reviews/](reviews): the full review reports and the list of fixes.
 - `bench/`: all scripts. `bench/results/`: the raw numbers, with those of the x86-64 desktop in `x86-64/`. The files `*_checked.json` are with checksums. `bench/summary.py` computes the means.

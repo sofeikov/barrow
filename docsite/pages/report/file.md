@@ -228,6 +228,31 @@ So under the real name there is always a complete file: the old one until the la
 
 One thing is *not* promised. The system writes files to the disk when it finds the time, some seconds later. A program can insist on it with a call named `fsync`. barrow does not do that, because small files would take much longer to write ([decision 27](/decisions/#n27)). If the power fails right after writing, the new file may be damaged. The checksums tell you so when you read it, but they do not bring the data back.
 
+## More rows
+
+All row groups but the last are full, and the whole arithmetic of this chapter needs that. So what happens when a table with 300,000 rows gets 1,000 more? Its third row group has 37,856 rows, and the new ones must fill it up first.
+
+`bw.append_table(more, "trips.brw")` makes a new file, by the same trick as above. It keeps the bytes of the two full row groups. It reads the 37,856 rows of the last one back, and writes them again together with the new rows. Then come the footer and the tail, and the rename. The result has the same bytes as a file that was written with all 301,000 rows at once.
+
+But is it not slow to copy a large file for a few rows? The file systems of the Mac (APFS), and some of Linux (XFS and Btrfs), can make a copy without copying. The new file gets a list of the same places on the disk. Only what is written later gets a place of its own. For a file with 4,000,000 rows, 1,000 new rows took [[ data.many.new["1000"].append_table | ms ]] on the Mac, and to write all rows again [[ data.many.new["1000"]["all rows again"] | ms ]]. On ext4, the usual file system of Linux, barrow has to copy the bytes.
+
+Two programs may add rows to one file at the same time. If both started from the same old file, the rows of one of them would be lost. So the second waits until the first is done, and then starts from its result ([decision 135](/decisions/#n135)).
+
+## Many files, one table
+
+Often there is one file for each day or month. `bw.open("logs/*.brw")` opens them all as one table. No file knows about the others. The reader puts their row groups into one list, one file after the other:
+
+| Row group of the table | File | Row group in this file | First row |
+|---|---|---|---|
+| 0 | `monday.brw` | 0 | 0 |
+| 1 | `monday.brw` | 1 | 131,072 |
+| 2 | `tuesday.brw` | 0 | 200,000 |
+| 3 | `wednesday.brw` | 0 | 290,000 |
+
+The rest of the engine does not change. It asks for a column in a row group, and this list says where that is. But one piece of arithmetic is lost. Row 200,000 is in row group 2, and no division tells you that, because the last row group of Monday is short. So barrow searches in the column "First row" instead ([decision 130](/decisions/#n130)).
+
+A file costs time even if a question does not need its rows, because its footer has to be read and checked. In a test with 4,000,000 rows, all in memory, opening them took [[ data.many.files["1"].open | ms ]] as one file, [[ data.many.files["200"].open | ms ]] as 200 files, and [[ data.many.files["2000"].open | ms ]] as 2,000. A file for each day is fine. A file for each minute is not.
+
 ::: aside Three versions
 The number after `BRW1` is 1 for most files. It is 2 when a chunk has text that is compressed with zstd, which happens only when you ask for it. It is 3 when the table has a column of decimals, or one of Arrow's type `null`, which can hold nothing but nulls. The layout is the same in all of them. A reader that is too old can then say “this file is too new for me”, and need not guess why the bytes make no sense (decisions [47](/decisions/#n47) and [91](/decisions/#n91)).
 :::

@@ -364,12 +364,64 @@ polars gets a *lazy frame*: a query that runs only when you call `collect`. Its 
 
 [Chapter 10](/report/sql/) shows who does what.
 
+## More files, and more rows
+
+Data often arrives in portions. There are two ways to add one. The first is one more file. Here are the trips in one file for each month, and then all of them as one table:
+
+```python
+import datetime as dt
+import os
+
+os.makedirs("logs", exist_ok=True)
+starts = [dt.datetime(2024, month, 1) for month in (1, 2, 3, 4)]
+for first, end in zip(starts, starts[1:]):
+    month = f.scan(where=(col("pickup") >= first) & (col("pickup") < end))
+    bw.write_table(month, f"logs/{first:%Y-%m}.brw")
+
+logs = bw.open("logs/*.brw")
+logs
+```
+
+```text
+<barrow.File 'logs/*.brw': 3 files, 1,000,000 rows,
+ 7 columns, 9 row groups>
+```
+
+A pattern stands for all files that match, sorted by their names. Everything on this page works on such a table. SQL takes a pattern in place of a file:
+
+```python
+bw.sql("""
+    select count(*) as trips from 'logs/*.brw'
+    where pickup >= '2024-03-20'
+""").to_pylist()
+```
+
+```text
+[{'trips': 122255}]
+```
+
+barrow does not read the trips of January and February for this. The latest `pickup` in each of these files is too early. All files must have the same columns, with the same names, order and types.
+
+The second way is to add rows to a file:
+
+```python
+bw.append_table(f.take(range(1000)), "logs/2024-03.brw")
+logs.num_rows, bw.open("logs/*.brw").num_rows
+```
+
+```text
+(1000000, 1001000)
+```
+
+A table that is open keeps the rows that it had. Open it again to see the new ones. `append_table` writes only the last row group again. So it takes a few milliseconds, also for a large file, on a disk where two files can share their bytes ([chapter 2](/report/file/#more-rows)). When you have only a few rows at a time, collect some first, or give each portion a file of its own.
+
 ## Which one to use
 
 | If you want to ... | use ... |
 |---|---|
 | count, count different values, add up or average, by group, with simple conditions | `f.query`. It is the fastest way |
 | ask the same in SQL, or use `having`, `median`, windows, or any other SQL | `bw.sql`. It takes about a millisecond more than `f.query` where barrow answers, because DuckDB reads the text first |
+| ask many files at once | a pattern: `bw.open("logs/*.brw")`, and `from 'logs/*.brw'` in SQL |
 | join two files on one key | `bw.sql`, or `f.query` with `bw.Join` |
 | use a file next to other tables in DuckDB | `bw.dataset` on your connection. Joins can be [very slow](/report/sql/#joins-or-what-happens-when-nobody-knows-the-size) there |
 | work with polars expressions | `bw.scan_polars` |
@@ -440,14 +492,14 @@ BarrowError: bad.brw: column 6 'address', row group 3:
 the bytes do not match their checksum
 ```
 
-**A file never changes.** To add rows or correct a value, write a new file.
+**Rows cannot be changed or deleted.** To correct a value, write a new file. To add rows, use `bw.append_table`.
 
 ## What it is for, and what it is not for
 
-barrow is a proof of concept, and a system to learn from. It is good for trying out ideas about storage and queries, and for asking many questions of a table that does not change. It is tested with care ([chapter 11](/report/trust/)). But nothing is released yet, and nobody has promised that a later version will read the files of today.
+barrow is a proof of concept, and a system to learn from. It is good for trying out ideas about storage and queries, and for asking many questions of a table that only grows. It is tested with care ([chapter 11](/report/trust/)). But nothing is released yet, and nobody has promised that a later version will read the files of today.
 
 ::: warning Keep your originals
-Do not let a barrow file be the only copy of data that you need. It has no transactions, no encryption, no tables of many files, and only C and Python can read it. For data that has to last or that others must read, use Parquet. For a database, use a database.
+Do not let a barrow file be the only copy of data that you need. It has no transactions, no encryption, and only C and Python can read it. For data that has to last or that others must read, use Parquet. For a database, use a database.
 :::
 
 Every function, option and error is in the [Python interface](/api/). If you wonder why a million payment types fit into 252,400 bytes and can be searched there, start with [chapter 1](/report/columns/).
