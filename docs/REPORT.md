@@ -406,7 +406,7 @@ For the encoder, the table shows how much a file grows without one encoding. The
 - One search kept all decompressed text in memory: 421 MB for a file of 102 MB. Now a file keeps at most 256 MB.
 - Short queries on small files had become slower, because too many threads were woken.
 
-One wrong result was found and fixed before the reviews. It appeared only with two of the test switches off.
+One wrong result was found and fixed before the reviews. It appeared only with two of the test switches off. Later, each new part of the engine got reviews of its own before it was added. These did find wrong results in the new parts, all fixed before the merge, and each has a test.
 
 **Earlier claims were too good.** The first table said that barrow beats DuckDB on every query, but its list held only queries that suited it. The draft of this report kept ClickBench Q29 out of the main list, and barrow loses that query by 5x.
 

@@ -317,10 +317,10 @@ def test_constants_with_nanoseconds(tmp_path):
             chosen = pickle.loads(pickle.dumps(when(col("i") > 2, x).otherwise(col(name))))
             got = f.query(bw.max(chosen).alias("v"), group_by="i", order_by="i")["v"]
             assert got.type == x.type and got.cast(pa.int64()).to_pylist() == [x.value if i > 2 else v for i, v in enumerate(values.to_pylist())]
-            assert f.query(bw.max(when(col("i") > 2, x))).column(0)[0].cast(x.type) == x
+            assert f.query(bw.max(when(col("i") > 2, x))).column(0)[0] == x           # the type does not depend on the value
         z, t = (pa.scalar(1).cast(f.schema.field(x).type) for x in "zt")
         for name, x in (("z", t), ("t", z), ("i", z), ("i", t), ("z", pa.scalar(1).cast(pa.timestamp("ns")))):
-            with pytest.raises((TypeError, ValueError), match=f"column '{name}'"):
+            with pytest.raises((TypeError, ValueError), match=f"column '{name}'.*(1 ns as |datetime64)"):
                 rows(col(name) == x)
         with pytest.raises(TypeError, match="an expression has columns and numbers"):
             col("i") + z

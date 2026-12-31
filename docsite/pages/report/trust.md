@@ -177,7 +177,7 @@ flowchart TD
 
 An oracle has gaps, too. barrow can compare itself with itself, in ways where the answer must not change:
 
-- **Switch an idea off.** `f.query(..., zonemap=False)` reads row groups that the zone maps would skip. `late=False` decodes everything first. There are four such switches ([decision 26](/decisions/#n26)). Each benchmark query runs with each of them off, and once with all of them off. If skipping lost a row, this would show it. The one wrong result that is known from the work on the engine appeared only with two switches off.
+- **Switch an idea off.** `f.query(..., zonemap=False)` reads row groups that the zone maps would skip. `late=False` decodes everything first. There are four such switches ([decision 26](/decisions/#n26)). Each benchmark query runs with each of them off, and once with all of them off. If skipping lost a row, this would show it. The first wrong result that was found in the engine appeared only with two switches off.
 - **Change the number of threads.** One thread and eight must give the same result **to the last bit**, also for sums of floats, and in the same order. (Only a result with more than 16,384 groups and no `order_by` may come in another order.) This is stricter than the comparison with DuckDB. It finds mistakes that show only when two threads meet.
 
 The second rule has a price. One thread must add the floats of a row group in order, even when others are free. [Chapter 8](/report/threads/) explains it.

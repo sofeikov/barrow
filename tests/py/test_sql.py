@@ -898,6 +898,12 @@ def test_deep_conditions(both):
                 with pytest.raises(bw.BarrowError, match="more than 100 deep"):
                     bw.sql(text, both.files, engine="barrow")
                 assert "more than 100 deep" in bw.explain(text, both.files)
+    where = "x > 0.5"           # that is NOT (x <= 0.5) here, and a NOT is no level
+    for i in range(99):
+        where = f"({where} {('OR', 'AND')[i % 2]} i <> {i + 100})"
+    for text in (f"SELECT k FROM trips WHERE {where}", f"SELECT k, count(*) FROM trips WHERE {where} GROUP BY k"):
+        assert both.way(text) == "barrow"
+        both.agree(text, False, engine="barrow")
 
 
 def test_keys_of_the_smaller_table(both):
@@ -911,6 +917,19 @@ def test_keys_of_the_smaller_table(both):
     for keys in ("length(z.name)", "hour(t.ts)", "length(z.name), hour(t.ts)"):         # with an aggregate of the smaller table
         both.agree(f"SELECT {keys}, sum(z.w) AS v {join} GROUP BY ALL", False)
         both.agree(f"SELECT {keys}, count(DISTINCT t.g) AS v {join} GROUP BY ALL", False)
+
+
+def test_keys_of_a_table_that_is_hardly_smaller(tmp_path):
+    """Then barrow reads this one row by row and needs no help, unless something is calculated from the other one too."""
+    n = 3000
+    bw.write_table(pa.table({"k": np.arange(n) % 100, "a": np.arange(n) % 7}), tmp_path / "t.brw")
+    for rows, way in ((n - 1, "barrow answers it."), (n // 10, "barrow answers it."), (n // 10 - 1, "barrow makes the groups")):
+        bw.write_table(pa.table({"k": np.arange(rows), "name": [f"{'x' * (i % 5)}" for i in range(rows)]}), tmp_path / "s.brw")
+        files = {x: tmp_path / f"{x}.brw" for x in "ts"}
+        for text, said in (("SELECT length(s.name) AS v, count(*) AS n FROM t JOIN s ON t.k = s.k GROUP BY 1 ORDER BY 1", way),
+                           ("SELECT length(s.name) AS v, sum(t.a) AS n FROM t JOIN s ON t.k = s.k GROUP BY 1 ORDER BY 1", "barrow makes the groups")):
+            assert bw.explain(text, files).startswith(said), (rows, text)
+            assert bw.sql(text, files) == bw.sql(text, files, engine="duckdb")
 
 
 def test_keys_that_nobody_sees(both):

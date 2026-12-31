@@ -163,13 +163,16 @@ class Nanoseconds:
     value: int
     type: pa.DataType
 
+    def __repr__(self) -> str:          # that of pyarrow raises an error for some of them
+        return f"{self.value} ns as {self.type}"
+
 
 def _of_arrow(value: pa.Scalar):
     t = value.type
     if not value.is_valid or getattr(t, "unit", None) != "ns":
         return value.as_py()
     if getattr(t, "tz", None) or pa.types.is_time(t):
-        return Nanoseconds(value.value, t) if value.value % 1000 else value.as_py()
+        return Nanoseconds(value.value, t)
     return (np.timedelta64 if pa.types.is_duration(t) else np.datetime64)(value.value, "ns")
 
 

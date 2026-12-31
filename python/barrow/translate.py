@@ -662,11 +662,11 @@ def _compare(x: Ref, op: str, value) -> Condition:
 
 
 def _levels(c: Condition) -> int:
-    """How deep AND, OR and NOT are nested in it."""
+    """How deep AND and OR are nested in it, as the engine counts it: a NOT is no level."""
     levels = []
-    for name, _, n in c.steps:
-        inner = [levels.pop() for _ in range(n)] if name is None else [-1]
-        levels.append(max(inner, default=0) + 1)
+    for name, op, n in c.steps:
+        inner = [levels.pop() for _ in range(n)] if name is None else []
+        levels.append(max(inner, default=0) + (name is None and op != _lib.OP_NOT))
     return levels[0]
 
 
@@ -1060,7 +1060,10 @@ class _Translation:
             raise Unknown("groups of groups")
         _unsorted(r, "groups of")
         sizes = [self.query.tables[name].file.num_rows for name in r.tables]
-        small = {side for side, n in enumerate(sizes) if n < max(sizes)}
+        needed = {x.side for e in [*aggs, *(k for k in given if isinstance(k, Call))] for x in _refs(e)}
+        # When nothing is calculated from the larger table, the engine can also read the smaller one row by row. That is as fast if it is not so small.
+        times = 1 if any(sizes[side] == max(sizes) for side in needed) else 10
+        small = {side for side, n in enumerate(sizes) if n * times < max(sizes)}
         if small and not any(x.side in small for a in aggs for x in _refs(a)) and any(x.side in small for k in given if isinstance(k, Call) for x in _refs(k)):
             try:
                 return self._grouped(r, given, aggs, small)
@@ -1070,7 +1073,7 @@ class _Translation:
 
     def _grouped(self, r: Rows, given: list, aggs: list[Call], small: set[int]) -> Groups:
         """Groups by columns and by values that barrow calculates for each row. A key that is made of other keys, such as x - 1 next to x,
-        is computed later. So is a key that uses a column of a table in `small`: its rows are fewer than those that find a partner in it."""
+        is computed later. So is a key that uses a column of a table in `small`: most likely it has fewer rows than the join gives."""
         keys, columns, parts, reason = [], [k for k in given if isinstance(k, Ref)], [], None
         for k in given:
             if isinstance(k, Hidden):
