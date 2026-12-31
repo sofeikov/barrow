@@ -343,6 +343,20 @@ New rows for the file with all 4,000,000 rows, in ms on the M1 Pro with APFS:
 
 `bench/many.py` measures this, and `bench/results/many.json` has all numbers.
 
+## Joins of several tables
+
+The [Star Schema Benchmark](https://www.cs.umb.edu/~poneil/StarSchemaB.PDF) has 13 queries. Each joins a table of 6 million order lines with one to four smaller tables: days, customers, suppliers and parts. `bench/ssb.py` makes the data itself, after the published description. So these are not the rows of the official generator, and the times cannot be compared with published ones. "barrow" is `bw.sql` on open files. DuckDB answers the same text, once on tables of its own in memory, and once on zstd Parquet files. All take 8 threads and give the same answers. The median of nine rounds counts, in ms:
+
+@table@
+
+@points@
+
+Other kinds of joins, on a made-up table of 2 million rows, with 8 threads:
+
+@kinds@
+
+`bench/ssb.py` measures the first table, and `bench/results/ssb.json` has its numbers. The second one is from single tries during the work.
+
 ## On x86-64
 
 All tables above are from the Apple M1 Pro. The same scripts ran on an x86-64 desktop with AVX2 and Linux, with the same versions of all programs. Other programs used little of it. The runs in this section are older than two changes: the default for long text was `text="auto"` (203 MB for ClickBench), and barrow did not compare checksums. They were not repeated. Only `bench/many.py` ran there with the present version. So do not compare these numbers directly with the tables above. With checksums, the means of all 33 were 1.8x and 1.5x: see "What checksums cost". New file handle, against DuckDB's own file:
@@ -454,7 +468,7 @@ One wrong result was found and fixed before the reviews. It appeared only with t
 ### Known limits
 
 - **Damage after the check is not noticed.** An open file checks each chunk once. When another program changes the file after that, a result can be wrong without an error.
-- **Queries:** no `having` or `offset`, no conditions on a calculated value, and no comparison of two columns. Sorted rows need a limit: `f.top` keeps the first `n`, and sorts them on one thread. A query has at most one inner join on one key.
+- **Queries:** no `having` or `offset`, no conditions on a calculated value, and no comparison of two columns. Sorted rows need a limit: `f.top` keeps the first `n`, and sorts them on one thread. A join compares one pair of columns. There are no full joins, and `where` cannot compare columns of two tables.
 - **Types:** list and struct columns are refused. A decimal must fit into 64 bits without its point, so it may have 18 digits.
 - **Different from DuckDB:** `x > 5` does not find NaN, and a sum of integers beyond 64 bits is an error.
 - **Parallel work:** all 42 queries together get 4.9x faster with 8 threads, with a new handle and with an open file. DuckDB gets 4.7x. One thread adds sums of floats in a row group, so that results do not depend on the threads. Queries with very many groups gain little.
@@ -488,7 +502,7 @@ In order of value:
 ## Where things are
 
 - [README](../README.md): build and use.
-- [DECISIONS.md](DECISIONS.md): 137 decisions with reasons.
+- [DECISIONS.md](DECISIONS.md): 148 decisions with reasons.
 - [FORMAT.md](FORMAT.md): the file format.
 - [reviews/](reviews): the full review reports and the list of fixes.
 - `bench/`: all scripts. `bench/results/`: the raw numbers, with those of the x86-64 desktop in `x86-64/`. The files `*_checked.json` are with checksums. `bench/summary.py` computes the means.

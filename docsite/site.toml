@@ -87,7 +87,7 @@ path = "report/engine"
 source = "report/engine.md"
 title = "Grouping, adding up and joining"
 label = "Groups and joins"
-summary = "What happens to the rows that pass a filter: groups that use dictionary codes as array positions, sums over whole runs, hash tables for the rest, and one join."
+summary = "What happens to the rows that pass a filter: groups that use dictionary codes as array positions, sums over whole runs, hash tables for the rest, and joins of several tables."
 layout = "report"
 
 [[page]]

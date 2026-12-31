@@ -331,7 +331,62 @@ flowchart TB
 
 Two keys can have the same bit. Then a row stays that nobody needs. This costs a little time, but the result is right, because step 2 still compares the keys. The opposite never happens: a key that is needed always finds its bit set. For a join of 2,000,000 rows with 2,000,000 rows and a filter that leaves few, the time went from 32 to 8 ms ([decision 29](/decisions/#n29)).
 
-A query of barrow can have one inner join with one pair of keys. The joined table is always the one that is kept in memory. barrow does not choose between the two tables, so give it the smaller one. It has no outer joins and no join of three tables.
+The joined table is always the one that is kept in memory. `f.query` does not choose between the two tables, so give it the smaller one. `bw.sql` knows how many rows both have, and chooses by itself.
+
+### More than two tables
+
+Real data often has more than one small table. There are two shapes, and barrow treats them in different ways.
+
+**A chain.** A trip has a zone, the zone has a borough, and a third table tells how many people live in a borough. It would be a waste to look up two tables for each trip. The borough of a zone is always the same one. So barrow joins the two small tables first. The result is a list of zones that know the people of their borough, and the trips have only one table to look at:
+
+```python
+boroughs = pa.table({
+    "name": ["Manhattan", "Queens"],
+    "people": [1_600_000, 2_300_000],
+})
+bw.write_table(boroughs, "boroughs.brw")
+
+with bw.open("trips.brw") as t, bw.open("zones.brw") as z, bw.open("boroughs.brw") as b:
+    borough = bw.Join(b, on=("borough", "name"))
+    zone = bw.Join(z, on=("zone", "zone_id"), join=borough)
+    print(t.query(bw.count(), group_by=borough["people"], join=zone).to_pylist())
+```
+
+```text
+[{'people': 1600000, 'count': 3}, {'people': 2300000, 'count': 3}]
+```
+
+**A star.** A shop has a table of order lines, and each line has the number of a part, a supplier, a customer and a day. A typical question is: how much of the parts in category 12 did suppliers in America sell in each year? Three tables are joined, and most of their work is to say *no*. Of 1,000 order lines, 40 have a part in this category, and 8 of these come from America.
+
+So barrow does not see such a table as something to look up, but as a **filter**, like `quantity < 25`. It makes one bit for each key: 1 for a part in category 12, and 0 for the others. The bits of 200,000 parts have 25 KB, and this fits into the fastest memory of the processor. The table that leaves the fewest rows goes first. Only for the 8 lines that are left does barrow read the price and look up the year.
+
+```mermaid A star of tables. Each filter reads only the blocks in which the one before has left something.
+flowchart LR
+    A["1,000<br>order lines"] --> P["parts:<br>is my bit set?"]
+    P -- "40" --> S["suppliers:<br>is my bit set?"]
+    S -- "8" --> D["days:<br>look up the year"]
+    D --> G["add up<br>by year"]
+    class P hot
+    class S hot
+    class G good
+```
+
+This idea made the 13 queries of a well-known test for such tables 1.7 times as fast as before ([decision 141](/decisions/#n141)). [Chapter 12](/report/results/#joins-of-several-tables) has the times.
+
+### Rows without a match
+
+What happens to a trip whose zone is not in the list? There are several good answers, and each one is a kind of join:
+
+| `how` | A trip with a match | A trip without one | Example of a question |
+|---|---|---|---|
+| `"inner"` | stays, once for each match | goes | trips for each borough |
+| `"left"` | stays, once for each match | stays, with nulls for the columns of the zone | the same, and how many trips have no borough? |
+| `"semi"` | stays, once | goes | trips that begin in one of these zones |
+| `"anti"` | goes | stays | trips whose zone nobody knows |
+
+There is a fifth kind, `"not in"`. It is `anti` with the strange rule of SQL for nulls. In SQL, `5 not in (1, 2, null)` is not true, because the null stands for an unknown number, and that might be 5. So a single null in the second table removes every row. barrow has both kinds, because you probably want `anti`, and SQL asks for the other one ([decision 143](/decisions/#n143)).
+
+What a join cannot do: it compares one pair of columns, and they must be equal. There is no full join, which would also keep the zones without a trip. DuckDB does all of these [in SQL](/report/sql/).
 
 ## The same answer as a database
 
@@ -389,7 +444,7 @@ DuckDB agrees with most of this, but not with all. For the last filter it counts
 
 ## What a query cannot say
 
-The query language of barrow is small. It has filters with "and", "or" and "not", the aggregates, values that are calculated for each row, one join, and an order of the groups with a limit. For rows, there is `f.top`. There is no `HAVING`, no `OFFSET` for groups, no condition on a calculated value, no comparison of two columns, and no regular expression.
+The query language of barrow is small. It has filters with "and", "or" and "not", the aggregates, values that are calculated for each row, joins, and an order of the groups with a limit. For rows, there is `f.top`. There is no `HAVING`, no `OFFSET` for groups, no condition on a calculated value, no comparison of two columns, and no regular expression.
 
 For all of these, there is [SQL](/report/sql/). `bw.sql` lets barrow do what it can of a query, and DuckDB does the rest.
 
@@ -410,7 +465,7 @@ Two more things to know when you read the figure. **Zone maps** are the bounds i
 - A sum can be made from the packed form: smallest value times rows, or value times length of a run.
 - A dictionary code is a position in an array. Text is looked up once for each entry of a dictionary, not for each row.
 - Many different groups are slow, because their table does not fit into the cache. barrow then works in small parts.
-- A join looks up each row of the large table in a small one that is kept in memory.
+- A join looks up each row of the large table in a small one that is kept in memory. A small table that few rows match works as a filter.
 - Null, NaN, −0.0 and overflow have written rules. What the language cannot say, DuckDB can.
 :::
 

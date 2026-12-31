@@ -283,8 +283,8 @@ Read this table with care. It compares two whole programs, and they differ in mo
 
 ## What barrow is not
 
-- **It is not a database.** It has no server, no users and no transactions. A file holds one table. You write it once, and there is no way to change a row or to add one later.
-- **It does not know SQL.** It has a small query function in Python, with filters, groups and one join. For everything else, [DuckDB can run SQL](/report/sql/) on a barrow file.
+- **It is not a database.** It has no server, no users and no transactions. A file holds one table. You can add rows to it, but there is no way to change one or to delete one.
+- **It does not know SQL.** It has a small query function in Python, with filters, groups and joins. For everything else, [DuckDB can run SQL](/report/sql/) on a barrow file.
 - **It is not a replacement for Parquet.** Nearly every tool reads Parquet. Only this library reads barrow. It also has no list or struct columns.
 - **It is not faster at everything.** It loses some queries against DuckDB, and [the results](/report/results/) name them. What it avoids best is work for rows that do not pass. Where all rows pass, there is much less to avoid.
 - **It is not finished software.** It is a proof of concept, made to find out what these ideas are worth. Do not keep your only copy of any data in it.

@@ -67,11 +67,26 @@ Q29 deserves a second look, because it shows a difference of kind. DuckDB has an
 
 **DuckDB plans, and barrow does not.** DuckDB reads SQL, checks names, and makes a plan. That usually takes less than a millisecond, but that is a lot when the whole query takes only one or two. barrow gets its query as Python calls and has nothing to plan. Without the planning time, the mean of [[ data.summary.t1.with_planning.of ]] queries falls from [[ data.summary.t1.with_planning.mean | x ]] to [[ data.summary.t1.without_planning.mean | x ]] on 1 thread, and from [[ data.summary.t8.with_planning.mean | x ]] to [[ data.summary.t8.without_planning.mean | x ]] on 8. The correction is rough, and it probably takes away too much. (Q29 and Q6 are left out of it. For them, DuckDB does little else than planning: [[ q29.t1.plan | ms ]] of [[ q29.t1.native | ms ]] in Q29.)
 
-**DuckDB can do far more.** barrow's own functions have no `having`, no conditions on a calculated value, no regular expressions, and at most one join. Of the 43 ClickBench queries, 22 are among the 33 here. barrow could not do the others yet when these were chosen, such as the 8 with `count(distinct)`. Four of the 22 that are here are simpler here than in ClickBench, for both systems: Q35 has fewer keys, and Q38, Q40 and Q41 have no `offset`. As SQL all 43 run on a barrow file, with DuckDB's help for 4 of them. [Chapter 10](/report/sql/) shows how fast that is.
+**DuckDB can do far more.** barrow's own functions have no `having`, no conditions on a calculated value, and no regular expressions. Of the 43 ClickBench queries, 22 are among the 33 here. barrow could not do the others yet when these were chosen, such as the 8 with `count(distinct)`. Four of the 22 that are here are simpler here than in ClickBench, for both systems: Q35 has fewer keys, and Q38, Q40 and Q41 have no `offset`. As SQL all 43 run on a barrow file, with DuckDB's help for 4 of them. [Chapter 10](/report/sql/) shows how fast that is.
 
 **The order of the rows matters.** ClickBench is stored in an order that puts the page views of one user next to each other. Equal values in a row are what encodings like. With all rows in random order, barrow wins [[ data.shuffled.t1.native.won ]] of the 33 on 1 thread and [[ data.shuffled.t8.native.won ]] on 8, with means of [[ data.shuffled.t1.native.mean | x ]] and [[ data.shuffled.t8.native.mean | x ]]. This run did not compare checksums. The same run without checksums, but in the stored order, has means of [[ data.unchecked.t1.native.mean | x ]] and [[ data.unchecked.t8.native.mean | x ]]. The files grow as well, in every format.
 
 **The data fits into memory.** Nobody has tried barrow here with a table that is larger than the memory.
+
+## Joins of several tables
+
+All queries above read one table, or two. The [Star Schema Benchmark](https://www.cs.umb.edu/~poneil/StarSchemaB.PDF) is a test for more. It has 6 million order lines and four small tables around them: days, customers, suppliers and parts. Each of its 13 queries joins one to four of them.
+
+Both engines get the same SQL here, so the times have the planning in them. barrow reads its files. DuckDB has the tables in its own format in memory in one column, and reads zstd Parquet files in the other. Eight threads:
+
+| Query | barrow | DuckDB's tables | zstd Parquet |
+|---|---|---|---|
+[% for r in data.ssb.rows %]
+| [[ r.query ]] | [[ r.barrow | ms ]] | [[ r.duckdb | ms ]] | [[ r.parquet | ms ]] |
+[% endfor %]
+| all 13 | [[ data.ssb.all.barrow | ms ]] | [[ data.ssb.all.duckdb | ms ]] | [[ data.ssb.all.parquet | ms ]] |
+
+barrow plans with the help of DuckDB, and that is about a third to a half of its time here. [Chapter 7](/report/engine/#more-than-two-tables) explains how it joins. The rows are made by [a program of this project](repo:bench/ssb.py) after the published description, and not by the official generator. So do not compare these times with those that others publish.
 
 ## From the disk
 
@@ -129,7 +144,7 @@ On one thread the mean is about the same as on the M1 Pro. On 8 threads it is sm
 ## What the numbers do not say
 
 - **Not how barrow does on your data.** Encodings live from regularity. Random numbers do not compress, and text that never repeats cannot use a dictionary. [Get started](/start/) shows how to try your own file in a few lines.
-- **Not that barrow replaces DuckDB.** It answers a small set of questions, on one table, with one join.
+- **Not that barrow replaces DuckDB.** It answers a small set of questions, and DuckDB helps it with all others.
 - **Not that small differences are real.** A few percent are noise on a computer that does other things as well.
 - **Not what other settings could do.** Every program runs with its defaults, apart from the compression of Parquet. Somebody who tunes DuckDB may get better times.
 - **Not that the choice of queries is neutral.** 11 of the 33 were written for this project. For a neutral view, look at the ClickBench row.

@@ -192,6 +192,12 @@ def many() -> dict:
     return {"files": {str(r["files"]): r for r in rows if "files" in r}, "new": {str(r["new rows"]): r for r in rows if "new rows" in r}}
 
 
+def ssb() -> dict:
+    """The Star Schema Benchmark, in ms."""
+    rows = [r for r in _rows("ssb") if "query" in r]
+    return {"rows": [r for r in rows if r["query"] != "all"], "all": next(r for r in rows if r["query"] == "all")}
+
+
 def switches() -> list[dict]:
     """How many times longer each query takes without one idea."""
     names = ("zonemap", "pushdown", "late", "dict_group")
@@ -236,6 +242,7 @@ def collect() -> dict:
         "scans": scans(),
         "sql": {**sql(), "run": SQL_RUN},
         "many": many(),
+        "ssb": ssb(),
         "switches": switches(),
         "encodings": encodings(),
         "wide": {r["reader"]: r for r in _rows("wide")},

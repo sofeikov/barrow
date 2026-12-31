@@ -71,6 +71,15 @@ def test_documentation(tmp_path, monkeypatch):
     assert names["f"].num_rows == 6 and names["f"].paths == ["old.brw", "logs/2026-01.brw", "logs/2026-02.brw"]
     exec(more, names)
     assert bw.open("trips.brw").num_rows == 3 * n
+    # those about joins
+    two, tree = [x for x in examples if "bw.Join(zones" in x and "f.query(\n" not in x]
+    bw.write_table(pa.table({"name": ["Cash"], "factor": [2], "group": ["coins"]}), "payments.brw")
+    bw.write_table(pa.table({"name": ["Bronx", "Queens"], "people": [900, 2000]}), "boroughs.brw")
+    names |= {"f": bw.open("trips.brw"), "col": bw.col, "zones": bw.open("zones.brw"), "payments": bw.open("payments.brw"), "boroughs": bw.open("boroughs.brw")}
+    exec(two, names)
+    assert names["f"].query(bw.count(), group_by=[names["zone"]["borough"], names["kind"]["group"]], join=[names["zone"], names["kind"]]).column("borough").to_pylist() == ["Bronx", "Bronx", "Queens", "Queens"]
+    exec(tree, names)
+    assert names["f"].query(bw.count(), group_by=names["borough"]["name"], join=names["zone"]).column("name").to_pylist() == ["Queens"]
 
 
 def test_file(f, trips, path):

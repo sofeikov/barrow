@@ -328,7 +328,7 @@ Not every plan ends in a call of `f.query`. There are three cases, and `bw.expla
 
 | Case | Example | How it runs |
 |---|---|---|
-| barrow answers the query | the one above, a join with the zones, or `order by fare desc limit 10` | One call of `f.query`, `f.scan` or `f.top` |
+| barrow answers the query | the one above, joins of several files, or `order by fare desc limit 10` | One call of `f.query`, `f.scan` or `f.top` |
 | barrow makes the groups | `... having count(*) > 5000`, or `sum(fare) / count(*)` | barrow makes a small table with one row for each group, and DuckDB does the last step on it |
 | DuckDB answers the query | `median(fare)`, a window | DuckDB reads the file as in the first half of this chapter |
 
@@ -451,7 +451,7 @@ con.sql("""
 
 In a test with 2,000,000 rows and 1,999 names, that brought a join from 50 ms down to 5 ([decision 67](/decisions/#n67)). For the 15 million trips and 265 zones it helped less: from 433 to 275 ms on one thread, and from 251 to 45 ms on eight ([report](repo:docs/REPORT.md)). It is a setting for the whole connection, so other queries on it lose the choice as well.
 
-barrow knows the number of rows of its files. So a join on one key, with aggregates of one of the tables, needs no setting in `bw.sql`: [[ time("taxi7", 1, "sql") ]] and [[ time("taxi7", 8, "sql") ]] for the trips and the zones.
+barrow knows the number of rows of its files. So a join of files needs no setting in `bw.sql`: [[ time("taxi7", 1, "sql") ]] and [[ time("taxi7", 8, "sql") ]] for the trips and the zones.
 
 The table [Which one to use](/start/#which-one-to-use) says when SQL is the right way, and when it is not.
 
