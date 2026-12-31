@@ -111,22 +111,58 @@ static int check_shape(const brw_query *q)
 
 /* ---- columns of joined tables ---- */
 
+static int check_table(const x_query *x, int32_t table, const char *what)
+{
+    const brw_query *q = x->q;
+    if (table < 0 || table > q->njoins) return brw_fail("%s a column of table %d; the query has %d joins", what, table, q->njoins);
+    for (int32_t t = table; t; t = q->joins[t - 1].table)
+        if (q->joins[t - 1].kind >= BRW_JOIN_SEMI) return brw_fail("%s a column of table %d, whose join only tells which rows stay", what, table);
+    return 0;
+}
+
 static int add_joined(x_query *x, int32_t table, int32_t col, const char *what)
 {
     const brw_query *q = x->q;
     if (table == 0) return 0;
-    if (table < 0 || table > q->njoins) return brw_fail("%s a column of table %d; the query has %d joins", what, table, q->njoins);
-    if (check_column(q->joins[table - 1].file, col, what)) return -1;
-    for (int32_t t = table; t; t = q->joins[t - 1].table)
-        if (q->joins[t - 1].kind >= BRW_JOIN_SEMI) return brw_fail("%s a column of join %d, which only tells which rows stay", what, table - 1);
+    if (check_table(x, table, what) || check_column(q->joins[table - 1].file, col, what)) return -1;
     if (find_joined(x, table, col) >= 0) return 0;
     x->joined[x->njoined++] = (x_joined){ .table = table - 1, .col = (uint32_t)col, .type = brw_file_col(q->joins[table - 1].file, (uint32_t)col) };
     return 0;
 }
 
+/* The place of conditions on a joined table in x->joined, or -1. */
+static int find_conditions(const x_query *x, int32_t table, const brw_pred *in, int n)
+{
+    for (int j = 0; j < x->njoined; j++)
+        if (x->joined[j].table == table - 1 && x->joined[j].col == NONE && brw_x_same_conditions(x->q->joins[table - 1].file, in, n, x->joined[j].in, x->joined[j].nin)) return j;
+    return -1;
+}
+
+static int add_conditions_on(x_query *x, int32_t table, const brw_pred *in, int n)
+{
+    if (table == 0 || n < 0 || (n > 0 && !in)) return 0;        /* brw_x_calc says what is wrong */
+    if (check_table(x, table, "conditions on")) return -1;
+    x_joined *c = &x->joined[x->njoined];
+    *c = (x_joined){ .table = table - 1, .col = NONE, .type = brw_x_type(x, "b"), .in = in, .nin = n };
+    if (!c->type || brw_filter_compile(&c->cond, x->q->joins[table - 1].file, in, n, &x->arena)) return -1;
+    x->njoined += find_conditions(x, table, in, n) < 0;
+    return 0;
+}
+
+int brw_x_use_condition(x_query *x, int32_t table, const brw_pred *in, int n)
+{
+    int j = find_conditions(x, table, in, n);
+    for (int c = 0; c < x->ncols; c++) if (!x->col[c].calc && x->col[c].joined == j + 1) return c;
+    x->col[x->ncols] = (x_col){ .col = NONE, .joined = j + 1, .type = x->joined[j].type };
+    return x->ncols++;
+}
+
 static int add_joined_of(x_query *x, const brw_expr *e, int n)
 {
-    for (int i = 0; e && i < n; i++) if (e[i].op == BRW_X_COL && add_joined(x, e[i].table, e[i].col, "an expression on")) return -1;
+    for (int i = 0; e && i < n; i++) {
+        if (e[i].op == BRW_X_COL && add_joined(x, e[i].table, e[i].col, "an expression on")) return -1;
+        if (e[i].op == BRW_X_IF && add_conditions_on(x, e[i].table, e[i].preds, e[i].npreds)) return -1;
+    }
     return 0;
 }
 
@@ -393,7 +429,7 @@ static void count_steps(const brw_expr *e, int n, size_t *cols, int *conds)
 {
     for (int i = 0; e && i < n; i++) {
         bool choice = e[i].op == BRW_X_IF;
-        *cols += 1 + (choice && e[i].npreds > 0 ? (size_t)e[i].npreds : 0);
+        *cols += 2 + (choice && e[i].npreds > 0 ? (size_t)e[i].npreds : 0);
         *conds += choice;
     }
 }
@@ -594,14 +630,15 @@ static int compare_cells(const result *r, int i, const ref *a, const ref *b)
 /* Whether a comes before b. */
 static bool before(const result *r, const ref *a, const ref *b)
 {
-    for (int i = 0, c; i < r->nby; i++) {
-        if (i < 2) {
-            if (a->side[i] != b->side[i]) return b->side[i];
-            if (a->key[i] != b->key[i]) return a->key[i] < b->key[i];
-            if (!r->by[i].rounded) continue;
-        }
-        if ((c = compare_cells(r, i, a, b)) != 0) return c < 0;
-    }
+    int c;
+    /* These two are written out: a loop over them made the sort of a million groups a third slower. */
+    if (a->side[0] != b->side[0]) return b->side[0];
+    if (a->key[0] != b->key[0]) return a->key[0] < b->key[0];
+    if (r->by[0].rounded && (c = compare_cells(r, 0, a, b)) != 0) return c < 0;
+    if (a->side[1] != b->side[1]) return b->side[1];
+    if (a->key[1] != b->key[1]) return a->key[1] < b->key[1];
+    if (r->by[1].rounded && (c = compare_cells(r, 1, a, b)) != 0) return c < 0;
+    for (int i = 2; i < r->nby; i++) if ((c = compare_cells(r, i, a, b)) != 0) return c < 0;
     return false;
 }
 
@@ -1042,12 +1079,12 @@ static void run_task(void *ctx, size_t task, int worker)
     brw_x_done(w);
 }
 
-/* Set r->by. A column that is there twice counts once. */
+/* Set r->by. A column that is there twice counts once. `before` always looks at the first two places: nothing decides at one that is not used. */
 static int choose_order(result *r)
 {
     const x_query *x = r->x;
     const brw_query *q = x->q;
-    if (!(r->by = brw_alloc(&r->x->arena, (size_t)(q->norder + q->nkeys + 1) * sizeof *r->by))) return -1;
+    if (!(r->by = brw_alloc(&r->x->arena, (size_t)(q->norder + q->nkeys + 2) * sizeof *r->by))) return -1;
     for (int i = 0; i < q->norder + q->nkeys; i++) {
         brw_order o = i < q->norder ? q->order[i] : (brw_order){ .col = i - q->norder };
         bool again = false;

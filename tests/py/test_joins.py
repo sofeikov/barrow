@@ -1,7 +1,9 @@
 """Queries over several tables: random ones against DuckDB, and the cases that are worth a name."""
 
 import datetime
+import gc
 import random
+import re
 from decimal import Decimal
 
 import duckdb
@@ -44,9 +46,11 @@ def a_table(rng, r: random.Random, n: int, kinds: dict[str, tuple]) -> pa.Table:
     return pa.table(cols)
 
 
-CONDITIONS = [lambda r: ((c := r.randrange(-100, 100)), (col("x") > c, f"x > {c}"))[1], lambda r: (col("g") == "group 3", "g = 'group 3'"),
-              lambda r: (col("g").isin(["group 1", "group 2", "group 5"]), "g IN ('group 1', 'group 2', 'group 5')"), lambda r: (col("x").is_null(), "x IS NULL"),
-              lambda r: ((col("f") < 0) | (col("g") == "group 4"), "(f < 0 OR g = 'group 4')"), lambda r: (col("x") > 1000, "x > 1000"), lambda r: (col("x").between(-90, 95), "x BETWEEN -90 AND 95")]
+# A condition as barrow has it and as SQL. `c` gives a column by its name, and `t` is what the names begin with in SQL.
+CONDITIONS = [lambda r, c, t: ((k := r.randrange(-100, 100)), (c("x") > k, f"{t}x > {k}"))[1], lambda r, c, t: (c("g") == "group 3", f"{t}g = 'group 3'"),
+              lambda r, c, t: (c("g").isin(["group 1", "group 2", "group 5"]), f"{t}g IN ('group 1', 'group 2', 'group 5')"), lambda r, c, t: (c("x").is_null(), f"{t}x IS NULL"),
+              lambda r, c, t: ((c("f") < 0) | (c("g") == "group 4"), f"({t}f < 0 OR {t}g = 'group 4')"), lambda r, c, t: (c("x") > 1000, f"{t}x > 1000"),
+              lambda r, c, t: (c("x").between(-90, 95), f"{t}x BETWEEN -90 AND 95"), lambda r, c, t: (~((c("x") > 5) & c("g").not_null()), f"NOT ({t}x > 5 AND {t}g IS NOT NULL)")]
 
 
 class Case:
@@ -78,7 +82,7 @@ class Case:
             self.con.register(f"t{t}", table)
 
     def condition(self, often: float) -> tuple:
-        return self.r.choice(CONDITIONS)(self.r) if self.r.random() < often else (None, "true")
+        return self.r.choice(CONDITIONS)(self.r, col, "") if self.r.random() < often else (None, "true")
 
     def relation(self, t: int) -> tuple[list[bw.Join], str]:
         """What is joined to table t, and t with all of that as SQL. Its columns have names such as t2_x."""
@@ -121,13 +125,19 @@ class Case:
         for _ in range(r.choice([0, 1, 1, 2, 3])):
             c, name = self.column(r.choice(tables), r.choice(["x", "g", "d", "g"]))
             keys.append((c * 2 + 1, f"{name} * 2 + 1") if name.endswith("_x") and r.random() < 0.3 else (c, name))
+        if r.random() < 0.2:
+            tested = r.choice(tables)
+            keys.append(r.choice(CONDITIONS)(r, lambda name: self.column(tested, name)[0], f"t{tested}_"))
         for _ in range(r.choice([0, 1, 2, 3])):
             c, name = self.column(r.choice(tables), r.choice(["x", "f", "d"]))
             d, other = self.column(r.choice(tables), "x")
             s, text = self.column(r.choice(tables), "g")
+            tested = r.choice(tables)
+            c0, test = r.choice(CONDITIONS)(r, lambda name: self.column(tested, name)[0], f"t{tested}_")
             aggs.append(r.choice([(bw.sum(c), f"sum({name})"), (bw.min(c), f"min({name})"), (bw.max(s), f"max({text})"), (bw.count(s), f"count({text})"), (bw.count(c), f"count({name})"),
                                   (bw.sum(c * d), f"sum({name} * {other})"), (bw.count_distinct(s), f"count(DISTINCT {text})"), (bw.count_distinct(d), f"count(DISTINCT {other})"),
-                                  (bw.max(s.length()), f"max(length({text}))"), (bw.avg(c), f"avg({name})")]))
+                                  (bw.max(s.length()), f"max(length({text}))"), (bw.avg(c), f"avg({name})"),
+                                  *[(bw.sum(bw.when(c0, c).otherwise(0)), f"sum(CASE WHEN {test} THEN {name} ELSE 0 END)"), (bw.count(bw.when(c0, 1)), f"count(*) FILTER (WHERE {test})")] * 2]))
         aggs = [(a.alias(f"a{i}"), text) for i, (a, text) in enumerate(aggs)]
         sql = f"SELECT {', '.join([k for _, k in keys] + [a for _, a in aggs])} FROM {source}" + (f" GROUP BY {', '.join(str(i + 1) for i in range(len(keys)))}" if keys else "")
         flags = {f: False for f in ("zonemap", "pushdown", "late", "dict_group") if r.random() < 0.1}
@@ -192,12 +202,13 @@ class Texts:
     def condition(self, a: str) -> str:
         r = self.r
         return r.choice([f"{a}.x > {r.randint(-9, 9)}", f"{a}.x IS NOT NULL", f"{a}.g = 'g{r.randint(1, 6)}'", f"{a}.g IN ('g1', 'g2', 'g4')", f"NOT ({a}.x < 0 OR {a}.g = 'g3')", f"{a}.x IS NULL",
-                         f"({a}.f > 0 OR {a}.g IS NULL)", f"{a}.k < 50", f"{a}.g LIKE '%2%'", f"{a}.k IS NULL", f"{a}.l IS NOT NULL"])
+                         f"({a}.f > 0 OR {a}.g IS NULL)", f"{a}.k < 50", f"{a}.g LIKE '%2%'", f"{a}.k IS NULL", f"{a}.l IS NULL", f"{a}.m IS NULL", f"{a}.l IS NOT NULL"])
 
     def table(self) -> tuple[str, str]:
         self.count += 1
         name, alias = f"t{self.r.choice([0, 1, 1, 2, 2, 3, 3]) if self.count > 1 else 0}", f"a{self.count}"
-        return alias, f"{name} {alias}" if self.r.random() < 0.8 else f"(SELECT * FROM {name} b WHERE {self.condition('b')}) {alias}"
+        given = self.r.choice(["*"] * 5 + ["* REPLACE (greatest(x, 0) AS x)", "* REPLACE (x + 1 AS x, concat(g, '!') AS g)"])
+        return alias, f"{name} {alias}" if self.r.random() < 0.8 else f"(SELECT {given} FROM {name} b WHERE {self.condition('b')}) {alias}"
 
     def source(self, joins: int) -> tuple[list[str], str, list[str]]:
         """The tables that can be used, FROM, and conditions for WHERE."""
@@ -247,8 +258,8 @@ class Texts:
         keys = [f"{r.choice(seen)}.{r.choice('gggxkl')}" for _ in range(r.choice([0, 1, 1, 2]))]
         keys += [f"{r.choice(['length', 'upper'])}({r.choice(seen)}.g)"] if r.random() < 0.1 else []
         a, b, c = (r.choice(seen) for _ in range(3))
-        aggs = r.sample(["count(*)", f"sum({a}.x)", f"count({b}.k)", f"count(DISTINCT {b}.g)", f"max({c}.g)", f"sum({a}.x * {b}.x)", f"avg({c}.f)", f"min({b}.k + {c}.l)", f"sum(CASE WHEN {a}.x > 0 THEN {a}.f END)",
-                         f"count(*) FILTER (WHERE {b}.g = 'g1')", f"sum(coalesce({a}.x, 5))"], r.choice([1, 2, 3]))
+        aggs = r.sample(["count(*)", f"sum({a}.x)", f"count({b}.k)", f"count(DISTINCT {b}.g)", f"max({c}.g)", f"sum({a}.x * {b}.x)", f"avg({c}.f)", f"min({b}.k + {c}.l)", f"sum(CASE WHEN {a}.x > 0 THEN {b}.f ELSE {c}.k END)",
+                         f"count(*) FILTER (WHERE {b}.g = 'g1')", f"sum(coalesce({a}.x, {b}.x, 5))", f"count(CASE WHEN {a}.x IS NULL OR {a}.g = 'g2' THEN {c}.x END)"], r.choice([1, 2, 3]))
         return f"SELECT {', '.join(keys + aggs)} FROM {source}{' WHERE ' + ' AND '.join(where) if where else ''}{' GROUP BY ALL' if keys else ''}{' HAVING count(*) > 1' if keys and r.random() < 0.1 else ''}"
 
 
@@ -348,6 +359,62 @@ def test_order(shop):
     assert by("nation", "product", descending=True, limit=3) == [(2, 3), (2, 2), (1, 2)]
     assert by(0, descending=True, limit=2) == by(col("total").desc(), limit=2) == [(None, 1), (None, None)]
     assert by() == by("nation", "product")
+    # by a column of a joined table, whatever its name is in the result
+    product = bw.Join(shop["products"], ("product", "id"))
+    def names(*order, **more):
+        return values(f.query(group_by=[customer["name"], product["name"].alias("what")], join=[customer, product], order_by=list(order), **more))
+    assert names(product["name"], customer["name"].desc()) == [("Cid", "cup"), ("Cid", "ink"), ("Ann", "ink"), ("Ben", "pen"), ("Ann", "pen"), (None, "pen")]
+    assert names(product["name"], limit=1, descending=True) == names(product["name"].desc(), limit=1) == [("Ann", "pen")]
+
+
+def test_conditions_on_joined_columns(shop):
+    """They are tested once for each row of the joined table, and a row without a match has only nulls."""
+    f, nation = shop["orders"], bw.Join(shop["nations"], ("nation", "id"), how="left")
+    customer = bw.Join(shop["customers"], ("customer", "id"), how="left", join=nation)
+    def total(condition):
+        return f.query(bw.sum(bw.when(condition, col("price")).otherwise(0)), join=customer).column(0).to_pylist()[0]
+    assert total(customer["name"].isin(["Ann", "Dot"])) == 10 + 20 + 80
+    assert total(nation["name"] == "Oman") == 40 + 50
+    assert total(nation["name"].is_null()) == 60 + 70 + 80 and total(nation["name"].not_null()) == 150
+    assert total(~(nation["name"] == "Oman")) == 10 + 20 + 30
+    assert total((customer["since"] > 2002) | customer["nation"].is_null()) == 40 + 50 + 80 + 60 + 70
+    assert values(f.query(bw.count(), group_by=(customer["since"] < 2003).alias("old"), join=customer)) == [(False, 3), (True, 3), (None, 2)]
+    text = "SELECT sum(CASE WHEN n.name = 'Peru' THEN price ELSE 0 END), count(*) FILTER (WHERE c.since > 2002) FROM orders LEFT JOIN customers c ON customer = c.id LEFT JOIN nations n ON c.nation = n.id"
+    assert values(bw.sql(text, shop, engine="barrow")) == [(60, 3)]
+
+
+@pytest.mark.parametrize("text, want", [
+    ("LEFT JOIN customers c ON o.customer = c.id LEFT JOIN nations n ON c.nation = n.id WHERE c.id IS NULL", 2),
+    ("LEFT JOIN customers c ON o.customer = c.id LEFT JOIN nations n ON c.nation = n.id WHERE c.id IS NULL AND n.id IS NULL", 2),
+    ("LEFT JOIN customers c ON o.customer = c.id LEFT JOIN nations n ON c.nation = n.id WHERE c.id IS NULL AND n.name > 'A'", 0),
+    ("LEFT JOIN customers c ON o.customer = c.id LEFT JOIN nations n ON c.nation = n.id WHERE n.name > 'A' AND c.id IS NULL", 0),
+    ("LEFT JOIN customers c ON o.customer = c.id WHERE c.id IS NULL AND c.nation IN (SELECT id FROM nations)", 0),
+    ("LEFT JOIN customers c ON o.customer = c.id WHERE c.id IS NULL AND c.nation NOT IN (SELECT id FROM nations)", 0),
+    ("LEFT JOIN (SELECT id, concat(name, '!') AS x FROM customers) c ON o.customer = c.id WHERE x IS NULL", 2),
+    ("LEFT JOIN (SELECT id, greatest(since, 0) AS x FROM customers) c ON o.customer = c.id WHERE x IS NULL", 2),
+    ("LEFT JOIN (SELECT id, least(since, 0) AS x FROM customers) c ON o.customer = c.id WHERE x IS NULL", 2)])
+def test_what_is_null_without_a_match(shop, text, want):
+    assert values(bw.sql(f"SELECT count(*) FROM orders o {text}", shop)) == [(want,)]
+
+
+def test_files_are_not_kept(shop):
+    """A query holds the files that it opened only as long as it runs, also without the garbage collector."""
+    path = shop["customers"].path
+    def opened():
+        return sum(isinstance(x, bw.File) for x in gc.get_objects())
+    def by_join():
+        join = bw.Join(bw.open(path), ("customer", "id"))
+        shop["orders"].query(bw.max(join["name"]), join=join)
+    gc.collect()
+    gc.disable()
+    try:
+        before = opened()
+        by_join()
+        for text in ("SELECT max(name) FROM c", "SELECT max(c.name) FROM orders JOIN c ON customer = c.id", "SELECT upper(name), count(*) FROM c GROUP BY 1", "SELECT median(id) FROM c"):
+            bw.sql(text, shop, c=path)
+        assert opened() == before
+    finally:
+        gc.enable()
 
 
 def test_wrong_joins(shop):
@@ -361,12 +428,19 @@ def test_wrong_joins(shop):
             (ValueError, "none of the joined tables has a column 'color'", lambda: f.query(bw.count(), group_by=bw.dim("color"), join=[customer, product])),
             (ValueError, "a Join that the query does not have", lambda: f.query(bw.count(), group_by=product["name"], join=customer)),
             (ValueError, "there is no join", lambda: f.query(bw.count(), group_by=product["name"])),
-            (TypeError, "goes to `where` of its Join", lambda: customer["name"] == "Ann"), (TypeError, "goes to `where` of its Join", lambda: customer["since"] > 2001),
-            (bw.BarrowError, "only tells which rows stay", lambda: f.query(bw.count(), group_by=tested["name"], join=tested)),
+            (TypeError, "goes to `where` of its Join, where it is col('name')", lambda: f.query(bw.count(), customer["name"] == "Ann", join=customer)),
+            (TypeError, "goes to `where` of its Join", lambda: f.query(bw.count(), join=bw.Join(shop["customers"], ("customer", "id"), bw.dim("name") == "Ann"))),
+            (TypeError, "is not the name of a column", lambda: f.top(1, customer["name"])), (TypeError, "on is ('customer',)", lambda: bw.Join(f, ("customer",))),
+            (bw.BarrowError, "orders.brw: there is no column 'since'", lambda: f.query(bw.count(), join=bw.Join(shop["customers"], "since"))),
+            (bw.BarrowError, "customers.brw: there is no column 'price'", lambda: f.query(bw.count(), join=bw.Join(shop["customers"], "price"))),
+            (ValueError, "columns of several tables", lambda: f.query(bw.count(bw.when((customer["name"] == "Ann") & (col("price") > 1), 1)), join=customer)),
+            (ValueError, "which is not in group_by", lambda: f.query(bw.count(), group_by="product", join=customer, order_by=customer["name"])),
+            (TypeError, "order_by takes the name", lambda: f.query(bw.count(), group_by="product", order_by=bw.count())),
+            (ValueError, "only tells which rows stay", lambda: f.query(bw.count(), group_by=tested["name"], join=tested)),
             (bw.BarrowError, "do not go together", lambda: f.query(bw.count(), join=bw.Join(shop["customers"], ("customer", "id"), join=bw.Join(shop["nations"], ("name", "id"))))),
             (TypeError, "barrow.Join", lambda: f.query(bw.count(), join=bw.Join(shop["customers"], ("customer", "id"), join=shop["nations"]))),
             (TypeError, "not iterable", lambda: list(customer))]:
-        with pytest.raises(error, match=text.replace("(", r"\(")):
+        with pytest.raises(error, match=re.escape(text)):
             wrong()
 
 
@@ -426,6 +500,6 @@ def test_too_many_matches(tmp_path):
     for name in "ab":
         bw.write_table(pa.table({"k": np.ones(n, "int64")}), tmp_path / f"{name}.brw")
     with bw.open(tmp_path / "a.brw") as a, bw.open(tmp_path / "b.brw") as b:
-        with pytest.raises(bw.BarrowError, match="too many rows of the joined tables match each other"):
+        with pytest.raises(bw.BarrowError, match="the table with the join key 'k' and the tables joined to it match each other so often"):
             a.query(bw.count(), join=bw.Join(b, "k", join=bw.Join(a, "k")))
         assert values(a.query(bw.count(), join=bw.Join(b, "k", join=bw.Join(a, "k", how="semi")))) == [(n * n,)]

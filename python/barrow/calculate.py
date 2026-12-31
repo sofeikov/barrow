@@ -106,8 +106,11 @@ def _add(out: list[Step], node: _Node, find) -> None:
         out += _constant(node)
     elif op == _lib.X_IF:
         condition, first = x
+        tables = {find(name)[2] for name, _, _ in condition.steps if name is not None}
+        if len(tables) > 1:
+            raise ValueError("a condition of `when` on columns of several tables: use one `when` in another, with a table for each")
         preds, n = make_preds(condition, find)
-        out.append(Step(op, not first, preds=preds, npreds=n))
+        out.append(Step(op, not first, preds=preds, npreds=n, table=max(tables)))
     elif op in (_lib.X_IDIV, _lib.X_MOD):
         divisor, to_zero = x
         out.append(Step(op, to_zero, 0, divisor))

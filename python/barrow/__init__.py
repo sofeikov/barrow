@@ -50,9 +50,9 @@ def sql(text: str, tables: dict | None = None, *, threads: int = 0, engine: str 
 
 
 def explain(text: str, tables: dict | None = None, **more) -> str:
-    """Who answers a query of `sql`, and what keeps barrow from it. Nothing runs. Three things can still change
-    the answer: a sum of integers that needs more than 64 bits, a calculated value that does in some row, and more than 2 GB of text in one part
-    of a column."""
+    """Who answers a query of `sql`, and what keeps barrow from it. Nothing runs. Four things can still change
+    the answer: a sum of integers that needs more than 64 bits, a calculated value that does in some row, more than 2 GB of text in one part
+    of a column, and joined tables that match each other so often that their rows would need more than 256 MB."""
     from .translate import explain
     return explain(text, tables, **more)
 

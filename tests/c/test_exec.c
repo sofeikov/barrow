@@ -506,7 +506,7 @@ static void check_type(part *v, const char *format, const char *from)
     else if (!strncmp(format, "ts", 2) || !strncmp(from, "ts", 2)) v->bad |= v->i >= INT64_MAX || v->i <= -(brw_i128)INT64_MAX;
 }
 
-static bool passes(const table *t, size_t row, const brw_pred *p, int n);
+static bool passes(const table *t, int64_t row, const brw_pred *p, int n);
 
 static val joined_value(const table *const *t, const joined_row *row, int table, int32_t col)
 {
@@ -534,7 +534,7 @@ static part part_of(const plan *p, const table *const *t, int i, const joined_ro
     case BRW_X_NULL: v.null = true; return v;
     case BRW_X_STR: v.s = brw_sv_make(x->str.p, x->str.len); return v;
     case BRW_X_IF:
-        v = part_of(p, t, passes(t[0], (size_t)row->of[0], x->preds, x->npreds) != (x->col == 1) ? p->a[i] : p->b[i], row, f);
+        v = part_of(p, t, passes(t[x->table], row->of[x->table], x->preds, x->npreds) != (x->col == 1) ? p->a[i] : p->b[i], row, f);
         if (!f && !v.null && !p->text[i]) raise_part(&v, p->scale[i]);
         return v;
     case BRW_X_TYPE:
@@ -673,15 +673,16 @@ static void sort_rows(const brw_query *q, val *cell, size_t n, int by)
     qsort(cell, n, (size_t)(q->nkeys + q->naggs + 1) * sizeof *cell, row_order);
 }
 
-/* Whether a row satisfies all conditions. */
-static bool passes(const table *t, size_t row, const brw_pred *p, int n)
+/* Whether a row satisfies all conditions. Row -1 has only nulls. */
+static bool passes(const table *t, int64_t row, const brw_pred *p, int n)
 {
     int value[MOST_PREDS], depth = 0, all = 2;
     for (int i = 0; i < n; i++) {
         if (p[i].op >= BRW_OP_AND) { depth = join_values(&p[i], value, depth); continue; }
         const column *c = &t->col[p[i].col];
         bool about_null = p[i].op == BRW_OP_IS_NULL || p[i].op == BRW_OP_NOT_NULL;
-        value[depth++] = value_at(c, row).kind == V_NULL && !about_null ? 1 : 2 * satisfies(c, row, &p[i]);
+        if (row < 0) { value[depth++] = about_null ? 2 * (p[i].op == BRW_OP_IS_NULL) : 1; continue; }
+        value[depth++] = value_at(c, (size_t)row).kind == V_NULL && !about_null ? 1 : 2 * satisfies(c, (size_t)row, &p[i]);
     }
     for (int i = 0; i < depth; i++) all = value[i] < all ? value[i] : all;
     return all == 2;
@@ -705,7 +706,7 @@ static joined_rows rows_of_table(const brw_query *q, const table *const *t, int 
     for (size_t i = 0; i < t[table]->n; i++) {
         joined_row row;
         for (int k = 0; k < MOST_TABLES; k++) row.of[k] = k == table ? (int32_t)i : -1;
-        if (passes(t[table], i, table ? q->joins[table - 1].preds : q->preds, table ? q->joins[table - 1].npreds : q->npreds)) put_row(&rows, row);
+        if (passes(t[table], (int64_t)i, table ? q->joins[table - 1].preds : q->preds, table ? q->joins[table - 1].npreds : q->npreds)) put_row(&rows, row);
     }
     if (passed) *passed = rows.n;
     for (int j = 1; j <= q->njoins; j++) {
@@ -831,7 +832,7 @@ static void describe_expr(const brw_query *q, const char *kind, int i, const brw
         if (e->op == BRW_X_DEC || e->op == BRW_X_IDIV || e->op == BRW_X_MOD) printf("(%lld, %d)", (long long)e->i64, e->col);
         if (e->op == BRW_X_TYPE) printf("(%s)", e->type);
         if (e->op == BRW_X_STR) printf("(%d bytes)", (int)e->str.len);
-        if (e->op == BRW_X_IF) printf("(%d conditions%s)", e->npreds, e->col ? ", the second" : "");
+        if (e->op == BRW_X_IF) printf("(%d conditions on table %d%s)", e->npreds, e->table, e->col ? ", the second" : "");
     }
 }
 
@@ -1044,12 +1045,12 @@ static void random_part(const table *t, expression *x, int want, int depth);
 static void random_if(const table *t, expression *x, int want, int depth)
 {
     static const brw_pred ALWAYS[1];
-    int k = x->nconds++;
+    int k = x->nconds++, on = nleaves && below(3) ? leaf_of[below(nleaves)] : 0;
     random_part(t, x, want, depth);
     if (want != WANT_TIME && below(3)) random_part(t, x, want, depth);
     else put_step(x, (brw_expr){ .op = BRW_X_NULL });
-    int n = random_preds(t, x->preds[k], x->consts[k], (int)below(4));
-    put_step(x, (brw_expr){ .op = BRW_X_IF, .col = (int32_t)below(2), .preds = n ? x->preds[k] : ALWAYS, .npreds = n });
+    int n = random_preds(on ? leaf_table[on] : t, x->preds[k], x->consts[k], (int)below(4));
+    put_step(x, (brw_expr){ .op = BRW_X_IF, .col = (int32_t)below(2), .preds = n ? x->preds[k] : ALWAYS, .npreds = n, .table = on });
 }
 
 static void random_leaf(const table *t, expression *x, int want)
@@ -1492,7 +1493,7 @@ static void test_errors(void)
         FAILS((q.joins = joins, q.njoins = N, CHANGE), WHY); \
     } while (0)
     JOIN_FAILS(1, joins[0].key = 1, "do not go together");
-    JOIN_FAILS(1, joins[0].key = joins[0].col = 3, "do not go together");
+    JOIN_FAILS(1, joins[0].key = joins[0].col = 3, "cannot be a join key");
     JOIN_FAILS(1, joins[0].key = 2, "do not go together");
     JOIN_FAILS(1, joins[0].key = 6, "column 6");
     JOIN_FAILS(1, joins[0].col = -1, "column -1");

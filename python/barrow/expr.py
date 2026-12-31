@@ -2,7 +2,7 @@
 
 import operator
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import pyarrow as pa
 
@@ -271,13 +271,15 @@ def as_value(condition: Condition) -> Expr:
     return when(condition, True).when(~condition, False)
 
 
-class Column(Expr):
-    __slots__ = ("name",)
+class _Named(Expr):
+    """A column by its name. It can be compared with constants."""
 
-    def __init__(self, name: str):
-        if not isinstance(name, str):
-            raise TypeError(f"a column is named by a str, not by {name!r}")
-        super().__init__(((_lib.X_COL, name),), name)
+    __slots__ = ()
+
+    @property
+    def _place(self):
+        """What a test and an order have for the column."""
+        return self.steps[0][1]
 
     def _test(self, op: int, *constants) -> Condition:
         for c in constants:
@@ -285,7 +287,7 @@ class Column(Expr):
                 raise TypeError(f"column '{self.name}' can be compared with constants only")
             if c is None:
                 raise TypeError(f"column '{self.name}': nothing equals None; use .is_null() or .not_null()")
-        return Condition(((self.name, op, constants),))
+        return Condition(((self._place, op, constants),))
 
     def __gt__(self, value): return self._test(_lib.OP_GT, value)
     def __ge__(self, value): return self._test(_lib.OP_GE, value)
@@ -312,11 +314,20 @@ class Column(Expr):
 
     def asc(self, *, nulls: str = "last") -> "Order":
         """For File.top and File.query: the smallest value first, and nulls 'last' or 'first'."""
-        return Order(self.name, False, nulls)
+        return Order(self._place, False, nulls)
 
     def desc(self, *, nulls: str = "last") -> "Order":
         """For File.top and File.query: the largest value first, and nulls 'last' or 'first'."""
-        return Order(self.name, True, nulls)
+        return Order(self._place, True, nulls)
+
+
+class Column(_Named):
+    __slots__ = ("name",)
+
+    def __init__(self, name: str):
+        if not isinstance(name, str):
+            raise TypeError(f"a column is named by a str, not by {name!r}")
+        super().__init__(((_lib.X_COL, name),), name)
 
     def __repr__(self):
         return f"col({self.name!r})"
@@ -325,7 +336,7 @@ class Column(Expr):
 @dataclass(frozen=True)
 class Order:
     """A column to sort by."""
-    name: str
+    name: "str | Joined"
     descending: bool = False
     nulls: str = "last"
 
@@ -335,25 +346,29 @@ class Order:
 
     def __repr__(self):
         first = "nulls='first'" if self.nulls == "first" else ""
-        return f"col({self.name!r}).{'desc' if self.descending else 'asc'}({first})"
+        return f"{self.name if isinstance(self.name, Joined) else col(self.name)!r}.{'desc' if self.descending else 'asc'}({first})"
 
 
-class Dim(Expr):
-    """A column of a joined table, for `group_by`, aggregates and calculated values."""
+class Joined(NamedTuple):
+    """The name of a column of a joined table, in the steps of expressions and conditions."""
+    join: "Join | None"                     # None: the only joined table that has a column of this name
+    name: str
+
+    def __str__(self): return self.name
+    def __repr__(self): return f"dim({self.name!r})"
+
+
+class Dim(_Named):
+    """A column of a joined table, for `group_by`, aggregates, calculated values and the conditions of `when`. In `where` of the Join
+    it is a col."""
 
     __slots__ = ("join",)
 
     def __init__(self, name: str, join: "Join | None" = None):
         if not isinstance(name, str):
             raise TypeError(f"a column is named by a str, not by {name!r}")
-        super().__init__(((_lib.X_COL, self),), name)
-        self.join = join                    # None: the only joined table that has a column of this name
-
-    def _refuse(self, other):
-        raise TypeError(f"{self} is a column of a joined table: a condition on it goes to `where` of its Join")
-
-    __lt__ = __le__ = __gt__ = __ge__ = __eq__ = __ne__ = _refuse
-    __hash__ = None
+        super().__init__(((_lib.X_COL, Joined(join, name)),), name)
+        self.join = join
 
     def __reduce__(self):
         return Dim, (self.name, self.join)
@@ -390,10 +405,14 @@ class Join:
     where    a condition on `file`
     how      "inner": rows without a match go. "left": they stay, and the columns of this table are null for them.
              "semi": rows with a match stay, each of them once, and "anti": those without one. "not in" is "anti" as SQL
-             has it for NOT IN (SELECT ...): nothing stays when `file` has a null there, and a null goes
-    join     one Join, or a list of them, that are joined to this table. This comes first: what they leave of `file` is joined then
+             has it for NOT IN (SELECT ...): nothing stays when `file` has a null there, and a null goes. If `where` leaves no row
+             of `file`, all rows stay
+    join     one Join, or a list of them, that are joined to this table. This comes first: what they leave of `file` is joined then.
+             The rows that `file` has after that may need 256 MB. If there are more, query `file` and join the others to it
 
-    join["name"] is a column of `file` for `group_by`, aggregates and calculated values."""
+    The two columns of `on` are integers, decimals with the same digits behind the point, dates, times, booleans or text.
+
+    join["name"] is a column of `file` for `group_by`, aggregates, calculated values and the conditions of `when`."""
     file: Any
     on: str | tuple[str, str]
     where: Condition | None = None
@@ -403,6 +422,8 @@ class Join:
     def __post_init__(self):
         if self.how not in HOW:
             raise ValueError(f"how is {self.how!r}; it can be {', '.join(HOW)}")
+        if not isinstance(self.on, str) and not (isinstance(self.on, (tuple, list)) and len(self.on) == 2 and all(isinstance(x, str) for x in self.on)):
+            raise TypeError(f"on is {self.on!r}; it takes the name of a column that both tables have, or two names: of the other table and of `file`")
 
     def __getitem__(self, name: str) -> Dim:
         return Dim(name, self)

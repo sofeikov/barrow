@@ -65,15 +65,15 @@ static int read_column(planner *p, int i, int32_t table, int32_t col)
     return 0;
 }
 
-/* Whether two conditions are the same. Both were compiled, so they have the values that they need. */
-static bool same_condition(const x_query *x, const brw_pred *a, const brw_pred *b)
+/* Both were compiled, so they have the values that they need. */
+static bool same_condition(const brw_file *f, const brw_pred *a, const brw_pred *b)
 {
     if (a->op != b->op) return false;
     if (a->op >= BRW_OP_AND) return a->nvals == b->nvals;
     if (a->col != b->col) return false;
     if (a->op == BRW_OP_IS_NULL || a->op == BRW_OP_NOT_NULL) return true;
     if (a->nvals != b->nvals) return false;
-    const brw_col *type = brw_file_col(x->f, (uint32_t)a->col);
+    const brw_col *type = brw_file_col(f, (uint32_t)a->col);
     for (int i = 0; i < a->nvals; i++) {
         if (type->cls != BRW_CLS_STR) {
             if (brw_x_is_float(type) ? brw_f64_bits(a->f64[i]) != brw_f64_bits(b->f64[i]) : a->i64[i] != b->i64[i]) return false;
@@ -84,19 +84,21 @@ static bool same_condition(const x_query *x, const brw_pred *a, const brw_pred *
     return true;
 }
 
+bool brw_x_same_conditions(const brw_file *f, const brw_pred *a, int na, const brw_pred *b, int nb)
+{
+    bool same = na == nb;
+    for (int i = 0; same && i < na; i++) same = same_condition(f, &a[i], &b[i]);
+    return same;
+}
+
 /* Which x_cond has these conditions, or -1. */
 static int add_conditions(planner *p, const brw_pred *in, int n)
 {
     x_query *x = p->x;
-    if (n < 0 || (n > 0 && !in)) return brw_fail("%s: an IF with a wrong number of conditions", p->what);
     x_cond *c = &x->cond[x->nconds];
     *c = (x_cond){ .in = in, .n = n };
     if (brw_filter_compile(&c->filter, x->f, in, n, &x->arena)) return -1;
-    for (int k = 0; k < x->nconds; k++) {
-        bool same = x->cond[k].n == n;
-        for (int i = 0; same && i < n; i++) same = same_condition(x, &in[i], &x->cond[k].in[i]);
-        if (same) return k;
-    }
+    for (int k = 0; k < x->nconds; k++) if (brw_x_same_conditions(x->f, in, n, x->cond[k].in, x->cond[k].n)) return k;
     c->test_col = brw_alloc(&x->arena, (size_t)c->filter.ntests * sizeof *c->test_col);
     if (!c->test_col) return -1;
     for (int t = 0; t < c->filter.ntests; t++)
@@ -190,8 +192,11 @@ static int plan_step(planner *p, int i, const brw_expr *given)
         return 0;
     case BRW_X_IF:
         if (given->col != 0 && given->col != 1) return brw_fail("%s: an IF that chooses in the unknown way %d", p->what, given->col);
+        if (given->npreds < 0 || (given->npreds > 0 && !given->preds)) return brw_fail("%s: an IF with a wrong number of conditions", p->what);
         e->i64 = given->col;
-        return (e->col = add_conditions(p, given->preds, given->npreds)) < 0 ? -1 : plan_choice(p, i);
+        e->joined = given->table != 0;
+        e->col = e->joined ? brw_x_use_condition(p->x, given->table, given->preds, given->npreds) : add_conditions(p, given->preds, given->npreds);
+        return e->col < 0 ? -1 : plan_choice(p, i);
     case BRW_X_TYPE: return plan_type(p, i, given->type);
     default:
         for (int side = r->a; ; side = r->b) {
@@ -406,7 +411,7 @@ static bool same_steps(const x_calc *c, const x_calc *d)
     if (c->n != d->n) return false;
     for (int i = 0; i < c->n; i++) {
         const x_step *p = &c->step[i], *q = &d->step[i];
-        if (p->op != q->op || p->col != q->col || p->form != q->form || p->to_double != q->to_double || p->i64 != q->i64 || p->up_a != q->up_a
+        if (p->op != q->op || p->col != q->col || p->joined != q->joined || p->form != q->form || p->to_double != q->to_double || p->i64 != q->i64 || p->up_a != q->up_a
             || p->up_b != q->up_b || p->min != q->min || p->max != q->max || brw_f64_bits(p->value) != brw_f64_bits(q->value) || !brw_sv_eq(&p->str, &q->str))
             return false;
     }
@@ -511,7 +516,8 @@ void brw_x_use_values(x_query *x, int c)
     const x_calc *k = x->col[c].calc;
     x->col[c].values = true;
     for (int i = 0; k && i < k->n; i++)
-        if (k->step[i].op == BRW_X_COL || ((k->step[i].op == BRW_X_BYTES || k->step[i].op == BRW_X_CHARS) && k->step[i].col >= 0)) x->col[k->step[i].col].values = true;
+        if (k->step[i].op == BRW_X_COL || k->step[i].joined || ((k->step[i].op == BRW_X_BYTES || k->step[i].op == BRW_X_CHARS) && k->step[i].col >= 0))
+            x->col[k->step[i].col].values = true;
 }
 
 /* ---- a worker ---- */
@@ -614,7 +620,7 @@ int brw_x_open(x_worker *w, int c)
         const x_step *e = &k->step[i];
         bool length = (e->op == BRW_X_BYTES || e->op == BRW_X_CHARS) && e->col >= 0;
         if ((e->op == BRW_X_COL || length) && brw_x_open(w, e->col)) return -1;
-        if ((length && measure(w, e)) || (e->op == BRW_X_IF && choose(w, e->col))) return -1;
+        if ((length && measure(w, e)) || (e->op == BRW_X_IF && !e->joined && choose(w, e->col))) return -1;
     }
     return 0;
 }
@@ -996,14 +1002,16 @@ static void pick(const uint8_t *restrict first, const operand_i64 *a, uint64_t u
 
 static operand choose_values(const place *p, const x_step *e, const operand *a, const operand *b)
 {
-    const x_choice *c = &p->w->choice[e->col];
     const x_vec *v = p->v;
     size_t n = p->n;
     uint8_t other = e->i64 != 0;                    /* then b is for the rows that satisfy the conditions */
-    if (other ? c->none : c->all) return only_one(p, e, a, e->up_a, false);
-    if (other ? c->all : c->none) return only_one(p, e, b, e->up_b, true);
+    const uint64_t *holds = e->joined ? brw_x_num(p->w, e->col, v) : NULL;
+    const x_choice *c = e->joined ? NULL : &p->w->choice[e->col];
+    if (c && (other ? c->none : c->all)) return only_one(p, e, a, e->up_a, false);
+    if (c && (other ? c->all : c->none)) return only_one(p, e, b, e->up_b, true);
     uint8_t first[VEC];
-    if (v->idx) for (size_t i = 0; i < n; i++) first[i] = (c->mask[v->idx[i] / 64] >> (v->idx[i] % 64) & 1) ^ other;
+    if (holds) for (size_t i = 0; i < n; i++) first[i] = (uint8_t)holds[i] ^ other;
+    else if (v->idx) for (size_t i = 0; i < n; i++) first[i] = (c->mask[v->idx[i] / 64] >> (v->idx[i] % 64) & 1) ^ other;
     else for (size_t i = 0; i < n; i++) first[i] = (c->mask[(size_t)v->block * BRW_BLOCK_WORDS + i / 64] >> (i % 64) & 1) ^ other;
     operand r = { 0 };
     if (a->flag || b->flag || (e->form == X_I64 && e->check)) {

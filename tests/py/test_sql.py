@@ -171,6 +171,7 @@ BARROW = [
     "SELECT k + 1 AS n, count(*) FROM (SELECT k + 1 AS k, y FROM trips) WHERE y > 1 GROUP BY n",
 ]
 BOTH = [
+    "SELECT sum(CASE WHEN z.w > 3 THEN t.k END) + sum(CASE WHEN t.x > 3 THEN t.k END) FROM trips t JOIN zones z ON t.k = z.k",
     "SELECT t.k + z.k, count(*) FROM trips t JOIN zones z ON t.k = z.k GROUP BY 1",
     "SELECT CASE WHEN k > s THEN 1 END AS c, count(*) FROM trips GROUP BY 1",
     "SELECT hour(tz), count(*) FROM trips GROUP BY 1",
@@ -241,16 +242,16 @@ DUCKDB = {
     "SELECT t.g, count(*) FROM trips t FULL JOIN zones z ON t.k = z.k GROUP BY t.g": "a join of type FULL",
     "SELECT count(*) FROM trips t JOIN zones z ON t.k = z.k JOIN trips v ON v.k = t.k AND v.s = z.w": "a join on several columns",
     "SELECT count(*) FROM trips t JOIN zones z ON t.k = z.k JOIN trips v ON v.k = t.k WHERE v.s = z.w": "a join on several columns",
-    "SELECT count(*) FROM trips t LEFT JOIN zones z ON t.k = z.k AND t.x > 1": "a join on several columns",
+    "SELECT count(*) FROM trips t LEFT JOIN zones z ON t.k = z.k AND t.x > 1": "a condition in ON for the table whose rows all stay",
     "SELECT count(*) FROM trips t LEFT JOIN zones z ON t.k = z.k WHERE z.w IS NULL": "a condition that is true for rows without a match",
     "SELECT count(*) FROM trips t LEFT JOIN zones z ON t.k = z.k WHERE z.w > 3 OR z.w IS NULL": "a condition that is true for rows without a match",
     "SELECT count(*) FROM trips t LEFT JOIN zones z ON t.k = z.k WHERE t.x > 1 OR z.w > 3": "a condition on several tables",
     "SELECT count(*) FROM trips t LEFT JOIN zones z ON t.k = z.k WHERE z.k NOT IN (SELECT k FROM trips)": "NOT IN (SELECT ...) on a column that a LEFT JOIN may leave null",
-    "SELECT count(*) FROM trips WHERE k IN (SELECT k FROM zones) OR x > 1": "a constant condition",
+    "SELECT count(*) FROM trips WHERE k IN (SELECT k FROM zones) OR x > 1": "IN (SELECT ...) or EXISTS inside of an expression",
     "SELECT k IN (SELECT k FROM zones) AS a, count(*) FROM trips GROUP BY a": "IN (SELECT ...) or EXISTS inside of an expression",
     "SELECT count(*) FROM trips WHERE k > ANY (SELECT k FROM zones)": "a join of groups",
     "SELECT sum(o) FROM (SELECT t.k, z.o FROM trips t LEFT JOIN (SELECT k, 1 AS o FROM zones) z ON t.k = z.k)": "a calculation below a LEFT JOIN",
-    "SELECT sum(CASE WHEN z.w > 3 THEN t.k END) + sum(CASE WHEN t.x > 3 THEN t.k END) FROM trips t JOIN zones z ON t.k = z.k": "a condition inside of a calculation, on columns of a joined table",
+    "SELECT sum(CASE WHEN z.w > 3 AND t.x > 3 THEN t.k END) FROM trips t JOIN zones z ON t.k = z.k": "a condition on several tables",
     "SELECT count(*) FROM trips t JOIN (SELECT k, max(w) AS m FROM zones GROUP BY k) z ON t.k = z.k": "a join of groups",
     "SELECT count(*) FROM trips WHERE k IN (SELECT k FROM zones GROUP BY k HAVING count(*) > 1)": "a join of groups",
     "SELECT count(*) FROM trips WHERE x > (SELECT avg(w) FROM zones)": "a join of groups",
@@ -995,7 +996,7 @@ def test_paths_in_any_query(tmp_path, monkeypatch):
 
 def test_a_large_table_below_a_small_one(tmp_path, monkeypatch):
     """barrow reads the large one row by row. After LEFT JOIN it cannot: then it holds the columns in memory, up to a limit."""
-    monkeypatch.setattr("barrow.translate._MOST_JOINED", 50_000)
+    monkeypatch.setattr("barrow.translate._MOST_LARGER", 50_000)
     n = 60_000
     bw.write_table(pa.table({"k": np.arange(n) % 9, "g": np.arange(n) % 5}), tmp_path / "large.brw")
     bw.write_table(pa.table({"k": range(8), "w": range(8)}), tmp_path / "small.brw")
@@ -1005,6 +1006,10 @@ def test_a_large_table_below_a_small_one(tmp_path, monkeypatch):
         said = bw.explain(text.format(column, how), files)
         assert said == "barrow answers it." if barrow else "columns of a table that is much larger" in said, said
         assert bw.sql(text.format(column, how), files) == bw.sql(text.format(column, how), files, engine="duckdb")
+    for where, barrow in (("s.k = 3", True), ("s.k > 3", False)):         # with few rows of the small table, barrow needs only a part of the large one
+        filtered = text.format("w", "LEFT").replace("GROUP BY", f"WHERE {where} GROUP BY")
+        assert (bw.explain(filtered, files) == "barrow answers it.") == barrow, where
+        assert bw.sql(filtered, files) == bw.sql(filtered, files, engine="duckdb")
     monkeypatch.undo()
     assert bw.explain(text.format("w", "LEFT"), files) == "barrow answers it."
     assert bw.sql(text.format("w", "LEFT"), files) == bw.sql(text.format("w", "LEFT"), files, engine="duckdb")

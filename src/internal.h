@@ -551,6 +551,8 @@ int brw_filter_compile(brw_filter *f, const brw_file *file, const brw_pred *in, 
 int brw_filter_work(const brw_filter *f, brw_fwork *w, brw_arena *a);
 /* Whether every row satisfies it, because there are no conditions. */
 static inline bool brw_filter_none(const brw_filter *f) { return f->node[0].first < 0; }
+/* Whether a row that has only nulls satisfies it. */
+bool brw_filter_nulls(const brw_filter *f);
 /* As brw_zone_test. */
 int brw_filter_zone(const brw_filter *f, brw_fwork *w, uint32_t rg);
 /* The rows that satisfy test number `test`, for whole row groups, with `sel` as in brw_num_mask. Returns 0, or -1 on error. */

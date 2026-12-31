@@ -324,9 +324,9 @@ typedef struct {
     int64_t i64;              /* of DEC, IDIV and MOD */
     brw_bytes str;            /* of STR */
     const char *type;         /* of TYPE */
-    const brw_pred *preds;    /* of IF: as in brw_query, on columns of the fact table */
+    const brw_pred *preds;    /* of IF: as in brw_query, on columns of one table */
     int32_t npreds;
-    int32_t table;            /* of COL: which table has the column, as in brw_key */
+    int32_t table;            /* of COL and IF: which table has the columns, as in brw_key */
 } brw_expr;
 
 typedef struct {
@@ -347,8 +347,10 @@ typedef struct {
 } brw_key;
 
 /* Another table that is joined to the fact table, or to one that was joined before. Its rows are those that satisfy `preds`.
- * Two rows match when `col` of that table equals `key` of this one. These are integers, decimals of the same scale, times of the
- * same unit, or strings. A null matches nothing.
+ * Two rows match when `col` of that table equals `key` of this one. These are integers, booleans, decimals of the same scale, times
+ * of the same kind and unit, both with a time zone or both without, or strings. A null matches nothing.
+ *
+ * A table that is joined to a joined one is merged into it. The query fails when the merged rows would need more than 256 MB.
  *
  * Example: orders have the number of a customer, and customers have that of a country. To group orders by the name of the country,
  * joins[0] has the customers with table = 0, and joins[1] the countries with table = 1. */

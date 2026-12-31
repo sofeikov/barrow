@@ -17,7 +17,7 @@ from . import _lib
 from ._lib import ArrowArray, ArrowArrayStream, ArrowSchema, BarrowError, lib
 from .calculate import steps
 from .convert import Type, make_preds, parse_type
-from .expr import HOW, Agg, Column, Condition, Dim, Expr, Join, Order, as_value
+from .expr import HOW, Agg, Column, Condition, Expr, Join, Joined, Order, _Named, as_value
 
 _STRINGS = {"view": _lib.STR_VIEW, "utf8": _lib.STR_UTF8, "dict": _lib.STR_DICT, "auto": _lib.STR_AUTO}
 
@@ -189,7 +189,7 @@ class File:
         joins = _all_joins(join)
         q.njoins, q.joins = len(joins), (_lib.Join * len(joins))(*[self._join(j, up, joins) for j, up in joins])
 
-        def find(name: str | Dim) -> tuple[int, Type, int]:
+        def find(name: str | Joined) -> tuple[int, Type, int]:
             if isinstance(name, str):
                 return *self._column(name), 0
             table = _table_of(name, joins)
@@ -200,7 +200,7 @@ class File:
         q.aggs = (_lib.Agg * len(select))(*[_agg(a, find) for a in select])
         names = _distinct([k if isinstance(k, str) else getattr(k, "name", None) or "expr" for k in group_by] + [a.name for a in select])
         orders = [] if order_by is None else order_by if isinstance(order_by, (list, tuple)) else [order_by]
-        q.norder, q.order = len(orders), (_lib.Order * len(orders))(*[_order(o, descending, names, len(group_by)) for o in orders])
+        q.norder, q.order = len(orders), (_lib.Order * len(orders))(*[_order(o, descending, names, group_by, find) for o in orders])
         out, schema, stats = ArrowArray(), ArrowSchema(), _lib.QueryStats()
         lib.brw_query_run(q, out, schema, stats)
         self._stats = stats
@@ -219,7 +219,9 @@ class File:
             raise ValueError(f"{self.path}: the file is closed")
         return self._file
 
-    def _column(self, name: str) -> tuple[int, Type]:
+    def _column(self, name: str | Joined) -> tuple[int, Type]:
+        if isinstance(name, Joined):
+            raise TypeError(f"{name!r} is a column of a joined table. A condition on it goes to `where` of its Join, where it is col({name.name!r})")
         found = self._columns.get(name)
         if found is None:
             file, index = self._handle(), lib.brw_col_index(self._handle(), _lib.c_text(name))
@@ -263,19 +265,24 @@ def _all_joins(join: Join | list[Join] | None, up: int = 0, out: list | None = N
     return out
 
 
-def _table_of(column: Dim, joins: list[tuple[Join, int]]) -> int:
+def _table_of(column: Joined, joins: list[tuple[Join, int]]) -> int:
     """The place of the table that has it, from 1."""
     if not joins:
-        raise ValueError(f"{column} is a column of a joined table, but there is no join")
+        raise ValueError(f"{column!r} is a column of a joined table, but there is no join")
     if column.join is not None:
         found = [i for i, (j, _) in enumerate(joins, 1) if j is column.join]
         if not found:
-            raise ValueError(f"{column} is a column of a Join that the query does not have")
+            raise ValueError(f"{column!r} is a column of a Join that the query does not have")
     else:
         found = [i for i, (j, _) in enumerate(joins, 1) if len(joins) == 1 or column.name in j.file.column_names]
         if len(found) != 1:
             raise ValueError(f"{len(found) or 'none'} of the joined tables {'have' if found else 'has'} a column '{column.name}'"
                              + (": take it from its Join, as in customer['name']" if found else ""))
+    table, = found
+    while table:
+        j, table = joins[table - 1]
+        if j.how in ("semi", "anti", "not in"):
+            raise ValueError(f"{column!r} is a column of a table that is joined as {j.how!r}, or of one below it: such a join only tells which rows stay")
     return found[0]
 
 
@@ -404,7 +411,7 @@ def _row_numbers(rows):
 
 
 def _name(column) -> str:
-    if isinstance(column, (Column, Dim)):
+    if isinstance(column, Column):
         return column.name
     if isinstance(column, str):
         return column
@@ -439,13 +446,25 @@ def _order_flags(order: Order) -> int:
     return order.descending * _lib.ORDER_DESC | (order.nulls == "first") * _lib.ORDER_NULLS_FIRST
 
 
-def _order(order_by: int | str | Column | Order, descending: bool, names: list[str], nkeys: int) -> _lib.Order:
+def _order(order_by: int | str | Expr | Order, descending: bool, names: list[str], keys: list, find) -> _lib.Order:
     """An output column to sort by."""
-    if not isinstance(order_by, (str, Expr, Order)):        # the number of an aggregate
-        if not 0 <= order_by < len(names) - nkeys:
-            raise ValueError(f"order_by is {order_by}, and there are {len(names) - nkeys} aggregates")
-        return _lib.Order(nkeys + order_by, descending * _lib.ORDER_DESC)
-    order = order_by if isinstance(order_by, Order) else Order(_name(order_by), descending)
+    if isinstance(order_by, _Named):
+        order_by = order_by.desc() if descending else order_by.asc()
+    if not isinstance(order_by, (str, Order)):              # the number of an aggregate
+        try:
+            i = operator.index(order_by)
+        except TypeError:
+            raise TypeError(f"order_by takes the name of a column of the result, the index of an aggregate in `select`, or col('n').desc(), not {order_by!r}") from None
+        if not 0 <= i < len(names) - len(keys):
+            raise ValueError(f"order_by is {i}, and there are {len(names) - len(keys)} aggregates")
+        return _lib.Order(len(keys) + i, descending * _lib.ORDER_DESC)
+    order = order_by if isinstance(order_by, Order) else Order(order_by, descending)
+    if isinstance(order.name, Joined):          # its name in the result may be another one
+        column, _, table = find(order.name)
+        for i, k in enumerate(keys):
+            if isinstance(k, Expr) and len(k.steps) == 1 and isinstance(k.steps[0][1], Joined) and find(k.steps[0][1])[::2] == (column, table):
+                return _lib.Order(i, _order_flags(order))
+        raise ValueError(f"order_by is {order.name!r}, which is not in group_by")
     if order.name not in names:
         raise ValueError(f"order_by is {order.name!r}; the result has {', '.join(names)}")
     return _lib.Order(names.index(order.name), _order_flags(order))

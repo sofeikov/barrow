@@ -304,7 +304,7 @@ def test_join(tmp_path):
         got = fact.query(bw.count(), group_by=bw.dim("name"), join=bw.Join(dim, on))
         assert got.to_pydict() == {"name": ["five", "two"], "count": [1, 2]}, on
     for on in (("d0", "d2"), ("d2", "i"), ("n", "n"), ("n", "i"), ("d2", "name")):
-        with pytest.raises(bw.BarrowError, match="do not go together"):
+        with pytest.raises(bw.BarrowError, match="cannot be a join key" if "n" in on else "do not go together"):
             fact.query(bw.count(), join=bw.Join(dim, on))
 
 
