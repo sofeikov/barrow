@@ -17,19 +17,21 @@ import json
 import math
 import os
 import re
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from itertools import accumulate
 from typing import Any, NamedTuple
 
 import duckdb
 import pyarrow as pa
 
 from . import _lib, expr
-from ._lib import BarrowError
+from ._lib import BarrowError, lib
 from .duckdb import Dataset
 from .duckdb import _shown as _shown_type
 from .expr import Column, Condition, Expr, Join, all_of, any_of, as_value, when
@@ -150,7 +152,7 @@ class _Query:
         for name, x in given.items():
             if _folded(name) in map(_folded, out):
                 raise ValueError(f"two tables have the name {name}: DuckDB does not tell upper and lower case apart")
-            if isinstance(x, (str, os.PathLike)):
+            if isinstance(x, (str, bytes, os.PathLike, list, tuple)):
                 x = open(x)
                 self.opened.append(x)
             out[name] = Dataset(x, threads=self.threads) if isinstance(x, File) else x
@@ -1116,13 +1118,13 @@ class _Translation:
         for each row. The encodings in the file tell how many there can be in a row group."""
         files = [self.query.tables[name].file for name in r.tables]
         main = max(files, key=lambda f: f.num_rows)
-        size, sample = main.num_rows / max(1, main.num_row_groups), _sample(main)
+        sample = _sample(main)
         whole = {x: _different(files[x.side], x.name) for k in keys for x in _refs(k)}
 
         def in_group(x: Ref, rg: int) -> float:
             return min(whole[x], _in_row_group(main, x.name, rg)[0]) if files[x.side] is main else whole[x]
 
-        parts = sum(min(size, _most_groups(keys, lambda x: in_group(x, rg))) for rg in sample) / max(1, len(sample)) * main.num_row_groups
+        parts = sum(min(rows, _most_groups(keys, lambda x: in_group(x, rg))) for rg, rows in sample) / max(1, sum(rows for _, rows in sample)) * main.num_rows
         if min(parts, _most_groups(keys, whole.__getitem__)) > 0.5 * main.num_rows:
             raise why
 
@@ -1163,24 +1165,29 @@ class _Translation:
         return r
 
 
-def _sample(file: File) -> range:
-    return range(0, file.num_row_groups, max(1, file.num_row_groups // 16))
+def _sample(file: File) -> list[tuple[int, int]]:
+    """Some row groups, and how many rows they have. With many files, small groups may be next to large ones, so these are the groups
+    of rows at equal distances."""
+    sizes = [lib.brw_rg_rows(file._handle(), rg) for rg in range(file.num_row_groups)]
+    ends = list(accumulate(sizes))
+    return [(rg, sizes[rg]) for rg in sorted({bisect_right(ends, i * file.num_rows // 32) for i in range(32)})] if sizes else []
 
 
 def _in_row_group(file: File, name: str, rg: int) -> tuple[float, int]:
     """About how many different values a column can have in a row group, by its encoding, and a divisor of their distances."""
     found = re.match(r"(?:scale\[(\d+)\]\()?(?:(const)|(?:dict|rle|sparse)\[(\d+)\]|raw(8|16)\b|bitpack<for:([\d.]+))?", file.describe(name, rg))
     scale, const, count, bits, width = found.groups()
-    blocks = math.ceil(file.num_rows / file.num_row_groups / 1024)          # each one has a smallest value of its own
+    blocks = math.ceil(lib.brw_rg_rows(file._handle(), rg) / 1024)          # each one has a smallest value of its own
     return 1 if const else int(count) + 1 if count else 2 ** int(bits) if bits else blocks * 2 ** float(width) if width else math.inf, int(scale or 1)
 
 
 def _different(file: File, name: str) -> float:
     """The same for the whole file. There can be no more values than numbers between the smallest and the largest, which the zone maps tell."""
-    found = [_in_row_group(file, name, rg) for rg in _sample(file)]
+    sample = _sample(file)
+    found = [_in_row_group(file, name, rg) for rg, _ in sample]
     if not found:
         return 0
-    several = sum(n for n, _ in found) / len(found) * file.num_row_groups           # values that several row groups have count for each of them
+    several = sum(n for n, _ in found) / sum(rows for _, rows in sample) * file.num_rows            # values that several row groups have count for each of them
     t = file.schema.field(name).type
     if several > 256 and (pa.types.is_integer(t) or pa.types.is_temporal(t)):
         low, high = (c[0] for c in file.query([expr.min(name), expr.max(name)]).columns)

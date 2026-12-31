@@ -78,6 +78,17 @@ bw.sql("select city, median(fare) from t group by city having count(*) > 1", t=f
 
 DuckDB reads the text and plans the query. If barrow's engine can do what the plan says, it answers, on the encoded data. That holds for the first query. If not, DuckDB answers over the file, as in the second one. The result is the same, and `bw.explain` tells who it is.
 
+New data can go into one more file, or into an old one. Many files with the same columns are one table:
+
+```python
+bw.write_table(january, "trips/2026-01.brw")
+bw.write_table(february, "trips/2026-02.brw")
+bw.append_table(late_trips, "trips/2026-02.brw")         # rows behind those of the file
+
+bw.sql("select city, sum(fare) from 'trips/*.brw' group by city")
+bw.open("trips/*.brw").query(bw.count(), where=col("distance") > 10)
+```
+
 Results are Arrow tables: `pl.DataFrame(result)` makes one of polars, and `result.to_pandas()` one of pandas. `bw.scan_polars(path)` gives a polars `LazyFrame`. More in [Get started](https://sofeikov.github.io/barrow/start/).
 
 ## Results
@@ -148,11 +159,12 @@ An open file is fast because it keeps text dictionaries in memory. [Chapter 9](h
 | **Encodings** | bit-packing with a base for each block, differences, patches for outliers, decimals, common divisors, runs, one frequent value, sorted dictionaries with shared prefixes, FSST for text, zstd on request. They nest, and the writer chooses |
 | **Filters** | comparisons of a column with constants, `between`, `isin`, nulls, *starts with* and *contains*, joined with *and*, *or* and *not* |
 | **Queries** | `count`, `count(distinct)`, `sum`, `avg`, `min`, `max`, `group by` on several keys, `order by`, `limit`, one join. Keys and aggregates can use values that are calculated for each row: arithmetic, parts of dates, `case`, lengths of texts. The first rows in an order, by several columns |
+| **Many files** | files with the same columns are one table, given by a pattern or a list. The zone maps leave out whole files. Rows can be added to a file. With the same options, the result is the file that one write of all rows gives |
 | **SQL** | any `select`, through `bw.sql`. barrow answers what it can, and DuckDB the rest. `bw.dataset` is a table for a connection of DuckDB |
 | **Exchange** | Arrow tables and streams, polars, pandas, DuckDB, without a copy where the layout allows it |
 | **Threads** | row groups are shared, and so are parts of a row group. Every value of a result has the same bits for any number of threads |
 
-What the engine does not have: sorted rows without a limit, `having`, conditions on a calculated value, and more than one join in a query. DuckDB fills these gaps. What nothing fills: updates of a file, and columns of the types list and struct.
+What the engine does not have: sorted rows without a limit, `having`, conditions on a calculated value, and more than one join in a query. DuckDB fills these gaps. What nothing fills: changing or deleting rows, and columns of the types list and struct.
 
 ## Why trust it
 
@@ -162,7 +174,7 @@ What the engine does not have: sorted rows without a limit, `having`, conditions
 | **Same results without the tricks** | Each query also runs with each idea switched off, and with 1 and 8 threads. |
 | **Damage is found** | Each chunk and the footer have a checksum. The tests change one byte in every region of a file, and each way to read it gives an error or the right result. |
 | **Memory-safe by test** | The C tests read damaged bytes under AddressSanitizer and UndefinedBehaviorSanitizer. |
-| **Decisions are written down** | [126 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
+| **Decisions are written down** | [137 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
 
 And why not to: AI agents wrote this code and these documents, and no person has reviewed all of it. Do not keep your only copy of any data in a `barrow` file.
 

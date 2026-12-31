@@ -1,12 +1,14 @@
 """Writing Arrow data to a barrow file."""
 
 import ctypes as C
+import errno
+import itertools
 import os
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 
 import pyarrow as pa
 
-from ._lib import ENCODINGS, TEXT_AUTO, TEXT_FAST, TEXT_SMALL, ArrowArray, ArrowSchema, WriteOpts, c_text, lib, release
+from ._lib import ENCODINGS, TEXT_AUTO, TEXT_FAST, TEXT_SMALL, ArrowArray, ArrowSchema, BarrowError, WriteOpts, c_text, lib, release
 
 _TEXT = {"fast": TEXT_FAST, "auto": TEXT_AUTO, "small": TEXT_SMALL}
 
@@ -34,12 +36,64 @@ def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disabl
     """
     if rg_rows <= 0:
         raise ValueError(f"rg_rows is {rg_rows}; it must be positive")
-    opts, named = WriteOpts(rg_rows, max_depth, _mask(disable), threads), None
-    if isinstance(text, Mapping):
-        named = {column: _profile(f"text[{column!r}]", name) for column, name in text.items()}
-    else:
-        opts.text = _profile("text", text, ", or a dict from names of columns to these")
+    opts, named = _options(rg_rows, max_depth, disable, threads, text)
     schema, groups = _row_groups(data, rg_rows)
+
+    def start(writer):
+        _with_schema(lib.brw_writer_open, schema, opts, named, writer, path)
+        return groups
+    _write_all(start)
+
+
+def append_table(data, path, *, max_depth: int = 2, disable: Iterable[str] = (), threads: int = 0, text: str | Mapping[str, str] = "fast") -> None:
+    """Add the rows of `data` to the file at `path`, behind its own.
+
+    `data` can be what write_table takes. It must have the columns of the file, in the same order and of the same types:
+    `table.cast(bw.open(path).schema)` may help. The file keeps its rg_rows. It does not keep the other options, so give
+    the same as in write_table. Then the result is the file that write_table makes of all rows at once. (With zstd, the number of its
+    version may be higher, when only the old last rows needed it.)
+
+    The new file takes the place of the old one when all of it is written. Until then, and after an error, the old one stays as it
+    was. Who has it open keeps the rows that it had, and has to open it again to see the new ones. When several threads or processes
+    add rows to one file, they do it one after the other. So `data` must not come from a generator that adds rows to the same file: that
+    would wait for itself.
+
+    All full row groups stay as they are, and only the last one is written again. So for few rows this costs as much as writing
+    131,072. For rows that come in many small portions, collect some first, or write each portion into a file of its own
+    and open them as one table: bw.open("logs/*.brw").
+    """
+    opts, named = _options(0, max_depth, disable, threads, text)
+    schema, batches = _batches(data)
+    tail, tail_schema = ArrowArray(), ArrowSchema()
+
+    def start(writer):
+        while True:
+            try:
+                _with_schema(lib.brw_writer_append, schema, opts, named, writer, path, C.byref(tail), C.byref(tail_schema))
+                break
+            except BarrowError as error:        # a signal came while it waited for another writer: Python handles it here, and it waits again
+                if not str(error).endswith(f"it cannot be locked: {os.strerror(errno.EINTR)}"):
+                    raise
+        last = pa.RecordBatch._import_from_c(C.addressof(tail), C.addressof(tail_schema))
+        rows = batches.to_batches() if isinstance(batches, pa.Table) else batches
+        return _of_stream(itertools.chain([last], rows), schema, lib.brw_writer_rg_size(writer))
+    try:
+        _write_all(start)
+    finally:
+        release(tail)
+        release(tail_schema)
+
+
+def _options(rg_rows: int, max_depth: int, disable: Iterable[str], threads: int, text: str | Mapping[str, str]) -> tuple[WriteOpts, dict[str, int] | None]:
+    """The options, and `text` by column. This comes before the data is touched, which may be there for one time only."""
+    opts = WriteOpts(rg_rows, max_depth, _mask(disable), threads)
+    if isinstance(text, Mapping):
+        return opts, {column: _profile(f"text[{column!r}]", name) for column, name in text.items()}
+    opts.text = _profile("text", text, ", or a dict from names of columns to these")
+    return opts, None
+
+
+def _with_schema(function, schema: pa.Schema, opts: WriteOpts, named: dict[str, int] | None, writer: C.c_void_p, path, *more) -> None:
     if named is not None:
         opts.col_text = (C.c_int32 * len(schema))(*_of_columns(named, schema))
     for name in schema.names:
@@ -47,16 +101,25 @@ def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disabl
     exported = ArrowSchema()
     schema._export_to_c(C.addressof(exported))
     try:
-        writer = lib.brw_writer_open(c_text(os.fsencode(path)), C.byref(exported), C.byref(opts))
+        function(C.byref(writer), c_text(os.fsencode(path)), C.byref(exported), C.byref(opts), *more)
     finally:
         release(exported)
+
+
+def _write_all(start: Callable[[C.c_void_p], Iterable[pa.RecordBatch]]) -> None:
+    """`start` puts a writer into its argument and gives the row groups to write.
+
+    Ctrl-C may come at any moment, also in a call of the library, and is raised right after it. What the call returns is lost then.
+    A writer that is lost would keep its lock on the file, and everybody who adds rows to it would wait for ever. To look up a function
+    for the first time runs Python code, where a second Ctrl-C could come before the call."""
+    writer, close, abort = C.c_void_p(), lib.brw_writer_close, lib.brw_writer_abort
     try:
-        for batch in groups:
+        for batch in start(writer):
             _write(writer, batch)
     except BaseException:
-        lib.brw_writer_abort(writer)
+        abort(writer)
         raise
-    lib.brw_writer_close(writer)
+    close(writer)
 
 
 def _write(writer, batch: pa.RecordBatch) -> None:
@@ -103,20 +166,24 @@ def _of_columns(named: dict[str, int], schema: pa.Schema) -> list[int]:
 
 def _row_groups(data, rows: int) -> tuple[pa.Schema, Iterator[pa.RecordBatch]]:
     """The schema without dictionaries, and batches of exactly `rows` rows, the last one excepted."""
-    if isinstance(data, pa.RecordBatch):
-        data = pa.Table.from_batches([data])
-    if isinstance(data, pa.Table):
-        schema = _plain(data.schema)
-        return schema, _of_table(data, schema, rows)
-    if not isinstance(data, pa.RecordBatchReader):
+    schema, batches = _batches(data)
+    if isinstance(batches, pa.Table):
+        return schema, _of_table(batches, schema, rows)
+    return schema, _of_stream(batches, schema, rows)
+
+
+def _batches(data) -> tuple[pa.Schema, pa.Table | pa.RecordBatchReader]:
+    """The schema without dictionaries, and the data as pyarrow has it."""
+    if not isinstance(data, (pa.Table, pa.RecordBatch, pa.RecordBatchReader)):
         if hasattr(data, "__arrow_c_stream__"):
             data = pa.RecordBatchReader.from_stream(data)
         elif hasattr(data, "__arrow_c_array__"):
-            return _row_groups(pa.record_batch(data), rows)
+            data = pa.record_batch(data)
         else:
             raise TypeError(f"cannot write a {type(data).__name__}: it is not Arrow data and has no __arrow_c_stream__")
-    schema = _plain(data.schema)
-    return schema, _of_stream(data, schema, rows)
+    if isinstance(data, pa.RecordBatch):
+        data = pa.Table.from_batches([data])
+    return _plain(data.schema), data
 
 
 def _plain(schema: pa.Schema) -> pa.Schema:
@@ -133,7 +200,7 @@ def _decoded(t: pa.DataType) -> pa.DataType:
     """The type in which a column of this type goes to the library."""
     if pa.types.is_dictionary(t):
         t = _NOT_VIEWS.get(t.value_type, t.value_type)
-    return _WIDE.get(t, t)
+    return t if isinstance(t, pa.BaseExtensionType) else _WIDE.get(t, t)      # some of these types have no hash
 
 
 def _is_text(t: pa.DataType) -> bool:
@@ -150,7 +217,7 @@ def _of_table(table: pa.Table, schema: pa.Schema, rows: int) -> Iterator[pa.Reco
         yield _batch([c.chunks for c in part.columns], schema, min(rows, table.num_rows - at))
 
 
-def _of_stream(reader: pa.RecordBatchReader, schema: pa.Schema, rows: int) -> Iterator[pa.RecordBatch]:
+def _of_stream(reader: Iterable[pa.RecordBatch], schema: pa.Schema, rows: int) -> Iterator[pa.RecordBatch]:
     parts, have = [], 0
     for batch in reader:
         while have + batch.num_rows >= rows:

@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "open_writer.h"
 
 enum { N = 40000, RG = 16384 };
 
@@ -38,7 +39,7 @@ static void write_text(void)
     }
     struct ArrowSchema type = { .format = "u", .name = "s" }, *types = &type, schema = { .format = "+s", .n_children = 1, .children = &types };
     brw_write_opts o = { .rg_rows = RG, .max_depth = -1, .disable = 1u << BRW_ENC_DICT | 1u << BRW_ENC_FSST, .text = BRW_TEXT_SMALL };
-    brw_writer *w = brw_writer_open(PATH, &schema, &o);
+    brw_writer *w = open_writer(PATH, &schema, &o);
     NEED(w, "%s", brw_last_error());
     for (size_t at = 0; at < N; at += RG) {
         size_t n = brw_min(N - at, RG);

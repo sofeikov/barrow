@@ -22,7 +22,10 @@ The Python tests check the engine against other programs:
 | `test_constants.py` | constants of other types with Python's own comparison |
 | `test_damage.py` | files with one changed byte in every region: each way to read them gives an error or the right result |
 | `test_api.py` | what `docs/PYTHON_API.md` promises, errors, and how long results live |
+| `test_many.py` | tables of several files with the same in one file and with DuckDB, patterns and lists, files that do not fit together, and rows that are added in steps with one write of all rows, byte for byte. Also signals, forks, and several programs that add rows at once |
 | `test_writer.py` | every Arrow type and layout that the writer takes, with what comes back |
+
+`pytest --split` cuts every table that a test writes into several files, and opens these as one table. So the tests for one file check many files, too. It does not suit `test_api.py`, `test_damage.py` and `test_writer.py`, which look at a single file. In the others, two tests fail with it for reasons of their own: `test_intervals` opens the file in another process, and `test_too_large` checks the number of a row.
 
 `make test-long` runs the random ones, C and Python, with many more examples. It takes several minutes. A failure of `test_shapes.py` names its seed, and `pytest -s "tests/py/test_shapes.py::test_small[7]"` prints the queries of seed 7. `test_queries.py` and `test_clickbench.py` skip datasets that are not in `data/`.
 
@@ -31,7 +34,7 @@ The Python tests also run on the sanitized library. On macOS:
 ```sh
 make asan-lib
 DYLD_INSERT_LIBRARIES=$(cc -print-file-name=libclang_rt.asan_osx_dynamic.dylib) ASAN_OPTIONS=strip_env=0 \
-    BARROW_LIB=build/asan/libbarrow.dylib .venv/bin/python -m pytest -q tests/py
+    BARROW_LIB=$PWD/build/asan/libbarrow.dylib .venv/bin/python -m pytest -q tests/py
 ```
 
 On Linux, use `LD_PRELOAD="$(cc -print-file-name=libasan.so) $(cc -print-file-name=libstdc++.so)"` and `ASAN_OPTIONS=detect_leaks=0`. Without `libstdc++`, the sanitizer ends the process at the first C++ exception inside DuckDB, and pytest shows no message.

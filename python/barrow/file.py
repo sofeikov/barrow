@@ -1,8 +1,10 @@
 """An open barrow file: scan, top, take and query."""
 
 import ctypes as C
+import glob
 import operator
 import os
+import re
 from array import array
 from collections.abc import Iterable
 from functools import cached_property
@@ -30,17 +32,29 @@ class Stats(NamedTuple):
 
 
 class File:
-    """A barrow file that is open for reading. Several threads may use it, but not while one closes it.
+    """A barrow file that is open for reading, or several files as one table. Several threads may use it, but not while one closes it.
 
     Chunks stay open once they were used, so later queries on the same columns are faster.
+
+    A copy, also one that goes to another process, opens the files again, and sees what they have then.
+
+    path       as it was given
+    paths      of all files, in the order of their rows
     """
 
+    _file = None
+
     def __init__(self, path, *, verify: bool = True):
-        self._file = None
+        paths = _paths(path)
+        self._open(os.fspath(path) if isinstance(path, (str, bytes, os.PathLike)) else paths[0] if len(paths) == 1 else f"{paths[0]} and {len(paths) - 1} more", paths, verify)
+
+    def _open(self, path, paths: list[str], verify: bool) -> None:
+        self.path, self.paths, self._verify = path, paths, verify
+        self._folder = "" if all(p.startswith("/") for p in paths) else _folder()
         self._columns: dict[str, tuple[int, Type]] = {}
         self._stats = None
-        self._file = lib.brw_open(_lib.c_text(os.fsencode(path)), 0 if verify else _lib.OPEN_NO_VERIFY)
-        self.path = os.fspath(path)
+        names = [_lib.c_text(os.fsencode(p)) for p in self.paths]
+        self._file = lib.brw_open_many((C.c_char_p * len(names))(*names), len(names), 0 if verify else _lib.OPEN_NO_VERIFY)
         self.num_rows: int = lib.brw_num_rows(self._file)
         self.num_columns: int = lib.brw_num_cols(self._file)
         self.num_row_groups: int = lib.brw_num_rgs(self._file)
@@ -52,11 +66,13 @@ class File:
             lib.brw_close(file)
 
     def __del__(self): self.close()
+    def __reduce__(self): return _again, (type(self), self.path, [os.path.join(self._folder, p) for p in self.paths], self._verify)
     def __enter__(self): return self
     def __exit__(self, *error): self.close()
 
     def __repr__(self):
-        return f"<barrow.File {self.path!r}: {self.num_rows:,} rows, {self.num_columns} columns, {self.num_row_groups} row groups>"
+        files = f"{len(self.paths)} files, " if len(self.paths) > 1 else ""
+        return f"<barrow.File {self.path!r}: {files}{self.num_rows:,} rows, {self.num_columns} columns, {self.num_row_groups} row groups>"
 
     # ---- what is in it ----
 
@@ -269,9 +285,51 @@ class Scan:
             raise BarrowError(str(e)) from None
 
 
-def open(path, *, verify: bool = True) -> File:
-    """Open a barrow file.
+_UNFINISHED = re.compile(r"\.\d+-\d+\.tmp(/new)?$")    # the end of the names that writers use until a file is complete
 
+
+def _folder() -> str:
+    try:
+        return os.getcwd()
+    except OSError:                 # somebody removed it
+        return ""
+
+
+def _again(cls: type[File], path, paths: list[str], verify: bool) -> File:
+    """Open exactly these files. A name such as x[1].brw must not become a pattern when its file is gone."""
+    file = cls.__new__(cls)
+    file._open(path, paths, verify)
+    return file
+
+
+def _paths(given) -> list[str]:
+    """All files that a path, a pattern or a list of these stands for."""
+    if not isinstance(given, (str, bytes, os.PathLike)):
+        if not isinstance(given, Iterable) or hasattr(given, "read"):
+            raise TypeError(f"expected a path, a pattern or a list of these, and not {type(given).__name__}")
+        paths = [p for one in given for p in _paths(one)]
+        if not paths:
+            raise ValueError("a table needs one file or more, and the list is empty")
+        return paths
+    path = os.fsdecode(given)
+    if not glob.has_magic(path) or os.path.lexists(path):       # a file may have a * in its name
+        return [path]
+    found = sorted(p for p in glob.glob(path, recursive=True) if not _UNFINISHED.search(p) and not os.path.isdir(p))
+    if "**" in path:            # it goes through links to folders as well, and may find a file in several ways
+        found = sorted({os.path.realpath(p): p for p in reversed(found)}.values())
+    if not found:
+        raise FileNotFoundError(f"no file matches {path}")
+    return found
+
+
+def open(path, *, verify: bool = True) -> File:
+    """Open a barrow file, or several files as one table.
+
+    path       of one file, or a pattern such as "logs/*.brw", or a list of these. A pattern stands for all files that match,
+               sorted by their paths: * is any part of a name, ? one character, [ab] one of these, and ** any folders. It leaves
+               out names that begin with a dot, and files that write_table or append_table has not finished yet.
+               The rows of the table are those of the first file, then those of the second one, and so on. All files must have
+               the same columns, in the same order and of the same types
     verify     compare a column chunk with its checksum before its first use. Without it, damage to
                the file may give a wrong result and no error.
     """

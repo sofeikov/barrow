@@ -108,8 +108,34 @@ enum {
  * A decimal is stored as an integer, the value times 10^scale: 12.50 with two digits behind the point is
  * 1250. This integer must fit into int64, whatever the precision of the type is. Up to 18 digits always
  * do. brw_writer_write refuses larger ones. The scale is 0 to 38. A file with decimals or a column of
- * type null needs a library that knows version 3 of the format. */
-brw_writer *brw_writer_open(const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts);
+ * type null needs a library that knows version 3 of the format.
+ *
+ * `w` gets the writer, or NULL after an error. It is not the result, so that a caller who is interrupted in this call still has it. */
+int brw_writer_open(brw_writer **w, const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts);
+
+/* Continue the file at `path`: it gets the rows that are written now behind its own. `schema` must have the columns of
+ * the file, in the same order and of the same types, and opts->rg_rows must be 0 or that of the file.
+ *
+ * Every row group but the last is full, so a last one that is not full has to be written anew. `tail` gets its rows and
+ * `tail_schema` its columns, and the caller writes them first, together with the new rows. Without such rows, `tail` has the
+ * length 0. Example: a file of 300,000 rows with groups of 131,072 gives the last 37,856 in `tail`. The caller then writes groups
+ * of 131,072 from these and the new rows. brw_writer_close refuses to make a file that has fewer rows than before.
+ * Text in `tail` always has the layout of views, "vu" or "vz". So give a `schema` with views, or change the layout before you write it.
+ *
+ * As with a new file, all is written next to `path`, and takes its place in brw_writer_close. Until then, and after
+ * brw_writer_abort, the old file is there as it was. Whoever has it open keeps the old rows. Its full row groups are not read or
+ * encoded again. Their bytes are copied, or shared with the old file where the file system can do that, as APFS, XFS and Btrfs can.
+ *
+ * Two of these for one path go one after the other: the second one waits here until the first is closed. So a thread that has
+ * one must not open another one for the same path. A signal can end this waiting with an error (EINTR). brw_writer_close gives an error if
+ * the file at `path` is another one by then.
+ *
+ * The new file is written in a folder that only this user may enter. It keeps the owner, the group, the mode and the access list
+ * of the old one, as far as this process may set them. Where it may not, others get fewer rights and never more. */
+int brw_writer_append(brw_writer **w, const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts,
+                      struct ArrowArray *tail, struct ArrowSchema *tail_schema);
+
+uint32_t brw_writer_rg_size(const brw_writer *w);              /* rows in every group but the last */
 
 /* Write one row group: a struct array of 1 to rg_rows rows. Every group but the last must have
  * exactly rg_rows rows, so that a row number names its group by division. The caller keeps `batch`
@@ -118,7 +144,7 @@ int brw_writer_write(brw_writer *w, const struct ArrowArray *batch);
 
 /* Write the footer, close the file and free `w`, also after an error. The file appears at `path`
  * only now. Until then it is next to it, under a name of its own that ends in ".tmp", and what was
- * at `path` stays as it was. With two writers for one path, the last to close wins. The data is
+ * at `path` stays as it was. With two writers of brw_writer_open for one path, the last to close wins. The data is
  * not forced to the disk: after a loss of power the file may be damaged. */
 int brw_writer_close(brw_writer *w);
 
@@ -136,6 +162,11 @@ typedef struct brw_file brw_file;
 #define BRW_OPEN_VERIFY 0      /* the old name of the default. It was 1, which has no effect now */
 
 brw_file *brw_open(const char *path, int flags);
+/* Several files as one table: first the rows of paths[0], then those of paths[1], and so on. Every function takes it like a
+ * single file. Its row groups are those of the files, one file after the other. A row group that is the last of its
+ * file may be shorter than others that follow it. All files must have the same columns, in the same order and of
+ * the same types. A path that is there twice gives its rows twice. */
+brw_file *brw_open_many(const char *const *paths, uint32_t npaths, int flags);
 void brw_close(brw_file *f);
 /* Drop every opened chunk, so that the next use checks and parses it again. For benchmarks. No other call may
  * run on `f` meanwhile. Arrays and streams made from `f` stay valid: while there are any, the memory
@@ -146,7 +177,8 @@ void brw_drop_cache(brw_file *f);
 uint64_t brw_num_rows(const brw_file *f);
 uint32_t brw_num_cols(const brw_file *f);
 uint32_t brw_num_rgs(const brw_file *f);
-uint32_t brw_rg_size(const brw_file *f);                      /* rows in every group but the last */
+uint32_t brw_rg_size(const brw_file *f);                      /* rows in every group but the last; with several files, no group has more */
+uint32_t brw_rg_rows(const brw_file *f, uint32_t rg);         /* rows in this group; 0 when there is none with this number */
 const char *brw_col_name(const brw_file *f, uint32_t col);
 const char *brw_col_format(const brw_file *f, uint32_t col);  /* Arrow format string */
 int brw_col_index(const brw_file *f, const char *name);       /* -1 when there is none */
@@ -209,7 +241,9 @@ enum {
     BRW_STR_VIEW = 0,   /* utf8_view / binary_view: 16-byte views; dictionary values are not copied per row */
     BRW_STR_UTF8 = 1,   /* utf8 / binary: 32-bit offsets and bytes */
     BRW_STR_DICT = 2,   /* dictionary<uint32, utf8> where the chunk has a dictionary; same schema for all chunks */
-    BRW_STR_AUTO = 3    /* for each column DICT, where its rows share few strings in every chunk, or VIEW */
+    BRW_STR_AUTO = 3    /* for each column DICT or VIEW. DICT where the rows share few strings: at most 2 bytes of the file for
+                         * each row, in all of the table and in each row group that is not much smaller than the largest one.
+                         * With more than 4 MB in a row group it is VIEW */
 };
 
 /* A stream with one batch for each row group, of the columns `cols` (all when ncols < 0) of the

@@ -7,6 +7,20 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / p) for p in ("python", "tests/py", "bench")]
 
+def pytest_addoption(parser):
+    parser.addoption("--split", action="store_true", help="cut every table into several files, and open these as one table: tests/py/split.py")
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _split(request):
+    from split import split
+    if not request.config.getoption("--split"):
+        yield
+        return
+    with split():
+        yield
+
+
 NEEDS = {"hits": ["hits_0", "hits_1"], "taxi": ["taxi_2019_01", "taxi_2019_02"]}
 
 

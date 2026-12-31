@@ -95,11 +95,12 @@ typedef struct {
 struct brw_file {
     atomic_int refs;
     int flags;
-    char path[204];            /* for messages: of a long one the end */
+    char path[BRW_PATH_SHOWN]; /* for messages */
     const uint8_t *map;
     size_t size;
     uint64_t rows, footer_at, strings_len;
-    uint32_t ncols, nrgs, rg_rows;
+    uint32_t ncols, nrgs;
+    brw_rg_map map_rgs;
     const rec_col *cols;       /* these three point into the footer */
     const rec_chunk *chunks;
     const char *strings;
@@ -111,7 +112,22 @@ struct brw_file {
     uint64_t most_text;        /* see brw_file_keep_text */
     _Atomic(parsed_col *) *parsed;
     brw_arena arena;           /* what `parsed` points to, under parse_lock */
+    /* Several files as one table. Then only what is above `map` is in use, and `rows` to `map_rgs`, `text`, `most_text` and
+     * `arena`. The files belong to this one, and nobody else has a reference to them. */
+    brw_file **part;
+    uint32_t nparts;           /* 0 for one file */
+    uint32_t *home;            /* for each row group, the number of its file */
+    uint32_t *part_rg;         /* for each file, the number of its first row group */
 };
+
+/* The file that has row group *rg, which becomes the number of the group in that file. */
+static brw_file *part_of(const brw_file *f, uint32_t *rg)
+{
+    if (f->nparts == 0) return (brw_file *)f;
+    uint32_t k = f->home[*rg];
+    *rg -= f->part_rg[k];
+    return f->part[k];
+}
 
 /* One lock for all files, so that a forked child can get it back: it waits for fork, and fork for it. */
 static pthread_mutex_t parse_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -124,18 +140,9 @@ __attribute__((constructor)) static void at_load(void) { pthread_atfork(before_f
  * entries in a chunk. */
 #define KEEP_TEXT ((uint64_t)256 << 20)
 
-/* The second or a later byte of a UTF-8 character. Messages are not cut in front of one: DuckDB drops a
- * message that is not UTF-8, and its user does not learn what happened. */
-static bool inside_char(char c) { return (c & 0xC0) == 0x80; }
-
-static void keep_path(brw_file *f, const char *path)
-{
-    size_t len = strlen(path), most = sizeof f->path - 4;
-    bool cut = len > most;
-    if (cut) path += len - most;
-    while (cut && inside_char(*path)) path++;
-    snprintf(f->path, sizeof f->path, "%s%s", cut ? "..." : "", path);
-}
+/* The bytes of a name that a message shows. */
+#define NAME_SHOWN 80
+typedef char name_text[NAME_SHOWN + 1];
 
 /* What no chunk holds: both ends of the file, and the footer. */
 static int check_ends(const brw_file *f, rec_tail *t)
@@ -173,7 +180,7 @@ static int check_file(brw_file *f)
     f->rows = h.rows;
     f->ncols = h.cols;
     f->nrgs = h.rgs;
-    f->rg_rows = h.rg_rows;
+    f->map_rgs = (brw_rg_map){ .rg_rows = h.rg_rows, .shift = h.rg_rows & (h.rg_rows - 1) ? 0 : (unsigned)__builtin_ctz(h.rg_rows) };
     f->footer_at = t.footer_at;
     f->cols = (const rec_col *)(footer + sizeof h);
     f->chunks = (const rec_chunk *)(f->cols + h.cols);
@@ -205,6 +212,7 @@ static void file_free(brw_file *f)
 {
     free_list(atomic_load_explicit(&f->list, memory_order_acquire));
     free_list(f->dropped);
+    for (uint32_t i = 0; i < f->nparts; i++) if (f->part[i]) file_free(f->part[i]);
     if (f->map) munmap((void *)f->map, f->size);
     free(f->slots);
     free(f->checked);
@@ -213,10 +221,8 @@ static void file_free(brw_file *f)
     free(f);
 }
 
-static int map_file(brw_file *f, const char *path)
+static int map_file(brw_file *f, int fd)
 {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return brw_fail("%s: %s", f->path, strerror(errno));
     struct stat st;
     int bad = 0;
     if (fstat(fd, &st) != 0) bad = brw_fail("%s: %s", f->path, strerror(errno));
@@ -228,19 +234,20 @@ static int map_file(brw_file *f, const char *path)
         if (map == MAP_FAILED) bad = brw_fail("%s: %s", f->path, strerror(errno));
         else { f->map = map; f->size = (size_t)st.st_size; }
     }
-    close(fd);
     return bad;
 }
 
-brw_file *brw_open(const char *path, int flags)
+/* `path` is for messages. */
+static brw_file *open_from(int fd, const char *path, int flags)
 {
     brw_file *f = calloc(1, sizeof *f);
     if (!f) { brw_fail("out of memory"); return NULL; }
     atomic_init(&f->refs, 1);
     f->flags = flags;
     f->most_text = KEEP_TEXT;
-    keep_path(f, path);
-    if (map_file(f, path) || check_file(f)) { file_free(f); return NULL; }
+    brw_copy_path(f->path, path);
+    if (fd < 0) brw_fail("%s: %s", f->path, strerror(errno));
+    if (fd < 0 || map_file(f, fd) || check_file(f)) { file_free(f); return NULL; }
     /* calloc takes large arrays as fresh pages, which cost nothing until they are used. */
     f->slots = calloc(brw_max((size_t)f->nrgs * f->ncols, 1), sizeof *f->slots);
     f->checked = calloc(brw_max((size_t)f->nrgs * f->ncols, 1), sizeof *f->checked);
@@ -248,6 +255,164 @@ brw_file *brw_open(const char *path, int flags)
     if (!f->slots || !f->checked || !f->parsed) { brw_fail("out of memory"); file_free(f); return NULL; }
     return f;
 }
+
+brw_file *brw_open(const char *path, int flags)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    brw_file *f = open_from(fd, path, flags);
+    if (fd >= 0) close(fd);
+    return f;
+}
+
+/* ---- several files as one table ---- */
+
+/* So that messages show types as pyarrow does. */
+static const char *type_name(const char *format, char *out, size_t cap)
+{
+    static const char *const NAMES[][2] = {
+        { "n", "null" }, { "b", "bool" }, { "c", "int8" }, { "C", "uint8" }, { "s", "int16" }, { "S", "uint16" }, { "i", "int32" }, { "I", "uint32" },
+        { "l", "int64" }, { "L", "uint64" }, { "f", "float" }, { "g", "double" }, { "u", "string" }, { "z", "binary" }, { "tdD", "date32[day]" },
+        { "tdm", "date64[ms]" }, { "tts", "time32[s]" }, { "ttm", "time32[ms]" }, { "ttu", "time64[us]" }, { "ttn", "time64[ns]" },
+    };
+    static const char UNITS[][3] = { "s", "ms", "us", "ns" };
+    for (size_t i = 0; i < sizeof NAMES / sizeof *NAMES; i++) if (strcmp(format, NAMES[i][0]) == 0) return NAMES[i][1];
+    brw_col c;
+    const char *unit = format[0] == 't' && format[1] && format[2] ? strchr("smun", format[2]) : NULL;
+    if (format[0] == 'd' && brw_col_parse(format, &c) == 0) {
+        const char *digits = format + 2;
+        int len = (int)strcspn(digits, ",");
+        snprintf(out, cap, "decimal%d(%.*s, %d)", c.width * 8, len, digits, c.scale);
+    } else if (unit && format[1] == 's') {
+        snprintf(out, cap, "timestamp[%s%s%.40s]", UNITS[strchr("smun", format[2]) - "smun"], format[3] && format[4] ? ", tz=" : "", format[3] ? format + 4 : "");
+    } else if (unit && format[1] == 'D') {
+        snprintf(out, cap, "duration[%s]", UNITS[strchr("smun", format[2]) - "smun"]);
+    } else {
+        snprintf(out, cap, "%.60s", format);
+    }
+    return out;
+}
+
+/* "d:15,2,128" is a longer way to write "d:15,2". */
+static size_t format_len(const char *format)
+{
+    size_t n = strlen(format);
+    return format[0] == 'd' && n > 4 && strcmp(format + n - 4, ",128") == 0 && strchr(format, ',') < format + n - 4 ? n - 4 : n;
+}
+
+int brw_same_column(uint32_t col, const char *name, const char *format, const char *name2, const char *format2, const char *where2)
+{
+    char a[80], b[80];
+    name_text x, y;
+    size_t n = format_len(format);
+    brw_copy_text(x, sizeof x, name);
+    brw_copy_text(y, sizeof y, name2);
+    if (!*format || !*format2) return brw_fail("the description of column %u is damaged, or there is no memory to read it", col);
+    if (strcmp(name, name2) != 0)
+        return brw_fail("column %u is '%s', and in %s it is '%s'%s", col, x, where2, y, strcmp(x, y) == 0 ? ": the names differ behind that" : "");
+    if (n == format_len(format2) && memcmp(format, format2, n) == 0) return 0;
+    return brw_fail("column '%s' is %s, and in %s it is %s", x, type_name(format, a, sizeof a), where2, type_name(format2, b, sizeof b));
+}
+
+/* Files of one table have the same columns, in the same order and of the same types. */
+static int same_columns(const brw_file *a, const brw_file *b)
+{
+    if (a->ncols != b->ncols) return brw_fail("%s: it has %u columns, and %s has %u", b->path, b->ncols, a->path, a->ncols);
+    if (a->strings_len == b->strings_len && memcmp(a->cols, b->cols, a->ncols * sizeof *a->cols) == 0 && memcmp(a->strings, b->strings, a->strings_len) == 0)
+        return 0;
+    for (uint32_t c = 0; c < a->ncols; c++) {
+        const brw_col *x = brw_file_col(a, c), *y = brw_file_col(b, c);
+        if (brw_same_column(c, y->name, y->format, x->name, x->format, a->path) == 0) continue;
+        char why[640];
+        brw_copy_text(why, sizeof why, brw_last_error());
+        return brw_fail("%s: %s", b->path, why);
+    }
+    return 0;
+}
+
+/* Where every row group starts, and which file has it. */
+static int map_groups(brw_file *f)
+{
+    brw_rg_map *m = &f->map_rgs;
+    uint64_t groups = 0, rows = 0, widest = 0;
+    for (uint32_t i = 0; i < f->nparts; i++) { groups += f->part[i]->nrgs; rows += f->part[i]->rows; }
+    if (groups >= UINT32_MAX || rows >> 52) return brw_fail("%s and %u more files: too many rows for one table", f->part[0]->path, f->nparts - 1);
+    while (rows >> m->shift > 2 * groups) m->shift++;
+    size_t places = (size_t)(rows >> m->shift) + 2;
+    uint64_t *first = brw_alloc_raw(&f->arena, (groups + 1) * sizeof *first);
+    uint32_t *near = brw_alloc_raw(&f->arena, places * sizeof *near);
+    f->home = brw_alloc_raw(&f->arena, brw_max(groups, 1) * sizeof *f->home);
+    f->part_rg = brw_alloc_raw(&f->arena, f->nparts * sizeof *f->part_rg);
+    if (!first || !near || !f->home || !f->part_rg) return -1;
+    f->rows = 0;
+    for (uint32_t i = 0; i < f->nparts; i++) {
+        f->part_rg[i] = f->nrgs;
+        for (uint32_t rg = 0; rg < f->part[i]->nrgs; rg++) {
+            uint32_t n = brw_rg_rows(f->part[i], rg);
+            first[f->nrgs] = f->rows;
+            f->home[f->nrgs++] = i;
+            f->rows += n;
+            widest = brw_max(widest, n);
+        }
+    }
+    first[f->nrgs] = f->rows;
+    uint32_t rg = 0;
+    for (size_t i = 0; i < places; i++) {
+        while (rg + 1 < f->nrgs && first[rg + 1] <= (uint64_t)i << m->shift) rg++;
+        near[i] = rg;
+    }
+    m->rg_rows = (uint32_t)brw_blocks(brw_max(widest, 1)) * BRW_BLOCK;
+    m->first = first;
+    m->near = near;
+    return 0;
+}
+
+typedef struct {
+    brw_file *f;
+    const char *const *paths;
+    int flags;
+    atomic_uint bad;           /* the first file that could not be opened */
+} open_job;
+
+static void open_task(void *ctx, size_t task, int worker)
+{
+    open_job *j = ctx;
+    if (task > atomic_load_explicit(&j->bad, memory_order_relaxed) || (j->f->part[task] = brw_open(j->paths[task], j->flags))) return;
+    unsigned bad = atomic_load(&j->bad);
+    while (task < bad && !atomic_compare_exchange_weak(&j->bad, &bad, (unsigned)task)) {}
+}
+
+/* With fewer files, threads are not faster. */
+#define MANY_FILES 32
+
+static int open_parts(brw_file *f, const char *const *paths, uint32_t n, int flags)
+{
+    open_job j = { .f = f, .paths = paths, .flags = flags };
+    atomic_init(&j.bad, n);
+    f->nparts = n;
+    brw_parallel(n < MANY_FILES ? 1 : 0, n, open_task, &j);
+    unsigned bad = atomic_load(&j.bad);
+    if (bad < n && !(f->part[bad] = brw_open(paths[bad], flags))) return -1;       /* again, for the message in this thread */
+    for (uint32_t i = 0; i < n; i++) {
+        if (!f->part[i] && !(f->part[i] = brw_open(paths[i], flags))) return -1;
+        if (same_columns(f->part[0], f->part[i])) return -1;
+    }
+    f->ncols = f->part[0]->ncols;
+    return map_groups(f);
+}
+
+brw_file *brw_open_many(const char *const *paths, uint32_t n, int flags)
+{
+    if (n == 0) { brw_fail("a table needs one file or more"); return NULL; }
+    if (n == 1) return brw_open(paths[0], flags);
+    brw_file *f = calloc(1, sizeof *f);
+    if (!f) { brw_fail("out of memory"); return NULL; }
+    atomic_init(&f->refs, 1);
+    f->most_text = KEEP_TEXT;
+    if (!(f->part = brw_alloc(&f->arena, n * sizeof *f->part)) || open_parts(f, paths, n, flags)) { file_free(f); return NULL; }
+    return f;
+}
+
+const brw_rg_map *brw_file_map(const brw_file *f) { return &f->map_rgs; }
 
 void brw_file_retain(brw_file *f) { atomic_fetch_add_explicit(&f->refs, 1, memory_order_relaxed); }
 
@@ -284,12 +449,12 @@ static const parsed_col *column(const brw_file *cf, uint32_t col)
 }
 
 /* For a column whose record is corrupt the format is "", and brw_file_chunk reports the error. */
-const brw_col *brw_file_col(const brw_file *f, uint32_t col) { return &column(f, col)->col; }
+const brw_col *brw_file_col(const brw_file *f, uint32_t col) { return &column(f->nparts ? f->part[0] : f, col)->col; }
 
 uint64_t brw_num_rows(const brw_file *f) { return f->rows; }
 uint32_t brw_num_cols(const brw_file *f) { return f->ncols; }
 uint32_t brw_num_rgs(const brw_file *f) { return f->nrgs; }
-uint32_t brw_rg_size(const brw_file *f) { return f->rg_rows; }
+uint32_t brw_rg_size(const brw_file *f) { return f->map_rgs.rg_rows; }
 
 const char *brw_col_name(const brw_file *f, uint32_t col)
 {
@@ -306,6 +471,7 @@ const char *brw_col_format(const brw_file *f, uint32_t col)
 int brw_col_index(const brw_file *f, const char *name)
 {
     size_t len = strlen(name);
+    if (f->nparts) f = f->part[0];
     for (uint32_t c = 0; c < f->ncols; c++) {
         if (f->cols[c].name_len != len) continue;
         const char *s = text_at(f, f->cols[c].name, f->cols[c].name_len);
@@ -316,7 +482,9 @@ int brw_col_index(const brw_file *f, const char *name)
 
 uint32_t brw_rg_rows(const brw_file *f, uint32_t rg)
 {
-    return rg + 1 < f->nrgs ? f->rg_rows : (uint32_t)(f->rows - (uint64_t)rg * f->rg_rows);
+    if (rg >= f->nrgs) return 0;
+    const brw_rg_map *m = &f->map_rgs;
+    return rg + 1 < f->nrgs && !m->first ? m->rg_rows : (uint32_t)((m->first ? m->first[rg + 1] : f->rows) - brw_rg_first(m, rg));
 }
 
 /* ---- chunks ---- */
@@ -326,18 +494,24 @@ static const rec_chunk *chunk_rec(const brw_file *f, uint32_t rg, uint32_t col)
     return &f->chunks[(size_t)rg * f->ncols + col];
 }
 
-const brw_zone *brw_file_zone(const brw_file *f, uint32_t rg, uint32_t col) { return &chunk_rec(f, rg, col)->zone; }
+const brw_zone *brw_file_zone(const brw_file *f, uint32_t rg, uint32_t col)
+{
+    f = part_of(f, &rg);
+    return &chunk_rec(f, rg, col)->zone;
+}
 
 static int check_position(const brw_file *f, uint32_t rg, uint32_t col)
 {
     if (rg >= f->nrgs || col >= f->ncols)
-        return brw_fail("row group %u, column %u: the file has %u and %u", rg, col, f->nrgs, f->ncols);
+        return brw_fail("row group %u, column %u: the %s has %u and %u", rg, col, f->nparts ? "table" : "file", f->nrgs, f->ncols);
     return 0;
 }
 
 uint64_t brw_chunk_bytes(const brw_file *f, uint32_t rg, uint32_t col)
 {
-    return check_position(f, rg, col) ? 0 : chunk_rec(f, rg, col)->len;
+    if (check_position(f, rg, col)) return 0;
+    f = part_of(f, &rg);
+    return chunk_rec(f, rg, col)->len;
 }
 
 /* The bytes of a chunk, or NULL when its record points outside the file. */
@@ -432,15 +606,13 @@ static int open_chunk(const brw_file *f, uint32_t rg, uint32_t col, brw_chunk *c
 }
 
 /* Say in the error where it happened. The number tells columns with the same name apart. */
-#define NAME_SHOWN 80
 static void locate_error(const brw_file *f, uint32_t rg, uint32_t col)
 {
     char why[160];
-    const char *name = brw_file_col(f, col)->name;
-    size_t shown = brw_min(strlen(name), NAME_SHOWN);
-    while (shown > 0 && inside_char(name[shown])) shown--;
-    snprintf(why, sizeof why, "%s", brw_last_error());
-    brw_fail("%s: column %u '%.*s', row group %u: %s", f->path, col, (int)shown, name, rg, why);
+    name_text name;
+    brw_copy_text(name, sizeof name, brw_file_col(f, col)->name);
+    brw_copy_text(why, sizeof why, brw_last_error());
+    brw_fail("%s: column %u '%s', row group %u: %s", f->path, col, name, rg, why);
 }
 
 static _Atomic(opened *) *slot_of(brw_file *f, uint32_t rg, uint32_t col) { return &f->slots[(size_t)rg * f->ncols + col]; }
@@ -460,6 +632,7 @@ static opened *open_new(brw_file *f, uint32_t rg, uint32_t col)
 const brw_chunk *brw_file_chunk_once(brw_file *f, uint32_t rg, uint32_t col)
 {
     if (check_position(f, rg, col)) return NULL;
+    f = part_of(f, &rg);
     opened *o = atomic_load_explicit(slot_of(f, rg, col), memory_order_acquire);
     if (o) brw_chunk_retain(&o->c);
     else o = open_new(f, rg, col);
@@ -469,10 +642,11 @@ const brw_chunk *brw_file_chunk_once(brw_file *f, uint32_t rg, uint32_t col)
 const brw_chunk *brw_file_chunk(brw_file *f, uint32_t rg, uint32_t col)
 {
     if (check_position(f, rg, col)) return NULL;
-    _Atomic(opened *) *slot = slot_of(f, rg, col);
+    brw_file *part = part_of(f, &rg);        /* it has the chunk, and `f` counts the text of all */
+    _Atomic(opened *) *slot = slot_of(part, rg, col);
     opened *o = atomic_load_explicit(slot, memory_order_acquire), *first = NULL;
     if (o) return &o->c;
-    if (!(o = open_new(f, rg, col))) return NULL;
+    if (!(o = open_new(part, rg, col))) return NULL;
     const brw_node *root = o->c.root;
     uint64_t text = root && root->enc == BRW_ENC_ZSTD ? root->u.str.len : 0;
     if (text && atomic_fetch_add_explicit(&f->text, text, memory_order_relaxed) + text > f->most_text) {
@@ -486,14 +660,14 @@ const brw_chunk *brw_file_chunk(brw_file *f, uint32_t rg, uint32_t col)
         return &first->c;
     }
     o->slot = slot;
-    o->next = atomic_load_explicit(&f->list, memory_order_relaxed);
-    while (!atomic_compare_exchange_weak_explicit(&f->list, &o->next, o, memory_order_release, memory_order_relaxed)) {}
+    o->next = atomic_load_explicit(&part->list, memory_order_relaxed);
+    while (!atomic_compare_exchange_weak_explicit(&part->list, &o->next, o, memory_order_release, memory_order_relaxed)) {}
     return &o->c;
 }
 
 void brw_file_keep_text(brw_file *f, uint64_t most) { f->most_text = most; }
 
-void brw_drop_cache(brw_file *f)
+static void drop_chunks(brw_file *f, bool unused)
 {
     opened *o = atomic_exchange_explicit(&f->list, NULL, memory_order_acquire);
     while (o) {
@@ -504,11 +678,18 @@ void brw_drop_cache(brw_file *f)
         o = next;
     }
     memset((void *)f->checked, 0, (size_t)f->nrgs * f->ncols);
-    /* Streams and arrays have references of their own, and views may point into a chunk. */
-    if (atomic_load_explicit(&f->refs, memory_order_acquire) > 1) return;
+    if (!unused) return;
     free_list(f->dropped);
     f->dropped = NULL;
-    atomic_store_explicit(&f->text, 0, memory_order_relaxed);
+}
+
+void brw_drop_cache(brw_file *f)
+{
+    /* Streams and arrays have references of their own, and views may point into a chunk. */
+    bool unused = atomic_load_explicit(&f->refs, memory_order_acquire) == 1;
+    if (f->nparts == 0) drop_chunks(f, unused);
+    for (uint32_t i = 0; i < f->nparts; i++) drop_chunks(f->part[i], unused);
+    if (unused) atomic_store_explicit(&f->text, 0, memory_order_relaxed);
 }
 
 int brw_describe(brw_file *f, uint32_t rg, uint32_t col, char *out, size_t cap)
@@ -551,6 +732,8 @@ static int check_gaps(const brw_file *f)
 int brw_verify(brw_file *f)
 {
     rec_tail t;
+    for (uint32_t i = 0; i < f->nparts; i++) if (brw_verify(f->part[i])) return -1;
+    if (f->nparts) return 0;
     if (check_ends(f, &t)) return -1;
     size_t n = (size_t)f->nrgs * f->ncols;
     verify_job j = { .f = f };
@@ -563,6 +746,20 @@ int brw_verify(brw_file *f)
     if (nbad > 1) brw_fail("the bytes do not match their checksum (%zu of %zu chunks are damaged)", nbad, n);
     locate_error(f, (uint32_t)(bad / f->ncols), (uint32_t)(bad % f->ncols));
     return -1;
+}
+
+int brw_file_full(int fd, const char *path, brw_full *out)
+{
+    brw_file *f = open_from(fd, path, 0);
+    if (!f) return -1;
+    uint32_t full = (uint32_t)(f->rows / f->map_rgs.rg_rows);
+    *out = (brw_full){ .file = f, .rgs = full, .rows = (uint64_t)full * f->map_rgs.rg_rows, .end = FILE_HEAD, .chunks = (const uint8_t *)f->chunks, .bytes = f->map };
+    memcpy(&out->version, f->map + 4, 4);
+    for (size_t i = 0; i < (size_t)full * f->ncols; i++) {
+        if (!chunk_bytes(f, &f->chunks[i])) { brw_fail("%s: the footer points outside the file", f->path); brw_close(f); return -1; }
+        out->end = brw_max(out->end, f->chunks[i].at + f->chunks[i].len);
+    }
+    return 0;
 }
 
 /* ---- predicates ---- */
@@ -845,6 +1042,7 @@ int brw_zone_test(const brw_file *f, uint32_t rg, const brw_fpred *fp)
 int brw_chunk_check(const brw_file *f, uint32_t rg, uint32_t col, const brw_chunk *c)
 {
     if (!c->root || c->root->enc != BRW_ENC_ZSTD || brw_frames_check(c->root->u.str.frames) == 0) return 0;
+    f = part_of(f, &rg);
     locate_error(f, rg, col);
     return -1;
 }

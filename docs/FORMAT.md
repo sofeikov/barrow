@@ -30,7 +30,7 @@ A reader maps the file, reads the tail, checks the footer, and then touches only
 
 Every byte is covered. The footer and the chunks have checksums. The magic number, the version and the tail are compared with what they must be. The other bytes are the zeros before the first chunk and between chunks. No reader needs them, and a check of the whole file can test that they are zero.
 
-The version is the lowest one that has all the file needs:
+The version of a new file is the lowest one that has all it needs. It never gets lower when rows are added to the file.
 
 | Version | The file has |
 |---|---|
@@ -38,7 +38,7 @@ The version is the lowest one that has all the file needs:
 | 2 | a ZSTD node |
 | 1 | neither |
 
-It is the same in the head and in the tail. Everything else is equal in all versions. So an old reader says that a file is too new for it, instead of that it is damaged. And files that need nothing new stay readable for it.
+It is the same in the head and in the tail. Everything else is equal in all versions. So an old reader says that a file is too new for it, instead of that it is damaged. And a new file that needs nothing new stays readable for it.
 
 ## Footer
 
@@ -69,6 +69,21 @@ Zone bounds cover the values that are not null:
 - **Integers:** the smallest and largest value as int64. A uint64 is stored as `value ^ 2^63`, which keeps the order.
 - **Floats:** the bits of a float64. NaNs are left out and set flag 2.
 - **Strings:** the first 8 bytes as a big-endian number, padded with zeros. The maximum stands for every string that starts with it. Example: for `["apple", "watermelon"]` the maximum is `"watermel"`, so a search for `"watermelons"` must still read the chunk.
+
+## Adding rows
+
+A file never changes in place. To add rows, a writer makes a new file from the old one:
+
+1. It copies the bytes of all full row groups, from the start of the file to the end of the last chunk that belongs to one of them. The chunks keep their offsets and checksums.
+2. It writes the rows of the last row group again if that one is not full, together with the new rows.
+3. It writes a footer, with the old records for the chunks that it kept, and the tail.
+4. It renames the new file to the name of the old one.
+
+Example: a file of 300,000 rows has three row groups. Two of them are full, and the third has 37,856 rows. With 1,000 new rows, the first two stay, and the third is written again with 38,856.
+
+The version of the new file is not lower than that of the old one. A reader does not see that rows were added.
+
+A table may also have several files with the same columns. The format does not know about that. The reader puts the row groups of the files one after the other. See "Several files as one table" in the [Python interface](PYTHON_API.md).
 
 ## Logical types
 

@@ -186,6 +186,12 @@ def sql(where: str = "") -> dict:
     return out
 
 
+def many() -> dict:
+    """Many files and new rows, in ms: `many.files["200"].open` and `many.new["1000"].append_table`."""
+    rows = _rows("many")
+    return {"files": {str(r["files"]): r for r in rows if "files" in r}, "new": {str(r["new rows"]): r for r in rows if "new rows" in r}}
+
+
 def switches() -> list[dict]:
     """How many times longer each query takes without one idea."""
     names = ("zonemap", "pushdown", "late", "dict_group")
@@ -229,6 +235,7 @@ def collect() -> dict:
         "takes": takes(),
         "scans": scans(),
         "sql": {**sql(), "run": SQL_RUN},
+        "many": many(),
         "switches": switches(),
         "encodings": encodings(),
         "wide": {r["reader"]: r for r in _rows("wide")},

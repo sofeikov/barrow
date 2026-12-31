@@ -12,16 +12,57 @@
 
 /* ---- errors ---- */
 
-static _Thread_local char last_error[512];
+static _Thread_local char last_error[1024];
 
 const char *brw_last_error(void) { return last_error; }
 
+/* The second or a later byte of a UTF-8 character. */
+static bool inside_char(char c) { return (c & 0xC0) == 0x80; }
+
+void brw_copy_text(char *out, size_t cap, const char *text)
+{
+    size_t n = strlen(text);
+    if (n >= cap) {
+        n = cap - 1;
+        while (n > 0 && inside_char(text[n])) n--;
+    }
+    memmove(out, text, n);
+    out[n] = 0;
+}
+
+void brw_copy_path(char out[BRW_PATH_SHOWN], const char *path)
+{
+    size_t len = strlen(path), most = BRW_PATH_SHOWN - 4;
+    bool cut = len > most;
+    if (cut) path += len - most;
+    while (cut && inside_char(*path)) path++;
+    snprintf(out, BRW_PATH_SHOWN, "%s%s", cut ? "..." : "", path);
+}
+
+/* Take out what is not a whole UTF-8 character: a format such as %.80s may have cut one. */
+static void whole_chars(char *s)
+{
+    char *out = s;
+    while (*s) {
+        uint8_t c = (uint8_t)*s;
+        int want = c < 0x80 ? 1 : c < 0xC0 || c >= 0xF8 ? 0 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4, have = 1;
+        while (have < want && inside_char(s[have])) have++;
+        for (int i = 0; have == want && i < want; i++) out[i] = s[i];
+        if (have == want) out += want;
+        s += have;
+    }
+    *out = 0;
+}
+
 int brw_fail(const char *fmt, ...)
 {
+    char all[sizeof last_error + 8];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(last_error, sizeof last_error, fmt, ap);
+    vsnprintf(all, sizeof all, fmt, ap);
     va_end(ap);
+    whole_chars(all);
+    brw_copy_text(last_error, sizeof last_error, all);
     return -1;
 }
 
@@ -72,7 +113,8 @@ struct brw_arena_block {
     size_t used, cap;
 };
 #define ARENA_HEAD 64          /* the block's own fields, padded so that the memory after it is aligned */
-#define ARENA_BLOCK 65536      /* smallest block */
+#define ARENA_BLOCK 65536      /* the size that blocks grow to */
+#define ARENA_FIRST 1024       /* A table of many small files has very many small chunks, and each has an arena */
 
 void *brw_alloc_raw(brw_arena *a, size_t bytes)
 {
@@ -83,7 +125,8 @@ void *brw_alloc_raw(brw_arena *a, size_t bytes)
     size_t need = (bytes + 63) & ~(size_t)63;
     brw_arena_block *b = a->head;
     if (!b || b->cap - b->used < need) {
-        size_t cap = need > ARENA_BLOCK / 4 ? need : ARENA_BLOCK;
+        size_t cap = brw_min(brw_max(b ? 2 * b->cap : ARENA_FIRST, 2 * need), ARENA_BLOCK);
+        if (need > ARENA_BLOCK / 4) cap = need;
         void *mem;
         if (posix_memalign(&mem, 64, ARENA_HEAD + cap) != 0) {
             brw_fail("out of memory for %zu bytes", cap);

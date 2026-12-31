@@ -482,7 +482,8 @@ static int look_at_facts(loader *l)
 {
     x_query *x = l->x;
     if (brw_filter_none(&x->filter) || brw_num_rows(x->q->dim) < LARGE_DIM || (x->q->flags & (BRW_Q_NO_LATE | BRW_Q_NO_PUSHDOWN))) return 0;
-    size_t words = brw_blocks(brw_rg_size(x->f)) * BRW_BLOCK_WORDS, left = 0;
+    size_t words = 0, left = 0;
+    for (uint32_t t = 0; t < x->nrgs; t++) words += brw_blocks(brw_rg_rows(x->f, x->rgs[t])) * BRW_BLOCK_WORDS;
     int nw = brw_workers(x->q->nthreads);
     scouts s = { .l = l };
     s.worker = brw_alloc(&x->arena, (size_t)nw * sizeof *s.worker);
@@ -492,11 +493,12 @@ static int look_at_facts(loader *l)
     s.pre = brw_alloc(&x->arena, x->nrgs * sizeof *s.pre);
     const brw_chunk **chunk = brw_alloc(&x->arena, (size_t)x->nrgs * (size_t)x->ncols * sizeof *chunk);
     bool *used = brw_alloc(&x->arena, (size_t)x->nrgs * (size_t)x->ncols * sizeof *used);
-    uint64_t *mask = brw_alloc_raw(&x->arena, x->nrgs * words * 8);
+    uint64_t *mask = brw_alloc_raw(&x->arena, words * 8);
     if (!s.worker || !s.seen || !s.min || !s.max || !s.pre || !chunk || !used || !mask) return -1;
     for (uint32_t t = 0; t < x->nrgs; t++) {
         size_t at = (size_t)t * (size_t)x->ncols;
-        s.pre[t] = (x_pre){ .mask = mask + t * words, .used = used + at, .chunk = chunk + at };
+        s.pre[t] = (x_pre){ .mask = mask, .used = used + at, .chunk = chunk + at };
+        mask += brw_blocks(brw_rg_rows(x->f, x->rgs[t])) * BRW_BLOCK_WORDS;
     }
     x->npre = x->ncols;
     brw_parallel(x->q->nthreads, x->nrgs, scout_task, &s);

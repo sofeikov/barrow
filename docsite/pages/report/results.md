@@ -129,7 +129,7 @@ On one thread the mean is about the same as on the M1 Pro. On 8 threads it is sm
 ## What the numbers do not say
 
 - **Not how barrow does on your data.** Encodings live from regularity. Random numbers do not compress, and text that never repeats cannot use a dictionary. [Get started](/start/) shows how to try your own file in a few lines.
-- **Not that barrow replaces DuckDB.** It answers a small set of questions, on one file, with one join.
+- **Not that barrow replaces DuckDB.** It answers a small set of questions, on one table, with one join.
 - **Not that small differences are real.** A few percent are noise on a computer that does other things as well.
 - **Not what other settings could do.** Every program runs with its defaults, apart from the compression of Parquet. Somebody who tunes DuckDB may get better times.
 - **Not that the choice of queries is neutral.** 11 of the 33 were written for this project. For a neutral view, look at the ClickBench row.

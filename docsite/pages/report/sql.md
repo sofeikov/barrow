@@ -143,7 +143,7 @@ A file may be larger than memory, so nobody wants the whole table in one struct.
 [131072, 131072, 131072, 131072, 131072, 131072, 131072, 82496]
 ```
 
-The reader takes a batch, works on it, calls `release`, and asks again. barrow works ahead a little, by at most two row groups for each thread. So the memory for a scan depends on the size of some row groups and not on the size of the file. An object with a stream in it is all that `f.scan` returns, and that is why polars, DuckDB and pyarrow read it without a line of code for barrow.
+The reader takes a batch, works on it, calls `release`, and asks again. barrow works ahead a little, by at most two row groups for each thread. When they are small, as in a table of many files, it takes more of them, up to about as many rows as two groups of 65,536 have for each thread. So the memory for a scan depends on the size of some row groups and not on the size of the file. An object with a stream in it is all that `f.scan` returns, and that is why polars, DuckDB and pyarrow read it without a line of code for barrow.
 
 ### Text: views and dictionaries
 
@@ -154,7 +154,7 @@ Text has no fixed length, so it needs one more idea. Arrow offers several layout
 | **String view** | 16 bytes: the length, and either the text itself (up to 12 bytes) or its first 4 bytes and where the whole text is | Addresses, titles: mostly different texts |
 | **Dictionary** | A number, and beside the column a list of the different texts | Payment types, cities: few different texts |
 
-[Chapter 4](/report/strings/) explains both. They suit barrow, because a column that is a dictionary in the file can go out as one, and a view can point to text that is there already. For DuckDB, barrow takes the dictionary when a column needs at most 2 bytes for each row in every row group. It knows the sizes from the footer, so this costs nothing. In the trips, `payment` goes out as a dictionary and `address` as views.
+[Chapter 4](/report/strings/) explains both. They suit barrow, because a column that is a dictionary in the file can go out as one, and a view can point to text that is there already. For DuckDB, barrow takes the dictionary when a column needs at most 2 bytes for each row, in the whole table and in every row group that is not much smaller than the largest one. It knows the sizes from the footer, so this costs nothing. In the trips, `payment` goes out as a dictionary and `address` as views.
 
 That is worth something, because DuckDB can group by the numbers and look at each text once. Grouping 15 million taxi trips by payment type took 129 ms on one thread with dictionaries, and 326 ms without ([decision 63](/decisions/#n63)).
 

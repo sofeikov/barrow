@@ -90,6 +90,9 @@ typedef struct {
     char error[512];            /* under the lock */
 } top;
 
+/* The number of the first row of the row group that a worker has. */
+static inline size_t first_row(const top *t, const worker *w) { return (size_t)brw_rg_first(brw_file_map(t->f), w->rg); }
+
 static inline uint64_t head_of(const brw_sv *s)
 {
     uint64_t x;
@@ -344,7 +347,7 @@ static int offer(const top *t, worker *w, const vec *v)
 {
     best *b = &w->best;
     uint32_t idx[VEC];
-    size_t m = 0, first = (size_t)w->rg * brw_rg_size(t->f), n = b->n;
+    size_t m = 0, first = first_row(t, w), n = b->n;
     const keys *x = &w->fresh;
     keys *to = &b->key[0];
     load(t, w, 0, v, x->cls, x->head, x->text);
@@ -524,7 +527,7 @@ static int without_bound(top *t, worker *w)
 {
     best *b = &w->best;
     const uint32_t rows = brw_rg_rows(t->f, w->rg);
-    const int64_t first = (int64_t)w->rg * brw_rg_size(t->f);
+    const int64_t first = (int64_t)first_row(t, w);
     const size_t nb = brw_blocks(rows), nw = nb * BRW_BLOCK_WORDS;
     const uint64_t *sel = NULL;
     uint32_t left = rows;
@@ -569,7 +572,7 @@ static int group(top *t, worker *w)
     near bound = { .nulls = true };
     if (take_bound(t, w)) return -1;
     if (b->bounded) {
-        bound = near_bound(t, b, (int64_t)w->rg * brw_rg_size(t->f));
+        bound = near_bound(t, b, (int64_t)first_row(t, w));
         if (!zone_may(t, &bound, w->rg)) return 0;
     }
     if (!brw_filter_none(&t->filter) && brw_filter_zone(&t->filter, &w->filter, w->rg) == 0) return 0;
@@ -596,7 +599,7 @@ static int first_rows(top *t, worker *w)
     if (brw_filter_zone(&t->filter, &w->filter, w->rg) != 0
         && brw_filter_rows(&t->filter, &w->filter, w->rg, true, test_rows, (void *[]){ t, w }, NULL, w->mask, &left)) return -1;
     if (left > 0) {
-        size_t most = brw_min(left, t->want), first = (size_t)w->rg * brw_rg_size(t->f);
+        size_t most = brw_min(left, t->want), first = first_row(t, w);
         int64_t block[BRW_BLOCK];
         if (!(p.row = malloc(most * sizeof *p.row))) return brw_fail("out of memory");
         for (size_t b = 0; p.n < most; b++) {
@@ -634,7 +637,7 @@ static void one_group(top *t, size_t task, int worker_id)
     if (w->heap.cur) brw_heap_free(&w->heap);
     if (!bad) return;
     pthread_mutex_lock(&t->lock);
-    if (!atomic_exchange(&t->failed, true)) snprintf(t->error, sizeof t->error, "%s", brw_last_error());
+    if (!atomic_exchange(&t->failed, true)) brw_copy_text(t->error, sizeof t->error, brw_last_error());
     pthread_mutex_unlock(&t->lock);
 }
 

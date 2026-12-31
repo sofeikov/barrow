@@ -1,0 +1,197 @@
+{
+ "machine": {
+  "cpu": "",
+  "cores": 20,
+  "versions": {
+   "python": "3.14.4",
+   "numpy": "2.5.5",
+   "pyarrow": "27.0.0",
+   "duckdb": "2.0.1",
+   "polars": "2.2.0",
+   "vortex": "0.99.0",
+   "lance": "15.0.0"
+  }
+ },
+ "rows": [
+  {
+   "files": 1,
+   "mb": {
+    "brw": 37.3,
+    "parquet": 59.8
+   },
+   "open": 0.027,
+   "take": 1.271,
+   "sum by a text of 500 values": {
+    "barrow": 3.374,
+    "barrow, new": 5.012,
+    "duckdb": 9.219
+   },
+   "count and average by a number, with a filter": {
+    "barrow": 2.696,
+    "barrow, new": 3.728,
+    "duckdb": 13.27
+   },
+   "sum of one day": {
+    "barrow": 0.695,
+    "barrow, new": 0.962,
+    "duckdb": 1.054
+   },
+   "count of different ids": {
+    "barrow": 70.48,
+    "barrow, new": 70.703,
+    "duckdb": 26.577
+   },
+   "ten dearest trips": {
+    "barrow": 0.893,
+    "barrow, new": 1.736,
+    "duckdb": 10.332
+   },
+   "12,000 rows by a filter": {
+    "barrow": 1.337,
+    "barrow, new": 2.357,
+    "duckdb": 19.215
+   }
+  },
+  {
+   "files": 4,
+   "mb": {
+    "brw": 37.3,
+    "parquet": 59.9
+   },
+   "open": 0.055,
+   "take": 1.724,
+   "sum by a text of 500 values": {
+    "barrow": 2.412,
+    "barrow, new": 3.357,
+    "duckdb": 5.803
+   },
+   "count and average by a number, with a filter": {
+    "barrow": 2.676,
+    "barrow, new": 3.717,
+    "duckdb": 13.433
+   },
+   "sum of one day": {
+    "barrow": 0.737,
+    "barrow, new": 1.033,
+    "duckdb": 1.041
+   },
+   "count of different ids": {
+    "barrow": 69.891,
+    "barrow, new": 70.002,
+    "duckdb": 30.046
+   },
+   "ten dearest trips": {
+    "barrow": 0.828,
+    "barrow, new": 1.774,
+    "duckdb": 11.448
+   },
+   "12,000 rows by a filter": {
+    "barrow": 1.443,
+    "barrow, new": 2.401,
+    "duckdb": 19.111
+   }
+  },
+  {
+   "files": 200,
+   "mb": {
+    "brw": 38.1,
+    "parquet": 63.1
+   },
+   "open": 1.215,
+   "take": 1.526,
+   "sum by a text of 500 values": {
+    "barrow": 3.29,
+    "barrow, new": 6.227,
+    "duckdb": 9.406
+   },
+   "count and average by a number, with a filter": {
+    "barrow": 2.955,
+    "barrow, new": 5.443,
+    "duckdb": 16.122
+   },
+   "sum of one day": {
+    "barrow": 0.754,
+    "barrow, new": 3.289,
+    "duckdb": 4.965
+   },
+   "count of different ids": {
+    "barrow": 76.503,
+    "barrow, new": 78.663,
+    "duckdb": 30.285
+   },
+   "ten dearest trips": {
+    "barrow": 0.84,
+    "barrow, new": 2.488,
+    "duckdb": 10.457
+   },
+   "12,000 rows by a filter": {
+    "barrow": 1.723,
+    "barrow, new": 4.606,
+    "duckdb": 25.676
+   }
+  },
+  {
+   "files": 2000,
+   "mb": {
+    "brw": 43.0,
+    "parquet": 70.5
+   },
+   "open": 11.528,
+   "take": 2.449,
+   "sum by a text of 500 values": {
+    "barrow": 11.191,
+    "barrow, new": 27.982,
+    "duckdb": 45.788
+   },
+   "count and average by a number, with a filter": {
+    "barrow": 6.222,
+    "barrow, new": 21.439,
+    "duckdb": 50.112
+   },
+   "sum of one day": {
+    "barrow": 1.013,
+    "barrow, new": 15.083,
+    "duckdb": 35.211
+   },
+   "count of different ids": {
+    "barrow": 75.877,
+    "barrow, new": 91.4,
+    "duckdb": 58.978
+   },
+   "ten dearest trips": {
+    "barrow": 1.307,
+    "barrow, new": 16.866,
+    "duckdb": 46.61
+   },
+   "12,000 rows by a filter": {
+    "barrow": 6.293,
+    "barrow, new": 23.594,
+    "duckdb": 65.272
+   }
+  },
+  {
+   "new rows": 1,
+   "append_table": 21.46,
+   "a file of their own": 0.29,
+   "all rows again": 109.12
+  },
+  {
+   "new rows": 1000,
+   "append_table": 19.16,
+   "a file of their own": 0.72,
+   "all rows again": 100.32
+  },
+  {
+   "new rows": 100000,
+   "append_table": 22.28,
+   "a file of their own": 2.65,
+   "all rows again": 101.47
+  },
+  {
+   "new rows": 1000000,
+   "append_table": 46.91,
+   "a file of their own": 33.37,
+   "all rows again": 143.73
+  }
+ ]
+}

@@ -494,14 +494,19 @@ static int out_chunk(brw_own *o, brw_file *f, uint32_t rg, uint32_t col, const p
 
 /* ---- the columns of a result ---- */
 
-/* What AUTO is for a column. When a chunk takes at most 2 bytes for each row, the rows share few strings.
+/* What AUTO is for a column. When a chunk takes at most 2 bytes for each row, the rows share few strings. A few
+ * rows cannot show that, so a group that is small beside the others counts only in the sum of all.
  * The footer has the size, so nothing is read for this. The text of a chunk of 4 MB is always shorter than
  * the 2 GB that a dictionary can have: zstd gives at most 256 times the bytes. */
 static uint8_t auto_layout(const brw_file *f, uint32_t col)
 {
-    for (uint32_t rg = 0; rg < brw_num_rgs(f); rg++)
-        if (brw_chunk_bytes(f, rg, col) > brw_min((size_t)brw_rg_rows(f, rg) * 2, 4 << 20)) return BRW_STR_VIEW;
-    return BRW_STR_DICT;
+    uint64_t all = 0;
+    for (uint32_t rg = 0; rg < brw_num_rgs(f); rg++) {
+        uint64_t bytes = brw_chunk_bytes(f, rg, col), rows = brw_rg_rows(f, rg);
+        if (bytes > 4 << 20 || (bytes > 2 * rows && rows > brw_rg_size(f) / 16)) return BRW_STR_VIEW;
+        all += bytes;
+    }
+    return all > 2 * brw_num_rows(f) ? BRW_STR_VIEW : BRW_STR_DICT;
 }
 
 /* Copy the list of columns, or make one of all of them. `layout` gets the layout of each, if it has strings.
@@ -563,8 +568,9 @@ typedef struct {
     uint32_t rg;
     int bad;                   /* the filter failed */
     picked rows;
-    uint64_t *mask;            /* these two are one piece of memory, kept from one window to the next */
+    uint64_t *mask;            /* these two are one piece of memory for `room` rows, kept from one window to the next */
     uint32_t *idx;
+    size_t room;
     brw_own **owns;            /* one for each worker */
     struct ArrowArray *kids;   /* released where the column failed */
 } slot;
@@ -584,6 +590,7 @@ typedef struct {
     size_t nslots, at, ready, filled;
     size_t first;              /* where the slots begin that are being decoded */
     size_t enough;             /* rows to decode in one go */
+    size_t most;               /* a window takes no further row group once it has so many rows */
     uint32_t next;             /* the first row group that was not in a window yet */
     bool failed;
     char error[512];
@@ -591,11 +598,14 @@ typedef struct {
 
 static int slot_memory(const scan *s, slot *t)
 {
-    size_t rows = brw_rg_size(s->f), words = rows / 64;
-    if (t->mask) return 0;
+    size_t rows = brw_blocks(brw_rg_rows(s->f, t->rg)) * BRW_BLOCK, words = rows / 64;
+    if (t->room >= rows && t->room <= 4 * rows) return 0;
+    free(t->mask);             /* too small, or a waste: the row groups of many files may differ a lot */
+    t->room = 0;
     t->mask = malloc(words * sizeof *t->mask + rows * sizeof *t->idx);
     if (!t->mask) return brw_fail("out of memory");
     t->idx = (uint32_t *)(t->mask + words);
+    t->room = rows;
     return 0;
 }
 
@@ -651,15 +661,23 @@ static void column_task(void *ctx, size_t task, int worker)
     if (!t->bad && t->rows.m) scan_column(s, t, task % (size_t)s->ncols, worker);
 }
 
+#define SMALL_GROUP 65536      /* see size_window */
+
 /* Filter the next row groups that the zone maps do not rule out. */
 static void fill_window(scan *s)
 {
     s->at = s->ready = s->filled = 0;
-    for (; s->next < brw_num_rgs(s->f) && s->filled < s->nslots; s->next++) {
+    for (size_t rows = 0; s->next < brw_num_rgs(s->f) && s->filled < s->nslots && rows < s->most; s->next++) {
         if (brw_filter_zone(&s->filter, &s->work[0], s->next) == 0) continue;
+        rows += brw_min(brw_rg_rows(s->f, s->next), SMALL_GROUP);
         slot *t = &s->slots[s->filled++];
         t->rg = s->next;
         for (int32_t i = 0; i < s->ncols; i++) t->kids[i].release = NULL;
+    }
+    for (size_t i = s->filled; i < s->nslots; i++) {
+        free(s->slots[i].mask);
+        s->slots[i].mask = NULL;
+        s->slots[i].room = 0;
     }
     brw_parallel(s->nthreads, s->filled, filter_task, s);
 }
@@ -667,7 +685,7 @@ static void fill_window(scan *s)
 static void decode_some(scan *s)
 {
     s->first = s->ready;
-    for (size_t rows = 0; s->ready < s->filled && rows < s->enough; s->ready++) rows += s->slots[s->ready].rows.m;
+    for (size_t rows = 0; s->ready < s->filled && rows < s->enough; s->ready++) rows += brw_min(s->slots[s->ready].rows.m, SMALL_GROUP);
     brw_parallel(s->nthreads, (s->ready - s->first) * (size_t)s->ncols, column_task, s);
 }
 
@@ -688,7 +706,7 @@ static int finish_slot(scan *s, slot *t, struct ArrowArray *out)
 /* Keep the message: the stream may be asked for it on another thread. */
 static int stream_fail(scan *s)
 {
-    snprintf(s->error, sizeof s->error, "%s", brw_last_error());
+    brw_copy_text(s->error, sizeof s->error, brw_last_error());
     return EIO;
 }
 
@@ -744,13 +762,17 @@ static void stream_release(struct ArrowArrayStream *st)
 
 /* Decode so many rows in one go that each thread has 16 columns to do, but no more: memory that the
  * caller gives back is used again, and fresh pages are slow. A filter may leave few rows, so with
- * one the window is larger. */
+ * one the window is larger. Many files may have small row groups. Then more of them are in the window: as many as
+ * have the rows of so many groups with SMALL_GROUP rows. A larger group counts like one of these. */
 static void size_window(scan *s)
 {
     size_t threads = (size_t)s->workers, most = threads == 1 ? 1 : 2 * threads;
-    size_t groups = brw_min(16 * threads / brw_max((size_t)s->ncols, 1) + 1, most);
-    s->enough = groups * brw_rg_size(s->f);
-    s->nslots = brw_min(brw_filter_none(&s->filter) ? groups : most, brw_max(brw_num_rgs(s->f), 1));
+    size_t groups = brw_min(16 * threads / brw_max((size_t)s->ncols, 1) + 1, most), nrgs = brw_max(brw_num_rgs(s->f), 1);
+    size_t size = brw_max(brw_num_rows(s->f) / nrgs, 1024);
+    s->enough = groups * SMALL_GROUP;
+    if (!brw_filter_none(&s->filter)) groups = most;
+    s->most = groups * SMALL_GROUP;
+    s->nslots = brw_min(groups * brw_max(SMALL_GROUP / size, 1), nrgs);
 }
 
 static int scan_memory(scan *s)
@@ -840,17 +862,18 @@ static void add_parts(plan *p, uint32_t rg, size_t from, size_t to)
 }
 
 /* Rising rows. */
-static void plan_rising(plan *p, const int64_t *rows, uint32_t rg_rows)
+static void plan_rising(plan *p, const int64_t *rows, const brw_rg_map *m)
 {
     for (size_t i = 0; i < p->n;) {
-        uint64_t rg = (uint64_t)rows[i] / rg_rows, start = rg * rg_rows;
+        uint32_t rg = brw_rg_of(m, (uint64_t)rows[i]);
+        uint64_t start = brw_rg_first(m, rg), size = brw_rg_first(m, rg + 1) - start;
         size_t from = i;
-        for (; i < p->n && (uint64_t)rows[i] - start < rg_rows; i++) p->idx[i] = (uint32_t)((uint64_t)rows[i] - start);
-        add_parts(p, (uint32_t)rg, from, i);
+        for (; i < p->n && (uint64_t)rows[i] - start < size; i++) p->idx[i] = (uint32_t)((uint64_t)rows[i] - start);
+        add_parts(p, rg, from, i);
     }
 }
 
-static int plan_small(plan *p, const int64_t *rows, uint32_t rg_rows, uint64_t total, brw_arena *a)
+static int plan_small(plan *p, const int64_t *rows, const brw_rg_map *m, uint64_t total, brw_arena *a)
 {
     size_t n = p->n;
     unsigned low = bits_for(n - 1);     /* at most 12, and a file has fewer than 2^52 rows */
@@ -863,7 +886,7 @@ static int plan_small(plan *p, const int64_t *rows, uint32_t rg_rows, uint64_t t
         sorted[i] = (int64_t)(key[i] >> low);
         p->at[i] = (uint32_t)(key[i] & ((UINT64_C(1) << low) - 1));
     }
-    plan_rising(p, sorted, rg_rows);
+    plan_rising(p, sorted, m);
     return 0;
 }
 
@@ -874,18 +897,15 @@ typedef struct {
     uint64_t *key;             /* row in the row group << 32 | place in the result */
     size_t *at;                /* for each piece of `rows` and each row group: rows, then where the next goes */
     size_t pieces, nrgs;
-    uint32_t rg_rows;
-    unsigned shift;            /* rg_rows is 2 to this power, or 0 */
+    brw_rg_map map;
     atomic_bool bad;
 } sort_job;
-
-static inline uint64_t group_of(uint64_t row, uint32_t rg_rows, unsigned shift) { return shift ? row >> shift : row / rg_rows; }
 
 static void count_task(void *ctx, size_t piece, int worker)
 {
     const sort_job j = *(const sort_job *)ctx;
     size_t *count = j.at + piece * j.nrgs, n = j.p->n, to = (piece + 1) * n / j.pieces;
-    for (size_t i = piece * n / j.pieces; i < to; i++) count[group_of((uint64_t)j.rows[i], j.rg_rows, j.shift)]++;
+    for (size_t i = piece * n / j.pieces; i < to; i++) count[brw_rg_of(&j.map, (uint64_t)j.rows[i])]++;
 }
 
 static void deal_task(void *ctx, size_t piece, int worker)
@@ -893,8 +913,9 @@ static void deal_task(void *ctx, size_t piece, int worker)
     const sort_job j = *(const sort_job *)ctx;
     size_t *at = j.at + piece * j.nrgs, n = j.p->n, to = (piece + 1) * n / j.pieces;
     for (size_t i = piece * n / j.pieces; i < to; i++) {
-        uint64_t row = (uint64_t)j.rows[i], rg = group_of(row, j.rg_rows, j.shift);
-        j.key[at[rg]++] = (row - rg * j.rg_rows) << 32 | i;
+        uint64_t row = (uint64_t)j.rows[i];
+        uint32_t rg = brw_rg_of(&j.map, row);
+        j.key[at[rg]++] = (row - brw_rg_first(&j.map, rg)) << 32 | i;
     }
 }
 
@@ -906,7 +927,7 @@ static void sort_task(void *ctx, size_t rg, int worker)
     size_t from = rg ? end[rg - 1] : 0, n = end[rg] - from;
     uint64_t *tmp = malloc(brw_max(n, 1) * sizeof *tmp);
     if (!tmp) { atomic_store_explicit(&j->bad, true, memory_order_relaxed); return; }
-    const uint64_t *key = radix_sort(j->key + from, tmp, n, 32, bits_for(j->rg_rows - 1));
+    const uint64_t *key = radix_sort(j->key + from, tmp, n, 32, bits_for(j->map.rg_rows - 1));
     for (size_t i = 0; i < n; i++) {
         j->p->idx[from + i] = (uint32_t)(key[i] >> 32);
         j->p->at[from + i] = (uint32_t)key[i];
@@ -916,10 +937,9 @@ static void sort_task(void *ctx, size_t rg, int worker)
 
 static void sort_all(void *ctx, size_t task, int worker) { brw_share_late(((sort_job *)ctx)->nrgs, false, sort_task, ctx); }
 
-static int plan_large(plan *p, const int64_t *rows, uint32_t rg_rows, uint32_t nrgs, int nthreads, brw_arena *a)
+static int plan_large(plan *p, const int64_t *rows, const brw_rg_map *m, uint32_t nrgs, int nthreads, brw_arena *a)
 {
-    sort_job j = { .p = p, .rows = rows, .rg_rows = rg_rows, .nrgs = nrgs };
-    j.shift = rg_rows & (rg_rows - 1) ? 0 : bits_for(rg_rows) - 1;
+    sort_job j = { .p = p, .rows = rows, .map = *m, .nrgs = nrgs };
     j.pieces = brw_min((size_t)brw_workers(nthreads), p->n / PART_ROWS + 1);
     j.key = brw_alloc_raw(a, p->n * sizeof *j.key);
     j.at = brw_alloc(a, j.pieces * nrgs * sizeof *j.at);
@@ -952,12 +972,13 @@ static int make_plan(plan *p, const brw_file *f, const int64_t *rows, size_t n, 
     }
     for (size_t i = 0; wrong && i < n; i++)
         if ((uint64_t)rows[i] >= total) return brw_fail("row %lld is not in the file, which has %llu rows", (long long)rows[i], (unsigned long long)total);
-    uint32_t nrgs = brw_num_rgs(f), rg_rows = brw_rg_size(f);
+    uint32_t nrgs = brw_num_rgs(f);
+    const brw_rg_map *m = brw_file_map(f);
     *p = (plan){ .n = n, .idx = brw_alloc_raw(a, n * 4), .at = falls ? brw_alloc_raw(a, n * 4) : NULL };
     p->parts = brw_alloc_raw(a, (brw_min(n, nrgs) + n / PART_ROWS) * sizeof *p->parts);
     if (!p->idx || !p->parts || (falls && !p->at)) return -1;
-    if (falls) return n <= SMALL_TAKE ? plan_small(p, rows, rg_rows, total, a) : plan_large(p, rows, rg_rows, nrgs, nthreads, a);
-    plan_rising(p, rows, rg_rows);
+    if (falls) return n <= SMALL_TAKE ? plan_small(p, rows, m, total, a) : plan_large(p, rows, m, nrgs, nthreads, a);
+    plan_rising(p, rows, m);
     return 0;
 }
 

@@ -3,9 +3,11 @@
 import contextlib
 import datetime as dt
 import functools
+import itertools
 import math
 import os
 import random
+import re
 import subprocess
 import sys
 import threading
@@ -555,6 +557,19 @@ def random_tables(tmp_path_factory):
     return functools.cache(lambda seed: Both(tmp_path_factory.mktemp("random"), trips([300, 3000, 20_000][seed % 3], seed), [1024, 1024, 8192][seed % 3]))
 
 
+def near_ties(data, text: str) -> bool:
+    """Whether the column to sort by has averages that differ in the last digit only. They may be equal, and rounded in another
+    way in DuckDB than here. Then their order is open."""
+    if not (first := re.search(r" ORDER BY (\d+)", text)):
+        return False
+    try:
+        column = data.con.sql(re.sub(r" LIMIT [^)]*$", "", text)).to_arrow_table()[int(first[1]) - 1]
+    except duckdb.Error:            # of a row that LIMIT leaves out
+        return False
+    values = sorted(v for v in column.to_pylist() if isinstance(v, float) and v == v)
+    return any(a != b and math.isclose(a, b, rel_tol=1e-13) for a, b in itertools.pairwise(values))
+
+
 def check(random_tables, r, seed, threads):
     data, text = random_tables(seed), statement(r)
     try:
@@ -565,6 +580,8 @@ def check(random_tables, r, seed, threads):
         # that int64 holds. See test_numbers_that_do_not_fit for those that must be there.
         with contextlib.suppress(type(error)):
             bw.sql(text, data.files, threads=threads)
+        return
+    if near_ties(data, text):
         return
     data.agree(text, "ORDER BY" in text, threads=threads)
     if data.way(text) != "duckdb":

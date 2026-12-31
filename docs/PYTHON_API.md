@@ -8,8 +8,10 @@ from barrow import col
 
 bw.write_table(table, "trips.brw")                   # from pyarrow, polars, DuckDB: anything with an Arrow stream
 bw.write_table(table, "trips.brw", text="small")      # "fast", "auto" or "small": see "Long text"
+bw.append_table(table, "trips.brw")                  # add rows to the file: see "Adding rows to a file"
 
 f = bw.open("trips.brw")                             # verify=False skips the checksums: see "Damaged files"
+logs = bw.open("logs/*.brw")                         # many files as one table: see "Several files as one table"
 f.num_rows, f.num_row_groups, f.schema               # schema is a pyarrow Schema
 f.describe("payment_type")                           # encoding tree of the column in each row group
 f.sizes()                                            # {column: bytes}; columns with the same name are added up
@@ -146,7 +148,7 @@ bw.sql("""
     where t.trip_distance > 10
     group by z.borough having count(*) > 100
     order by trips desc
-""", trips="trips.brw", zones=bw.open("zones.brw"))  # paths or open Files, by their names in the query
+""", trips="trips.brw", zones=bw.open("zones.brw"))  # paths, patterns, lists or open Files, by their names in the query
 ```
 
 DuckDB reads the text and makes a plan of it. barrow's own engine answers as much of this plan as it can, on the encoded data. There are three cases, and `bw.explain` tells which one a query is:
@@ -162,7 +164,7 @@ DuckDB reads the text and makes a plan of it. barrow's own engine answers as muc
 - **It calculates** arithmetic, `case`, `coalesce`, `filter (where …)`, `year`, `extract`, `date_trunc` and `time_bucket`, a date plus or minus days, a timestamp plus or minus an interval without months (but not one in nanoseconds), `length` and `strlen`, and casts from one integer type to another except `ubigint`, from an integer, a float or a decimal column with up to 15 digits to `double`, and between dates and timestamps.
 - **DuckDB works on the groups** for `having`, for calculations on aggregates such as `sum(a) / count(*)`, and for an `order by` with several keys. It also does this for keys with about 50 common functions that barrow does not have, such as `upper(city)` or `regexp_replace(…)`: barrow groups by `city`, and DuckDB makes larger groups of these. Then the function runs once for each city and not for each row. The same holds for a key that is calculated from the smaller table of a join, when that is much smaller or the query also calculates something from the larger one. This happens only when the file shows that the values repeat.
 - **DuckDB answers the rest**: `median`, `sum(distinct x)`, all other functions, functions of columns whose values hardly repeat and most functions of floats, aggregates that use columns of both tables of a join, aggregates of the smaller table by a key that is calculated from the larger one, windows, `union`, rows with a calculated column, rows of a join without groups, sorted rows without a `limit` or with more than 100,000 (those of the `offset` count), outer joins, more than one join. When such a query reads a file once, barrow still tests the whole `where` that it knows, with `like '%a%'`, `like 'a%'` and `>` on floats. DuckDB alone would not hand these over.
-- `tables` can also be a dict: `bw.sql(text, {"trips": f})`. A name in quotes that ends in `.brw` is a path. It needs no entry.
+- `tables` can also be a dict: `bw.sql(text, {"trips": f})`. A name in quotes that ends in `.brw` is a path or a pattern. It needs no entry.
 - A table can be a `bw.dataset` with a condition. A table of pyarrow, polars or pandas works too, and then DuckDB answers the query. Python variables are not looked up.
 - `threads` is for both engines. 0 takes all performance cores in barrow, and all cores in DuckDB.
 - `engine="barrow"` raises a `BarrowError` with the reason where DuckDB would help. `engine="duckdb"` never asks barrow's engine.
@@ -179,7 +181,7 @@ DuckDB reads the text and makes a plan of it. barrow's own engine answers as muc
 ```python
 import duckdb
 
-trips = bw.dataset("trips.brw")                      # a path or an open File
+trips = bw.dataset("trips.brw")                      # what bw.open takes, or an open File
 duckdb.sql("""
     select payment_type, count(distinct pickup_location_id), avg(tip_amount)
     from trips
@@ -212,7 +214,6 @@ duckdb.sql("select payment_type, count(*) from long group by all")
 - `count(*)` reads the first column. When that is long text, it takes as long as reading this text.
 - To DuckDB, `x` and `X` are the same name. So a second `x`, and also an `X`, is called `x_1` or `X_1`. A column without a name is called `v` and its number.
 - `bw.dataset(..., threads=1)` sets the threads that decode. DuckDB has its own, set by `SET threads = 1`.
-- A dataset is one file. Join several with `union all`, and each gets its part of the filter.
 - Only DuckDB can read a dataset. Its methods for pyarrow and polars raise `NotImplementedError`. `pyarrow.dataset.Scanner.from_dataset` cannot be stopped in this way, and ends the process.
 - While barrow finds no row that passes, DuckDB cannot stop the query, so Ctrl-C waits for the end of the scan.
 - With more than about 900 conditions joined by `OR`, DuckDB tests a filter itself. 20,000 conditions joined by `AND` work, and 60,000 end the process. DuckDB's own tables have a lower limit on macOS: 3,000 end the process.
@@ -224,6 +225,46 @@ con = duckdb.connect()
 con.execute("SET disabled_optimizers = 'join_order,build_side_probe_side'")
 con.execute("select z.borough, count(*) from trips t join zones z on t.pickup_location_id = z.zone_id group by all")
 ```
+
+## Several files as one table
+
+`bw.open` takes one path, a pattern, or a list of both. All files together are one table:
+
+```python
+f = bw.open("logs/2026-*.brw")                       # all files that match, sorted by their paths
+f = bw.open(["old.brw", "logs/*.brw"])               # first the rows of old.brw
+f.paths                                              # the files that it found
+f.query(bw.count(), group_by="city")                 # everything works as on a single file
+
+bw.sql("select city, count(*) from 'logs/2026-*.brw' group by city")
+bw.sql("select count(*) from t", t=["old.brw", "logs/*.brw"])
+bw.scan_polars("logs/*.brw")
+bw.dataset("logs/*.brw")
+```
+
+- In a pattern, `*` stands for any text without a `/`, `?` for one character, `[ab]` for one of these, and `**` for any number of folders. Hidden files, which begin with a dot, do not match, and neither does a file that `write_table` or `append_table` has not finished. With `**`, a file counts once, also when symbolic links lead to it in several ways. A file whose own name is `x[1].brw` is found by this name. For a folder with such a name and a pattern in it, use `glob.escape(folder) + "/*.brw"`.
+- The files must have the same columns: number, names, order and types. If not, `bw.open` raises a `BarrowError` that names the file and what is different.
+- The rows are in the order of the files, and `f.take` and `f.top` count them in this order. Paths are sorted as text, so `10.brw` comes before `9.brw`. A list keeps its own order.
+- The files are looked up once, in `bw.open`. Open the table again to see new files and new rows. `bw.sql` with a pattern in its text does that each time.
+- The smallest and largest values of each row group are known without reading it. So a condition on a column such as `day` leaves out all files of other days.
+- One file opens in 0.03 to 0.1 ms, when the system has it in memory. With hundreds of files, each one costs 6 to 16 µs. With thousands of files, open the table once and give it to `bw.sql` as `t=f`.
+- A file may be there twice, and then its rows are there twice. Files without rows are fine. A pattern that finds no file raises `FileNotFoundError`.
+- There is no column with the name of the file.
+
+## Adding rows to a file
+
+```python
+bw.append_table(more, "trips.brw")                   # `more` is anything that write_table takes
+```
+
+- The new rows come behind the old ones. They must have the columns of the file, in the same order and of the same types. `more.cast(bw.open("trips.brw").schema)` may help.
+- The result is the same file, byte for byte, that `write_table` makes of all rows at once. That holds if the options are the same. One number may differ: with zstd, the version of the file can be higher, when only the old last rows needed it. `append_table` has the options of `write_table`, without `rg_rows`, and the file does not remember them. So a file that was written with `text="small"` needs that again.
+- The new file takes the place of the old one when it is complete. After an error, the old one is there as it was. Ctrl-C may come when the new one is already in its place. So look at `num_rows` before you add the same rows again. Who has it open keeps the old rows, and has to open it again to see the new ones.
+- Threads and programs that add rows to the same file wait for each other, so no rows are lost. `write_table` does not wait. When it replaces the file in the meantime, `append_table` raises a `BarrowError`. New rows must not come from a generator that adds rows to the same file: this would wait for itself.
+- Full row groups stay as they are. The last one is written again, with the new rows. So one new row costs as much as up to 131,072. For rows that come in small portions, write each portion into a file of its own, and open all of them as one table.
+- On APFS, XFS and Btrfs, the old and the new file share their bytes on the disk until the old one is gone. On other file systems, such as ext4, the bytes are copied, so a large file takes longer.
+- The file must exist. `write_table` makes a new one. A symbolic link stays, and the file that it leads to gets the rows. The owner, the group, the access list and the mode of the file stay, as far as you may set them. When you may not, others get fewer rights and never more. Until the file is complete, only you can read it. A second hard link keeps the old rows.
+- The names in `disable` and `text` and the type of the data are checked first. Other errors, such as a wrong `max_depth` or a column that is not there, come after the stream was taken from the data. A source that gives its stream only once is then used up.
 
 ## Joins
 
@@ -250,7 +291,7 @@ A constant is converted to the type of the column, and the meaning of the compar
 | `"view"` | `string_view` | mostly the fastest, and the default when polars, DuckDB or pyarrow read a scan |
 | `"utf8"` | `string` | the default of `to_arrow()`, `take()` and `top()`, because pyarrow 27 cannot sort or filter views |
 | `"dict"` | `dictionary<uint32, string>` | each batch has a dictionary of its own |
-| `"auto"` | either | `"dict"` for columns that take at most 2 bytes for each row in every row group, `"view"` for the others. `bw.dataset` uses it |
+| `"auto"` | either | `"dict"` for columns that take at most 2 bytes for each row, in the whole table and in every row group, and at most 4 MB in each row group, `"view"` for the others. A row group that is much smaller than the largest one counts only in the sum. `bw.dataset` uses it |
 
 Results of `query` have `string` columns.
 
@@ -309,7 +350,7 @@ with bw.open("default.brw") as f:              # written without `text`
 
 ## Files
 
-- A new file appears under its name only when it is complete. Until then it has another name that ends in `.tmp`. Two programs may write the same path at once; the last one to finish wins.
+- A new file appears under its name only when it is complete. Until then it has another name that ends in `.tmp`, or is in a folder with such a name. Two calls of `write_table` may write the same path at once, and the last one to finish wins. For `append_table` see "Adding rows to a file".
 - The data is not forced to the disk (`fsync`). After a loss of power, a file written shortly before may be damaged. Reading it gives an error then.
 - Names of columns may be empty, and several columns may have the same one. A name with a zero byte raises `ValueError`.
 
