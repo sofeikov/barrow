@@ -90,30 +90,36 @@ class Pred(C.Structure):            # brw_pred
 class Expr(C.Structure):            # brw_expr
     _fields_ = [
         ("op", C.c_int32), ("col", C.c_int32), ("value", C.c_double), ("i64", C.c_int64), ("str", Bytes),
-        ("type", C.c_char_p), ("preds", C.POINTER(Pred)), ("npreds", C.c_int32), ("pad", C.c_int32),
+        ("type", C.c_char_p), ("preds", C.POINTER(Pred)), ("npreds", C.c_int32), ("table", C.c_int32),
     ]
 
 
 class Agg(C.Structure):             # brw_agg
-    _fields_ = [("kind", C.c_int32), ("col", C.c_int32), ("expr", C.POINTER(Expr)), ("nexpr", C.c_int32), ("pad", C.c_int32)]
+    _fields_ = [("kind", C.c_int32), ("col", C.c_int32), ("expr", C.POINTER(Expr)), ("nexpr", C.c_int32), ("table", C.c_int32)]
 
 
 class Key(C.Structure):             # brw_key
-    _fields_ = [("dim", C.c_int32), ("col", C.c_int32), ("expr", C.POINTER(Expr)), ("nexpr", C.c_int32), ("pad", C.c_int32)]
+    _fields_ = [("table", C.c_int32), ("col", C.c_int32), ("expr", C.POINTER(Expr)), ("nexpr", C.c_int32), ("pad", C.c_int32)]
 
 
-class Query(C.Structure):           # brw_query
+class Join(C.Structure):            # brw_join
     _fields_ = [
-        ("file", C.c_void_p), ("preds", C.POINTER(Pred)), ("npreds", C.c_int32), ("nkeys", C.c_int32),
-        ("keys", C.POINTER(Key)), ("aggs", C.POINTER(Agg)), ("naggs", C.c_int32), ("order_by", C.c_int32),
-        ("descending", C.c_int32), ("nthreads", C.c_int32), ("limit", C.c_int64), ("dim", C.c_void_p),
-        ("fact_col", C.c_int32), ("dim_col", C.c_int32), ("dim_preds", C.POINTER(Pred)), ("ndim_preds", C.c_int32),
-        ("flags", C.c_uint32),
+        ("file", C.c_void_p), ("preds", C.POINTER(Pred)), ("npreds", C.c_int32), ("kind", C.c_int32),
+        ("table", C.c_int32), ("col", C.c_int32), ("key", C.c_int32), ("pad", C.c_int32),
     ]
 
 
 class Order(C.Structure):           # brw_order
     _fields_ = [("col", C.c_int32), ("flags", C.c_int32)]
+
+
+class Query(C.Structure):           # brw_query
+    _fields_ = [
+        ("file", C.c_void_p), ("preds", C.POINTER(Pred)), ("npreds", C.c_int32), ("nkeys", C.c_int32),
+        ("keys", C.POINTER(Key)), ("aggs", C.POINTER(Agg)), ("naggs", C.c_int32), ("norder", C.c_int32),
+        ("order", C.POINTER(Order)), ("limit", C.c_int64), ("joins", C.POINTER(Join)), ("njoins", C.c_int32), ("nthreads", C.c_int32),
+        ("flags", C.c_uint32),
+    ]
 
 
 class QueryStats(C.Structure):      # brw_query_stats
@@ -136,6 +142,7 @@ OP_AND, OP_OR, OP_NOT = range(13, 16)
 MAX_NESTED = 100
 STR_VIEW, STR_UTF8, STR_DICT, STR_AUTO = range(4)
 AGG_COUNT_STAR, AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_AVG, AGG_COUNT_DISTINCT = range(7)
+JOIN_INNER, JOIN_LEFT, JOIN_SEMI, JOIN_ANTI, JOIN_NOT_IN = range(5)
 X_COL, X_CONST, X_ADD, X_SUB, X_MUL, X_DIV, X_DEC, X_NULL, X_IDIV, X_MOD, X_MONTHS, X_MONTH_START, X_BYTES, X_CHARS, X_IF, X_STR, X_TYPE = range(17)
 ORDER_DESC, ORDER_NULLS_FIRST = 1, 2
 Q_NO_ZONEMAP, Q_NO_PUSHDOWN, Q_NO_LATE, Q_NO_DICT_GROUP = 1, 2, 4, 8

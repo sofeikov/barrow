@@ -1,0 +1,144 @@
+{
+ "machine": {
+  "cpu": "Apple M1 Pro",
+  "cores": 10,
+  "versions": {
+   "python": "3.13.12",
+   "numpy": "2.5.5",
+   "pyarrow": "27.0.0",
+   "duckdb": "2.0.1",
+   "polars": "2.2.0",
+   "vortex": "0.99.0",
+   "lance": "15.0.0"
+  }
+ },
+ "rows": [
+  {
+   "table": "date",
+   "rows": 2556,
+   "mb_brw": 0.02,
+   "mb_parquet": 0.03
+  },
+  {
+   "table": "customer",
+   "rows": 30000,
+   "mb_brw": 0.67,
+   "mb_parquet": 0.87
+  },
+  {
+   "table": "supplier",
+   "rows": 2000,
+   "mb_brw": 0.05,
+   "mb_parquet": 0.06
+  },
+  {
+   "table": "part",
+   "rows": 200000,
+   "mb_brw": 1.4,
+   "mb_parquet": 2.29
+  },
+  {
+   "table": "lineorder",
+   "rows": 5999517,
+   "mb_brw": 106.76,
+   "mb_parquet": 178.76
+  },
+  {
+   "query": "1.1",
+   "rows": 1,
+   "barrow": 2.893,
+   "duckdb": 4.795,
+   "parquet": 18.375
+  },
+  {
+   "query": "1.2",
+   "rows": 1,
+   "barrow": 2.111,
+   "duckdb": 4.187,
+   "parquet": 16.861
+  },
+  {
+   "query": "1.3",
+   "rows": 1,
+   "barrow": 2.123,
+   "duckdb": 3.665,
+   "parquet": 16.418
+  },
+  {
+   "query": "2.1",
+   "rows": 280,
+   "barrow": 4.723,
+   "duckdb": 7.742,
+   "parquet": 26.41
+  },
+  {
+   "query": "2.2",
+   "rows": 56,
+   "barrow": 4.097,
+   "duckdb": 7.406,
+   "parquet": 26.324
+  },
+  {
+   "query": "2.3",
+   "rows": 7,
+   "barrow": 3.903,
+   "duckdb": 5.72,
+   "parquet": 22.95
+  },
+  {
+   "query": "3.1",
+   "rows": 150,
+   "barrow": 5.893,
+   "duckdb": 9.83,
+   "parquet": 25.464
+  },
+  {
+   "query": "3.2",
+   "rows": 600,
+   "barrow": 4.117,
+   "duckdb": 6.236,
+   "parquet": 20.129
+  },
+  {
+   "query": "3.3",
+   "rows": 24,
+   "barrow": 3.47,
+   "duckdb": 4.9,
+   "parquet": 17.075
+  },
+  {
+   "query": "3.4",
+   "rows": 3,
+   "barrow": 3.065,
+   "duckdb": 4.683,
+   "parquet": 13.98
+  },
+  {
+   "query": "4.1",
+   "rows": 35,
+   "barrow": 6.507,
+   "duckdb": 10.877,
+   "parquet": 34.714
+  },
+  {
+   "query": "4.2",
+   "rows": 100,
+   "barrow": 7.514,
+   "duckdb": 11.785,
+   "parquet": 34.766
+  },
+  {
+   "query": "4.3",
+   "rows": 709,
+   "barrow": 5.282,
+   "duckdb": 8.315,
+   "parquet": 30.72
+  },
+  {
+   "query": "all",
+   "barrow": 55.7,
+   "duckdb": 90.1,
+   "parquet": 304.2
+  }
+ ]
+}

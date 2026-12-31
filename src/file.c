@@ -477,7 +477,7 @@ int brw_col_index(const brw_file *f, const char *name)
         const char *s = text_at(f, f->cols[c].name, f->cols[c].name_len);
         if (s && memcmp(s, name, len) == 0) return (int)c;
     }
-    return brw_fail("there is no column '%s'", name);
+    return brw_fail("%s: there is no column '%s'", f->path, name);
 }
 
 uint32_t brw_rg_rows(const brw_file *f, uint32_t rg)

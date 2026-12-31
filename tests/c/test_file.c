@@ -767,7 +767,7 @@ static void test_append_race(void)
     struct ArrowArray a;
     struct ArrowSchema s;
     brw_agg sum = { .kind = BRW_AGG_SUM, .col = 0 };
-    NEED(brw_query_run(&(brw_query){ .file = f, .aggs = &sum, .naggs = 1, .order_by = -1, .limit = -1 }, &a, &s, NULL) == 0, "%s", brw_last_error());
+    NEED(brw_query_run(&(brw_query){ .file = f, .aggs = &sum, .naggs = 1, .limit = -1 }, &a, &s, NULL) == 0, "%s", brw_last_error());
     CHECK(brw_num_rows(f) == MANY && *(const int64_t *)a.children[0]->buffers[1] == MANY && unfinished() == 0, "%zu rows", (size_t)brw_num_rows(f));
     a.release(&a);
     s.release(&s);

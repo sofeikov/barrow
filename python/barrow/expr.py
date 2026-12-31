@@ -2,7 +2,7 @@
 
 import operator
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import pyarrow as pa
 
@@ -271,21 +271,23 @@ def as_value(condition: Condition) -> Expr:
     return when(condition, True).when(~condition, False)
 
 
-class Column(Expr):
-    __slots__ = ("name",)
+class _Named(Expr):
+    """A column by its name. It can be compared with constants."""
 
-    def __init__(self, name: str):
-        if not isinstance(name, str):
-            raise TypeError(f"a column is named by a str, not by {name!r}")
-        super().__init__(((_lib.X_COL, name),), name)
+    __slots__ = ()
+
+    @property
+    def _place(self):
+        """What a test and an order have for the column."""
+        return self.steps[0][1]
 
     def _test(self, op: int, *constants) -> Condition:
         for c in constants:
-            if isinstance(c, (Expr, Dim)):
+            if isinstance(c, Expr):
                 raise TypeError(f"column '{self.name}' can be compared with constants only")
             if c is None:
                 raise TypeError(f"column '{self.name}': nothing equals None; use .is_null() or .not_null()")
-        return Condition(((self.name, op, constants),))
+        return Condition(((self._place, op, constants),))
 
     def __gt__(self, value): return self._test(_lib.OP_GT, value)
     def __ge__(self, value): return self._test(_lib.OP_GE, value)
@@ -311,12 +313,21 @@ class Column(Expr):
     def not_null(self) -> Condition: return self._test(_lib.OP_NOT_NULL)
 
     def asc(self, *, nulls: str = "last") -> "Order":
-        """For File.top: the smallest value first, and nulls 'last' or 'first'."""
-        return Order(self.name, False, nulls)
+        """For File.top and File.query: the smallest value first, and nulls 'last' or 'first'."""
+        return Order(self._place, False, nulls)
 
     def desc(self, *, nulls: str = "last") -> "Order":
-        """For File.top: the largest value first, and nulls 'last' or 'first'."""
-        return Order(self.name, True, nulls)
+        """For File.top and File.query: the largest value first, and nulls 'last' or 'first'."""
+        return Order(self._place, True, nulls)
+
+
+class Column(_Named):
+    __slots__ = ("name",)
+
+    def __init__(self, name: str):
+        if not isinstance(name, str):
+            raise TypeError(f"a column is named by a str, not by {name!r}")
+        super().__init__(((_lib.X_COL, name),), name)
 
     def __repr__(self):
         return f"col({self.name!r})"
@@ -325,7 +336,7 @@ class Column(Expr):
 @dataclass(frozen=True)
 class Order:
     """A column to sort by."""
-    name: str
+    name: "str | Joined"
     descending: bool = False
     nulls: str = "last"
 
@@ -335,13 +346,35 @@ class Order:
 
     def __repr__(self):
         first = "nulls='first'" if self.nulls == "first" else ""
-        return f"col({self.name!r}).{'desc' if self.descending else 'asc'}({first})"
+        return f"{self.name if isinstance(self.name, Joined) else col(self.name)!r}.{'desc' if self.descending else 'asc'}({first})"
 
 
-@dataclass(frozen=True)
-class Dim:
-    """A column of the joined table, as a group key."""
+class Joined(NamedTuple):
+    """The name of a column of a joined table, in the steps of expressions and conditions."""
+    join: "Join | None"                     # None: the only joined table that has a column of this name
     name: str
+
+    def __str__(self): return self.name
+    def __repr__(self): return f"dim({self.name!r})"
+
+
+class Dim(_Named):
+    """A column of a joined table, for `group_by`, aggregates, calculated values and the conditions of `when`. In `where` of the Join
+    it is a col."""
+
+    __slots__ = ("join",)
+
+    def __init__(self, name: str, join: "Join | None" = None):
+        if not isinstance(name, str):
+            raise TypeError(f"a column is named by a str, not by {name!r}")
+        super().__init__(((_lib.X_COL, Joined(join, name)),), name)
+        self.join = join
+
+    def __reduce__(self):
+        return Dim, (self.name, self.join)
+
+    def __repr__(self):
+        return f"dim({self.name!r})"
 
 
 @dataclass(frozen=True)
@@ -356,13 +389,47 @@ class Agg:
         return Agg(self.kind, self.expr, name)
 
 
-@dataclass(frozen=True)
+HOW = {"inner": _lib.JOIN_INNER, "left": _lib.JOIN_LEFT, "semi": _lib.JOIN_SEMI, "anti": _lib.JOIN_ANTI, "not in": _lib.JOIN_NOT_IN}
+
+
+@dataclass(frozen=True, eq=False)
 class Join:
-    """An inner join with a small table: rows where the column on[0] of the queried file equals
-    on[1] of `file`. `on` may be one name that both have. `where` is a condition on `file`."""
+    """A table that is joined to the queried one, or to another joined one.
+
+        nation = bw.Join(nations, ("nation", "id"))
+        customer = bw.Join(customers, ("customer", "id"), col("active") == True, join=nation)
+        orders.query(bw.sum("price"), group_by=[nation["name"], customer["city"]], join=customer)
+
+    file     an open file, best a small one. Its rows that are needed stay in memory
+    on       rows match where the column on[0] of the other table equals on[1] of `file`. It may be one name that both have
+    where    a condition on `file`
+    how      "inner": rows without a match go. "left": they stay, and the columns of this table are null for them.
+             "semi": rows with a match stay, each of them once, and "anti": those without one. "not in" is "anti" as SQL
+             has it for NOT IN (SELECT ...): nothing stays when `file` has a null there, and a null goes. If `where` leaves no row
+             of `file`, all rows stay
+    join     one Join, or a list of them, that are joined to this table. This comes first: what they leave of `file` is joined then.
+             When several matches for each row make `file` longer, its rows may need 256 MB. If they need more, query `file` and join the
+             others to it
+
+    The two columns of `on` are integers, decimals with the same digits behind the point, dates, times, booleans or text.
+
+    join["name"] is a column of `file` for `group_by`, aggregates, calculated values and the conditions of `when`."""
     file: Any
     on: str | tuple[str, str]
     where: Condition | None = None
+    how: str = "inner"
+    join: Any = None
+
+    def __post_init__(self):
+        if self.how not in HOW:
+            raise ValueError(f"how is {self.how!r}; it can be {', '.join(HOW)}")
+        if not isinstance(self.on, str) and not (isinstance(self.on, (tuple, list)) and len(self.on) == 2 and all(isinstance(x, str) for x in self.on)):
+            raise TypeError(f"on is {self.on!r}; it takes the name of a column that both tables have, or two names: of the other table and of `file`")
+
+    def __getitem__(self, name: str) -> Dim:
+        return Dim(name, self)
+
+    __iter__ = None                         # or Python would ask for the columns 0, 1, 2 and so on
 
 
 def col(name: str) -> Column:
@@ -371,7 +438,7 @@ def col(name: str) -> Column:
 
 
 def dim(name: str) -> Dim:
-    """A column of the joined table, for `group_by`."""
+    """A column of the joined table. With several of them, only one may have a column of this name. See also Join."""
     return Dim(name)
 
 

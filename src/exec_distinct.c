@@ -508,9 +508,13 @@ int brw_x_distinct(x_worker *w, const x_vec *v, const uint32_t *gid)
         x_raw raw;
         uint64_t val[VEC], num[VEC];
         uint32_t group[VEC], number[VEC];
-        if (r->null) continue;                              /* every value is */
+        if (r->null && !key->joined) continue;              /* every value is */
         if (set_aside_if_large(w, d)) return -1;
-        if (brw_x_read_key(w, k, v, NULL, &raw)) return -1;
+        if (brw_x_read_key(w, k, v, &raw)) return -1;
+        if (r->null) {                                      /* a column of a joined table */
+            for (size_t i = 0; i < v->n; i++) { w->null[k][raw.nnull] = (uint16_t)i; raw.nnull += r->null[raw.code[i]]; }
+            raw.null = w->null[k];
+        }
         if (key->str >= 0) {
             p->text.asked += v->n;
             if (brw_x_number_strings(w, &p->s, k, &raw, v->n, number)) return -1;

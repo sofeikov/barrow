@@ -71,6 +71,15 @@ def test_documentation(tmp_path, monkeypatch):
     assert names["f"].num_rows == 6 and names["f"].paths == ["old.brw", "logs/2026-01.brw", "logs/2026-02.brw"]
     exec(more, names)
     assert bw.open("trips.brw").num_rows == 3 * n
+    # those about joins
+    two, tree = [x for x in examples if "bw.Join(zones" in x and "f.query(\n" not in x]
+    bw.write_table(pa.table({"name": ["Cash"], "factor": [2], "group": ["coins"]}), "payments.brw")
+    bw.write_table(pa.table({"name": ["Bronx", "Queens"], "people": [900, 2000]}), "boroughs.brw")
+    names |= {"f": bw.open("trips.brw"), "col": bw.col, "zones": bw.open("zones.brw"), "payments": bw.open("payments.brw"), "boroughs": bw.open("boroughs.brw")}
+    exec(two, names)
+    assert names["f"].query(bw.count(), group_by=[names["zone"]["borough"], names["kind"]["group"]], join=[names["zone"], names["kind"]]).column("borough").to_pylist() == ["Bronx", "Bronx", "Queens", "Queens"]
+    exec(tree, names)
+    assert names["f"].query(bw.count(), group_by=names["borough"]["name"], join=names["zone"]).column("name").to_pylist() == ["Queens"]
 
 
 def test_file(f, trips, path):
@@ -302,7 +311,7 @@ def test_wrong_requests(f, zones):
         (TypeError, "not an expression", lambda: c + 1 > 5), (TypeError, "not an expression", lambda: c + 1 == 5), (TypeError, "nothing equals None", lambda: c == None),  # noqa: E711
         (TypeError, "nothing equals None", lambda: c.isin([1, None])), (TypeError, "list of values", lambda: col("kind").isin("cash")),
         (TypeError, "only text", lambda: f.scan(where=c.contains(1))), (TypeError, "made with col", lambda: f.scan(where=True)),
-        (TypeError, "made with col", lambda: f.scan(where=bw.dim("borough") == "EWR")), (TypeError, "not the name", lambda: f.scan([1])),
+        (TypeError, "`where` of its Join", lambda: f.scan(where=bw.dim("borough") == "EWR")), (TypeError, "not the name", lambda: f.scan([1])),
         (TypeError, "group keys are in the result", lambda: f.query(["zone"])), (TypeError, "name of a column or an expression", lambda: bw.sum(1)),
         (TypeError, "count_distinct takes the name of a column or an expression, not 5", lambda: bw.count_distinct(5)), (TypeError, "5 is not a group key", lambda: f.query(bw.count(), group_by=[5])),
         (ValueError, "there is no join", lambda: f.query(bw.count(), group_by=[bw.dim("borough")])), (TypeError, "barrow.Join", lambda: f.query(bw.count(), join=zones)),

@@ -1,9 +1,6 @@
 /* Which rows of a row group satisfy the predicates, and the values of the rows that are left. */
 #include "exec.h"
 
-/* With fewer than one row in so many left, rows are read one by one and not by the block. Measured:
- * the two cost the same at 3% of the rows for SPARSE nodes and at 10% to 15% for the others. */
-#define SPARSE_SHARE 10
 /* From so many strings of a block on, all of them are decoded. */
 #define MANY_STRINGS 256
 
@@ -32,7 +29,7 @@ int brw_x_scan_init(x_worker *w)
     for (int c = 0; c < x->ncols; c++) {
         const x_col *col = &x->col[c];
         bool str = col->type->cls == BRW_CLS_STR;
-        if ((!col->codes && !col->values) || col->calc) continue;
+        if ((!col->codes && !col->values) || col->calc || col->joined) continue;
         if (col->codes && !(w->full[c].code = brw_alloc_raw(&w->arena, rows * 4))) return -1;
         if (str && !(w->full[c].str = brw_alloc_raw(&w->arena, rows * sizeof(brw_sv)))) return -1;
         if (!str && !(w->full[c].num = brw_alloc_raw(&w->arena, rows * 8))) return -1;
@@ -87,6 +84,7 @@ static int heap_reset(x_worker *w)
 bool brw_x_str_fades(const x_worker *w, int c)
 {
     const x_calc *k = w->x->col[c].calc;
+    if (w->x->col[c].joined) return false;
     if (!k) return w->chunk[c]->root && (w->chunk[c]->root->enc == BRW_ENC_FSST || !w->chunk[c]->kept);
     for (int i = 0; i < k->n; i++) if (k->step[i].op == BRW_X_COL && k->step[i].form == X_STR && brw_x_str_fades(w, k->step[i].col)) return true;
     return false;
@@ -139,7 +137,7 @@ static int decode_all(x_worker *w)
 {
     for (int c = 0; c < w->x->ncols; c++) {
         const x_col *col = &w->x->col[c];
-        if ((!col->values && !col->codes) || col->calc) continue;
+        if ((!col->values && !col->codes) || col->calc || col->joined) continue;
         const brw_chunk *ch = brw_x_chunk(w, c);
         if (!ch) return -1;
         const brw_node *nd = ch->root;
@@ -153,7 +151,7 @@ static int decode_all(x_worker *w)
     return 0;
 }
 
-/* The join ran the filter before. */
+/* The joins ran the filter before. */
 static int known_rows(x_worker *w)
 {
     const x_query *x = w->x;
@@ -164,9 +162,9 @@ static int known_rows(x_worker *w)
     }
     w->left = p->left;
     w->all = p->all;
-    w->passed += w->left;
-    if (!w->all) memcpy(w->mask, p->mask, (size_t)w->blocks * BRW_BLOCK / 8);
-    return heap_reset(w);
+    w->passed += p->passed;
+    if (!w->all && w->left > 0) memcpy(w->mask, p->mask, (size_t)w->blocks * BRW_BLOCK / 8);
+    return heap_reset(w) ? -1 : brw_x_join_filter(w, x->npre_filters);
 }
 
 int brw_x_filter(x_worker *w)
@@ -175,22 +173,21 @@ int brw_x_filter(x_worker *w)
     memset(w->chunk, 0, (size_t)x->ncols * sizeof *w->chunk);       /* those of the row group before are given back */
     w->rows = brw_rg_rows(x->f, w->rg);
     w->blocks = (uint32_t)brw_blocks(w->rows);
-    if (x->pre) return known_rows(w);
+    if (x->pre && x->pre[w->task].known) return known_rows(w);
     w->is_full = w->full != NULL;
     if (heap_reset(w) || (w->is_full && decode_all(w))) return -1;
     if (brw_filter_rows(&x->filter, &w->filter, w->rg, !(x->q->flags & BRW_Q_NO_ZONEMAP), test_rows, w, NULL, w->mask, &w->left)) return -1;
     w->all = w->left == w->rows;
     w->passed += w->left;
-    return 0;
+    return brw_x_join_filter(w, 0);
 }
 
 /* ---- walking over the rows that are left ---- */
 
-/* The rows of block b that are set in the mask. */
-static size_t rows_in_block(const x_worker *w, size_t b, uint32_t *out)
+size_t brw_x_rows_in_block(const x_worker *w, size_t b, uint32_t *out)
 {
     const uint64_t *words = w->mask + b * BRW_BLOCK_WORDS;
-    size_t rows = brw_block_len(w->rows, b), n = bm_count(words, rows);
+    size_t rows = brw_block_len(w->rows, b), n = w->all ? rows : bm_count(words, rows);
     if (n == 0 || n == rows) return n;
     int64_t at[VEC];
     bm_nonzero(words, at, rows, n);
@@ -212,16 +209,21 @@ void brw_x_start(x_worker *w)
     if (!w->sparse) return;
     size_t n = 0;
     for (size_t b = 0; b < w->blocks; b++) {
-        size_t k = rows_in_block(w, b, w->idx + n);
+        size_t k = brw_x_rows_in_block(w, b, w->idx + n);
         if (k == brw_block_len(w->rows, b)) for (size_t i = 0; i < k; i++) w->idx[n + i] = (uint32_t)(b * BRW_BLOCK + i);
         n += k;
     }
 }
 
-bool brw_x_next(x_worker *w, x_vec *v)
+void brw_x_turn(x_worker *w)
 {
     if (!w->is_full) heap_reset(w);
     w->now++;
+}
+
+bool brw_x_next(x_worker *w, x_vec *v)
+{
+    brw_x_turn(w);
     v->sparse = w->sparse;
     if (w->sparse) {
         v->n = (uint32_t)brw_min(VEC, w->end - w->at);
@@ -231,7 +233,7 @@ bool brw_x_next(x_worker *w, x_vec *v)
     }
     for (; w->at < w->end; w->at++) {
         size_t rows = brw_block_len(w->rows, w->at);
-        v->n = (uint32_t)(w->all ? rows : rows_in_block(w, w->at, w->idx));
+        v->n = (uint32_t)brw_x_rows_in_block(w, w->at, w->idx);
         v->idx = v->n == rows ? NULL : w->idx;
         v->block = (uint32_t)w->at;
         if (v->n > 0) { w->at++; return true; }
@@ -241,10 +243,21 @@ bool brw_x_next(x_worker *w, x_vec *v)
 
 /* ---- values ---- */
 
+/* The rows of a joined table that a vector has, for a column of that table. */
+static const uint32_t *joined_rows(const x_worker *w, int c) { return w->dim_row[w->x->joined[w->x->col[c].joined - 1].top]; }
+static const x_dim *joined_table(const x_worker *w, int c) { return &w->x->dim[w->x->joined[w->x->col[c].joined - 1].top]; }
+
 const uint64_t *brw_x_num(x_worker *w, int c, const x_vec *v)
 {
     uint64_t *out = w->num[c];
     if (w->seen[c] == w->now) return out;
+    if (w->x->col[c].joined) {
+        const uint64_t *val = joined_table(w, c)->num[w->x->col[c].joined - 1];
+        const uint32_t *row = joined_rows(w, c);
+        for (size_t i = 0; i < v->n; i++) out[i] = val[row[i]];
+        w->seen[c] = w->now;
+        return out;
+    }
     const brw_node *nd = w->chunk[c]->root;
     const uint64_t *from = w->is_full ? w->full[c].num : NULL;
     if (from && !v->idx) return from + (size_t)v->block * BRW_BLOCK;
@@ -265,6 +278,12 @@ brw_sv *brw_x_str(x_worker *w, int c, const x_vec *v)
     brw_sv *out = w->str[c];
     if (w->seen[c] == w->now) return out;
     w->seen[c] = w->now;
+    if (w->x->col[c].joined) {
+        const brw_sv *val = joined_table(w, c)->str[w->x->col[c].joined - 1];
+        const uint32_t *row = joined_rows(w, c);
+        for (size_t i = 0; i < v->n; i++) out[i] = val[row[i]];
+        return out;
+    }
     const brw_node *nd = w->chunk[c]->root;
     const brw_sv *from = w->is_full ? w->full[c].str : NULL;
     if (from) {
@@ -306,6 +325,12 @@ size_t brw_x_nulls(x_worker *w, int c, const x_vec *v, uint16_t *out)
     if (w->x->col[c].calc) {
         const uint8_t *flag = w->flag[c];
         for (size_t i = 0; flag && i < v->n; i++) { out[n] = (uint16_t)i; n += flag[i] != 0; }
+        return n;
+    }
+    if (w->x->col[c].joined) {
+        const uint8_t *null = joined_table(w, c)->null[w->x->col[c].joined - 1];
+        const uint32_t *row = joined_rows(w, c);
+        for (size_t i = 0; null && i < v->n; i++) { out[n] = (uint16_t)i; n += null[row[i]]; }
         return n;
     }
     const uint64_t *valid = w->chunk[c]->valid;

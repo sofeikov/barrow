@@ -96,11 +96,11 @@ _TYPES = {
 }
 
 
-def make_preds(where, find: Callable[[str], tuple[int, Type]]) -> tuple:
-    """A condition, or None, as the library takes it: an array and its length. `find` gives the number and the type of a column."""
+def make_preds(where, find: Callable[..., tuple[int, Type]]) -> tuple:
+    """A condition, or None, as the library takes it: an array and its length. `find` gives first the number and the type of a column."""
     if where is None:
         return None, 0
-    preds = [Pred(-1, op, x) if name is None else _pred(*find(name), name, op, x) for name, op, x in where.steps]
+    preds = [Pred(-1, op, x) if name is None else _pred(*find(name)[:2], name, op, x) for name, op, x in where.steps]
     return (Pred * len(preds))(*preds), len(preds)
 
 

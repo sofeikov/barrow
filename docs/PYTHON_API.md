@@ -64,7 +64,7 @@ f.top(10, where=col("fare_amount") > 100)                                 # with
 
 ## Queries
 
-- `group_by` takes the name of a column, a [calculated value](#calculated-values), a condition, or a list of these. Group keys from the joined table are written `bw.dim("borough")`.
+- `group_by` takes the name of a column, a [calculated value](#calculated-values), a condition, or a list of these. Columns of a joined table are written `bw.dim("borough")`, or `zone["borough"]` when `zone` is its [`Join`](#joins).
 - Conditions: `>`, `>=`, `<`, `<=`, `==`, `!=`, `.between(lo, hi)`, `.isin(list)`, `.startswith(s)`, `.contains(s)`, `.not_contains(s)`, `.is_null()`, `.not_null()`, joined by `&` (and), `|` (or) and `~` (not). Constants may be Python numbers, `str`, `bytes`, `bool`, `date`, `datetime` and `timedelta`; they are converted to the type of the column.
 - Put each comparison in brackets: `(col("x") > 5) | ~(col("y") == 2)`. `a < x < b`, `and`, `or` and `not` raise `TypeError`, because Python would drop a part of them without a word.
 - A null passes neither a condition nor its opposite, as in SQL. `~(col("x") > 5)` leaves out the rows where `x` is null. To have them too, write `~(col("x") > 5) | col("x").is_null()`. NaN is not a null: `~(col("x") > 5)` finds it.
@@ -73,7 +73,7 @@ f.top(10, where=col("fare_amount") > 100)                                 # with
 - Aggregates: `count()` (rows), `count("x")` (not null), `sum`, `min`, `max`, `avg`, each of a column name or a [calculated value](#calculated-values). `.alias("name")` names the output; the default is like `sum_x`.
 - `count_distinct("x")` is the number of different values in each group, as `count(distinct x)` in SQL. It takes a column of any type, or a calculated value. A null is not counted, NaN is one value, and `0.0` and `-0.0` are the same one. A query may count several of them.
 - Names in a result are unique: a second `sum_x` is called `sum_x_2`.
-- Nulls come last in both directions, and ties go by the keys. Without `order_by` and `limit`, up to 16,384 groups go by their keys, on any number of threads. The order of more groups is not defined.
+- `order_by` takes the name of a column of the result, or the number of an aggregate, or a list of these: `order_by=["borough", col("n").desc()]`. `descending=True` turns round all that have no direction of their own. Nulls come last in both directions, except with `col("n").desc(nulls="first")`. Groups that are equal in all of these go by their keys. Without `order_by` and `limit`, up to 16,384 groups go by their keys, on any number of threads. The order of more groups is not defined.
 - `sum` of integers that does not fit into int64 raises `BarrowError`. Sums of [decimals](#decimals) have 128 bits.
 - `query` has no `having` and no `offset`: use [SQL](#sql) for these. There is also no comparison between two columns, and no condition on a calculated value.
 
@@ -106,7 +106,7 @@ f.query([bw.count(), bw.sum(col("fare_amount") * 100 + 5)], group_by=[size.alias
 - **Integers and decimals are calculated exactly**, in 64 bits, and floats in `float64`. A value is a `float64` as a whole when it has a float column, a Python `float`, or a division with `/`. So `* 1.0` asks for floats, and `bw.sum(col("x") + 1)` of an integer column is an int64. For decimals, see [below](#decimals).
 - A row that needs more than 64 bits raises `BarrowError`, and so does a cast to a type that is too small. Rows that the filter leaves out do not count, and neither does the value that `when` does not take. `.cast("float64")` or `* 1.0` helps.
 - Times are those that are stored. For a column with a time zone, only UTC works.
-- Columns of the joined table cannot be part of a calculated value.
+- Columns of joined tables work as well: `bw.sum(col("fare_amount") * zone["factor"])`. So do conditions on them: `bw.sum(bw.when(zone["borough"] == "Queens", col("fare_amount")))`. But the columns of one condition must all come from the same file.
 - An expression may keep at most 64 values at once. Only a chain nested to the right gets there: `a - (b - (c - ...))`. More raise `BarrowError`.
 
 ## Decimals
@@ -159,16 +159,17 @@ DuckDB reads the text and makes a plan of it. barrow's own engine answers as muc
 | barrow makes the groups, and DuckDB works on them | the second one, for its `having` | `barrow makes the groups, and DuckDB does the rest: SELECT …` |
 | DuckDB answers the query, over `bw.dataset` | `select median(extra) from trips` | `DuckDB answers it. barrow does not do this: …` |
 
-- **The result is the one of DuckDB in all three cases**: values, names, types, and the order that `order by` asks for. Sums and averages of floats can differ in the last digits, because the two add in another order. Without `order by`, and among equal rows, the order can differ too. So with a `limit`, the two may also keep other rows, where several are equal in the `order by` or where there is none. barrow keeps those that come first in the file. When a group has both `0.0` and `-0.0`, `min` and `max` may give either.
-- **barrow answers** groups by columns and by calculated values, `distinct`, the aggregates `count`, `sum`, `avg`, `min`, `max` and `count(distinct x)`, also of a calculated value such as `sum(fare * (1 - tax))`, one join on one key, plain rows, and the first rows with `limit`, with or without an `order by` of plain columns. Subqueries and `with` are fine, as long as the whole is one of these.
+- **The result is the one of DuckDB in all three cases**: values, names, types, and the order that `order by` asks for. Sums and averages of floats can differ in the last digits, because the two add in another order. So can the average of decimals, because DuckDB divides by the scale and the count in one of two orders. Without `order by`, and among equal rows, the order can differ too. So with a `limit`, the two may also keep other rows, where several are equal in the `order by` or where there is none. barrow keeps those that come first in the file. When a group has both `0.0` and `-0.0`, `min` and `max` may give either.
+- **barrow answers** groups by columns and by calculated values, `distinct`, the aggregates `count`, `sum`, `avg`, `min`, `max` and `count(distinct x)`, also of a calculated value such as `sum(fare * (1 - tax))`, joins of any number of tables, plain rows, and the first rows with `limit`, with or without an `order by` of plain columns. Subqueries and `with` are fine, as long as the whole is one of these.
 - **It calculates** arithmetic, `case`, `coalesce`, `filter (where …)`, `year`, `extract`, `date_trunc` and `time_bucket`, a date plus or minus days, a timestamp plus or minus an interval without months (but not one in nanoseconds), `length` and `strlen`, and casts from one integer type to another except `ubigint`, from an integer, a float or a decimal column with up to 15 digits to `double`, and between dates and timestamps.
-- **DuckDB works on the groups** for `having`, for calculations on aggregates such as `sum(a) / count(*)`, and for an `order by` with several keys. It also does this for keys with about 50 common functions that barrow does not have, such as `upper(city)` or `regexp_replace(…)`: barrow groups by `city`, and DuckDB makes larger groups of these. Then the function runs once for each city and not for each row. The same holds for a key that is calculated from the smaller table of a join, when that is much smaller or the query also calculates something from the larger one. This happens only when the file shows that the values repeat.
-- **DuckDB answers the rest**: `median`, `sum(distinct x)`, all other functions, functions of columns whose values hardly repeat and most functions of floats, aggregates that use columns of both tables of a join, aggregates of the smaller table by a key that is calculated from the larger one, windows, `union`, rows with a calculated column, rows of a join without groups, sorted rows without a `limit` or with more than 100,000 (those of the `offset` count), outer joins, more than one join. When such a query reads a file once, barrow still tests the whole `where` that it knows, with `like '%a%'`, `like 'a%'` and `>` on floats. DuckDB alone would not hand these over.
+- **DuckDB works on the groups** for `having`, and for calculations on aggregates such as `sum(a) / count(*)`. It also does this for keys with about 50 common functions that barrow does not have, such as `upper(city)` or `regexp_replace(…)`: barrow groups by `city`, and DuckDB makes larger groups of these. Then the function runs once for each city and not for each row. The same holds for a key that is calculated from a joined table with less than a tenth of the rows of the largest one. This happens only when the file shows that the values repeat.
+- **DuckDB answers the rest**: `median`, `sum(distinct x)`, all other functions, functions of columns whose values hardly repeat and most functions of floats, windows, `union`, rows with a calculated column, sorted rows without a `limit` or with more than 100,000 (those of the `offset` count). Of joins, these are full joins, joins on two pairs of columns, on floats or on something else than equality, joins with a subquery that calculates groups or has a limit, one condition on columns of two tables, such as `a.x > b.y`, and rows of a join without groups. Rows with `where x in (select …)` count as rows of a join. It also answers these: a `left join` with a condition in `on` for the first table, a `where` that keeps rows because they have no match (barrow knows only `key is null`), `in (select …)` or `exists` beside an `or`, and `exists` with two equal columns. When such a query reads a file once, barrow still tests the whole `where` that it knows, with `like '%a%'`, `like 'a%'` and `>` on floats. DuckDB alone would not hand these over.
 - `tables` can also be a dict: `bw.sql(text, {"trips": f})`. A name in quotes that ends in `.brw` is a path or a pattern. It needs no entry.
 - A table can be a `bw.dataset` with a condition. A table of pyarrow, polars or pandas works too, and then DuckDB answers the query. Python variables are not looked up.
 - `threads` is for both engines. 0 takes all performance cores in barrow, and all cores in DuckDB.
 - `engine="barrow"` raises a `BarrowError` with the reason where DuckDB would help. `engine="duckdb"` never asks barrow's engine.
 - The meaning is the one of SQL and DuckDB: `x > 5` finds NaN, which `f.query` does not. `trips` and `TRIPS` are the same name.
+- In joins, barrow reads the largest table row by row and keeps what it needs of the others in memory, whatever their order in the text. In `small left join large`, it must read the small one row by row. The same holds for `in (select … from large)`, `not in` and `exists`, but these need only the keys, and there is no limit. For a `left join` it does so when the large table has at most 1,000,000 rows, or ten times those of the small one. When a condition leaves at most a quarter of the small table, 4,000,000 rows are fine as well. With more, DuckDB answers, if the query needs a column of the large table.
 - Each query has a fixed price for its plan, because DuckDB reads the text. See the [report](REPORT.md#sql) for times. `f.query` does not have it.
 - DuckDB stops with an error in four cases where barrow gives the result. The first is a product of decimals with more digits than its type can hold, which still fits into 64 bits. The second is an error in a row that `filter (where …)` leaves out. The third is a step that overflows in a row whose value is null in the end. The fourth is a change of type for a date or time near the year 294,247 or after it.
 - `bw.sql` has connections of DuckDB of its own. Tables that you create elsewhere are not visible in them. Several threads can call it at the same time. If a program makes new processes with `fork`, the new ones can use it as well.
@@ -268,9 +269,40 @@ bw.append_table(more, "trips.brw")                   # `more` is anything that w
 
 ## Joins
 
-- Each fact row is paired with every row of the second table that has the same key. Rows without a match are left out, and so are null keys.
-- The keys may be integers of any two types, decimals with equally many digits behind the point, or text and binary, or two columns of the same kind of time. Both times have a time zone or none has. Which zone does not matter: it changes how a time is shown, not when it is. All other pairs raise `BarrowError`, floats too.
-- The rows of the second table that pass its filter stay in memory during the query. When the facts have a filter as well, and it leaves few rows, only rows that can have a match are kept.
+A `bw.Join` is another file and the pair of columns that must be equal. A query takes one, or a list:
+
+```python
+zone = bw.Join(zones, on=("pickup_location_id", "zone_id"), where=col("borough") != "EWR")
+kind = bw.Join(payments, on=("payment_type", "name"), how="left")
+
+f.query([bw.count(), bw.sum(col("fare_amount") * kind["factor"])], group_by=[zone["borough"], kind["group"]], join=[zone, kind])
+```
+
+A table can also be joined to a joined one. Here the trips have a zone, and the zone has a borough:
+
+```python
+borough = bw.Join(boroughs, on=("borough", "name"), where=col("people") > 1_000_000)
+zone = bw.Join(zones, on=("pickup_location_id", "zone_id"), join=borough)
+
+f.query(bw.count(), group_by=borough["name"], join=zone)
+```
+
+| `how` | What it does |
+|---|---|
+| `"inner"` | Each row is paired with every row of `file` that has the same key. Rows without a match go. This is the default |
+| `"left"` | The same, but rows without a match stay, once. The columns of `file` are null for them |
+| `"semi"` | A row stays when it has a match, and is not repeated for several ones |
+| `"anti"` | A row stays when it has no match |
+| `"not in"` | The same as SQL has it for `NOT IN (SELECT …)`: no row stays when `file` has a null in this column, and a row with a null goes, unless `file` has no rows |
+
+- `zone["borough"]` is a column of the joined file, for `group_by`, aggregates and calculated values. `bw.dim("borough")` is shorter, and works when only one of the joined files has a column of this name. The columns of `"semi"`, `"anti"` and `"not in"` cannot be used.
+- `where` of the `Join` tests rows of the joined file before the join, with `col`. `where` of the query takes only columns of the queried file. `zone["borough"] == "Queens"` is a condition for `when` and `group_by`.
+- What is joined to a joined table comes first. With `bw.Join(zones, …, how="left", join=borough)`, a zone without a borough is no match, and its trips stay with nulls.
+- A null is equal to nothing, not even to another null.
+- The keys may be integers of any two types, two booleans, decimals with equally many digits behind the point, text or binary, or two times of the same type and unit. An integer also goes with a decimal that has no digits behind the point. Both times have a time zone or none has. Which zone does not matter: it changes how a time is shown, not when it is. All other pairs raise `BarrowError`, floats too.
+- **Query the largest file, and join the smaller ones to it.** Its rows are read one after the other. Of the others, the keys and the columns that the query uses stay in memory, for the rows that pass `where`. When few rows of the queried file can count, only rows that can have a match are kept.
+- Each `Join` stands for one use of a table. To join the zones twice, for the start and the end of a trip, make two.
+- A table that is joined to a joined table is merged into it. When its rows make the other one much longer, by several matches for each, this can need too much memory. Above 256 MB barrow raises `BarrowError`. Then query that table, and join the others to it.
 
 ## Constants
 

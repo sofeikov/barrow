@@ -248,6 +248,23 @@ f.query(bw.count(), group_by=[bw.dim("area")], join=no_airport).to_pylist()
  {'area': 'south', 'count': 324749}]
 ```
 
+There can be several joins, in a list, and a joined file can have joins of its own. `how="left"` keeps the rows without a match. In SQL you write the same as always, and barrow reads the largest file row by row:
+
+```python
+bw.sql("""
+    select z.area, count(*) as trips
+    from 'trips.brw' t left join 'zones.brw' z on t.zone = z.id and z.area <> 'airport'
+    group by z.area order by trips desc
+""").to_pylist()
+```
+
+```text
+[{'area': 'centre', 'trips': 325187},
+ {'area': 'north', 'trips': 324984},
+ {'area': 'south', 'trips': 324749},
+ {'area': None, 'trips': 25080}]
+```
+
 **How much work was it?** `f.last_stats` knows:
 
 ```python
@@ -422,7 +439,7 @@ A table that is open keeps the rows that it had. Open it again to see the new on
 | count, count different values, add up or average, by group, with simple conditions | `f.query`. It is the fastest way |
 | ask the same in SQL, or use `having`, `median`, windows, or any other SQL | `bw.sql`. It takes about a millisecond more than `f.query` where barrow answers, because DuckDB reads the text first |
 | ask many files at once | a pattern: `bw.open("logs/*.brw")`, and `from 'logs/*.brw'` in SQL |
-| join two files on one key | `bw.sql`, or `f.query` with `bw.Join` |
+| join files | `bw.sql`, or `f.query` with `bw.Join`. Each join compares one pair of columns |
 | use a file next to other tables in DuckDB | `bw.dataset` on your connection. Joins can be [very slow](/report/sql/#joins-or-what-happens-when-nobody-knows-the-size) there |
 | work with polars expressions | `bw.scan_polars` |
 | hand many rows to another program | `f.scan(columns, where=...)` |

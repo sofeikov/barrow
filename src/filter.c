@@ -94,6 +94,17 @@ int brw_filter_work(const brw_filter *f, brw_fwork *w, brw_arena *a)
     return w->zone && w->first && w->next && w->rank && w->masks ? 0 : -1;
 }
 
+static bool nulls_satisfy(const brw_filter *f, int i)
+{
+    const brw_fnode *nd = &f->node[i];
+    if (nd->kind == TEST) return f->test[nd->test].op == BRW_OP_IS_NULL;
+    bool any = nd->kind == BRW_OP_OR;
+    for (int k = nd->first; k >= 0; k = f->node[k].next) if (nulls_satisfy(f, k) == any) return any;
+    return !any;
+}
+
+bool brw_filter_nulls(const brw_filter *f) { return nulls_satisfy(f, 0); }
+
 /* ---- zone maps ---- */
 
 /* As brw_zone_test for node i. When the answer is 1, w->zone has those of its parts. */

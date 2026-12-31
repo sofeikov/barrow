@@ -52,11 +52,11 @@ static bool is_number(const planner *p, int i)
     return p->step[i].form != X_STR && (!p->is[i].type || brw_x_is_number(p->is[i].type));
 }
 
-static int read_column(planner *p, int i, int32_t col)
+static int read_column(planner *p, int i, int32_t table, int32_t col)
 {
     x_step *e = &p->step[i];
     known *r = &p->is[i];
-    if ((e->col = brw_x_use_column(p->x, col, "an expression on")) < 0) return -1;
+    if ((e->col = brw_x_use_column(p->x, table, col, "an expression on")) < 0) return -1;
     r->type = p->x->col[e->col].type;
     r->is_dec = r->type->is_dec;
     r->scale = r->type->scale;
@@ -65,15 +65,15 @@ static int read_column(planner *p, int i, int32_t col)
     return 0;
 }
 
-/* Whether two conditions are the same. Both were compiled, so they have the values that they need. */
-static bool same_condition(const x_query *x, const brw_pred *a, const brw_pred *b)
+/* Both were compiled, so they have the values that they need. */
+static bool same_condition(const brw_file *f, const brw_pred *a, const brw_pred *b)
 {
     if (a->op != b->op) return false;
     if (a->op >= BRW_OP_AND) return a->nvals == b->nvals;
     if (a->col != b->col) return false;
     if (a->op == BRW_OP_IS_NULL || a->op == BRW_OP_NOT_NULL) return true;
     if (a->nvals != b->nvals) return false;
-    const brw_col *type = brw_file_col(x->f, (uint32_t)a->col);
+    const brw_col *type = brw_file_col(f, (uint32_t)a->col);
     for (int i = 0; i < a->nvals; i++) {
         if (type->cls != BRW_CLS_STR) {
             if (brw_x_is_float(type) ? brw_f64_bits(a->f64[i]) != brw_f64_bits(b->f64[i]) : a->i64[i] != b->i64[i]) return false;
@@ -84,23 +84,25 @@ static bool same_condition(const x_query *x, const brw_pred *a, const brw_pred *
     return true;
 }
 
+bool brw_x_same_conditions(const brw_file *f, const brw_pred *a, int na, const brw_pred *b, int nb)
+{
+    bool same = na == nb;
+    for (int i = 0; same && i < na; i++) same = same_condition(f, &a[i], &b[i]);
+    return same;
+}
+
 /* Which x_cond has these conditions, or -1. */
 static int add_conditions(planner *p, const brw_pred *in, int n)
 {
     x_query *x = p->x;
-    if (n < 0 || (n > 0 && !in)) return brw_fail("%s: an IF with a wrong number of conditions", p->what);
     x_cond *c = &x->cond[x->nconds];
     *c = (x_cond){ .in = in, .n = n };
     if (brw_filter_compile(&c->filter, x->f, in, n, &x->arena)) return -1;
-    for (int k = 0; k < x->nconds; k++) {
-        bool same = x->cond[k].n == n;
-        for (int i = 0; same && i < n; i++) same = same_condition(x, &in[i], &x->cond[k].in[i]);
-        if (same) return k;
-    }
+    for (int k = 0; k < x->nconds; k++) if (brw_x_same_conditions(x->f, in, n, x->cond[k].in, x->cond[k].n)) return k;
     c->test_col = brw_alloc(&x->arena, (size_t)c->filter.ntests * sizeof *c->test_col);
     if (!c->test_col) return -1;
     for (int t = 0; t < c->filter.ntests; t++)
-        if ((c->test_col[t] = brw_x_use_column(x, c->filter.test[t].col, "a condition on")) < 0) return -1;
+        if ((c->test_col[t] = brw_x_use_column(x, 0, c->filter.test[t].col, "a condition on")) < 0) return -1;
     return x->nconds++;
 }
 
@@ -162,7 +164,7 @@ static int plan_step(planner *p, int i, const brw_expr *given)
     known *r = &p->is[i];
     e->form = X_I64;
     switch (e->op) {
-    case BRW_X_COL: return read_column(p, i, given->col);
+    case BRW_X_COL: return read_column(p, i, given->table, given->col);
     case BRW_X_CONST: e->form = X_F64; e->value = given->value; return 0;
     case BRW_X_DEC:
         if (given->col < 0 || given->col > BRW_MAX_SCALE) return brw_fail("a constant with %d digits behind the point; there can be 0 to %d", given->col, BRW_MAX_SCALE);
@@ -190,8 +192,11 @@ static int plan_step(planner *p, int i, const brw_expr *given)
         return 0;
     case BRW_X_IF:
         if (given->col != 0 && given->col != 1) return brw_fail("%s: an IF that chooses in the unknown way %d", p->what, given->col);
+        if (given->npreds < 0 || (given->npreds > 0 && !given->preds)) return brw_fail("%s: an IF with a wrong number of conditions", p->what);
         e->i64 = given->col;
-        return (e->col = add_conditions(p, given->preds, given->npreds)) < 0 ? -1 : plan_choice(p, i);
+        e->joined = given->table != 0;
+        e->col = e->joined ? brw_x_find_conditions(p->x, given->table, given->preds, given->npreds) : add_conditions(p, given->preds, given->npreds);
+        return e->col < 0 ? -1 : plan_choice(p, i);
     case BRW_X_TYPE: return plan_type(p, i, given->type);
     default:
         for (int side = r->a; ; side = r->b) {
@@ -406,7 +411,7 @@ static bool same_steps(const x_calc *c, const x_calc *d)
     if (c->n != d->n) return false;
     for (int i = 0; i < c->n; i++) {
         const x_step *p = &c->step[i], *q = &d->step[i];
-        if (p->op != q->op || p->col != q->col || p->form != q->form || p->to_double != q->to_double || p->i64 != q->i64 || p->up_a != q->up_a
+        if (p->op != q->op || p->col != q->col || p->joined != q->joined || p->form != q->form || p->to_double != q->to_double || p->i64 != q->i64 || p->up_a != q->up_a
             || p->up_b != q->up_b || p->min != q->min || p->max != q->max || brw_f64_bits(p->value) != brw_f64_bits(q->value) || !brw_sv_eq(&p->str, &q->str))
             return false;
     }
@@ -511,7 +516,8 @@ void brw_x_use_values(x_query *x, int c)
     const x_calc *k = x->col[c].calc;
     x->col[c].values = true;
     for (int i = 0; k && i < k->n; i++)
-        if (k->step[i].op == BRW_X_COL || ((k->step[i].op == BRW_X_BYTES || k->step[i].op == BRW_X_CHARS) && k->step[i].col >= 0)) x->col[k->step[i].col].values = true;
+        if (k->step[i].op == BRW_X_COL || ((k->step[i].op == BRW_X_BYTES || k->step[i].op == BRW_X_CHARS) && k->step[i].col >= 0))
+            x->col[k->step[i].col].values = true;
 }
 
 /* ---- a worker ---- */
@@ -593,7 +599,7 @@ static uint32_t code_points(const brw_sv *v)
 /* The length of each entry of a dictionary, when that is less work than the length of each row. */
 static int measure(x_worker *w, const x_step *e)
 {
-    const brw_node *nd = w->chunk[e->col]->root;
+    const brw_node *nd = w->chunk[e->col] ? w->chunk[e->col]->root : NULL;      /* NULL for a column of a joined table */
     uint32_t **room = &w->length_room[e->table];
     if (w->length_rg[e->table] == w->rg + 1) return 0;
     w->length_rg[e->table] = w->rg + 1;
@@ -608,12 +614,13 @@ static int measure(x_worker *w, const x_step *e)
 int brw_x_open(x_worker *w, int c)
 {
     const x_calc *k = w->x->col[c].calc;
+    if (w->x->col[c].joined) return 0;
     if (!k) return brw_x_chunk(w, c) ? 0 : -1;
     for (int i = 0; i < k->n; i++) {
         const x_step *e = &k->step[i];
         bool length = (e->op == BRW_X_BYTES || e->op == BRW_X_CHARS) && e->col >= 0;
-        if ((e->op == BRW_X_COL || length) && !brw_x_chunk(w, e->col)) return -1;
-        if ((length && measure(w, e)) || (e->op == BRW_X_IF && choose(w, e->col))) return -1;
+        if ((e->op == BRW_X_COL || length) && brw_x_open(w, e->col)) return -1;
+        if ((length && measure(w, e)) || (e->op == BRW_X_IF && !e->joined && choose(w, e->col))) return -1;
     }
     return 0;
 }
@@ -897,7 +904,7 @@ static operand of_string(const place *p, const x_step *e, const operand *a)
 static bool has_values(const place *p, int c, operand *r)
 {
     x_worker *w = p->w;
-    if (!w->chunk[c]->root) {
+    if (!w->x->col[c].joined && !w->chunk[c]->root) {
         memset(p->flag, NULL_ROW, p->n);
         r->flag = p->flag;
         return false;
@@ -995,14 +1002,19 @@ static void pick(const uint8_t *restrict first, const operand_i64 *a, uint64_t u
 
 static operand choose_values(const place *p, const x_step *e, const operand *a, const operand *b)
 {
-    const x_choice *c = &p->w->choice[e->col];
     const x_vec *v = p->v;
     size_t n = p->n;
     uint8_t other = e->i64 != 0;                    /* then b is for the rows that satisfy the conditions */
-    if (other ? c->none : c->all) return only_one(p, e, a, e->up_a, false);
-    if (other ? c->all : c->none) return only_one(p, e, b, e->up_b, true);
+    const x_choice *c = e->joined ? NULL : &p->w->choice[e->col];
+    if (c && (other ? c->none : c->all)) return only_one(p, e, a, e->up_a, false);
+    if (c && (other ? c->all : c->none)) return only_one(p, e, b, e->up_b, true);
     uint8_t first[VEC];
-    if (v->idx) for (size_t i = 0; i < n; i++) first[i] = (c->mask[v->idx[i] / 64] >> (v->idx[i] % 64) & 1) ^ other;
+    if (e->joined) {
+        int table = p->w->x->joined[e->col].top;
+        const uint8_t *holds = p->w->x->dim[table].holds[e->col];
+        const uint32_t *row = p->w->dim_row[table];
+        for (size_t i = 0; i < n; i++) first[i] = holds[row[i]] ^ other;
+    } else if (v->idx) for (size_t i = 0; i < n; i++) first[i] = (c->mask[v->idx[i] / 64] >> (v->idx[i] % 64) & 1) ^ other;
     else for (size_t i = 0; i < n; i++) first[i] = (c->mask[(size_t)v->block * BRW_BLOCK_WORDS + i / 64] >> (i % 64) & 1) ^ other;
     operand r = { 0 };
     if (a->flag || b->flag || (e->form == X_I64 && e->check)) {

@@ -22,6 +22,7 @@ The Python tests check the engine against other programs:
 | `test_constants.py` | constants of other types with Python's own comparison |
 | `test_damage.py` | files with one changed byte in every region: each way to read them gives an error or the right result |
 | `test_api.py` | what `docs/PYTHON_API.md` promises, errors, and how long results live |
+| `test_joins.py` | random trees of up to five tables with all kinds of joins, through `query` and as SQL, with DuckDB. Also one test for each rule: nulls, several matches, keys of different types, orders, wrong requests |
 | `test_many.py` | tables of several files with the same in one file and with DuckDB, patterns and lists, files that do not fit together, and rows that are added in steps with one write of all rows, byte for byte. Also signals, forks, and several programs that add rows at once |
 | `test_writer.py` | every Arrow type and layout that the writer takes, with what comes back |
 
