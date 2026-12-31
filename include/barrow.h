@@ -124,7 +124,7 @@ brw_writer *brw_writer_open(const char *path, const struct ArrowSchema *schema, 
  * encoded again. Their bytes are copied, or shared with the old file where the file system can do that, as APFS, XFS and Btrfs can.
  *
  * Two of these for one path go one after the other: the second one waits here until the first is closed. So a thread that has
- * one must not open another one for the same path. brw_writer_close gives an error if somebody else has put another file at `path` meanwhile. */
+ * one must not open another one for the same path. A signal can end this waiting with an error (EINTR). brw_writer_close gives an error if somebody else has put another file at `path` meanwhile. */
 brw_writer *brw_writer_append(const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts,
                               struct ArrowArray *tail, struct ArrowSchema *tail_schema);
 

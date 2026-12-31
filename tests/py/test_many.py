@@ -3,6 +3,7 @@
 The other tests check many files, too, when they run with `--split`. Here is a part of them, and what only many files have. A file
 that grew must have the same bytes as one that was written at once."""
 
+import fcntl
 import multiprocessing
 import os
 import random
@@ -335,6 +336,32 @@ def test_a_writer_that_is_killed(tmp_path):
     waits.join(10)
     assert not waits.is_alive() and bw.open(path).scan().to_arrow()["x"].to_pylist() == [*range(3000), *range(7)]
     assert len([p for p in os.listdir(tmp_path) if p.endswith(".tmp")]) == 1        # of the one that was killed
+
+
+def test_signals(tmp_path):
+    """While a writer waits for another one, Python handles signals. Ctrl-C ends the waiting, and others do not."""
+    path, seen = tmp_path / "t.brw", []
+    bw.write_table(pa.table({"x": [1]}), path)
+    before = {s: signal.signal(s, handler) for s, handler in ((signal.SIGALRM, lambda *_: seen.append(1)), (signal.SIGINT, signal.default_int_handler))}
+    try:
+        with open(path, "rb+") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            end = threading.Timer(0.5, fcntl.flock, (other, fcntl.LOCK_UN))
+            end.start()
+            signal.setitimer(signal.ITIMER_REAL, 0.1, 0.1)
+            bw.append_table(pa.table({"x": [2]}), path)
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            end.join()
+        assert len(seen) >= 3 and bw.open(path).num_rows == 2
+        with open(path, "rb+") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            threading.Timer(0.1, signal.pthread_kill, (threading.main_thread().ident, signal.SIGINT)).start()
+            with pytest.raises(KeyboardInterrupt):
+                bw.append_table(pa.table({"x": [2]}), path)
+    finally:
+        for s, handler in before.items():
+            signal.signal(s, handler)
+    assert bw.open(path).num_rows == 2 and os.listdir(tmp_path) == ["t.brw"]
 
 
 @pytest.mark.filterwarnings("ignore:.*fork:DeprecationWarning")

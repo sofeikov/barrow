@@ -1,13 +1,14 @@
 """Writing Arrow data to a barrow file."""
 
 import ctypes as C
+import errno
 import itertools
 import os
 from collections.abc import Iterable, Iterator, Mapping
 
 import pyarrow as pa
 
-from ._lib import ENCODINGS, TEXT_AUTO, TEXT_FAST, TEXT_SMALL, ArrowArray, ArrowSchema, WriteOpts, c_text, lib, release
+from ._lib import ENCODINGS, TEXT_AUTO, TEXT_FAST, TEXT_SMALL, ArrowArray, ArrowSchema, BarrowError, WriteOpts, c_text, lib, release
 
 _TEXT = {"fast": TEXT_FAST, "auto": TEXT_AUTO, "small": TEXT_SMALL}
 
@@ -58,7 +59,13 @@ def append_table(data, path, *, max_depth: int = 2, disable: Iterable[str] = (),
     opts, named = _options(0, max_depth, disable, threads, text)
     schema, batches = _batches(data)
     tail, tail_schema = ArrowArray(), ArrowSchema()
-    writer = _open(lib.brw_writer_append, path, schema, opts, named, C.byref(tail), C.byref(tail_schema))
+    while True:
+        try:
+            writer = _open(lib.brw_writer_append, path, schema, opts, named, C.byref(tail), C.byref(tail_schema))
+            break
+        except BarrowError as error:        # a signal came while it waited for another writer: Python handles it here, and it waits again
+            if not str(error).endswith(f"it cannot be locked: {os.strerror(errno.EINTR)}"):
+                raise
     _write_all(writer, _behind(writer, tail, tail_schema, schema, batches))
 
 
