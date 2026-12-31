@@ -4,7 +4,7 @@
 
 The table is made up: 200 days of trips, in order of time. "barrow" is bw.sql on the open files, and "barrow, new" opens them
 by a pattern in the query. "duckdb" is DuckDB on zstd Parquet files that are cut in the same way, also by a pattern. It does not have
-to read their footers again. All take 8 threads, and the files are in the page cache. The median of nine rounds counts, and
+to read their footers again. "take" gets 200,000 random rows of two columns. All take 8 threads, and the files are in the page cache. The median of nine rounds counts, and
 the engines take turns.
 
 For new rows there are three ways: append_table, a file of their own, and a new file of all rows.
@@ -20,6 +20,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 ROWS, FILES, NEW = 4_000_000, (1, 4, 200, 2000), (1, 1000, 100_000, 1_000_000)
+TAKE = np.random.default_rng(2).integers(0, ROWS, 200_000)
 QUERIES = {
     "sum by a text of 500 values": "SELECT city, sum(fare), count(*) FROM {} GROUP BY city",
     "count and average by a number, with a filter": "SELECT zone, count(*), avg(fare) FROM {} WHERE meters < 200000 GROUP BY zone",
@@ -64,6 +65,8 @@ def queries(table: pa.Table, out) -> list[dict]:
         found = {"files": count, "mb": {kind: round(sum(p.stat().st_size for p in folder.glob(f"*.{kind}")) / 1e6, 1) for kind in ("brw", "parquet")},
                  "open": medians({"barrow": lambda: bw.open(folder / "*.brw").close()})["barrow"]}
         with bw.open(folder / "*.brw") as f:
+            assert f.take(TAKE, ["id", "fare"]) == table.select(["id", "fare"]).take(TAKE)
+            found["take"] = medians({"barrow": lambda: f.take(TAKE, ["id", "fare"], threads=8)})["barrow"]
             for name, text in QUERIES.items():
                 answers = [sorted(map(str, t.to_pylist())) for t in (bw.sql(text.format("t"), t=f), con.sql(text.format(parquet)).to_arrow_table())]
                 assert len(answers[0]) == len(answers[1]) and ("avg" in text or "sum" in text or answers[0] == answers[1]), text
