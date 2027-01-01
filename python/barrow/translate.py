@@ -54,6 +54,7 @@ _ALWAYS_A_ROW = "a subquery that has a row also where there is no group, in some
 _MOST_ROWS = 1_000_000
 # A step that leaves out rows of a table before the next one pays when it leaves a tenth of them, or less.
 _FEWER = 10
+_TWO_ZEROS = "the floats 0 and -0 in the rows of a join or of a subquery"
 _MOST_TABLES = 200
 _TOO_MANY_TABLES = f"a query that reads more than {_MOST_TABLES} tables"
 # A WITH of rows from a join becomes a table in memory when it is read so often, and has at most so many rows for each time. Rows of one table
@@ -86,6 +87,7 @@ def sql(text: str, tables: dict | None = None, *, threads: int = 0, engine: str 
         try:
             return query.run_barrow()
         except Unknown as why:
+            _stopped(why)
             if engine == "barrow":
                 raise BarrowError(f"barrow does not answer this query: {why}") from None
         return query.run_duckdb()
@@ -97,6 +99,7 @@ def explain(text: str, tables: dict | None = None, **more) -> str:
             query.translate()
             query.rehearse()
         except Unknown as why:
+            _stopped(why)
             with query.duckdb({}):          # it raises what is wrong with the text
                 pass
             tests = f" But barrow tests the WHERE of {', '.join(query.hints())}." if query.hints() else ""
@@ -104,6 +107,12 @@ def explain(text: str, tables: dict | None = None, **more) -> str:
         rest = query.above(query.answer)
         steps = f" in {query.steps + 1} steps" if query.steps else ""
         return f"barrow makes the groups{steps}, and DuckDB does the rest: {rest}" if rest else f"barrow answers it{steps}."
+
+
+def _stopped(why: Unknown) -> None:
+    """Ctrl-C while DuckDB asks Python for a table becomes an error of DuckDB. Here it is Ctrl-C again."""
+    if re.search(r" failed: KeyboardInterrupt\b", str(why)):
+        raise KeyboardInterrupt from None
 
 
 class _Connections:
@@ -248,6 +257,8 @@ class _Query:
         else:
             self._check_groups(x)
             x.arguments = self._arguments(x, trial)
+            if trial and x.repeated:
+                self._check_zeros(x)
             self.above(x)
 
     def run(self, x: "Rows | Groups", trial: bool = False, step: bool = False) -> list[pa.ChunkedArray]:
@@ -425,13 +436,15 @@ class _Query:
     def _run_groups(self, g: "Groups", trial: bool, step: bool) -> list[pa.ChunkedArray]:
         args = dict(g.arguments)
         file = args.pop("file")
+        if trial and step and not g.repeated:
+            self._check_zeros(g)
         if trial and step and self.above(g) is not None:
             return [pa.chunked_array([], self._arrow_type(c.type)) for c in g.cols]
         if trial:
             args["where"] = _none_of(file, args["where"])
         found = file.query(**args)
         if (g.repeated or step) and any(k.type in _FLOATS and (found.column(i).to_numpy() == 0).any() and self._has_two_zeros(g.rows, k) for i, k in enumerate(g.keys)):
-            raise Unknown("the floats 0 and -0 in the rows of a join or of a subquery")         # as keys they are the same
+            raise Unknown(_TWO_ZEROS)           # as keys they are the same
         if g.repeated:
             times = found.column(len(g.keys)).to_numpy()
             if not trial and times.sum() < g.enough:            # then the join has to read the whole table
@@ -461,6 +474,18 @@ class _Query:
         if t not in _types:
             _types[t] = self.on.plans.sql(f"SELECT NULL::{t} AS x").to_arrow_table().schema.types[0]
         return _types[t]
+
+    def _check_zeros(self, g: "Groups") -> None:
+        """Raise Unknown in a trial when a key has both zeros in its file, and a row with one of them satisfies what is known about this table.
+        The result would show the same, but after all work is done. So DuckDB also gets a query where a join would have left out these rows."""
+        r = g.rows
+        for k in g.keys:
+            if not isinstance(k, Ref) or k.type not in _FLOATS or isinstance(r.tables[k.side], int) or not self._has_two_zeros(r, k):
+                continue
+            guesses = {p.steps for c in r.guessed.get(k.side, []) for p in _parts(c)}
+            known = [p for p in _parts(r.where[k.side]) if p.steps not in guesses] if k.side in r.where else []
+            if self._count({"file": self.files[r.tables[k.side]], "where": all_of([Column(k.name) == 0, *known]), "threads": self.threads}):
+                raise Unknown(_TWO_ZEROS)
 
     def _has_two_zeros(self, r: "Rows", k) -> bool:
         """Whether a key may be -0.0. Few columns have it, and a File remembers which."""
@@ -849,6 +874,7 @@ def _column(e, kind: type = Ref) -> Any:
 
 # ---- conditions ----
 
+_ARITHMETIC = ("+", "-", "*", "/", "//", "%")
 _TURNED = {"<": ">", ">": "<", "<=": ">=", ">=": "<=", "=": "=", "<>": "<>"}
 
 
@@ -1076,6 +1102,8 @@ def _calculated(e) -> Any:
         return _named(e)
     if not isinstance(e, Call):
         raise Unknown("a subquery that uses columns of the query around it in a calculation")
+    if not _refs(e) and not _outers(e):         # DuckDB has an error for it, or it would be a constant by now
+        raise Unknown("a calculation on constants")
     op, t, args, types = e.op, e.type, e.args, [a.type for a in e.args]
     if op == "cast":
         return _cast(args[0], t)
@@ -1094,7 +1122,7 @@ def _calculated(e) -> Any:
         return expr.When(tuple(case for c, x in given for case in when(c, value(x)).cases)).otherwise(value(args[-1]))
     if t == "BOOLEAN":
         return as_value(_condition(e))
-    if op in ("+", "-", "*", "/", "//", "%"):
+    if op in _ARITHMETIC:
         return _arithmetic(op, t, args, types)
     if op in _LENGTHS and types == ["VARCHAR"]:
         return getattr(_calculated(args[0]), _LENGTHS[op])()
@@ -1590,7 +1618,7 @@ class _Translation:
         def moved(e):
             return _mapped(e, lambda x: x._replace(side=new[x.side]))
         return Rows({new[side]: name for side, name in r.tables.items()}, [*map(moved, r.cols)], [Edge(e.kind, [(moved(a), moved(b)) for a, b in e.pairs], frozenset(new[x] for x in e.below)) for e in r.edges],
-                    {new[side]: c for side, c in r.where.items()}, [*map(moved, r.checks)], r.rest, guessed={new[side]: [*some] for side, some in r.guessed.items()})
+                    {new[side]: c for side, c in r.where.items()}, [*map(moved, r.checks)], r.rest, guessed={new[side]: [*some] for side, some in r.guessed.items()}, orders=[(moved(e), *more) for e, *more in r.orders])
 
     def _outer(self, n, groups: list[dict]) -> Rows:
         """The different values of some columns of the query around this one."""
@@ -1604,8 +1632,7 @@ class _Translation:
 
     def _bind(self, e: dict, env: list):
         """An expression of the plan. DuckDB has calculated what is constant in it, but not with the results of steps."""
-        x = _bind(e, env)
-        return self._folded(x) if self.steps else x
+        return self._folded(_bind(e, env))
 
     def _folded(self, e):
         if not isinstance(e, Call):
@@ -1620,8 +1647,8 @@ class _Translation:
             e = left[0] if len(left) == 1 else e._replace(args=left) if left else Const(not strong, "BOOLEAN")
             if not isinstance(e, Call):
                 return e
-        if e.op in _TURNED and any(isinstance(a, Const) and a.value is None for a in e.args):
-            return Const(None, "BOOLEAN")
+        if (e.op in _TURNED or e.op in _ARITHMETIC) and any(isinstance(a, Const) and a.value is None for a in e.args):
+            return Const(None, e.type)
         if not e.args or not all(isinstance(a, Const) for a in e.args):
             return e
         if any(a.guess for a in e.args):
@@ -2050,8 +2077,7 @@ class _Translation:
     def logical_filter(self, n, child) -> Rows | Groups:
         _only(n, "expressions", "projection_map")
         r = self.node(child)
-        r = self._table(r) if r.cut else r
-        _unsorted(r, "a condition on")
+        r = self._table(r) if r.cut else r      # sorted rows stay so
         if r.filled:
             raise Unknown(_ALWAYS_A_ROW)
         if isinstance(r, Groups):
@@ -2100,8 +2126,7 @@ class _Translation:
             e = e.yes
         elif isinstance(e, Call) and e.op == "OPERATOR_NOT" and isinstance(e.args[0], Either):
             e = e.args[0].no
-        if self.steps:
-            e = self._folded(_opened(e))
+        e = self._folded(_opened(e) if self.steps else e)
         if isinstance(e, Const):
             if e.value is not True:             # no row at all
                 side = next((side for side in r.tables if not r.may_miss(side) and not any(x.kind != "inner" and side in x.below for x in r.edges)), None)
@@ -2203,7 +2228,7 @@ class _Translation:
         if child["type"] == "LOGICAL_CTE_REF" and child.get("cte_index", 0) not in self.shared and keys and not n.get("expressions") and not n.get("grouping_sets"):
             return self._outer(child, keys)
         if child["type"] == "LOGICAL_EMPTY_RESULT" and not keys:
-            return Rows({}, [Const(0 if "count" in e["qname"]["path"][-1] else None, _type(e["return_type"])) for e in n["expressions"]])
+            return Rows({}, [Const(0 if e["qname"]["path"][-1] in ("count", "count_star", "regr_count", "approx_count_distinct") else None, _type(e["return_type"])) for e in n["expressions"]])
         r = self._input(child)
         if not r.tables and not r.outer and not keys:           # one row of constants
             some = {"first": 0, "min": 0, "max": 0, "count_star": Const(1, "BIGINT")}
@@ -2249,7 +2274,7 @@ class _Translation:
         if r.filled:
             raise Unknown(_ALWAYS_A_ROW)
         r = self._table(r)
-        _unsorted(r, "groups of")
+        r.orders = []                           # groups of sorted rows are the same as of others
         return r
 
     def _groups(self, r: Rows, given: list, aggs: list[Call]) -> Groups:
@@ -2406,7 +2431,10 @@ def _is_small(file: File, name: str) -> bool:
 
 def _result(x: pa.Scalar, t: str) -> Const:
     """The result of a step as the plan would have it."""
-    v = x.as_py()
+    try:
+        v = x.as_py()
+    except (OverflowError, ValueError):
+        raise Unknown("a time outside of the years 1 to 9999") from None
     if isinstance(v, float) and not math.isfinite(v):
         raise Unknown(f"a subquery that gives {v}")
     return Const(int(v) if isinstance(v, Decimal) and t in _INTS else v, t)

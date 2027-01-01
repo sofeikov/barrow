@@ -387,6 +387,48 @@ def test_a_row_that_is_not_there(few):
     assert rows("SELECT name FROM c WHERE id > (SELECT max(cust) FROM o WHERE price > 100)", few) == []           # null
 
 
+def test_null_from_a_subquery(few):
+    """All that is calculated with it is null, and a comparison with it is never true."""
+    for where in ("id > (SELECT max(cust) FROM o WHERE false)", "id + (SELECT max(cust) FROM o WHERE price > 100) > 3", "id * 2 <= (SELECT max(cust) FROM o WHERE price > 100) - 1", "NOT id < (SELECT max(cust) FROM o WHERE false)"):
+        assert rows(f"SELECT count(*) FROM c WHERE {where}", few) == [(0,)], where
+    assert rows("SELECT max(id), (SELECT count_if(shop > 1) FROM o WHERE false), (SELECT count(shop) FROM o WHERE false) FROM c", few) == [(4, None, 0)]
+    assert rows("SELECT id FROM (SELECT 2 AS e, id FROM c GROUP BY id) WHERE id > CAST(e AS TINYINT)", few) == [(3,), (4,)]
+    assert "a calculation on constants" in bw.explain("SELECT count(*) FROM o WHERE cust * 1000000000 * 1000000000 > 3", few)
+
+
+def test_order_inside_of_with(few):
+    """Its first rows are those of its own order, also when several queries read it."""
+    for how in ("", "MATERIALIZED "):
+        for text, right in {"SELECT (SELECT max(price) FROM (FROM s LIMIT 1)), (SELECT min(price) FROM (FROM s LIMIT 2))": [(Decimal("20.00"), Decimal("20.00"))], "SELECT price FROM s LIMIT 3": [(Decimal("20.00"),), (Decimal("20.00"),), (Decimal("9.00"),)],
+                            "SELECT price FROM s WHERE price < 9 LIMIT 2": [(Decimal("8.00"),), (Decimal("7.50"),)], "SELECT count(*), max(price) FROM s": [(8, Decimal("20.00"))]}.items():
+            text = f"WITH s AS {how}(SELECT price FROM o ORDER BY price DESC) {text}"
+            got = bw.sql(text, few, engine="barrow")
+            assert [tuple(x.values()) for x in got.to_pylist()] == right and got.equals(bw.sql(text, few, engine="duckdb")), text
+    text = "WITH s AS (SELECT cust, count(*) AS n FROM o GROUP BY cust ORDER BY n DESC, cust) SELECT cust, n FROM s WHERE n < (SELECT sum(n) FROM s) LIMIT 2"
+    assert bw.sql(text, few, engine="barrow").to_pylist() == [{"cust": 1, "n": 3}, {"cust": 2, "n": 2}]
+
+
+def test_zeros_before_the_first_step(tmp_path, made):
+    """0.0 and -0.0 are one group, and DuckDB may show the other one. barrow knows from the file that a column has both, and from the conditions whether it matters."""
+    bw.write_table(pa.table({"z": [-0.0, 0.0, 1.5, 2.5], "k": [1, 1, 2, 2]}), tmp_path / "t.brw")
+    bw.write_table(pa.table({"k": [1, 2], "name": ["a", "b"]}), tmp_path / "c.brw")
+    files = {x: bw.open(tmp_path / f"{x}.brw") for x in ("t", "c")}
+    for text in ("SELECT z, name FROM t JOIN c ON t.k = c.k{}", "SELECT count(*) FROM (SELECT DISTINCT z, k FROM t{}) t WHERE k < (SELECT max(k) + 1 FROM c)"):
+        assert "0 and -0" in bw.explain(text.format(""), files) and not made, text
+        assert bw.explain(text.format(" WHERE z > 1"), files).startswith("barrow") and bw.sql(text.format(" WHERE z > 1"), files, engine="barrow").num_rows in (1, 2)
+        made.clear()
+
+
+def test_ctrl_c_in_a_table(few, monkeypatch):
+    """DuckDB asks Python for the tables, and makes an error of its own from Ctrl-C there. The query must stop, and not begin again in DuckDB."""
+    def stopped(self, *_):
+        raise barrow.translate.Unknown("Invalid Input Error: reading the schema of the object registered as 't' failed: KeyboardInterrupt: ")
+    monkeypatch.setattr("barrow.translate._Query._declare", stopped)
+    for ask in (bw.sql, bw.explain):
+        with pytest.raises(KeyboardInterrupt):
+            ask("SELECT count(*) FROM o", few)
+
+
 def test_guesses_stay_guesses(few):
     """A trial guesses that the subquery is true. Without it, `(false AND x) = false` would become `x = false`, and a step would leave out rows."""
     no = "(SELECT max(price) FROM o) > 100"
