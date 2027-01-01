@@ -572,6 +572,7 @@ def _type(t: dict) -> str:
 
 _COMPARE = {"COMPARE_EQUAL": "=", "COMPARE_NOTEQUAL": "<>", "COMPARE_LESSTHAN": "<", "COMPARE_GREATERTHAN": ">",
             "COMPARE_LESSTHANOREQUALTO": "<=", "COMPARE_GREATERTHANOREQUALTO": ">="}
+_NULL_TESTS = {"OPERATOR_IS_NULL": "OPERATOR_IS_NOT_NULL", "OPERATOR_IS_NOT_NULL": "OPERATOR_IS_NULL"}
 _OTHERS = {"COMPARE_DISTINCT_FROM", "COMPARE_NOT_DISTINCT_FROM", "COMPARE_IN", "OPERATOR_NOT", "OPERATOR_IS_NULL", "OPERATOR_IS_NOT_NULL", "OPERATOR_COALESCE"}
 _FUNCTION = ("qname", "return_type", "arguments", "has_serialize", "positional_arguments", "is_operator")
 
@@ -670,6 +671,31 @@ def _inner(e, equal: dict):
         x = equal.get(e.column)
         return x if x is not None and x.type == e.type else e
     return e._replace(args=[_inner(a, equal) for a in e.args]) if isinstance(e, Call) else e
+
+
+def _opened(e):
+    """A condition without CASE in its comparisons, if that asks for null. So the count of a subquery, which is 0 without a group, can be compared:
+
+        CASE WHEN n IS NULL THEN 0 ELSE n END < 5    is    (n IS NULL AND 0 < 5) OR (n IS NOT NULL AND n < 5)"""
+    if not isinstance(e, Call):
+        return e
+    if e.op in ("CONJUNCTION_AND", "CONJUNCTION_OR", "OPERATOR_NOT"):
+        return e._replace(args=[_opened(a) for a in e.args])
+    for i, a in enumerate(e.args if e.op in _TURNED else ()):
+        casts = []
+        while isinstance(a, Call) and a.op == "cast":
+            casts.append(a)
+            a = a.args[0]
+        if isinstance(a, Call) and a.op == "CASE_EXPR" and len(a.args) == 3 and isinstance(a.args[0], Call) and a.args[0].op in _NULL_TESTS:
+            when, one, other = a.args
+
+            def compared(x):
+                for c in reversed(casts):
+                    x = c._replace(args=[x])
+                return _opened(e._replace(args=[*e.args[:i], x, *e.args[i + 1:]]))
+            return Call("CONJUNCTION_OR", "BOOLEAN", [Call("CONJUNCTION_AND", "BOOLEAN", [when, compared(one)]),
+                                                      Call("CONJUNCTION_AND", "BOOLEAN", [when._replace(op=_NULL_TESTS[when.op]), compared(other)])])
+    return e
 
 
 def _around(e):
@@ -1403,7 +1429,7 @@ class _Translation:
             t MARK JOIN (z CROSS JOIN (SELECT DISTINCT k FROM t) o WHERE z.k = o.k) ON t.k IS NOT DISTINCT FROM o.k
 
         Here o.k is Outer, and `_keep` finds which column equals it. For rows with a null in t.k there is no match, as o.k is null too."""
-        _only(n, "table_index", "ctename", "column_count")
+        _only(n, "table_index", "ctename", "column_count", "materialize")
         if _is_shared(n):
             self.shared[n.get("table_index", 0)] = first
             return self.node(then)
@@ -1460,10 +1486,18 @@ class _Translation:
         if not isinstance(e, Call):
             return e
         e = e._replace(args=[self._folded(a) for a in e.args])
+        if e.op in ("CONJUNCTION_AND", "CONJUNCTION_OR"):
+            strong = e.op == "CONJUNCTION_OR"           # this value decides, and the other one does nothing
+            if any(isinstance(a, Const) and a.value is strong and not a.guess for a in e.args):
+                return Const(strong, "BOOLEAN")
+            left = [a for a in e.args if not (isinstance(a, Const) and a.value is not None and a.value is not strong)]
+            e = left[0] if len(left) == 1 else e._replace(args=left) if left else Const(not strong, "BOOLEAN")
+            if not isinstance(e, Call):
+                return e
         if not e.args or not all(isinstance(a, Const) for a in e.args):
             return e
-        if self.trial:
-            return _guess(e.type) if any(a.guess for a in e.args) else e
+        if any(a.guess for a in e.args):
+            return _guess(e.type)
         try:
             return _result(self.query.on.plans.sql(f"SELECT {_text(e)} AS x").to_arrow_table().column(0)[0], e.type)
         except (Unknown, duckdb.Error, ArithmeticError, ValueError):       # it is an error only if a row needs it
@@ -1758,7 +1792,9 @@ class _Translation:
             e = e.yes
         elif isinstance(e, Call) and e.op == "OPERATOR_NOT" and isinstance(e.args[0], Either):
             e = e.args[0].no
-        elif isinstance(e, Const):
+        if self.steps:
+            e = self._folded(_opened(e))
+        if isinstance(e, Const):
             if e.value is not True:             # no row at all
                 side = next((side for side in r.tables if not r.may_miss(side) and not any(x.kind != "inner" and side in x.below for x in r.edges)), None)
                 if side is None:

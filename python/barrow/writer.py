@@ -48,12 +48,12 @@ def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disabl
 
 def in_memory(data, *, threads: int = 0) -> File:
     """A table in memory with the rows of `data`, which can be what write_table takes. It is a File without a file: it can be scanned, queried
-    and joined. So the result of one query can be a table of the next one:
+    and joined. So the result of one query can be a table of the next one. How many trips of each city had its highest fare?
 
-        best = bw.in_memory(f.query(bw.max("fare"), group_by="city"))
-        f.query(bw.count(), col("fare") == best["max_fare"], join=(best := bw.Join(best, "city")))
+        best = bw.Join(bw.in_memory(f.query(bw.max("fare"), group_by="city")), "city")
+        f.query(bw.count(), col("fare") == best["max_fare"], group_by="city", join=best)
 
-    The numbers are stored as they are, without compression. `threads` copy the columns; 0 takes all performance cores.
+    The values are stored as they are, without compression. `threads` copy the columns; 0 takes all performance cores.
     """
     schema, groups = _row_groups(data, 131072)
     table = C.c_void_p()

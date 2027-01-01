@@ -294,11 +294,11 @@ static struct ArrowArray make_batch(const column *cols, size_t ncols, size_t fro
     return a;
 }
 
-/* Write `n` rows of these columns in groups of `rg_rows`. */
-static void write_file(const column *cols, size_t ncols, size_t n, const brw_write_opts *o, bool offsets)
+/* Write `n` rows of these columns in groups of `rg_rows`. The writer still has to be closed. */
+static brw_writer *write_rows(const char *path, const column *cols, size_t ncols, size_t n, const brw_write_opts *o, bool offsets)
 {
     schema s = make_schema(cols, ncols);
-    brw_writer *w = open_writer(PATH, &s.root, o);
+    brw_writer *w = open_writer(path, &s.root, o);
     NEED(w, "%s", brw_last_error());
     size_t step = o && o->rg_rows ? o->rg_rows : BRW_DEFAULT_RG;
     for (size_t at = 0; at < n; at += step) {
@@ -306,8 +306,13 @@ static void write_file(const column *cols, size_t ncols, size_t n, const brw_wri
         NEED(brw_writer_write(w, &batch) == 0, "%s", brw_last_error());
         array_free(&batch);
     }
-    NEED(brw_writer_close(w) == 0, "%s", brw_last_error());
     schema_free(&s);
+    return w;
+}
+
+static void write_file(const column *cols, size_t ncols, size_t n, const brw_write_opts *o, bool offsets)
+{
+    NEED(brw_writer_close(write_rows(PATH, cols, ncols, n, o, offsets)) == 0, "%s", brw_last_error());
 }
 
 /* ---- comparison with what was written ---- */
@@ -397,9 +402,8 @@ static void check_chunk(brw_file *f, uint32_t rg, uint32_t col, const column *c,
     }
 }
 
-static void check_file(const column *cols, size_t ncols, size_t n, uint32_t rg_rows, int flags)
+static void check_open(brw_file *f, const column *cols, size_t ncols, size_t n, uint32_t rg_rows)
 {
-    brw_file *f = brw_open(PATH, flags);
     NEED(f, "%s", brw_last_error());
     CHECK(brw_num_rows(f) == n && brw_num_cols(f) == ncols && brw_rg_size(f) == rg_rows
           && brw_num_rgs(f) == (n + rg_rows - 1) / rg_rows, "shape");
@@ -414,6 +418,11 @@ static void check_file(const column *cols, size_t ncols, size_t n, uint32_t rg_r
         }
     }
     brw_close(f);
+}
+
+static void check_file(const column *cols, size_t ncols, size_t n, uint32_t rg_rows, int flags)
+{
+    check_open(brw_open(PATH, flags), cols, ncols, n, rg_rows);
 }
 
 static const char *const FORMATS[] = {
@@ -443,6 +452,11 @@ static void test_types(void)
                              .text = (int32_t)(round / 2 % 3), .disable = round / 6 % 2 ? NO_DICT_OR_FSST : 0, .col_text = round % 5 < 2 ? each : NULL };
         write_file(cols, NFORMATS, n, &o, round % 4 != 0);
         check_file(cols, NFORMATS, n, o.rg_rows, round % 2 ? 0 : BRW_OPEN_NO_VERIFY);
+        if (round % 4 == 0) {
+            brw_file *f;
+            CHECK(brw_writer_table(write_rows(NULL, cols, NFORMATS, n, &o, round % 8 != 0), &f) == 0, "%s", brw_last_error());
+            check_open(f, cols, NFORMATS, n, o.rg_rows);
+        }
         for (size_t c = 0; c < NFORMATS; c++) column_free(&cols[c]);
     }
 }
@@ -598,6 +612,38 @@ static void test_two_writers(void)
     schema_free(&s);
     column_free(&a);
     column_free(&b);
+}
+
+/* A table in memory. test_types compares its values. */
+static void test_memory(void)
+{
+    unlink(PATH);
+    size_t before = unfinished();
+    column a = random_column("u", "n", 5000, KIND_WIDE, 1);
+    brw_write_opts o = { .rg_rows = 1024, .max_depth = 0, .disable = ~0u };
+    brw_file *f = (brw_file *)&f;
+    CHECK(brw_writer_table(write_rows(NULL, &a, 1, 0, &o, false), &f) == 0 && brw_num_rows(f) == 0 && brw_num_rgs(f) == 0 && brw_verify(f) == 0, "%s", brw_last_error());
+    brw_close(f);
+    CHECK(unfinished() == before && !exists(PATH), "a file");
+
+    f = (brw_file *)&f;
+    CHECK(brw_writer_table(NULL, &f) == -1 && !f && error_has("no writer"), "%s", brw_last_error());
+    CHECK(brw_writer_close(write_rows(NULL, &a, 1, 5000, &o, false)) == -1 && error_has("a table in memory has no file"), "%s", brw_last_error());
+    f = (brw_file *)&f;
+    CHECK(brw_writer_table(write_rows(PATH, &a, 1, 5000, &o, false), &f) == -1 && !f && error_has("this writer makes a file"), "%s", brw_last_error());
+    CHECK(unfinished() == before && !exists(PATH), "the file of a writer that failed is still there");
+    brw_writer_abort(write_rows(NULL, &a, 1, 5000, &o, false));
+
+    /* An error in the middle: the table is not made. */
+    schema s = make_schema(&a, 1);
+    brw_writer *w = open_writer(NULL, &s.root, &o);
+    struct ArrowArray batch = make_batch(&a, 1, 0, 5000, 0);
+    CHECK(brw_writer_write(w, &batch) == -1, "a row group of 5000 rows, and 1024 are the limit");
+    array_free(&batch);
+    f = (brw_file *)&f;
+    CHECK(brw_writer_table(w, &f) == -1 && !f && error_has("a table in memory was not written"), "%s", brw_last_error());
+    schema_free(&s);
+    column_free(&a);
 }
 
 /* ---- continuing a file ---- */
@@ -1491,7 +1537,7 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*run)(void); } TESTS[] = {
         { "checksum", test_checksum }, { "types", test_types },           { "col text", test_col_text },
         { "shapes", test_shapes },     { "refusals", test_refusals },
-        { "two writers", test_two_writers }, { "versions", test_versions },
+        { "two writers", test_two_writers }, { "memory", test_memory }, { "versions", test_versions },
         { "append", test_append },     { "append errors", test_append_errors }, { "append race", test_append_race }, { "many errors", test_many_errors },
         { "compile", test_compile },   { "predicates", test_predicates }, { "threads", test_threads }, { "corrupt", test_corrupt },
     };

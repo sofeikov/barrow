@@ -3,6 +3,7 @@
 import math
 import os
 import random
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
 import duckdb
@@ -11,6 +12,7 @@ import pyarrow as pa
 import pytest
 
 import barrow as bw
+import barrow.translate
 
 # ---- tables ----
 #
@@ -82,6 +84,198 @@ def place(row):
 def equal(a, b) -> bool:
     """Floats may differ in the last digits, as averages are rounded in another way, and 0 may be -0."""
     return all(x == y or x != x and y != y or isinstance(x, float) and isinstance(y, float) and math.isclose(x, y, rel_tol=1e-12) for x, y in zip(a, b))
+
+
+# ---- one test for each rule ----
+
+@pytest.fixture(scope="module")
+def few(tmp_path_factory):
+    """Tables that one can check by hand. Customer 3 has no order, and customer 9 of an order is not in `c`."""
+    path, files = tmp_path_factory.mktemp("few"), {}
+    for name, data in {
+        "c": pa.table({"id": pa.array([1, 2, 3, 4], pa.int32()), "name": ["Ann", "Bob", "Cid", "Dee"], "town": ["x", "y", "x", None]}),
+        "o": pa.table({"cust": pa.array([1, 1, 1, 2, 2, 4, 9, None], pa.int32()), "price": pa.array([Decimal(p) for p in ("5.00", "7.50", "1.00", "20.00", "20.00", "3.00", "8.00", "9.00")], pa.decimal128(12, 2)),
+                       "shop": [1, 2, 2, 5, 5, 7, 7, 7], "w": [0.5, None, 0.0, 2.0, 4.0, 1.0, 1.0, 1.0]}),
+    }.items():
+        bw.write_table(data, path / f"{name}.brw")
+        files[name] = bw.open(path / f"{name}.brw")
+    return files
+
+
+def rows(text: str, files: dict, steps: int | None = None) -> list[tuple]:
+    """The sorted rows of a query that barrow answers, in this number of steps, and DuckDB gives the same."""
+    found = [sorted((tuple(r.values()) for r in bw.sql(text, files, engine=e).to_pylist()), key=place) for e in ("barrow", "duckdb")]
+    assert found[0] == found[1]
+    if steps:
+        said = bw.explain(text, files)
+        assert (f" in {steps} steps" in said) if steps > 1 else " steps" not in said, said
+    return found[0]
+
+
+def test_one_value(few):
+    """A subquery that stands for one value. What has no row is null, and a count of nothing is 0."""
+    assert rows("SELECT count(*) FROM o WHERE price > (SELECT avg(price) FROM o)", few, 2) == [(2,)]
+    assert rows("SELECT cust FROM o WHERE price = (SELECT max(price) FROM o WHERE cust = 1)", few, 2) == [(1,)]
+    assert rows("SELECT shop FROM o WHERE cust = (SELECT id FROM c WHERE name = 'Dee')", few, 2) == [(7,)]
+    assert rows("SELECT cust, sum(price) FROM o GROUP BY cust HAVING sum(price) > (SELECT 2 * avg(price) FROM o)", few, 2) == [(2, Decimal("40.00"))]
+    assert rows("SELECT name, (SELECT count(*) FROM o WHERE cust = id) FROM c", few) == [("Ann", 3), ("Bob", 2), ("Cid", 0), ("Dee", 1)]
+    assert rows("SELECT name, (SELECT max(price) FROM o WHERE cust = id) FROM c", few) == [("Ann", Decimal("7.50")), ("Bob", Decimal("20.00")), ("Cid", None), ("Dee", Decimal("3.00"))]
+    assert rows("SELECT name FROM c WHERE (SELECT count(*) FROM o WHERE cust = id) < 2", few) == [("Cid",), ("Dee",)]
+    assert rows("SELECT name FROM c WHERE (SELECT count(*) FROM o WHERE cust = id) > 1 AND (SELECT count(*) FROM o WHERE cust = id AND shop = 1) <> id", few) == [("Bob",)]
+    assert rows("SELECT count(*) FROM o a WHERE price < (SELECT avg(price) FROM o b WHERE b.cust = a.cust)", few) == [(1,)]          # 4.5 for customer 1
+    assert rows("SELECT price, (SELECT name FROM c WHERE id = cust) FROM o WHERE shop = 7", few) == [(Decimal("3.00"), "Dee"), (Decimal("8.00"), None), (Decimal("9.00"), None)]
+
+
+def test_several_rows_for_one_value(few):
+    """DuckDB says what is wrong with it."""
+    for text in ("SELECT count(*) FROM c WHERE id = (SELECT cust FROM o WHERE shop = 2)", "SELECT (SELECT price FROM o WHERE cust = id) FROM c"):
+        with pytest.raises(duckdb.InvalidInputException, match="More than one row"):
+            bw.sql(text, few)
+        with pytest.raises(bw.BarrowError, match="several rows"):
+            bw.sql(text, few, engine="barrow")
+
+
+def test_an_aggregate_always_has_a_row(few):
+    """So EXISTS with one is true for all rows, and an aggregate of it sees the 0 or the null of customer 3."""
+    for text, right in {
+        "SELECT count(*) FROM c WHERE EXISTS (SELECT count(*) FROM o WHERE cust = id)": 4,
+        "SELECT count(*) FROM c WHERE EXISTS (SELECT sum(price) FROM o WHERE cust = id)": 4,
+        "SELECT sum((SELECT count(s) FROM (SELECT sum(price) AS s FROM o WHERE cust = id))) FROM c": 3,
+        "SELECT sum((SELECT count(*) FROM (SELECT sum(price) AS s FROM o WHERE cust = id))) FROM c": 4,
+        "SELECT sum((SELECT sum(n) + 1 FROM (SELECT count(*) AS n FROM o WHERE cust = id))) FROM c": 10,
+        "SELECT count((SELECT count(*) FROM o WHERE cust = id HAVING count(*) < 2)) FROM c": 2,
+    }.items():
+        assert bw.sql(text, few).column(0).to_pylist() == bw.sql(text, few, engine="duckdb").column(0).to_pylist() == [right], text
+
+
+def test_groups_as_a_table(few):
+    assert rows("SELECT n, count(*) FROM (SELECT cust, count(*) AS n FROM o GROUP BY cust) GROUP BY n", few, 2) == [(1, 3), (2, 1), (3, 1)]
+    assert rows("SELECT name, s FROM c JOIN (SELECT cust, sum(price) AS s FROM o GROUP BY cust) ON id = cust", few, 2) == [("Ann", Decimal("13.50")), ("Bob", Decimal("40.00")), ("Dee", Decimal("3.00"))]
+    assert rows("SELECT name, s FROM c LEFT JOIN (SELECT cust, sum(price) AS s FROM o GROUP BY cust) ON id = cust WHERE town = 'x'", few, 2) == [("Ann", Decimal("13.50")), ("Cid", None)]
+    assert rows("SELECT name FROM c WHERE id IN (SELECT cust FROM o GROUP BY cust HAVING count(*) > 1)", few, 2) == [("Ann",), ("Bob",)]
+    assert rows("SELECT name FROM c WHERE id NOT IN (SELECT cust FROM o WHERE cust > 0 GROUP BY cust HAVING count(*) > 1)", few, 2) == [("Cid",), ("Dee",)]
+    assert rows("SELECT name, upper(name), s / 2 FROM c JOIN (SELECT cust, sum(price) AS s FROM o GROUP BY cust) ON id = cust WHERE s > 30", few, 2) == [("Bob", "BOB", 20.0)]
+
+
+def test_with(few):
+    """One step makes the groups for all who use them, and each of them may change its columns."""
+    text = "WITH s AS (SELECT cust, sum(price) AS s, count(*) AS n FROM o GROUP BY cust) "
+    assert rows(text + "SELECT cust FROM s WHERE s = (SELECT max(s) FROM s)", few, 3) == [(2,)]
+    assert rows(text + "SELECT a.cust, b.cust AS other FROM s a JOIN s b ON a.n = b.n WHERE a.cust < b.cust", few, 2) == [(4, 9)]
+    assert rows(text + "SELECT a.twice, b.s FROM (SELECT n * 2 AS twice, cust AS k FROM s) a JOIN s b ON a.k = b.cust WHERE b.s > (SELECT avg(s) FROM s)", few) == [(4, Decimal("40.00"))]
+    assert rows("WITH x AS (FROM o WHERE price > 4) SELECT count(*) FROM x a JOIN x b ON a.cust = b.cust", few, 1) == [(4 + 4 + 1,)]
+    # Each WITH uses the one before it twice. So many tables are for DuckDB.
+    deep = "WITH a0 AS (SELECT id FROM c)" + "".join(f", a{i + 1} AS MATERIALIZED (SELECT x.id FROM a{i} x JOIN a{i} y ON x.id = y.id)" for i in range(8))
+    with pytest.raises(bw.BarrowError, match="more than 200 tables"):
+        bw.sql(deep + " SELECT count(*) FROM a8 WHERE id > 1", few, engine="barrow")
+    assert bw.sql(deep + " SELECT count(*) FROM a8 WHERE id > 1", few).column(0).to_pylist() == [3]
+
+
+def test_exists(few):
+    """EXISTS with something else than = asks for the smallest and the largest value of each group."""
+    def names(condition):
+        return "".join(x[0] for x, in rows(f"SELECT name FROM c WHERE {condition}", few))
+    assert names("EXISTS (SELECT 1 FROM o WHERE cust = id AND shop <> id)") == "ABD"
+    assert names("NOT EXISTS (SELECT 1 FROM o WHERE cust = id AND shop <> id)") == "C"
+    assert names("EXISTS (SELECT 1 FROM o WHERE cust = id AND shop > id + 1)") == "BD"
+    assert names("EXISTS (SELECT 1 FROM o WHERE cust = id AND shop * 2 <= id * 2)") == "A"
+    assert names("NOT EXISTS (SELECT 1 FROM o WHERE cust = id AND shop >= id + 3)") == "AC"
+    assert names("EXISTS (SELECT 1 FROM o) AND id > 3") == "D"
+    assert names("EXISTS (SELECT 1 FROM o WHERE price > 100)") == ""
+    assert names("NOT EXISTS (SELECT 1 FROM o WHERE price > 100) AND id < 3") == "AB"
+
+
+def test_equal_later(few):
+    """The query around is compared twice with the same column. Only both conditions together are right."""
+    text = "SELECT count(*) FROM o a WHERE price >= (SELECT max(price) FROM o b WHERE {} AND {})"
+    for x, y in (("b.shop < a.cust + 1", "a.cust = b.cust"), ("a.cust = b.cust", "b.shop < a.cust + 1")):
+        assert rows(text.format(x, y), few) == [(3,)]
+
+
+def test_rows_of_a_join(few):
+    """They come as often as they are there, also when they are equal."""
+    assert rows("SELECT name, shop FROM c JOIN o ON id = cust", few, 1) == [("Ann", 1), ("Ann", 2), ("Ann", 2), ("Bob", 5), ("Bob", 5), ("Dee", 7)]
+    assert rows("SELECT upper(name), w * 2 FROM c JOIN o ON id = cust WHERE shop <> 5", few, 1) == [("ANN", 0.0), ("ANN", 1.0), ("ANN", None), ("DEE", 2.0)]
+    got = bw.sql("SELECT name, price FROM c JOIN o ON id = cust ORDER BY price DESC, name LIMIT 3 OFFSET 1", few, engine="barrow").to_pylist()
+    assert [tuple(r.values()) for r in got] == [("Bob", Decimal("20.00")), ("Ann", Decimal("7.50")), ("Ann", Decimal("5.00"))]
+
+
+def test_first_rows_of_a_join(tmp_path):
+    """They come from the first rows of the table that is sorted, if the join leaves enough of them."""
+    n = 50_000
+    bw.write_table(pa.table({"k": np.arange(n) % 1000, "v": np.arange(n)[::-1]}), tmp_path / "t.brw")
+    bw.write_table(pa.table({"k": range(1000), "s": [f"s{i % 7}" for i in range(1000)], "rare": [int(i == 500) for i in range(1000)]}), tmp_path / "z.brw")
+    files = {x: bw.open(tmp_path / f"{x}.brw") for x in ("t", "z")}
+    text = "SELECT v, s FROM t JOIN z ON t.k = z.k {} ORDER BY v DESC LIMIT 5{}"
+    for where, offset, steps in (("", "", 2), ("WHERE s = 's3'", " OFFSET 7", 2), ("WHERE v < 900", "", 2), ("WHERE rare = 1", "", 0), ("WHERE rare = 1 AND v < 900", "", 2)):
+        said = bw.explain(text.format(where, offset), files)
+        assert f"in {steps} steps" in said if steps else "DuckDB answers it" in said or " steps" in said, said
+        assert bw.sql(text.format(where, offset), files).equals(bw.sql(text.format(where, offset), files, engine="duckdb")), where
+    with pytest.raises(bw.BarrowError, match="leaves out most rows"):
+        bw.sql(text.format("WHERE rare = 1", ""), files, engine="barrow")
+
+
+def test_too_many_rows(tmp_path, monkeypatch):
+    """barrow counts the rows of a join before it makes them."""
+    monkeypatch.setattr("barrow.translate._MOST_ROWS", 100)
+    bw.write_table(pa.table({"k": [1] * 11 + [2]}), tmp_path / "t.brw")
+    files = {"t": bw.open(tmp_path / "t.brw")}
+    text = "SELECT a.k FROM t a JOIN t b ON a.k = b.k WHERE a.k = {}"
+    with pytest.raises(bw.BarrowError, match="more than 100 rows of a join"):
+        bw.sql(text.format(1), files, engine="barrow")
+    assert bw.sql(text.format(1), files).num_rows == 121 and bw.sql(text.format(2), files, engine="barrow").num_rows == 1
+
+
+def test_zeros(tmp_path):
+    """0.0 and -0.0 are one group, so a column that has both is for DuckDB when such a group is a row of something."""
+    for name, x in (("plain", [0.0, 0.0, 1.0]), ("two", [0.0, -0.0, 1.0])):
+        bw.write_table(pa.table({"k": [1, 2, 3], "x": x}), tmp_path / f"{name}.brw")
+    files = {name: bw.open(tmp_path / f"{name}.brw") for name in ("plain", "two")}
+    for text in ("SELECT a.x FROM {} a JOIN plain b ON a.k = b.k", "SELECT count(*), max(a.x) FROM plain b JOIN (SELECT x, max(k) AS k FROM {} GROUP BY x) a ON a.k = b.k WHERE a.x < 1"):
+        for name in files:
+            if name == "two":
+                with pytest.raises(bw.BarrowError, match="the floats 0 and -0"):
+                    bw.sql(text.format(name), files, engine="barrow")
+            else:
+                bw.sql(text.format(name), files, engine="barrow")
+            got, want = (sorted(map(repr, bw.sql(text.format(name), files, engine=e).to_pylist())) for e in ("auto", "duckdb"))
+            assert got == want
+
+
+def test_large_numbers(tmp_path):
+    """A step keeps sums with up to 18 digits. Others are for DuckDB, and so is the division of a sum beyond 2^53."""
+    half = Decimal("50000000000000.00")
+    bw.write_table(pa.table({"g": [1, 1, 2, 3], "d": pa.array([half, half, Decimal("-0.07"), Decimal(1)], pa.decimal128(18, 2)), "i": [2**62, 2**62, 1, 2]}), tmp_path / "t.brw")
+    files = {"t": bw.open(tmp_path / "t.brw")}
+    for text, barrow in {
+        "SELECT max(s), min(s) FROM (SELECT g, sum(d) AS s FROM t GROUP BY g)": True,
+        "SELECT count(*) FROM t JOIN (SELECT g AS h, sum(d) AS s FROM t GROUP BY g) ON g = h WHERE s / 3 > 0.1": False,
+        "SELECT count(*) FROM t JOIN (SELECT g AS h, sum(d) AS s FROM t WHERE g > 1 GROUP BY g) ON g = h WHERE s / 3 > 0.1": True,
+        "SELECT max(s) FROM (SELECT g, sum(i) AS s FROM t GROUP BY g)": False,
+        "SELECT max(s) FROM (SELECT g, sum(i) AS s FROM t WHERE g > 1 GROUP BY g)": True,
+        "SELECT count(*) FROM t WHERE i < (SELECT sum(i) FROM t WHERE g = 1)": False,
+    }.items():
+        assert bw.explain(text, files).startswith("barrow") == barrow, bw.explain(text, files)
+        assert bw.sql(text, files) == bw.sql(text, files, engine="duckdb"), text
+
+
+def test_no_step_for_duckdb(few, monkeypatch):
+    """What barrow cannot do in the last step shows before the first one runs."""
+    ran = []
+    run = barrow.translate._Query.run
+    monkeypatch.setattr(barrow.translate._Query, "run", lambda self, x, trial=False, step=False: ran.append(trial) or run(self, x, trial, step))
+    assert "the aggregate median" in bw.explain("SELECT median(price) FROM o WHERE price > (SELECT avg(price) FROM o)", few)
+    assert "the function upper" in bw.explain("SELECT count(*) FROM c JOIN (SELECT cust, count(*) AS n FROM o GROUP BY cust) ON id = cust WHERE upper(name) = 'ANN'", few)
+    assert ran and all(ran)
+
+
+def test_threads(some_tables):
+    """Several queries of several steps at once."""
+    texts = [Writer(i).query() for i in range(40)]
+    want = [some_tables[0].con.sql(x).to_arrow_table().num_rows if x else 0 for x in texts]
+    with ThreadPoolExecutor(6) as pool:
+        got = list(pool.map(lambda x: bw.sql(x, some_tables[0].files, threads=2).num_rows, texts))
+    assert got == want
 
 
 # ---- random queries ----
