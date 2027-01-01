@@ -431,17 +431,26 @@ static int look_up(x_worker *w, x_strings *s, int k, const uint32_t *code, size_
 {
     const x_key *key = &w->x->key[k];
     const x_reader *r = &w->reader[k];
-#define IS_NULL(c) ((c) == r->size || (r->null && r->null[c]))
+#define IS_NULL(c) (r->src_col >= 0 ? (r->flag && (r->flag[c] & NULL_ROW) != 0) : ((c) == r->size || (r->null && r->null[c])))
     if (key->str >= 0) {
         brw_sv v[VEC];
         for (size_t i = 0; i < n; i++) v[i] = IS_NULL(code[i]) ? NULL_VIEW : r->sv[code[i]];
         return find_strings(w, s, v, n, false, out);
     }
-    uint64_t v[VEC];
+    if (n == 0) return 0;
     for (int t = 0; t < w->x->ntok; t++) memset(w->tok[t], 0, n * 8);
-    for (size_t i = 0; i < n; i++) v[i] = IS_NULL(code[i]) ? 0 : r->val[code[i]];
-    put_numbers(key, v, n, w->tok[key->tok]);
-    for (size_t i = 0; i < n; i++) if (IS_NULL(code[i])) put_null(key, w->tok, i);
+    if (r->src_col >= 0) {
+        const uint8_t *fl = r->flag;
+        for (size_t i = 0; i < n; i++) {
+            if (fl && (fl[code[i]] & NULL_ROW)) put_null(key, w->tok, i);
+            else put_numbers(key, &r->val[code[i]], 1, w->tok[key->tok] + i);
+        }
+    } else {
+        for (size_t i = 0; i < n; i++) {
+            if (code[i] == r->size || (r->null && r->null[code[i]])) put_null(key, w->tok, i);
+            else put_numbers(key, &r->val[code[i]], 1, w->tok[key->tok] + i);
+        }
+    }
 #undef IS_NULL
     return find_tokens(w, w->tok, n, out);
 }
@@ -525,8 +534,22 @@ int brw_x_open_keys(x_worker *w)
         x_reader *r = &w->reader[k];
         if (x->key[k].joined) continue;
         if (brw_x_open(w, x->key[k].col)) return -1;
-        *r = (x_reader){ .map = r->map };
-        if (x->col[x->key[k].col].calc) continue;
+        *r = (x_reader){ .map = r->map, .src_col = -1 };
+        if (x->col[x->key[k].col].calc) {
+            const x_lifted *lf = &w->lifted[x->key[k].col];
+            if (lf->rg_tag == w->rg + 1 && lf->size > 0) {
+                r->src_col = lf->src_col;
+                r->codes = w->chunk[r->src_col]->root->kid[0];
+                r->size = lf->size;
+                r->val = lf->val;
+                r->sv = lf->str;
+                r->flag = lf->flag;
+                r->has_err = lf->has_err;
+                r->null = NULL;
+                if (r->map) memset(r->map, 0xff, ((size_t)r->size + 1) * sizeof *r->map);
+            }
+            continue;
+        }
         const brw_node *nd = w->chunk[x->key[k].col]->root;
         if (!nd) { r->size = 1; r->null = YES; r->val = ZERO; r->sv = EMPTY; }
         else if (x->q->flags & BRW_Q_NO_DICT_GROUP) continue;
@@ -543,6 +566,42 @@ int brw_x_read_key(x_worker *w, int k, const x_vec *v, x_raw *raw)
     const x_reader *r = &w->reader[k];
     *raw = (x_raw){ 0 };
     if (key->joined) { raw->code = w->dim_row[w->x->joined[key->joined - 1].top]; return 0; }
+    if (r->src_col >= 0) {
+        brw_x_codes(w, r->src_col, v, w->code[k]);
+        const uint64_t *valid = w->chunk[r->src_col]->valid;
+        if (valid) {
+            if (v->idx) {
+                for (size_t i = 0; i < v->n; i++)
+                    if (~valid[v->idx[i] / 64] >> (v->idx[i] % 64) & 1) w->code[k][i] = r->size;
+            } else {
+                for (size_t i = 0; i < brw_words(v->n); i++) {
+                    uint64_t holes = ~valid[(size_t)v->block * BRW_BLOCK_WORDS + i];
+                    if (i == v->n / 64) holes &= bm_tail_mask(v->n);
+                    for (; holes; holes &= holes - 1)
+                        w->code[k][i * 64 + (size_t)__builtin_ctzll(holes)] = r->size;
+                }
+            }
+        }
+        if (r->has_err) {
+            uint8_t bad = 0;
+            for (size_t i = 0; i < v->n; i++) {
+                uint8_t f = r->flag[w->code[k][i]];
+                bad |= f & NULL_ROW ? 0 : f;
+            }
+            if (bad) return brw_x_report_flag(w->x->col[key->col].calc, bad);
+        }
+        raw->code = w->code[k];
+        raw->null = w->null[k];
+        if (r->flag) {
+            size_t nnull = 0;
+            for (size_t i = 0; i < v->n; i++) {
+                w->null[k][nnull] = (uint16_t)i;
+                nnull += (r->flag[w->code[k][i]] & NULL_ROW) != 0;
+            }
+            raw->nnull = nnull;
+        }
+        return 0;
+    }
     if (brw_x_ready(w, key->col, v)) return -1;
     raw->null = w->null[k];
     raw->nnull = r->null ? 0 : brw_x_nulls(w, key->col, v, w->null[k]);
@@ -751,6 +810,7 @@ int brw_x_group_init(x_worker *w)
         x_reader *r = &w->reader[k];
         const x_dim *dim = key->joined ? &x->dim[x->joined[key->joined - 1].top] : NULL;
         size_t entries = dim ? (size_t)dim->n + 1 : BRW_MAX_DICT;
+        r->src_col = -1;
         w->code[k] = brw_alloc_raw(&w->arena, VEC * sizeof **w->code);
         w->null[k] = brw_alloc_raw(&w->arena, VEC * sizeof **w->null);
         if (!w->code[k] || !w->null[k]) return -1;
@@ -803,12 +863,357 @@ static int group_rows(x_worker *w)
     return 0;
 }
 
+/* ---- 2D GROUP BY contingency matrix ---- */
+
+#define MAT_MAX_CELLS 16384
+#define MAT_MAX_BYTES 65536
+
+typedef struct {
+    int input;                  /* -1 for key 0 */
+    int col;
+    int src_col;
+    uint32_t D;
+    uint32_t Dp;
+    bool lifted;
+    bool is_f32;
+    bool has_err;
+    bool str_fades;
+    const uint64_t *val;
+    const brw_sv *sv;
+    const uint8_t *flag;
+    const brw_node *codes;
+    const uint64_t *valid;
+} gdict_src;
+
+static bool gdict_src_for(const x_worker *w, int input, int col, gdict_src *out)
+{
+    const x_col *xc = &w->x->col[col];
+    if (xc->joined) return false;
+    bool lifted = xc->calc != NULL;
+    int src_col = col;
+    const x_lifted *lf = NULL;
+    if (lifted) {
+        lf = &w->lifted[col];
+        if (lf->rg_tag != w->rg + 1 || lf->size == 0) return false;
+        src_col = lf->src_col;
+    }
+    const brw_chunk *sc = w->chunk[src_col];
+    if (!sc || !sc->root || sc->root->enc != BRW_ENC_DICT) return false;
+    const brw_node *nd = sc->root;
+    uint32_t D = lifted ? lf->size : nd->u.dict.size;
+    *out = (gdict_src){
+        .input = input,
+        .col = col,
+        .src_col = src_col,
+        .D = D,
+        .Dp = D + 1,
+        .lifted = lifted,
+        .is_f32 = !lifted && xc->type->xform == BRW_XF_F32,
+        .has_err = lifted && lf->has_err,
+        .str_fades = brw_x_str_fades(w, src_col),
+        .val = lifted ? lf->val : nd->u.dict.val,
+        .sv = lifted ? lf->str : nd->u.dict.sv,
+        .flag = lifted ? lf->flag : NULL,
+        .codes = nd->kid[0],
+        .valid = sc->valid,
+    };
+    return true;
+}
+
+static int ghist_prepare(x_worker *w, size_t nbuf, const size_t *lens)
+{
+    if (nbuf > w->hist_n) {
+        uint32_t **buf = realloc(w->hist_buf, nbuf * sizeof *buf);
+        if (!buf) return brw_fail("out of memory for 2D group histograms");
+        w->hist_buf = buf;
+        size_t *cap = realloc(w->hist_cap, nbuf * sizeof *cap);
+        if (!cap) return brw_fail("out of memory for 2D group histogram sizes");
+        w->hist_cap = cap;
+        for (size_t i = w->hist_n; i < nbuf; i++) { w->hist_buf[i] = NULL; w->hist_cap[i] = 0; }
+        w->hist_n = nbuf;
+    }
+    for (size_t i = 0; i < nbuf; i++) {
+        if (w->hist_cap[i] < lens[i]) {
+            size_t cap = brw_max(lens[i], w->hist_cap[i] * 2);
+            uint32_t *p = realloc(w->hist_buf[i], cap * sizeof *p);
+            if (!p) return brw_fail("out of memory for 2D group histogram");
+            w->hist_buf[i] = p;
+            w->hist_cap[i] = cap;
+        }
+        memset(w->hist_buf[i], 0, lens[i] * sizeof(uint32_t));
+    }
+    return 0;
+}
+
+static void gdecode_codes(const gdict_src *ds, size_t b, uint32_t rows, uint16_t *out)
+{
+    brw_num_decode_narrow(ds->codes, b, 1, 2, out);
+    if (!ds->valid) return;
+    const uint64_t *valid = ds->valid + b * BRW_BLOCK_WORDS;
+    size_t nw = brw_words(rows);
+    for (size_t k = 0; k < nw; k++) {
+        uint64_t holes = ~valid[k];
+        if (k + 1 == nw) holes &= bm_tail_mask(rows);
+        for (; holes; holes &= holes - 1) out[k * 64 + (size_t)__builtin_ctzll(holes)] = (uint16_t)ds->D;
+    }
+}
+
+typedef struct {
+    const x_worker *owner;
+    const gdict_src *key_ds;
+    const gdict_src *in_ds;
+    const size_t *lens;
+    size_t nact, nmat, step;
+    uint8_t *used;
+} mat_job;
+
+static void mat_piece(void *ctx, size_t piece, int worker)
+{
+    const mat_job *j = ctx;
+    x_query *x = j->owner->x;
+    if (atomic_load_explicit(&x->failed, memory_order_relaxed)) return;
+    x_worker *h = brw_x_helper(j->owner, worker, NULL);
+    if (!h) { brw_x_fail(x); return; }
+    if (h->hist_task != j->owner->task + 1) {
+        if (ghist_prepare(h, j->nmat, j->lens)) { brw_x_fail(x); return; }
+        h->hist_task = j->owner->task + 1;
+    }
+    if (!j->used[worker]) j->used[worker] = 1;
+    size_t b0 = piece * j->step, b1 = brw_min(b0 + j->step, h->blocks);
+    uint16_t gk[VEC], vc[VEC];
+    for (size_t b = b0; b < b1; b++) {
+        uint32_t rows = (uint32_t)brw_block_len(h->rows, b);
+        size_t nw = brw_words(rows);
+        const uint64_t *sel = h->all ? NULL : h->mask + b * BRW_BLOCK_WORDS;
+        if (sel && brw_block_empty(sel)) continue;
+        gdecode_codes(j->key_ds, b, rows, gk);
+        if (j->nact == 0) {
+            uint32_t *restrict rc = h->hist_buf[0];
+            if (!sel) {
+                for (uint32_t r = 0; r < rows; r++) rc[gk[r]]++;
+            } else {
+                for (size_t k = 0; k < nw; k++)
+                    for (uint64_t m = sel[k]; m; m &= m - 1) rc[gk[k * 64 + (size_t)__builtin_ctzll(m)]]++;
+            }
+            continue;
+        }
+        for (size_t a = 0; a < j->nact; a++) {
+            const gdict_src *ds = &j->in_ds[a];
+            uint32_t *restrict H = h->hist_buf[a], Dp = ds->Dp;
+            gdecode_codes(ds, b, rows, vc);
+            if (!sel) {
+                for (uint32_t r = 0; r < rows; r++) H[(uint32_t)gk[r] * Dp + vc[r]]++;
+            } else {
+                for (size_t k = 0; k < nw; k++)
+                    for (uint64_t m = sel[k]; m; m &= m - 1) {
+                        size_t r = k * 64 + (size_t)__builtin_ctzll(m);
+                        H[(uint32_t)gk[r] * Dp + vc[r]]++;
+                    }
+            }
+        }
+    }
+}
+
+static inline bool gbetter(int op, const brw_sv *v, const brw_sv *than)
+{
+    if (brw_x_is_null(v)) return false;
+    if (brw_x_is_null(than)) return true;
+    int c = brw_sv_cmp(v, than);
+    return op == S_MINS ? c < 0 : c > 0;
+}
+
+static int reduce_mat_entry(x_worker *w, const gdict_src *ds, uint32_t gid, uint32_t c, uint64_t cnt, brw_i128 *s64, int *best_c)
+{
+    const x_query *x = w->x;
+    const x_input *in = &x->input[ds->input];
+    if (ds->has_err && ds->flag[c] && !(ds->flag[c] & NULL_ROW)) return brw_x_report_flag(x->col[ds->col].calc, ds->flag[c]);
+    if (ds->flag && (ds->flag[c] & NULL_ROW)) return 0;
+    bool count_only = w->need[ds->input] == NEED_COUNT;
+    for (int s = in->slot; s < in->slot + in->slots; s++) {
+        if (w->done[s]) continue;
+        uint8_t op = x->slot[s].op;
+        if (op == S_COUNT) { ((uint64_t *)w->g.state[s])[gid] += cnt; continue; }
+        if (count_only) continue;
+        switch (op) {
+        case S_SUM64: *s64 += (brw_i128)(int64_t)ds->val[c] * (brw_i128)cnt; break;
+        case S_SUM128: ((brw_i128 *)w->g.state[s])[gid] += (brw_i128)(int64_t)ds->val[c] * (brw_i128)cnt; break;
+        case S_SUMF: {
+            double d = ds->is_f32 ? (double)brw_bits_f32(ds->val[c]) : brw_bits_f64(ds->val[c]);
+            ((double *)w->g.state[s])[gid] += (double)cnt * d;
+            break;
+        }
+        case S_MIN: {
+            int64_t v = in->form == X_F64 || ds->is_f32
+                ? (int64_t)brw_x_order(ds->is_f32 ? brw_f64_bits((double)brw_bits_f32(ds->val[c])) : ds->val[c])
+                : (int64_t)ds->val[c];
+            int64_t *t = &((int64_t *)w->g.state[s])[gid];
+            if (v < *t) *t = v;
+            break;
+        }
+        case S_MAX: {
+            int64_t v = in->form == X_F64 || ds->is_f32
+                ? (int64_t)brw_x_order(ds->is_f32 ? brw_f64_bits((double)brw_bits_f32(ds->val[c])) : ds->val[c])
+                : (int64_t)ds->val[c];
+            int64_t *t = &((int64_t *)w->g.state[s])[gid];
+            if (v > *t) *t = v;
+            break;
+        }
+        case S_MINS: case S_MAXS: {
+            brw_sv *t = &((brw_sv *)w->g.state[s])[gid];
+            if (gbetter(op, &ds->sv[c], t)) { *t = ds->sv[c]; best_c[s - in->slot] = (int)c; }
+            break;
+        }
+        default: break;
+        }
+    }
+    return 0;
+}
+
+static int reduce_mat_row(x_worker *w, const gdict_src *ds, uint32_t gid, const uint32_t *row)
+{
+    const x_query *x = w->x;
+    const x_input *in = &x->input[ds->input];
+    brw_i128 s64 = 0;
+    int best_c[8];
+    int nslots = in->slots;
+    int *best = nslots <= 8 ? best_c : malloc((size_t)nslots * sizeof *best);
+    if (!best) return brw_fail("out of memory");
+    for (int k = 0; k < nslots; k++) best[k] = -1;
+    int rc = 0;
+    for (uint32_t c = 0; c < ds->D; c++) {
+        if (row[c] == 0) continue;
+        if ((rc = reduce_mat_entry(w, ds, gid, c, row[c], &s64, best))) break;
+    }
+    if (!rc && ds->lifted && row[ds->D] > 0) rc = reduce_mat_entry(w, ds, gid, ds->D, row[ds->D], &s64, best);
+    if (!rc) {
+        for (int s = in->slot; s < in->slot + in->slots; s++) {
+            if (w->done[s]) continue;
+            uint8_t op = x->slot[s].op;
+            if (op == S_SUM64) ((uint64_t *)w->g.state[s])[gid] += (uint64_t)s64;
+            else if ((op == S_MINS || op == S_MAXS) && best[s - in->slot] >= 0 && ds->str_fades) {
+                brw_sv *t = &((brw_sv *)w->g.state[s])[gid];
+                if (t->len > 12 && !brw_x_is_null(t)) {
+                    if (brw_views_keep(t, 1, &w->best)) { rc = -1; break; }
+                    w->best_bytes += t->len;
+                    if (brw_x_tidy(w, (uint64_t)4 << 20)) { rc = -1; break; }
+                }
+            }
+        }
+    }
+    if (best != best_c) free(best);
+    return rc;
+}
+
+static bool plan_mat_group(const x_worker *w, gdict_src *key_ds, gdict_src *in_ds, size_t *lens, size_t *nact, size_t *nmat)
+{
+    const x_query *x = w->x;
+    if (x->nkeys != 1 || x->ndistinct != 0 || brw_x_is_staged(x) || w->is_full || (x->q->flags & BRW_Q_NO_DICT_HIST)) return false;
+    if (!gdict_src_for(w, -1, x->key[0].col, key_ds)) return false;
+    if (w->reader[0].size != key_ds->D) return false;
+    uint64_t Gp = key_ds->Dp;
+    size_t na = 0, total_elems = 0;
+    uint64_t max_dp = 1;
+    for (int i = 0; i < x->ninputs; i++) {
+        if (w->need[i] == NEED_NOTHING) continue;
+        gdict_src d;
+        if (!gdict_src_for(w, i, x->input[i].col, &d)) return false;
+        uint64_t cells = Gp * (uint64_t)d.Dp;
+        if (cells > MAT_MAX_CELLS) return false;
+        total_elems += (size_t)cells;
+        if (d.Dp > max_dp) max_dp = d.Dp;
+        in_ds[na] = d;
+        lens[na++] = (size_t)cells;
+    }
+    if (na == 0) {
+        if (!x->count_rows || Gp > MAT_MAX_CELLS) return false;
+        lens[0] = (size_t)Gp;
+        total_elems = (size_t)Gp;
+    }
+    if (total_elems * sizeof(uint32_t) > MAT_MAX_BYTES) return false;
+    if (w->left < 2 * Gp * max_dp) return false;
+    *nact = na;
+    *nmat = na > 0 ? na : 1;
+    return true;
+}
+
+static int mat_group(x_worker *w, const gdict_src *key_ds, const gdict_src *in_ds, const size_t *lens, size_t nact, size_t nmat)
+{
+    x_query *x = w->x;
+    size_t nw = (size_t)x->nworkers;
+    uint8_t used_stk[64];
+    uint8_t *used = nw <= 64 ? used_stk : calloc(nw, 1);
+    if (!used) return brw_fail("out of memory");
+    memset(used, 0, nw);
+    mat_job job = { .owner = w, .key_ds = key_ds, .in_ds = in_ds, .lens = lens, .nact = nact, .nmat = nmat, .step = brw_piece, .used = used };
+    size_t npieces = ((size_t)w->blocks + job.step - 1) / job.step;
+    if (npieces == 1 || w->left < 8 * VEC) {
+        job.step = w->blocks;
+        mat_piece(&job, 0, w->number);
+    } else {
+        brw_share_late(npieces, false, mat_piece, &job);
+    }
+    int rc = atomic_load(&x->failed) ? -1 : 0;
+    if (!rc && !used[w->number]) rc = ghist_prepare(w, nmat, lens);
+    if (!rc) {
+        for (size_t k = 0; k < nw; k++) {
+            if (!used[k] || k == (size_t)w->number) continue;
+            const x_worker *h = x->worker[k];
+            for (size_t m = 0; m < nmat; m++) {
+                uint32_t *dst = w->hist_buf[m];
+                const uint32_t *src = h->hist_buf[m];
+                for (size_t c = 0; c < lens[m]; c++) dst[c] += src[c];
+            }
+        }
+    }
+    if (used != used_stk) free(used);
+    if (rc) return -1;
+    if (!x->ordered) {
+        w->g.use.asked += w->left;
+        if (set_aside_if_large(w)) return -1;
+    }
+    for (uint32_t g = 0; g <= key_ds->D; g++) {
+        uint64_t row_cnt = 0;
+        if (nact > 0) {
+            const uint32_t *row0 = w->hist_buf[0] + (size_t)g * in_ds[0].Dp;
+            for (uint32_t c = 0; c <= in_ds[0].D; c++) row_cnt += row0[c];
+        } else {
+            row_cnt = w->hist_buf[0][g];
+        }
+        if (row_cnt == 0) continue;
+        if (key_ds->lifted && key_ds->has_err && key_ds->flag[g] && !(key_ds->flag[g] & NULL_ROW))
+            return brw_x_report_flag(x->col[x->key[0].col].calc, key_ds->flag[g]);
+        uint32_t code = g, gid;
+        if (look_up(w, &w->s, 0, &code, 1, &gid)) return -1;
+        if (by_string(x) && follow_strings(w)) return -1;
+        if (x->count_rows && !w->done[0]) ((uint64_t *)w->g.state[0])[gid] += row_cnt;
+        for (size_t a = 0; a < nact; a++) {
+            const uint32_t *row = w->hist_buf[a] + (size_t)g * in_ds[a].Dp;
+            if (reduce_mat_row(w, &in_ds[a], gid, row)) return -1;
+        }
+    }
+    return x->ordered ? set_aside(w) : 0;
+}
+
 int brw_x_group(x_worker *w)
 {
     const x_query *x = w->x;
     bool any;
     memset(w->done, 0, (size_t)x->nslots);
-    if (begin_groups(w) || brw_x_agg_open(w, &any) || find_segments(w, w->runs_of)) return -1;
+    if (begin_groups(w) || brw_x_agg_open(w, &any)) return -1;
+    if (w->left > 0 && x->nkeys == 1 && x->ndistinct == 0) {
+        size_t ninputs = (size_t)x->ninputs, nact = 0, nmat = 0;
+        gdict_src key_ds, in_stk[16];
+        size_t len_stk[16];
+        gdict_src *in_ds = ninputs <= 16 ? in_stk : malloc(brw_max(ninputs, 1) * sizeof *in_ds);
+        size_t *lens = ninputs <= 16 ? len_stk : malloc(brw_max(ninputs, 1) * sizeof *lens);
+        bool ok = in_ds && lens && plan_mat_group(w, &key_ds, in_ds, lens, &nact, &nmat);
+        int rc = 0;
+        if (ok) rc = mat_group(w, &key_ds, in_ds, lens, nact, nmat);
+        if (in_ds != in_stk) free(in_ds);
+        if (lens != len_stk) free(lens);
+        if (ok) return rc;
+    }
+    if (find_segments(w, w->runs_of)) return -1;
     any |= x->ndistinct > 0;
     if (w->segs ? group_segments(w, any) : brw_x_walk(w, begin_groups, group_rows)) return -1;
     return x->ordered ? end_row_group(w) : 0;

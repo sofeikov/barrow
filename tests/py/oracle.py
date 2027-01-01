@@ -11,7 +11,7 @@ from tables import DECIMALS, FLOATS, INTS, RG_ROWS, ROWS, TEXTS, TIMES, Column, 
 import barrow as bw
 from barrow import col
 
-SWITCHES = ["zonemap", "pushdown", "late", "dict_group"]
+SWITCHES = ["zonemap", "pushdown", "late", "dict_group", "dict_hist"]
 
 
 @dataclass

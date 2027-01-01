@@ -72,12 +72,41 @@ typedef struct {
     brw_sv str;
 } x_step;
 
+/* Flags of a calculated value. */
+#define NULL_ROW 1
+/* What is wrong with a row. Only the first thing is kept: later steps go on with a value that is wrong already. */
+#define BAD_ROW 2               /* it left int64 */
+#define BAD_TYPE 4              /* it left the type that TYPE asks for */
+#define BAD_DATE 8              /* it is too far away for the calendar */
+
 typedef struct {
     x_step *step;
     int n;
+    int unary_col;              /* >= 0: single plain fact x_col index; -1 otherwise */
     int64_t min, max;           /* X_I64: no value is outside */
     const char *what;           /* the type that a value may leave, or NULL when there is none or more than one */
 } x_calc;
+
+/* Per-worker reusable storage for lifted dictionary tables (indexed by x_col). */
+typedef struct {
+    size_t cap;                 /* allocated entries (0 or >= D + 1) */
+    uint64_t *val;              /* capacity `cap` for X_I64 / X_F64 */
+    brw_sv *str;                /* capacity `cap` for X_STR */
+    uint8_t *flag;              /* capacity `cap` (NULL_ROW | BAD_*) */
+} x_lifted_room;
+
+/* Active read-only view of a lifted dictionary table for the current RG (indexed by x_col).
+ * Helpers copy this struct from the owner in brw_x_calc_help() without touching lifted_room. */
+typedef struct {
+    uint32_t rg_tag;            /* w->rg + 1 when valid for current RG; 0 otherwise */
+    uint32_t size;              /* source D (entries 0..D-1, sentinel at index D); 0 = not lifted */
+    int src_col;                /* index of plain fact x_col in x->col */
+    bool has_flag;              /* true if any flag[0..D] != 0 */
+    bool has_err;               /* true if any flag[0..D] has non-NULL error bit without NULL_ROW */
+    const uint64_t *val;        /* points into owner's lifted_room[c].val */
+    const brw_sv *str;          /* points into owner's lifted_room[c].str */
+    const uint8_t *flag;        /* points into owner's lifted_room[c].flag */
+} x_lifted;
 
 /* A column of the fact table or of a joined one, or one that is calculated from these. */
 typedef struct {
@@ -330,9 +359,12 @@ struct x_run {
 typedef struct {
     const brw_node *codes;      /* NULL: one entry for all rows */
     uint32_t size;              /* entries of the dictionary; 0: read values */
+    int src_col;                /* >= 0: lifted unary calc reading codes from x->col[src_col]; -1: plain */
     const uint64_t *val;
     const brw_sv *sv;
     const uint8_t *null;        /* entries that stand for null, or NULL */
+    const uint8_t *flag;        /* lifted: flags for entries 0..size (NULL_ROW | BAD_*), or NULL */
+    bool has_err;               /* lifted: true if any flag[0..size] has non-NULL error bit without NULL_ROW */
     uint32_t *map;              /* entry -> group, or string, or NONE; at `size`: of null */
 } x_reader;
 
@@ -487,6 +519,12 @@ struct x_worker {
     const uint32_t **length;    /* tables: the length of each entry of a dictionary, or NULL */
     uint32_t **length_room;
     uint32_t *length_rg;        /* as cond_rg */
+    x_lifted *lifted;           /* length x->ncols (read-only view, copied into helpers) */
+    x_lifted_room *lifted_room; /* length x->ncols (owned reusable allocations, freed in free_worker) */
+    uint32_t **hist_buf;        /* reusable integer histogram buffers for 1D/2D deferral */
+    size_t *hist_cap;           /* capacity in uint32_t elements of each hist_buf[i] */
+    size_t hist_n;              /* length of hist_buf and hist_cap */
+    size_t hist_task;           /* w->task + 1 for which hist_buf was last zeroed */
     bool *done;                 /* slots that are settled for this row group */
     uint8_t *need;              /* NEED_* of each input */
 
@@ -534,6 +572,9 @@ const brw_col *brw_x_decimal(x_query *x, int scale);
 static inline bool brw_x_is_float(const brw_col *c) { return c->cls == BRW_CLS_F64 || c->xform == BRW_XF_F32; }
 /* A type that arithmetic takes, and not a date or a time. */
 static inline bool brw_x_is_number(const brw_col *c) { return c->is_dec || (c->format[1] == 0 && strchr("cCsSiIlLfgbn", c->format[0])); }
+/* Return worker `number` prepared for pieces of the row group of `w`, calling `begin` if non-NULL
+ * when switching to a new task. NULL on error. */
+x_worker *brw_x_helper(const x_worker *w, int number, int (*begin)(x_worker *));
 /* Walk over the rows of w that are left. `walk` calls brw_x_next until that returns false. It is called for
  * one piece of the rows after the other, and threads without a row group may take some of them. They have
  * workers of their own, which get the row group of w, and `begin` makes such a worker ready for it. */
@@ -598,6 +639,10 @@ int brw_x_open(x_worker *w, int c);
 int brw_x_ready(x_worker *w, int c, const x_vec *v);
 /* `h` helps with the row group of w. */
 void brw_x_calc_help(x_worker *h, const x_worker *w);
+/* Report the error for the first non-NULL error flag bit in `bad`. Always returns -1. */
+int brw_x_report_flag(const x_calc *k, uint8_t bad);
+/* Check `flag[0..n)` for non-NULL error flags. Returns 0 or -1. */
+int brw_x_check_flags(const x_calc *k, const uint8_t *flag, size_t n);
 /* Decimals, given without their point, as doubles. */
 void brw_x_decimals(const uint64_t *v, size_t n, int scale, double *restrict out);
 

@@ -10,6 +10,7 @@
  *
  * What is only multiplied by a constant or added to one is not calculated for each row: see x_value. */
 #include "exec.h"
+#include "kernels/_lut4.h"
 
 #include <stdio.h>
 
@@ -538,9 +539,25 @@ static int add_column(planner *p, int last)
         col.nullable |= e.op == BRW_X_NULL || e.check;
         c->step[c->n++] = e;
     }
+    c->unary_col = -1;
     if (several) c->what = NULL;
     c->min = (int64_t)p->is[last].min;
     c->max = (int64_t)p->is[last].max;
+    {
+        int first_u = -1;
+        bool unary = true;
+        for (int i = 0; i < c->n; i++) {
+            const x_step *e = &c->step[i];
+            if (e->op == BRW_X_IF) { unary = false; break; }
+            if (e->op == BRW_X_COL || ((e->op == BRW_X_BYTES || e->op == BRW_X_CHARS) && e->col >= 0)) {
+                int u = e->col;
+                if (u < 0 || x->col[u].joined != 0 || x->col[u].calc != NULL) { unary = false; break; }
+                if (first_u < 0) first_u = u;
+                else if (first_u != u) { unary = false; break; }
+            }
+        }
+        if (unary && first_u >= 0) c->unary_col = first_u;
+    }
     for (int k = 0; k < x->ncols; k++) if (x->col[k].calc && same_steps(x->col[k].calc, c)) return k;
     for (int i = 0; i < c->n; i++) if ((c->step[i].op == BRW_X_BYTES || c->step[i].op == BRW_X_CHARS) && c->step[i].col >= 0) c->step[i].table = x->ntables++;
     if (x->ncols == x->most_cols) return brw_fail("a query that calculates more values than were counted");
@@ -615,12 +632,6 @@ void brw_x_use_values(x_query *x, int c)
 
 /* ---- a worker ---- */
 
-#define NULL_ROW 1              /* flags of a value */
-/* What is wrong with a row. Only the first thing is kept: later steps go on with a value that is wrong already. */
-#define BAD_ROW 2               /* it left int64 */
-#define BAD_TYPE 4              /* it left the type that TYPE asks for */
-#define BAD_DATE 8              /* it is too far away for the calendar */
-
 int brw_x_calc_init(x_worker *w)
 {
     const x_query *x = w->x;
@@ -638,8 +649,10 @@ int brw_x_calc_init(x_worker *w)
     w->length = brw_alloc(&w->arena, tables * sizeof *w->length);
     w->length_room = brw_alloc(&w->arena, tables * sizeof *w->length_room);
     w->length_rg = brw_alloc(&w->arena, tables * sizeof *w->length_rg);
+    w->lifted = brw_alloc(&w->arena, nc * sizeof *w->lifted);
+    w->lifted_room = brw_alloc(&w->arena, nc * sizeof *w->lifted_room);
     if (!w->stack || !w->stack_flag || !w->flag || !w->flag_room || !w->as_double || !w->as_double_seen || !w->choice || !w->choice_room || !w->cond_work
-        || !w->cond_rg || !w->length || !w->length_room || !w->length_rg)
+        || !w->cond_rg || !w->length || !w->length_room || !w->length_rg || !w->lifted || !w->lifted_room)
         return -1;
     for (int c = 0; c < x->ncols; c++) if (x->col[c].calc && !(w->flag_room[c] = brw_alloc_raw(&w->arena, VEC))) return -1;
     for (size_t k = 0; k < conds; k++)
@@ -653,6 +666,7 @@ void brw_x_calc_help(x_worker *h, const x_worker *w)
     if (w->x->nconds) memcpy(h->cond_rg, w->cond_rg, (size_t)w->x->nconds * sizeof *h->cond_rg);
     if (w->x->ntables) memcpy(h->length, w->length, (size_t)w->x->ntables * sizeof *h->length);
     if (w->x->ntables) memcpy(h->length_rg, w->length_rg, (size_t)w->x->ntables * sizeof *h->length_rg);
+    if (w->x->ncols) memcpy(h->lifted, w->lifted, (size_t)w->x->ncols * sizeof *h->lifted);
 }
 
 typedef struct {
@@ -704,11 +718,22 @@ static int measure(x_worker *w, const x_step *e)
     return 0;
 }
 
+static int lift_calc(x_worker *w, int c);
+
 int brw_x_open(x_worker *w, int c)
 {
     const x_calc *k = w->x->col[c].calc;
     if (w->x->col[c].joined) return 0;
     if (!k) return brw_x_chunk(w, c) ? 0 : -1;
+    if (k->unary_col >= 0 && !(w->x->q && (w->x->q->flags & BRW_Q_NO_DICT_HIST)) && !w->is_full) {
+        if (w->lifted[c].rg_tag == w->rg + 1) return 0;
+        if (brw_x_open(w, k->unary_col)) return -1;
+        const brw_chunk *src = w->chunk[k->unary_col];
+        if (src && src->root && src->root->enc == BRW_ENC_DICT && src->root->u.dict.size <= w->left) return lift_calc(w, c);
+        w->lifted[c] = (x_lifted){ .rg_tag = w->rg + 1, .src_col = -1 };
+    } else if (k->unary_col >= 0) {
+        w->lifted[c] = (x_lifted){ 0 };
+    }
     for (int i = 0; i < k->n; i++) {
         const x_step *e = &k->step[i];
         bool length = (e->op == BRW_X_BYTES || e->op == BRW_X_CHARS) && e->col >= 0;
@@ -1296,21 +1321,261 @@ static void deliver(x_worker *w, int c, const operand *a, size_t n)
     }
 }
 
-static int check_flags(const x_calc *k, const uint8_t *flag, size_t n)
+int brw_x_report_flag(const x_calc *k, uint8_t bad)
 {
-    uint8_t bad = 0;
-    for (size_t i = 0; i < n; i++) bad |= flag[i] & NULL_ROW ? 0 : flag[i];
-    if (!bad) return 0;
     if (bad & BAD_ROW) return brw_fail("a calculated value needs more than int64 in some row, which is 18 digits; " WAY_OUT);
     if (bad & BAD_DATE) return brw_fail("a calculated value needs the calendar of a year that is more than 3 billion years away, in some row");
     if (!k->what) return brw_fail("a calculated value does not fit into the type of one of its steps in some row");
     return brw_fail("a calculated value does not fit into the type '%s' in some row", k->what);
 }
 
+int brw_x_check_flags(const x_calc *k, const uint8_t *flag, size_t n)
+{
+    uint8_t bad = 0;
+    for (size_t i = 0; i < n; i++) bad |= flag[i] & NULL_ROW ? 0 : flag[i];
+    return bad ? brw_x_report_flag(k, bad) : 0;
+}
+
+static int lifted_room_reserve(brw_arena *a, x_lifted_room *room, size_t want, bool out_str)
+{
+    if (room->cap >= want) return 0;
+    size_t cap = brw_min(brw_max(want, brw_max(room->cap * 2, (size_t)64)), (size_t)BRW_MAX_DICT + 1);
+    uint8_t *flag = brw_alloc_raw(a, cap);
+    if (!flag) return brw_fail("out of memory for lifted dictionary flags");
+    room->flag = flag;
+    if (out_str) {
+        brw_sv *str = brw_alloc_raw(a, cap * sizeof *str);
+        if (!str) return brw_fail("out of memory for lifted dictionary strings");
+        room->str = str;
+    } else {
+        uint64_t *val = brw_alloc_raw(a, cap * sizeof *val);
+        if (!val) return brw_fail("out of memory for lifted dictionary values");
+        room->val = val;
+    }
+    room->cap = cap;
+    return 0;
+}
+
+static void lift_read_col(const place *p, const x_step *e, const brw_col *src_type, const brw_node *nd, size_t off, size_t real_n, bool has_sentinel,
+                          operand *r)
+{
+    if (has_sentinel) {
+        memset(p->flag, 0, real_n);
+        p->flag[real_n] = NULL_ROW;
+        r->flag = p->flag;
+    }
+    if (e->form == X_STR) {
+        if (!has_sentinel) { r->v = nd->u.dict.sv + off; return; }
+        brw_sv *out = p->out ? (brw_sv *)p->out : (brw_sv *)p->room;
+        if (real_n) memcpy(out, nd->u.dict.sv + off, real_n * sizeof *out);
+        out[real_n] = (brw_sv){ 0 };
+        r->v = out;
+        return;
+    }
+    if (e->form == X_F64) {
+        if (src_type->cls == BRW_CLS_F64) {
+            if (!has_sentinel) { r->v = nd->u.dict.val + off; return; }
+            uint64_t *out = room_for(p, NULL);
+            if (real_n) memcpy(out, nd->u.dict.val + off, real_n * 8);
+            out[real_n] = 0;
+            r->v = out;
+            return;
+        }
+        double *out = (double *)room_for(p, NULL);
+        if (real_n) to_doubles(src_type, nd->u.dict.val + off, real_n, out);
+        if (has_sentinel) out[real_n] = 0.0;
+        r->v = out;
+        return;
+    }
+    if (src_type->xform != BRW_XF_U64) {
+        if (!has_sentinel) { r->v = nd->u.dict.val + off; return; }
+        uint64_t *out = room_for(p, NULL);
+        if (real_n) memcpy(out, nd->u.dict.val + off, real_n * 8);
+        out[real_n] = 0;
+        r->v = out;
+        return;
+    }
+    uint64_t *out = room_for(p, NULL);
+    for (size_t j = 0; j < real_n; j++) out[j] = nd->u.dict.val[off + j] ^ (UINT64_C(1) << 63);
+    if (has_sentinel) out[real_n] = 0;
+    r->v = out;
+    if (!e->check) return;
+    uint8_t *flag = own_flags(p, r->flag);
+    for (size_t j = 0; j < real_n; j++) flag[j] |= (uint8_t)(out[j] >> 63 ? BAD_ROW : 0);
+    r->flag = flag;
+}
+
+static void lift_read_lengths(const place *p, const x_step *e, const brw_node *nd, size_t off, size_t real_n, bool has_sentinel, operand *r)
+{
+    if (has_sentinel) {
+        memset(p->flag, 0, real_n);
+        p->flag[real_n] = NULL_ROW;
+        r->flag = p->flag;
+    }
+    uint64_t *out = room_for(p, NULL);
+    if (e->op == BRW_X_BYTES) {
+        for (size_t j = 0; j < real_n; j++) out[j] = nd->u.dict.sv[off + j].len;
+    } else {
+        for (size_t j = 0; j < real_n; j++) out[j] = code_points(&nd->u.dict.sv[off + j]);
+    }
+    if (has_sentinel) out[real_n] = 0;
+    r->v = out;
+}
+
+static int lift_calc(x_worker *w, int c)
+{
+    const x_calc *k = w->x->col[c].calc;
+    int u = k->unary_col;
+    const brw_col *src_type = w->x->col[u].type;
+    const brw_node *nd = w->chunk[u]->root;
+    uint32_t D = nd->u.dict.size;
+    size_t total = (size_t)D + 1;
+    bool out_str = w->x->col[c].type->cls == BRW_CLS_STR;
+    x_lifted_room *room = &w->lifted_room[c];
+    if (lifted_room_reserve(&w->arena, room, total, out_str)) return -1;
+    bool any_flag = false, any_err = false;
+    for (size_t off = 0; off < total; off += VEC) {
+        size_t n = brw_min(VEC, total - off);
+        bool has_sentinel = off + n == total;
+        size_t real_n = has_sentinel ? n - 1 : n;
+        operand stack[BRW_X_MAX_DEPTH];
+        int top = 0;
+        void *out = out_str ? (void *)(room->str + off) : (void *)(room->val + off);
+        for (int i = 0; i < k->n; i++) {
+            const x_step *e = &k->step[i];
+            bool two = takes_two(e->op), length = (e->op == BRW_X_BYTES || e->op == BRW_X_CHARS) && e->col >= 0;
+            if (two) top--;
+            else if (e->op <= BRW_X_NULL || e->op == BRW_X_STR || length) top++;
+            size_t at = (size_t)top - 1;
+            operand *a = &stack[at], r = { 0 };
+            place p = { w, NULL, n, w->stack + 2 * at * VEC, w->stack_flag + at * VEC, i == k->n - 1 ? out : NULL };
+            switch (e->op) {
+            case BRW_X_COL: lift_read_col(&p, e, src_type, nd, off, real_n, has_sentinel, &r); break;
+            case BRW_X_CONST: r.c = brw_f64_bits(e->value); break;
+            case BRW_X_DEC: r.c = e->form == X_F64 ? brw_f64_bits(e->value) : (uint64_t)e->i64; break;
+            case BRW_X_NULL: memset(p.flag, NULL_ROW, n); r.flag = p.flag; break;
+            case BRW_X_STR: r.str = &e->str; break;
+            case BRW_X_CMP: r = compare(&p, e, a, a + 1); break;
+            case BRW_X_AND: case BRW_X_OR: r = both(&p, e, a, a + 1); break;
+            case BRW_X_BYTES: case BRW_X_CHARS:
+                if (length) lift_read_lengths(&p, e, nd, off, real_n, has_sentinel, &r);
+                else r = of_string(&p, e, a);
+                break;
+            case BRW_X_IDIV: case BRW_X_MOD: case BRW_X_MONTHS: case BRW_X_MONTH_START: case BRW_X_TYPE: r = of_integer(&p, e, a); break;
+            default: r = arithmetic(&p, e, a, a + 1); break;
+            }
+            if (e->to_double) as_doubles(&p, &r);
+            *a = r;
+        }
+        if (out_str) {
+            static const brw_sv EMPTY;
+            brw_sv *dst = room->str + off;
+            const brw_sv *s = stack->v;
+            if (s != dst) for (size_t j = 0; j < n; j++) dst[j] = s ? s[j] : stack->str ? *stack->str : EMPTY;
+        } else {
+            uint64_t *dst = room->val + off;
+            if (!stack->v) for (size_t j = 0; j < n; j++) dst[j] = stack->c;
+            else if (stack->v != dst) memcpy(dst, stack->v, n * 8);
+        }
+        if (stack->flag) {
+            memcpy(room->flag + off, stack->flag, n);
+            for (size_t j = 0; j < n; j++) {
+                uint8_t f = stack->flag[j];
+                if (!f) continue;
+                any_flag = true;
+                if (!(f & NULL_ROW)) any_err = true;
+            }
+        } else {
+            memset(room->flag + off, 0, n);
+        }
+    }
+    w->lifted[c] = (x_lifted){
+        .rg_tag = w->rg + 1,
+        .size = D,
+        .src_col = u,
+        .has_flag = any_flag,
+        .has_err = any_err,
+        .val = out_str ? NULL : room->val,
+        .str = out_str ? room->str : NULL,
+        .flag = any_flag ? room->flag : NULL,
+    };
+    return 0;
+}
+
+static bool block_all_valid(const uint64_t *valid, uint32_t block, size_t n)
+{
+    if (!valid) return true;
+    const uint64_t *words = valid + (size_t)block * BRW_BLOCK_WORDS;
+    size_t nw = brw_words(n);
+    for (size_t i = 0; i < nw; i++) {
+        uint64_t full = i + 1 == nw ? bm_tail_mask(n) : ~UINT64_C(0);
+        if ((words[i] & full) != full) return false;
+    }
+    return true;
+}
+
+static int ready_lifted(x_worker *w, int c, const x_calc *k, const x_lifted *lf, const x_vec *v)
+{
+    int u = lf->src_col;
+    uint32_t D = lf->size;
+    size_t n = v->n;
+    const brw_chunk *sc = w->chunk[u];
+    if (!w->str[c] && !lf->has_flag && !v->sparse && !v->idx && !w->is_full && sc->root->kid[0]->enc == BRW_ENC_BITPACK && block_all_valid(sc->valid, v->block, n)) {
+        const bp_col *bp = &sc->root->kid[0]->u.bp;
+        if (bp->modes[v->block] == BP_MODE_FOR && bp->patch_ends[v->block + 1] == bp->patch_ends[v->block] && bp->widths[v->block] >= 1 && bp->widths[v->block] <= 4) {
+            uint64_t base = (uint64_t)bp->bases[v->block];
+            if (base < D) {
+                uint64_t lut[16] = { 0 };
+                size_t avail = brw_min(16, (size_t)D - (size_t)base);
+                memcpy(lut, lf->val + base, avail * sizeof *lut);
+                lut4_bp256_eval_u64(bp->payload + bp->offsets[v->block], bp->widths[v->block], bp256_groups(n), lut, w->num[c], n);
+                w->flag[c] = NULL;
+                w->seen[c] = w->now;
+                return 0;
+            }
+        }
+    }
+    uint32_t code[VEC];
+    brw_x_codes(w, u, v, code);
+    if (sc->valid) {
+        uint16_t null[VEC];
+        size_t holes = brw_x_nulls(w, u, v, null);
+        for (size_t i = 0; i < holes; i++) code[null[i]] = D;
+    }
+    if (w->str[c]) {
+        brw_sv *out = w->str[c];
+        for (size_t i = 0; i < n; i++) out[i] = lf->str[code[i]];
+    } else {
+        uint64_t *out = w->num[c];
+        for (size_t i = 0; i < n; i++) out[i] = lf->val[code[i]];
+    }
+    if (!lf->has_flag) {
+        w->flag[c] = NULL;
+    } else {
+        uint8_t *dst = w->flag_room[c];
+        const uint8_t *fl = lf->flag;
+        if (lf->has_err) {
+            uint8_t bad = 0;
+            for (size_t i = 0; i < n; i++) {
+                uint8_t f = fl[code[i]];
+                dst[i] = f;
+                bad |= f & NULL_ROW ? 0 : f;
+            }
+            if (bad) return brw_x_report_flag(k, bad);
+        } else {
+            for (size_t i = 0; i < n; i++) dst[i] = fl[code[i]];
+        }
+        w->flag[c] = dst;
+    }
+    w->seen[c] = w->now;
+    return 0;
+}
+
 int brw_x_ready(x_worker *w, int c, const x_vec *v)
 {
     const x_calc *k = w->x->col[c].calc;
     if (!k || w->seen[c] == w->now) return 0;
+    if (w->lifted[c].rg_tag == w->rg + 1 && w->lifted[c].size > 0) return ready_lifted(w, c, k, &w->lifted[c], v);
     operand stack[BRW_X_MAX_DEPTH];
     int top = 0;
     void *out = w->str[c] ? (void *)w->str[c] : w->num[c];
@@ -1341,7 +1606,7 @@ int brw_x_ready(x_worker *w, int c, const x_vec *v)
         if (e->to_double) as_doubles(&p, &r);
         *a = r;
     }
-    if (stack->flag && check_flags(k, stack->flag, v->n)) return -1;
+    if (stack->flag && brw_x_check_flags(k, stack->flag, v->n)) return -1;
     deliver(w, c, stack, v->n);
     w->flag[c] = NULL;
     if (stack->flag) w->flag[c] = memcpy(w->flag_room[c], stack->flag, v->n);

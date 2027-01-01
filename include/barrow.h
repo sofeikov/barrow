@@ -401,6 +401,7 @@ typedef struct {
 #define BRW_Q_NO_PUSHDOWN 2   /* decode a column before comparing it */
 #define BRW_Q_NO_LATE 4       /* decode every needed column for all rows before filtering */
 #define BRW_Q_NO_DICT_GROUP 8 /* hash decoded values instead of using dictionary codes as groups */
+#define BRW_Q_NO_DICT_HIST 16 /* do not lift unary expressions, defer dict aggregates, or use 4-bit LUTs */
 
 /* SELECT keys, aggs FROM file [JOIN ...] WHERE preds AND where GROUP BY keys ORDER BY order LIMIT limit.
  *
