@@ -277,10 +277,10 @@ static guess plan(const brw_filter *f, brw_fwork *w, uint32_t rg, int i)
 
 /* ---- the rows ---- */
 
-int brw_test_mask(const brw_filter *f, int test, uint32_t rg, const brw_chunk *const *c, const uint64_t *sel, uint64_t *words)
+int brw_test_mask(const brw_filter *f, int test, uint32_t rg, const brw_chunk *const *c, const uint64_t *sel, uint64_t *words, bool use_bitplane)
 {
     const brw_fpred *p = &f->test[test];
-    if (p->calc) return brw_ctest_mask(p->calc, rg, c, p->p.invert, sel, words);
+    if (p->calc) return brw_ctest_mask(p->calc, rg, c, p->p.invert, sel, words, use_bitplane);
     brw_chunk_mask(*c, p, 0, brw_blocks(brw_rg_rows(f->file, rg)), sel, words);
     return 0;
 }
@@ -291,7 +291,7 @@ int brw_test_file(const brw_filter *f, int test, brw_file *file, uint32_t rg, co
     const uint32_t *col = f->col + f->at[test];
     int n = f->at[test + 1] - f->at[test], open = 0;
     while (open < n && (c[open] = brw_file_chunk(file, rg, col[open]))) open++;
-    int bad = open < n || brw_test_mask(f, test, rg, c, sel, words) ? -1 : 0;
+    int bad = open < n || brw_test_mask(f, test, rg, c, sel, words, true) ? -1 : 0;
     for (int i = 0; i < open; i++) {
         bad = bad || brw_chunk_check(file, rg, col[i], c[i]) ? -1 : 0;
         brw_chunk_done(c[i]);

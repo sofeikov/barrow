@@ -155,6 +155,79 @@ static bool decimal_block_ok(const dec_col *c, size_t b)
         && (uint64_t)(c->q_maxs[b] - c->bases[b]) <= bp256_mask(c->widths[b]);
 }
 
+static int open_bitplane(brw_node *nd, brw_in *in, brw_arena *a)
+{
+    size_t n = nd->n, nb = brw_blocks(n);
+    vp_col *c = &nd->u.vp;
+    if (nd->cls != BRW_CLS_I64 || (nd->flags & ~VP_FLAG_TAGS))
+        return brw_fail("corrupt node: a bitplane node that is not possible");
+    c->n = n;
+    if (!(c->widths = brw_take_bytes(in, nb))) return -1;
+    int64_t *mins = brw_get_narrow_i64(in, nb, a);
+    int64_t *maxs = mins ? brw_get_narrow_i64(in, nb, a) : NULL; /* spans, so far */
+    uint64_t *offsets = maxs ? brw_alloc_raw(a, (nb + 1) * 8) : NULL;
+    if (!offsets) return -1;
+    int bad = 0;
+    for (size_t b = 0; b < nb; b++) {
+        uint64_t span = (uint64_t)maxs[b];
+        maxs[b] = (int64_t)((uint64_t)mins[b] + span);
+        bad |= maxs[b] < mins[b] || c->widths[b] > 64 || span > vp_mask(c->widths[b]);
+    }
+    if (bad) return brw_fail("corrupt node: the header of a bitplane block");
+    c->mins = mins;
+    c->maxs = maxs;
+    c->tags = NULL;
+    c->tag_offsets = NULL;
+    if (nd->flags & VP_FLAG_TAGS) {
+        uint64_t *tag_offs = brw_alloc_raw(a, (nb + 1) * 8);
+        if (!tag_offs) return -1;
+        tag_offs[0] = 0;
+        for (size_t b = 0; b < nb; b++) tag_offs[b + 1] = tag_offs[b] + vp_tag_bytes_for_width(c->widths[b]);
+        if (!(c->tags = brw_take_bytes(in, tag_offs[nb]))) return -1;
+        for (size_t b = 0; b < nb; b++) {
+            unsigned w = c->widths[b];
+            size_t tb = vp_tag_bytes_for_width(w);
+            for (unsigned p = 0; p < w; p++) {
+                if (vp_tag_at(c->tags, tag_offs[b], p) > VP_PLANE_RAW)
+                    return brw_fail("corrupt node: invalid bitplane tag");
+            }
+            if (tb > 0 && (w & 3u) != 0) {
+                uint8_t last_byte = c->tags[tag_offs[b] + tb - 1];
+                if (last_byte >> ((w & 3u) << 1))
+                    return brw_fail("corrupt node: nonzero padding bits in bitplane tags");
+            }
+        }
+        c->tag_offsets = tag_offs;
+    }
+    offsets[0] = 0;
+    for (size_t b = 0; b < nb; b++) {
+        unsigned w = c->widths[b];
+        size_t nw = vp_words(vp_block_len(n, b));
+        size_t raw = w;
+        if (c->tags) {
+            raw = 0;
+            for (unsigned p = 0; p < w; p++) raw += vp_tag_at(c->tags, c->tag_offsets[b], p) == VP_PLANE_RAW;
+        }
+        offsets[b + 1] = offsets[b] + raw * nw * 8;
+    }
+    c->offsets = offsets;
+    if (!(c->payload = brw_take_bytes(in, offsets[nb]))) return -1;
+    if (in->p != in->end) return brw_fail("corrupt node: trailing bytes in bitplane node");
+    size_t last_cnt = vp_block_len(n, nb - 1);
+    if ((last_cnt & 63u) != 0) {
+        vp_block_planes bp;
+        vp_get_block_planes(c, nb - 1, &bp);
+        uint64_t dirty = ~vp_tail_mask(last_cnt);
+        for (unsigned p = 0; p < bp.w; p++) {
+            if (bp.tag[p] != VP_PLANE_RAW) continue;
+            uint64_t last_w;
+            memcpy(&last_w, bp.plane[p] + bp.nw - 1, 8);
+            if (last_w & dirty) return brw_fail("corrupt node: dirty tail bits in bitplane plane");
+        }
+    }
+    return 0;
+}
+
 static int open_decimal(brw_node *nd, brw_in *in, brw_arena *a)
 {
     size_t n = nd->n, nb = brw_blocks(n);
@@ -285,11 +358,15 @@ static int open_sparse(brw_node *nd, brw_in *in, brw_arena *a)
     return nd->u.sparse.val ? 0 : -1;
 }
 
-/* Whether every value of a RAW or BITPACK node fits uint32, by its bounds. */
+/* Whether every value of a RAW, BITPACK, or BITPLANE node fits uint32, by its bounds. */
 static bool fits_u32(const brw_node *nd)
 {
     if (nd->enc == BRW_ENC_RAW) return nd->u.raw.width <= 4 && nd->u.raw.base == 0;
     uint64_t any = 0;
+    if (nd->enc == BRW_ENC_BITPLANE) {
+        for (size_t b = 0; b < brw_blocks(nd->n); b++) any |= (uint64_t)nd->u.vp.mins[b] | (uint64_t)nd->u.vp.maxs[b];
+        return any <= UINT32_MAX;
+    }
     for (size_t b = 0; b < brw_blocks(nd->n); b++) any |= (uint64_t)nd->u.bp.mins[b] | (uint64_t)nd->u.bp.maxs[b];
     return any <= UINT32_MAX;
 }
@@ -303,7 +380,8 @@ static int open_scale(brw_node *nd, brw_in *in, brw_arena *a)
     if (nd->cls != BRW_CLS_I64 || nd->u.scale.factor < 2) return brw_fail("corrupt node: a scale that is not possible");
     brw_node *kid = nd->kid[0] = open_kid(in, a, BRW_CLS_I64, nd->n);
     if (!kid) return -1;
-    if (kid->enc != BRW_ENC_RAW && kid->enc != BRW_ENC_BITPACK) return brw_fail("corrupt node: scaled values in encoding %u", kid->enc);
+    if (kid->enc != BRW_ENC_RAW && kid->enc != BRW_ENC_BITPACK && kid->enc != BRW_ENC_BITPLANE)
+        return brw_fail("corrupt node: scaled values in encoding %u", kid->enc);
     nd->u.scale.small = nd->u.scale.factor <= UINT32_MAX && fits_u32(kid);
     return 0;
 }
@@ -311,7 +389,8 @@ static int open_scale(brw_node *nd, brw_in *in, brw_arena *a)
 int brw_num_open(brw_node *nd, brw_in *in, brw_arena *a)
 {
     const uint8_t *p;
-    if (nd->flags && nd->enc != BRW_ENC_BITPACK) return brw_fail("corrupt node: flags %u for encoding %u", nd->flags, nd->enc);
+    if (nd->flags && nd->enc != BRW_ENC_BITPACK && nd->enc != BRW_ENC_BITPLANE)
+        return brw_fail("corrupt node: flags %u for encoding %u", nd->flags, nd->enc);
     switch (nd->enc) {
     case BRW_ENC_CONST:
         if (!(p = brw_take_bytes(in, 8))) return -1;
@@ -319,6 +398,7 @@ int brw_num_open(brw_node *nd, brw_in *in, brw_arena *a)
         return 0;
     case BRW_ENC_RAW: return open_raw(nd, in);
     case BRW_ENC_BITPACK: return open_bitpack(nd, in, a);
+    case BRW_ENC_BITPLANE: return open_bitplane(nd, in, a);
     case BRW_ENC_DECIMAL: return open_decimal(nd, in, a);
     case BRW_ENC_DICT: return open_dict(nd, in, a);
     case BRW_ENC_RLE: return open_rle(nd, in, a);
@@ -359,6 +439,49 @@ static bool packed_codes_ok(const bp_col *c, size_t b, uint64_t size)
     return brw_block_empty(words);
 }
 
+static bool bitplane_codes_ok(const vp_col *c, uint64_t size)
+{
+    for (size_t b = 0; b < brw_blocks(c->n); b++) {
+        if (c->mins[b] < 0 || (uint64_t)c->maxs[b] >= size) return false;
+        uint64_t base = (uint64_t)c->mins[b];
+        uint64_t limit = size - base;
+        if (vp_mask(c->widths[b]) < limit) continue;
+        /* Ignore untrusted maxs[b]: verify directly that no residual >= limit. */
+        vp_block_planes bp;
+        vp_get_block_planes(c, b, &bp);
+        uint64_t r_max = limit - 1u;
+        uint64_t tail = vp_tail_mask(bp.count);
+        uint64_t eq[BRW_BLOCK_WORDS];
+        for (size_t wi = 0; wi < bp.nw; wi++) eq[wi] = wi + 1 < bp.nw ? ~UINT64_C(0) : tail;
+        for (unsigned p = 0; p < bp.w; p++) {
+            unsigned bit = bp.w - 1u - p;
+            bool m1 = ((r_max >> bit) & 1u) != 0;
+            uint8_t tag = bp.tag[p];
+            if (tag == VP_PLANE_ZERO) {
+                if (m1) break; /* every remaining row has 0 < 1, strictly <= r_max */
+                continue;
+            }
+            if (tag == VP_PLANE_ONE) {
+                if (!m1) {
+                    for (size_t wi = 0; wi < bp.nw; wi++) if (eq[wi]) return false;
+                    break;
+                }
+                continue;
+            }
+            uint64_t any_eq = 0;
+            for (size_t wi = 0; wi < bp.nw; wi++) {
+                uint64_t pw;
+                memcpy(&pw, bp.plane[p] + wi, 8);
+                if (!m1 && (eq[wi] & pw)) return false;
+                if (m1) eq[wi] &= pw;
+                any_eq |= eq[wi];
+            }
+            if (!any_eq) break;
+        }
+    }
+    return true;
+}
+
 static bool codes_ok(const brw_node *nd, uint64_t size)
 {
     int64_t lo, hi;
@@ -370,6 +493,7 @@ static bool codes_ok(const brw_node *nd, uint64_t size)
     case BRW_ENC_BITPACK:
         for (size_t b = 0; b < brw_blocks(nd->n); b++) if (!packed_codes_ok(&nd->u.bp, b, size)) return false;
         return true;
+    case BRW_ENC_BITPLANE: return bitplane_codes_ok(&nd->u.vp, size);
     case BRW_ENC_DICT: return all_below(nd->u.dict.val, nd->u.dict.size, size);
     case BRW_ENC_RLE: return all_below(nd->u.rle.val, nd->u.rle.runs, size);
     case BRW_ENC_SPARSE: return nd->u.sparse.fill < size && all_below(nd->u.sparse.val, nd->u.sparse.count, size);
@@ -557,6 +681,14 @@ static void decode(const brw_node *nd, size_t b0, size_t nb, unsigned width, voi
         if (width < 8) { unpack_narrow(&nd->u.bp, b0, nb, width, out); return; }
         bp_col v = bp_view(&nd->u.bp, b0, rows);
         bp_decode(&v, BP_INT64, out);
+        return;
+    }
+    case BRW_ENC_BITPLANE: {
+        uint8_t *dst = out;
+        for (size_t b = b0; b < b0 + nb; b++, dst += (size_t)BRW_BLOCK * width) {
+            if (width < 8) vp_decode_narrow_block(&nd->u.vp, b, width, dst);
+            else vp_decode_block(&nd->u.vp, b, (uint64_t *)(void *)dst);
+        }
         return;
     }
     case BRW_ENC_DECIMAL: {
@@ -747,6 +879,7 @@ void brw_num_gather(const brw_node *nd, const uint32_t *idx, size_t m, uint64_t 
     case BRW_ENC_CONST: fill(out, 8, 0, m, nd->u.cst.bits); return;
     case BRW_ENC_RAW: for (size_t i = 0; i < m; i++) out[i] = (uint64_t)brw_narrow_at(&nd->u.raw, idx[i]); return;
     case BRW_ENC_BITPACK: gather_packed(&nd->u.bp, idx, m, out); return;
+    case BRW_ENC_BITPLANE: vp_gather(&nd->u.vp, idx, m, out); return;
     case BRW_ENC_DECIMAL: gather_decimal(&nd->u.dec, idx, m, out); return;
     case BRW_ENC_DICT:
         brw_num_gather(nd->kid[0], idx, m, out);
@@ -1167,6 +1300,46 @@ static void mask_packed(const tester *t, const bp_col *c, size_t b0, size_t nb, 
     }
 }
 
+static void mask_bitplane(const tester *t, const vp_col *c, size_t b0, size_t nb, uint64_t *words)
+{
+    for (size_t b = b0; b < b0 + nb; b++, words += BRW_BLOCK_WORDS) {
+        size_t count = brw_block_len(c->n, b), nw = brw_words(count);
+        uint64_t part[BRW_BLOCK_WORDS] = { 0 }, other[BRW_BLOCK_WORDS];
+        if (t->kind == T_RANGES) {
+            for (int r = 0; r < t->nr; r++) {
+                uint64_t *to = r == 0 ? part : other;
+                vp_range_block(c, b, t->lo[r], t->hi[r], to);
+                if (r > 0) for (size_t i = 0; i < nw; i++) part[i] |= other[i];
+            }
+        } else if (t->p->dom == BRW_DOM_I64) {
+            size_t from = set_rank(t->p, c->mins[b]), to = from;
+            while (to < t->p->nset && to - from <= MAX_RANGES && (int64_t)t->p->set[to] <= c->maxs[b]) to++;
+            if (to - from <= MAX_RANGES) {
+                for (size_t i = from; i < to; i++) {
+                    uint64_t *dst = i == from ? part : other;
+                    vp_range_block(c, b, (int64_t)t->p->set[i], (int64_t)t->p->set[i], dst);
+                    if (i > from) for (size_t j = 0; j < nw; j++) part[j] |= other[j];
+                }
+            } else {
+                uint64_t v[BRW_BLOCK];
+                vp_decode_block(c, b, v);
+                tester plain = *t;
+                plain.inv = 0;
+                test_values(&plain, v, count, part);
+            }
+        } else {
+            uint64_t v[BRW_BLOCK];
+            vp_decode_block(c, b, v);
+            tester plain = *t;
+            plain.inv = 0;
+            test_values(&plain, v, count, part);
+        }
+        if (t->inv) for (size_t i = 0; i < nw; i++) part[i] = ~part[i];
+        clear_tail(part, count);
+        memcpy(words, part, nw * 8);
+    }
+}
+
 /* An array of offsets of 1, 2 or 4 bytes is a FOR block of any length, except that its last group
  * may stop short. */
 static void ranges_on_offsets(const tester *t, const brw_narrow *v, size_t from, size_t rows, uint64_t *words)
@@ -1304,6 +1477,10 @@ static void mask_span(const brw_node *nd, const tester *t, size_t b0, size_t nb,
     case BRW_ENC_BITPACK:
         if (t->kind == T_HITS) mask_hits(nd, t, b0, nb, words);
         else mask_packed(t, &nd->u.bp, b0, nb, words);
+        return;
+    case BRW_ENC_BITPLANE:
+        if (t->kind == T_HITS) mask_hits(nd, t, b0, nb, words);
+        else mask_bitplane(t, &nd->u.vp, b0, nb, words);
         return;
     case BRW_ENC_DECIMAL: mask_decimal(nd, t, b0, nb, words); return;
     case BRW_ENC_RLE: mask_runs(nd, t, b0, nb, words); return;
@@ -1597,6 +1774,7 @@ brw_i128 brw_num_sum(const brw_node *nd, size_t b0, size_t nb)
         if (nd->u.raw.width < 8) return sum_offsets(&nd->u.raw, from, rows);
         return sum_values(wide_values(nd) + from, rows);
     case BRW_ENC_BITPACK: return sum_packed(&nd->u.bp, b0, nb);
+    case BRW_ENC_BITPLANE: return vp_sum_masked(&nd->u.vp, b0, nb, NULL, NULL, NULL);
     case BRW_ENC_DICT: return sum_dict(nd, b0, nb);
     case BRW_ENC_RLE: {
         size_t r = nd->u.rle.first[b0];
@@ -1659,6 +1837,10 @@ static bounds bounds_in(const brw_node *nd, size_t b0, size_t nb)
         bounds a = bounds_of((const uint64_t *)nd->u.bp.mins + b0, nb), z = bounds_of((const uint64_t *)nd->u.bp.maxs + b0, nb);
         return (bounds){ a.min, z.max };
     }
+    case BRW_ENC_BITPLANE: {
+        bounds a = bounds_of((const uint64_t *)nd->u.vp.mins + b0, nb), z = bounds_of((const uint64_t *)nd->u.vp.maxs + b0, nb);
+        return (bounds){ a.min, z.max };
+    }
     case BRW_ENC_DICT: {
         bounds c = bounds_in(nd->kid[0], b0, nb);        /* the entries are sorted */
         return (bounds){ (int64_t)nd->u.dict.val[c.min], (int64_t)nd->u.dict.val[c.max] };
@@ -1713,4 +1895,131 @@ int brw_num_ends(const brw_node *nd, size_t b, uint64_t end[4])
     end[n++] = (uint64_t)r.min;
     end[n++] = (uint64_t)r.max;
     return n;
+}
+
+/* ---- vertical bit-plane fast paths ---- */
+
+bool brw_node_is_bitplane(const brw_node *nd, const vp_col **vp_out, int64_t *base_out, uint64_t *factor_out)
+{
+    if (!nd) return false;
+    if (nd->enc == BRW_ENC_BITPLANE) {
+        if (vp_out) *vp_out = &nd->u.vp;
+        if (base_out) *base_out = 0;
+        if (factor_out) *factor_out = 1;
+        return true;
+    }
+    if (nd->enc == BRW_ENC_SCALE && nd->kid[0] && nd->kid[0]->enc == BRW_ENC_BITPLANE) {
+        if (vp_out) *vp_out = &nd->kid[0]->u.vp;
+        if (base_out) *base_out = (int64_t)nd->u.scale.base;
+        if (factor_out) *factor_out = nd->u.scale.factor;
+        return true;
+    }
+    return false;
+}
+
+brw_i128 brw_bitplane_sum_masked(const brw_node *nd, const uint64_t *sel, const uint64_t *valid,
+                                 size_t b0, size_t nb, uint64_t *cnt_out)
+{
+    const vp_col *vp = NULL;
+    int64_t base = 0;
+    uint64_t factor = 1, cnt = 0;
+    brw_node_is_bitplane(nd, &vp, &base, &factor);
+    brw_i128 qsum = vp_sum_masked(vp, b0, nb, sel, valid, &cnt);
+    if (cnt_out) *cnt_out = cnt;
+    return (brw_i128)cnt * base + qsum * (brw_i128)factor;
+}
+
+brw_i128 brw_bitplane_dot_masked(const brw_node *na, const uint64_t *va, int64_t fa, int64_t oa,
+                                 const brw_node *nb_nd, const uint64_t *vb, int64_t fb, int64_t ob,
+                                 bool same_col, const uint64_t *sel, size_t b0, size_t nb, uint64_t *cnt_out)
+{
+    const vp_col *vpa = NULL, *vpb = NULL;
+    int64_t ba = 0, bb = 0;
+    uint64_t sfa = 1, sfb = 1;
+    bool is_a = brw_node_is_bitplane(na, &vpa, &ba, &sfa);
+    bool is_b = brw_node_is_bitplane(nb_nd, &vpb, &bb, &sfb);
+    if (is_a && is_b) {
+        brw_i128 am = (brw_i128)fa * (brw_i128)sfa;
+        brw_i128 ao = (brw_i128)oa + (brw_i128)fa * (brw_i128)ba;
+        brw_i128 bm = (brw_i128)fb * (brw_i128)sfb;
+        brw_i128 bo = (brw_i128)ob + (brw_i128)fb * (brw_i128)bb;
+        return vp_dot_masked(vpa, va, ao, am, vpb, vb, bo, bm, same_col, b0, nb, sel, cnt_out);
+    }
+    /* One side is CONST, the other is BITPLANE / SCALE(BITPLANE). */
+    const brw_node *vp_nd = is_a ? na : nb_nd;
+    const uint64_t *vp_val = is_a ? va : vb;
+    const uint64_t *c_val = is_a ? vb : va;
+    int64_t fv = is_a ? fa : fb, ov = is_a ? oa : ob;
+    int64_t fc = is_a ? fb : fa, oc = is_a ? ob : oa;
+    const brw_node *c_nd = is_a ? nb_nd : na;
+    brw_i128 cval = (brw_i128)oc + (brw_i128)fc * (brw_i128)(int64_t)c_nd->u.cst.bits;
+    /* Combine sel and c_val into a temporary mask only when c_val != NULL. */
+    if (!c_val) {
+        uint64_t cnt = 0;
+        brw_i128 sv = brw_bitplane_sum_masked(vp_nd, sel, vp_val, b0, nb, &cnt);
+        if (cnt_out) *cnt_out = cnt;
+        return cval * ((brw_i128)cnt * ov + (brw_i128)fv * sv);
+    }
+    brw_i128 total = 0;
+    uint64_t total_cnt = 0;
+    for (size_t off = 0; off < nb; off++) {
+        uint64_t m[BRW_BLOCK_WORDS];
+        size_t woff = off * BRW_BLOCK_WORDS;
+        for (int i = 0; i < BRW_BLOCK_WORDS; i++)
+            m[i] = (sel ? sel[woff + i] : ~UINT64_C(0)) & (vp_val ? vp_val[woff + i] : ~UINT64_C(0)) & c_val[woff + i];
+        uint64_t cnt = 0;
+        brw_i128 sv = brw_bitplane_sum_masked(vp_nd, m, NULL, b0 + off, 1, &cnt);
+        total_cnt += cnt;
+        total += cval * ((brw_i128)cnt * ov + (brw_i128)fv * sv);
+    }
+    if (cnt_out) *cnt_out = total_cnt;
+    return total;
+}
+
+void brw_bitplane_cmp_cols(const brw_node *na, const uint64_t *va, const brw_node *nb_nd, const uint64_t *vb,
+                           int op, const uint64_t *sel, size_t rows, uint64_t *out)
+{
+    size_t nblocks = brw_blocks(rows);
+    bool is_a = na->enc == BRW_ENC_BITPLANE, is_b = nb_nd->enc == BRW_ENC_BITPLANE;
+    for (size_t b = 0; b < nblocks; b++) {
+        size_t count = brw_block_len(rows, b), nw = brw_words(count);
+        size_t woff = b * BRW_BLOCK_WORDS;
+        uint64_t tail = vp_tail_mask(count);
+        uint64_t act[BRW_BLOCK_WORDS];
+        uint64_t any = 0;
+        for (size_t i = 0; i < nw; i++) {
+            uint64_t m = i + 1 < nw ? ~UINT64_C(0) : tail;
+            if (sel) m &= sel[woff + i];
+            if (va) m &= va[woff + i];
+            if (vb) m &= vb[woff + i];
+            act[i] = m;
+            any |= m;
+        }
+        if (!any) { memset(out + woff, 0, nw * 8); continue; }
+        if (is_a && is_b) {
+            vp_cmp_col_block(&na->u.vp, &nb_nd->u.vp, b, op, act, out + woff);
+            continue;
+        }
+        /* One side is BITPLANE, the other is CONST. */
+        const vp_col *vp = is_a ? &na->u.vp : &nb_nd->u.vp;
+        int64_t c = (int64_t)(is_a ? nb_nd->u.cst.bits : na->u.cst.bits);
+        int eff_op = is_a ? op : (op == BM_CMP_GT ? BM_CMP_LT : op == BM_CMP_GE ? BM_CMP_LE :
+                                  op == BM_CMP_LT ? BM_CMP_GT : op == BM_CMP_LE ? BM_CMP_GE : op);
+        uint64_t res[BRW_BLOCK_WORDS];
+        if (eff_op == BM_CMP_GT) {
+            if (c == INT64_MAX) memset(res, 0, nw * 8);
+            else vp_range_block(vp, b, c + 1, INT64_MAX, res);
+        } else if (eff_op == BM_CMP_GE) {
+            vp_range_block(vp, b, c, INT64_MAX, res);
+        } else if (eff_op == BM_CMP_LT) {
+            if (c == INT64_MIN) memset(res, 0, nw * 8);
+            else vp_range_block(vp, b, INT64_MIN, c - 1, res);
+        } else if (eff_op == BM_CMP_LE) {
+            vp_range_block(vp, b, INT64_MIN, c, res);
+        } else {
+            vp_range_block(vp, b, c, c, res);
+            if (eff_op == BM_CMP_NE) for (size_t i = 0; i < nw; i++) res[i] = ~res[i];
+        }
+        for (size_t i = 0; i < nw; i++) out[woff + i] = res[i] & act[i];
+    }
 }

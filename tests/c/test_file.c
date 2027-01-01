@@ -857,7 +857,7 @@ static void test_versions(void)
             if (text == BRW_TEXT_AUTO && i == 1) CHECK(zstd, "%s", is);
             /* Neither a version of the future nor two different ones. */
             for (uint32_t k = 0; k < 3; k++) {
-                uint32_t v[2] = { k == 0 ? 4 : k == 1 ? 3 - want : want, k == 0 ? 4 : k == 1 ? want : 0 };
+                uint32_t v[2] = { k == 0 ? VERSION + 1 : k == 1 ? 3 - want : want, k == 0 ? VERSION + 1 : k == 1 ? want : 0 };
                 memcpy(p + 4, &v[0], 4);
                 memcpy(p + size - 8, &v[1], 4);
                 store(p, size);
@@ -871,7 +871,7 @@ static void test_versions(void)
     for (int i = 0; i < 6; i++) {
         column two[2] = { random_column("u", "s", N, KIND_CONST, 0), random_column(NEW[i % 3], "new", N, KIND_SMALL, 0) };
         if (i < 3) memcpy(two[0].str, c[1].str, N * sizeof *two[0].str);       /* text for zstd, which alone needs version 2 */
-        write_file(two, 2, i < 3 ? N : 0, &(brw_write_opts){ .rg_rows = 1024, .max_depth = -1, .disable = NO_DICT_OR_FSST, .text = BRW_TEXT_SMALL }, false);
+        write_file(two, 2, i < 3 ? N : 0, &(brw_write_opts){ .rg_rows = 1024, .max_depth = -1, .disable = NO_DICT_OR_FSST | 1u << BRW_ENC_BITPLANE, .text = BRW_TEXT_SMALL }, false);
         check_file(two, 2, i < 3 ? N : 0, 1024, BRW_OPEN_VERIFY);
         size_t size;
         uint8_t *p = load(&size);

@@ -564,3 +564,8 @@ def sum(x) -> Agg: return _agg(_lib.AGG_SUM, "sum", x)
 def min(x) -> Agg: return _agg(_lib.AGG_MIN, "min", x)
 def max(x) -> Agg: return _agg(_lib.AGG_MAX, "max", x)
 def avg(x) -> Agg: return _agg(_lib.AGG_AVG, "avg", x)
+
+
+def median(x) -> Agg:
+    """The exact median of numeric `x`, without null, as float64 (scalar queries only)."""
+    return _agg(_lib.AGG_MEDIAN, "median", x)

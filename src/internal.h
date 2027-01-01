@@ -29,6 +29,7 @@
 #include "../include/barrow.h"
 #include "kernels/_bitmask.h"
 #include "kernels/_bitpacked.h"
+#include "kernels/_bitplane.h"
 #include "kernels/_bp256.h"
 #include "kernels/_decimal.h"
 #include "kernels/_dict_rle.h"
@@ -278,6 +279,7 @@ struct brw_node {
         struct { uint64_t bits; brw_sv sv; } cst;
         brw_narrow raw;                                   /* f64: width 8, base 0 */
         bp_col bp;
+        vp_col vp;
         dec_col dec;
         struct {
             uint32_t size;                                /* distinct values, 1..65,536 */
@@ -367,6 +369,16 @@ void brw_num_bounds(const brw_node *nd, size_t b0, size_t nb, int64_t *min, int6
 /* The bits of up to four values of block b, for a guess at the smallest and the largest one: both are among them, but
  * for a dictionary, runs or a sparse node of doubles with both signs. Returns how many, or 0 for raw doubles. */
 int brw_num_ends(const brw_node *nd, size_t b, uint64_t end[4]);
+
+/* Vertical bit-plane fast paths (node_num.c). Handle BRW_ENC_BITPLANE and SCALE(BITPLANE). */
+bool brw_node_is_bitplane(const brw_node *nd, const vp_col **vp_out, int64_t *base_out, uint64_t *factor_out);
+brw_i128 brw_bitplane_sum_masked(const brw_node *nd, const uint64_t *sel, const uint64_t *valid,
+                                 size_t b0, size_t nb, uint64_t *cnt_out);
+brw_i128 brw_bitplane_dot_masked(const brw_node *na, const uint64_t *va, int64_t fa, int64_t oa,
+                                 const brw_node *nb_nd, const uint64_t *vb, int64_t fb, int64_t ob,
+                                 bool same_col, const uint64_t *sel, size_t b0, size_t nb, uint64_t *cnt_out);
+void brw_bitplane_cmp_cols(const brw_node *na, const uint64_t *va, const brw_node *nb_nd, const uint64_t *vb,
+                           int op, const uint64_t *sel, size_t rows, uint64_t *out);
 
 /* Codes of a dictionary (the I64 node nd->kid[0]) as uint16. */
 void brw_codes_decode(const brw_node *codes, size_t b0, size_t nb, uint16_t *out);
@@ -564,7 +576,7 @@ int brw_filter_zone(const brw_filter *f, brw_fwork *w, uint32_t rg);
 /* The rows that satisfy test number `test`, for whole row groups, with `sel` as in brw_num_mask. Returns 0, or -1 on error. */
 typedef int brw_test_rows(void *ctx, int test, const uint64_t *sel, uint64_t *words);
 /* The core of such a function. `c` has the opened chunks of the columns of the test. */
-int brw_test_mask(const brw_filter *f, int test, uint32_t rg, const brw_chunk *const *c, const uint64_t *sel, uint64_t *words);
+int brw_test_mask(const brw_filter *f, int test, uint32_t rg, const brw_chunk *const *c, const uint64_t *sel, uint64_t *words, bool use_bitplane);
 /* All of it, with chunks that it opens, checks and gives back. `file` is that of the filter. */
 int brw_test_file(const brw_filter *f, int test, brw_file *file, uint32_t rg, const uint64_t *sel, uint64_t *words);
 /* How many rows of a row group satisfy the filter, and which, in whole blocks. `sel`: only these rows count, or all when it is NULL.
@@ -590,7 +602,7 @@ bool brw_ctest_alike(const brw_ctest *a, bool not_a, const brw_ctest *b, bool no
  * below, for each of them. Only while their expressions are still there. NULL when it is too much for one, or on another error. */
 const brw_ctest *brw_ctest_join(const brw_file *f, int op, const brw_ctest *const *t, const bool *invert, int n, brw_arena *a);
 /* As brw_test_mask. `invert`: the rows that satisfy the opposite. */
-int brw_ctest_mask(const brw_ctest *t, uint32_t rg, const brw_chunk *const *c, bool invert, const uint64_t *sel, uint64_t *words);
+int brw_ctest_mask(const brw_ctest *t, uint32_t rg, const brw_chunk *const *c, bool invert, const uint64_t *sel, uint64_t *words, bool use_bitplane);
 
 /* ---- node_num.c / util.c: bit helpers ---- */
 

@@ -136,7 +136,7 @@ static int test_rows(void *ctx, int test, const uint64_t *sel, uint64_t *out)
     const brw_chunk *c[BRW_TEST_COLS];
     int first = r->f->at[test], n = r->f->at[test + 1] - first;
     if (open_chunks(r->l, r->rg, r->use + first, n, c)) return -1;
-    int bad = brw_test_mask(r->f, test, r->rg, c, sel, out);
+    int bad = brw_test_mask(r->f, test, r->rg, c, sel, out, !(r->l->x->q->flags & BRW_Q_NO_BITPLANE));
     return chunks_done(r->l, r->rg, r->use + first, n, c, NULL, 0) || bad ? -1 : 0;
 }
 

@@ -19,11 +19,11 @@ from queries import QUERIES
 
 import barrow as bw
 
-SWITCHES = ["zonemap", "pushdown", "late", "dict_group"]
+SWITCHES = ["zonemap", "pushdown", "late", "dict_group", "bitplane"]
 VARIANTS = {
     "default": {},
     **{f"max_depth {d}": {"max_depth": d} for d in (0, 1, 3)},          # 2 is the default
-    **{f"no {e}": {"disable": [e]} for e in ("const", "bitpack", "decimal", "dict", "rle", "sparse", "fsst", "scale", "front")},
+    **{f"no {e}": {"disable": [e]} for e in ("const", "bitpack", "bitplane", "decimal", "dict", "rle", "sparse", "fsst", "scale", "front")},
     **{f"text {t}": {"text": t} for t in ("auto", "small")},            # "fast" is the default
     **{f"rows {n:,}": {"rg_rows": n} for n in (65_536, 262_144, 1_048_576)},      # 131,072 is the default
 }

@@ -116,7 +116,7 @@ typedef struct {
 } x_input;
 
 /* What is kept for each group. Several aggregates may use one slot. */
-enum { S_ROWS, S_COUNT, S_SUM64, S_SUM128, S_SUMF, S_MIN, S_MAX, S_MINS, S_MAXS, S_DISTINCT };
+enum { S_ROWS, S_COUNT, S_SUM64, S_SUM128, S_SUMF, S_MIN, S_MAX, S_MINS, S_MAXS, S_DISTINCT, S_MEDIAN };
 typedef struct {
     uint8_t op;
     uint8_t size;               /* 8 or 16 bytes */
@@ -211,6 +211,19 @@ typedef struct {
     bool all, known;
 } x_pre;
 
+typedef struct {
+    int input;                  /* index in x->input */
+    int slot;                   /* slot index (S_MEDIAN) */
+    int agg;                    /* index in x->agg */
+    bool fast;                  /* non-calc non-joined I64 non-staged !NO_BITPLANE */
+    /* Per-RG state for fast path (length x->nrgs) */
+    uint64_t **mask;            /* NULL if all rows of RG passed, else copied filter mask */
+    uint64_t *cnt;              /* surviving non-null count in RG */
+    /* Per-worker buffers for fallback path (length x->nworkers) */
+    uint64_t **vals;
+    size_t *len, *cap;
+} x_median;
+
 typedef struct x_worker x_worker;
 typedef struct x_pairs x_pairs;
 
@@ -240,6 +253,8 @@ typedef struct {
     int nslots;                 /* behind them are those of count(distinct), which are known after the merge */
     bool count_rows;            /* slot 0 is S_ROWS */
     x_agg *agg;
+    x_median *med;
+    int nmed;
     x_key *key;                 /* and behind them the columns whose different values are counted, which are read
                                  * in the same way. Numbers have tokens of their own there */
     int nkeys, ndistinct, naggs;
@@ -646,6 +661,9 @@ int brw_x_update(x_worker *w, const x_vec *v, const uint32_t *gid);
 int brw_x_tidy(x_worker *w, uint64_t least);
 /* A row group without keys. */
 int brw_x_scalar(x_worker *w);
+int brw_x_median_init(x_query *x);
+int brw_x_median_finish(x_query *x);
+void brw_x_median_free(x_query *x);
 
 /* ---- exec_group.c ---- */
 

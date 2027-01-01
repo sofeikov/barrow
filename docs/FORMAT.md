@@ -34,9 +34,10 @@ The version of a new file is the lowest one that has all it needs. It never gets
 
 | Version | The file has |
 |---|---|
+| 4 | a BITPLANE node |
 | 3 | a column of decimals or of the type null |
 | 2 | a ZSTD node |
-| 1 | neither |
+| 1 | none of the above |
 
 It is the same in the head and in the tail. Everything else is equal in all versions. So an old reader says that a file is too new for it, instead of that it is damaged. And a new file that needs nothing new stays readable for it.
 
@@ -212,7 +213,7 @@ Symbols are distinct. At each position the encoder must take the longest symbol 
 
 ### SCALE (9), class I64
 
-Integers with a common divisor. Body: int64 base, uint64 factor, at least 2. Kid 0 holds the quotients and is a RAW or BITPACK node. A value is `base + factor * quotient`. No quotient is negative, and no value wraps around. Example: timestamps in milliseconds that all fall on full seconds have the factor 1,000 and take 10 bits less each. A comparison divides its constants once, and then runs on the packed quotients.
+Integers with a common divisor. Body: int64 base, uint64 factor, at least 2. Kid 0 holds the quotients and is a RAW, BITPACK or BITPLANE node. A value is `base + factor * quotient`. No quotient is negative, and no value wraps around. Example: timestamps in milliseconds that all fall on full seconds have the factor 1,000 and take 10 bits less each. A comparison divides its constants once, and then runs on the packed quotients.
 
 ### ZSTD (11), class STR
 
@@ -235,5 +236,21 @@ Each frame is one zstd frame without a dictionary, and its header states the siz
 The writer ends a frame with the first block of 1,024 strings that brings it above 256 KB. If the frame would then have more than 512 KB, it ends with the first string that brings it above 256 KB instead. A rest below 128 KB joins the frame before. Example: a block of web pages with 5 KB each is cut into about 20 frames. As kid 1 of a DICT, the node has frames of twice this size, or a single one with `text="small"`: a reader needs all entries when it opens the chunk. Readers do not rely on any of this.
 
 Equal strings do not have equal compressed bytes here. For `=` and `IN`, a reader first compares the lengths, which the offsets give, and decompresses a frame only when a length in it matches.
+
+### BITPLANE (12), class I64
+
+Vertical bit-planes for blocks of 1,024 rows (`src/kernels/_bitplane.h`). Each block stores non-negative residuals `x - min[b]` transposed into `widths[b]` contiguous planes, MSB-first (`p = 0` is bit `widths[b] - 1`).
+
+Flags: bit 0 (`VP_FLAG_TAGS = 1`) says the node stores per-plane tags; all other bits must be 0.
+
+| Part | Present | Content |
+|---|---|---|
+| widths | always | `B` bytes (`0` to `64`), padded |
+| mins | always | narrow array of `B` int64 values |
+| spans | always | narrow array of `B` int64 values: `(uint64_t)max[b] - (uint64_t)min[b]` |
+| tags | flag 1 | `sum_b ceil(widths[b] / 4)` bytes, padded |
+| payload | always | block after block, raw planes MSB-first (`ceil(count_b / 64) * 8` bytes each) |
+
+When flag 1 is set, each block stores four 2-bit tags per byte (LSB-first): `0` means all bits in the plane are 0 (no payload bytes), `1` means all bits are 1 (no payload bytes), `2` means a raw plane follows in the payload, and `3` is invalid. Unused high bits in a block's final tag byte must be 0. In the final block when `count_b` is not a multiple of 64, unused high bits in the last word of every raw plane must be 0. A reader checks `widths[b] <= 64`, `max[b] >= mins[b]`, `spans[b] <= mask(widths[b])`, valid tags, exact payload length, and zero tail bits.
 
 The encoding number 10 is not a node. It names the shared prefixes in the option that forbids encodings.

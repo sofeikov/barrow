@@ -76,7 +76,8 @@ enum {
     BRW_ENC_SCALE = 9,    /* i64: base + factor * the values of kid 0, which is RAW or BITPACK */
     BRW_ENC_FRONT = 10,   /* not a node: the shared prefixes in a DICT of strings, for `disable` */
     BRW_ENC_ZSTD = 11,    /* strings: frames of zstd, kid 0: n + 1 offsets into the text */
-    BRW_ENC_COUNT = 12
+    BRW_ENC_BITPLANE = 12,/* i64 only: vertical bit-planes with optional plane tags (_bitplane.h) */
+    BRW_ENC_COUNT = 13
 };
 
 /* ---- writing ---- */
@@ -288,7 +289,8 @@ int64_t brw_top(brw_file *f, const brw_pred *preds, int32_t npreds, const brw_or
 
 enum {
     BRW_AGG_COUNT_STAR = 0, BRW_AGG_COUNT = 1, BRW_AGG_SUM = 2, BRW_AGG_MIN = 3, BRW_AGG_MAX = 4, BRW_AGG_AVG = 5,
-    BRW_AGG_COUNT_DISTINCT = 6    /* how many different values a column has, without null. 0 and -0 are one, and all NaNs are one */
+    BRW_AGG_COUNT_DISTINCT = 6,   /* how many different values a column has, without null. 0 and -0 are one, and all NaNs are one */
+    BRW_AGG_MEDIAN = 7            /* exact median of a numeric column, without null, as float64 (scalar queries) */
 };
 
 /* An aggregate or a group key reads one column, or a value that is calculated for each row: an expression in
@@ -401,6 +403,7 @@ typedef struct {
 #define BRW_Q_NO_PUSHDOWN 2   /* decode a column before comparing it */
 #define BRW_Q_NO_LATE 4       /* decode every needed column for all rows before filtering */
 #define BRW_Q_NO_DICT_GROUP 8 /* hash decoded values instead of using dictionary codes as groups */
+#define BRW_Q_NO_BITPLANE 16  /* do not use vertical bit-plane fast paths for SUM, dot products, MEDIAN, TOP-K, or a < b */
 
 /* SELECT keys, aggs FROM file [JOIN ...] WHERE preds AND where GROUP BY keys ORDER BY order LIMIT limit.
  *
