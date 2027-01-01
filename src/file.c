@@ -888,6 +888,11 @@ static int compile_str(brw_cpred *p, const brw_pred *in, brw_arena *a)
         p->invert = in->op == BRW_OP_NOT_CONTAINS;
         if (s[0].len == 0) pred_all(p, !p->invert);
         break;
+    case BRW_OP_LIKE:
+    case BRW_OP_NOT_LIKE:
+        p->op1 = BRW_OP_LIKE;
+        p->invert = in->op == BRW_OP_NOT_LIKE;
+        break;
     default: break;
     }
     return 0;
@@ -905,13 +910,16 @@ int brw_pred_compile(const brw_file *f, const brw_pred *in, brw_fpred *out, brw_
     brw_cpred *p = &out->p;
     p->dom = c->cls == BRW_CLS_STR ? BRW_DOM_STR : c->cls == BRW_CLS_F64 ? BRW_DOM_F64
            : c->xform == BRW_XF_F32 ? BRW_DOM_F32 : BRW_DOM_I64;
+    p->is_utf8 = c->is_utf8;
+    p->no_fsst_search = 0;
     if (in->op == BRW_OP_IS_NULL || in->op == BRW_OP_NOT_NULL) {
         pred_all(p, in->op == BRW_OP_NOT_NULL);
         return 0;
     }
-    if (in->op < 0 || in->op > BRW_OP_NOT_NULL) return brw_fail("column '%s': unknown operation %d", c->name, in->op);
+    if (in->op < 0 || (in->op > BRW_OP_NOT_NULL && in->op != BRW_OP_LIKE && in->op != BRW_OP_NOT_LIKE))
+        return brw_fail("column '%s': unknown operation %d", c->name, in->op);
     if (in->op >= BRW_OP_PREFIX && p->dom != BRW_DOM_STR)
-        return brw_fail("column '%s': PREFIX and CONTAINS need strings, its type is '%s'", c->name, c->format);
+        return brw_fail("column '%s': PREFIX, CONTAINS and LIKE need strings, its type is '%s'", c->name, c->format);
     if (in->op == BRW_OP_IN ? in->nvals < 0 : in->nvals != (in->op == BRW_OP_BETWEEN ? 2 : 1))
         return brw_fail("column '%s': %d constants do not fit operation %d", c->name, in->nvals, in->op);
     const void *given = p->dom == BRW_DOM_STR ? (const void *)in->str : p->dom == BRW_DOM_I64 ? (const void *)in->i64 : in->f64;
@@ -1005,7 +1013,7 @@ static int zone_str(const brw_cpred *p, uint64_t mn, uint64_t mx)
         return 0;
     }
     const brw_sv *s = p->str;
-    if (p->op1 == BRW_OP_CONTAINS) return 1;
+    if (p->op1 == BRW_OP_CONTAINS || p->op1 == BRW_OP_LIKE) return 1;
     if (p->op1 == BRW_OP_BETWEEN) {
         int a = zone_str_cmp(BRW_OP_GE, &s[0], mn, mx), b = zone_str_cmp(BRW_OP_LE, &s[1], mn, mx);
         return a < b ? a : b;

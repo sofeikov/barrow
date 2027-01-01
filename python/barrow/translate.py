@@ -394,7 +394,7 @@ class _Query:
             return found.to_arrow_table()
 
 
-_KEPT = {_lib.OP_CONTAINS, _lib.OP_NOT_CONTAINS, _lib.OP_PREFIX, _lib.OP_NOT}       # the last one stands for > on floats, see _compare
+_KEPT = {_lib.OP_CONTAINS, _lib.OP_NOT_CONTAINS, _lib.OP_PREFIX, _lib.OP_LIKE, _lib.OP_NOT_LIKE, _lib.OP_NOT}       # the last one stands for > on floats, see _compare
 
 
 # ---- expressions ----
@@ -705,6 +705,10 @@ def _condition(e) -> tuple[Any, Condition]:
         return x.side, _compare(x, op, value)
     if op in ("contains", "prefix", "starts_with") and x.type == "VARCHAR":
         return x.side, c.contains(value) if op == "contains" else c.startswith(value)
+    if op == "~~" and x.type == "VARCHAR":
+        return x.side, c.like(value)
+    if op == "suffix" and x.type == "VARCHAR" and "%" not in value and "_" not in value:
+        return x.side, c.like("%" + value)
     raise Unknown(_shown(op))
 
 

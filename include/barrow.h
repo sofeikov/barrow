@@ -203,7 +203,9 @@ enum {
     /* These join conditions, and use only `op` and `nvals`. */
     BRW_OP_AND = 13,         /* the `nvals` conditions before it all hold */
     BRW_OP_OR = 14,          /* one or more of them hold */
-    BRW_OP_NOT = 15          /* the one before it does not hold; `nvals` is 1 */
+    BRW_OP_NOT = 15,         /* the one before it does not hold; `nvals` is 1 */
+    BRW_OP_LIKE = 16,        /* strings: SQL LIKE pattern v[0] (% and _; _ is one code point in utf8) */
+    BRW_OP_NOT_LIKE = 17
 };
 
 typedef struct {
@@ -379,6 +381,7 @@ typedef struct {
 #define BRW_Q_NO_PUSHDOWN 2   /* decode a column before comparing it */
 #define BRW_Q_NO_LATE 4       /* decode every needed column for all rows before filtering */
 #define BRW_Q_NO_DICT_GROUP 8 /* hash decoded values instead of using dictionary codes as groups */
+#define BRW_Q_NO_FSST_SEARCH 16 /* decode FSST strings before CONTAINS, PREFIX, and LIKE */
 
 /* SELECT keys, aggs FROM file [JOIN ...] WHERE preds GROUP BY keys ORDER BY order LIMIT limit.
  *

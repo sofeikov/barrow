@@ -122,6 +122,12 @@ int brw_x_test_rows(x_worker *w, const brw_filter *f, const int *test_col, int t
     const brw_chunk *c = brw_x_chunk(w, test_col[test]);
     if (!c) return -1;
     if (w->x->q->flags & BRW_Q_NO_PUSHDOWN) return mask_decoded(w, c, p, sel, out);
+    if (w->x->q->flags & BRW_Q_NO_FSST_SEARCH) {
+        brw_fpred local = *p;
+        local.p.no_fsst_search = 1;
+        brw_chunk_mask(c, &local, 0, w->blocks, sel, out);
+        return 0;
+    }
     brw_chunk_mask(c, p, 0, w->blocks, sel, out);
     return 0;
 }
