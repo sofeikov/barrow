@@ -32,6 +32,7 @@ int brw_x_use_column(x_query *x, int32_t table, int32_t col, const char *what)
     int j = table ? find_joined(x, table, col) : -1;            /* add_joined has checked them all */
     if (!table && check_column(x->f, col, what)) return -1;
     for (int c = 0; c < x->ncols; c++) if (!x->col[c].calc && x->col[c].joined == j + 1 && x->col[c].col == (uint32_t)col) return c;
+    if (x->ncols == x->most_cols) return brw_fail("a query that reads more columns than were counted");
     x_col *c = &x->col[x->ncols];
     c->col = (uint32_t)col;
     c->joined = j + 1;
@@ -500,8 +501,10 @@ static int compile(x_query *x)
     for (int i = 0; i < q->naggs; i++) brw_x_count_steps(q->aggs[i].expr, q->aggs[i].nexpr, &most, &conds);
     for (int i = 0; i < q->nkeys; i++) brw_x_count_steps(q->keys[i].expr, q->keys[i].nexpr, &most, &conds);
     brw_x_count_steps(q->where, q->nwhere, &most, &conds);
-    for (int i = 0; i < q->njoins; i++) most += 1 + 4 * (size_t)q->joins[i].nmore;
+    /* A pair of a join on several has two columns, and the comparison of these. */
+    for (int i = 0; i < q->njoins; i++) most += 1 + (q->joins[i].nmore ? 3 * ((size_t)q->joins[i].nmore + 1) : 0);
     x->col = brw_alloc(&x->arena, most * sizeof *x->col);
+    x->most_cols = (int)most;
     x->cond = brw_alloc(&x->arena, (size_t)conds * sizeof *x->cond);
     x->key = brw_alloc(&x->arena, ((size_t)q->nkeys + (size_t)q->naggs) * sizeof *x->key);
     if (!x->col || !x->cond || !x->key) return -1;

@@ -44,9 +44,8 @@ _MOST_SORTED = 100_000
 # when that is more. If a condition leaves at most a quarter of the queried rows, barrow needs only a part of the other table, and it may have
 # as many as the first number. DuckDB is faster with more.
 _MOST_JOINED, _MOST_LARGER = 4_000_000, 1_000_000
-# A join on several columns may have to compare some of them for each match of the others. DuckDB is faster with more matches for each row than
-# this, and with more in all than the second number.
-_MOST_MATCHES, _MOST_COMPARED = 10, 4_000_000
+# When equal columns go round in a circle of tables, some of them are only compared for each match of the others. This many take about a second.
+_MOST_COMPARED = 1_000_000_000
 # Values that a calculated one is compared with, as in length(x) IN (3, 5, 9). DuckDB has a hash table for more of them. And conditions of one
 # CASE on values that are calculated from text: barrow reads the text again for each.
 _MOST_COMPARISONS, _MOST_CASES = 10, 2
@@ -387,7 +386,9 @@ class _Query:
         runs = self.on.runs(self.threads)
         try:
             for name, x in self.tables.items():
-                runs.register(name, Dataset(x.file, hints[name], threads=self.threads) if name in hints else x)
+                if name in hints:               # of the condition that `x` has already, `hints` may have only a part
+                    x = Dataset(x.file, hints[name] if x.where is None else x.where & hints[name], threads=self.threads)
+                runs.register(name, x)
             yield runs.sql(self.text)
         finally:
             for name in self.tables:
@@ -721,6 +722,8 @@ def _comparison(op: str, args: list) -> Condition:
         x = _calculated(args[0])
         if not isinstance(x, Expr):
             raise Unknown("a constant condition")
+        if any(step == _lib.X_IF for step, _ in x.steps) and expr._may_fail(x.steps):       # it would have the value several times
+            raise Unknown("IS NULL of a CASE with arithmetic")
         return x.is_null() if op == "OPERATOR_IS_NULL" else x.not_null()
     if op == "COMPARE_IN":
         if len(args) - 1 > _MOST_COMPARISONS and _column(args[0]) is None:
@@ -1539,8 +1542,8 @@ def _choose_keys(r: Rows, files: dict[int, File], fact: int) -> None:
         edges.append(edge)
         joined.add(edge.b)
         most *= matches
-    if most > _MOST_MATCHES and most * files[fact].num_rows > _MOST_COMPARED:
-        raise Unknown("a join on several columns, of which none has many different values")
+    if most * files[fact].num_rows > _MOST_COMPARED:
+        raise Unknown("equal columns that go round in a circle of tables, and have few different values")
     used = {frozenset((e.a, e.b)) for e in edges}
     r.checks = [c for c in r.checks if c not in equal] + [Call("=", "BOOLEAN", [a, b]) for (x, y), p in pairs.items() if x < y and {x, y} not in used for a, b in p]
     r.edges = edges
@@ -1554,7 +1557,7 @@ def _equal_columns(e) -> tuple[Ref, Ref] | None:
 
 def _matches(file: File, pairs: list[tuple[Ref, Ref]]) -> tuple[float, Edge]:
     """About how many rows of `file` there are for one key, and the edge with these pairs."""
-    keys = math.prod(_different(file, b.name) for _, b in pairs)
+    keys = math.prod(_different(file, b.name, as_key=True) for _, b in pairs)
     return file.num_rows / max(1, min(file.num_rows, keys)), Edge("inner", pairs)
 
 
@@ -1594,15 +1597,18 @@ def _in_row_group(file: File, name: str, rg: int) -> tuple[float, int]:
     return 1 if const else int(count) + 1 if count else 2 ** int(bits) if bits else blocks * 2 ** float(width) if width else math.inf, int(scale or 1)
 
 
-def _different(file: File, name: str) -> float:
-    """The same for the whole file. There can be no more values than numbers between the smallest and the largest, which the zone maps tell."""
+def _different(file: File, name: str, as_key: bool = False) -> float:
+    """The same for the whole file. There can be no more values than numbers between the smallest and the largest, which the zone maps tell.
+    `as_key`: it should rather be too small than too large."""
     sample = _sample(file)
     found = [_in_row_group(file, name, rg) for rg, _ in sample]
     if not found:
         return 0
     several = sum(n for n, _ in found) / sum(rows for _, rows in sample) * file.num_rows            # values that several row groups have count for each of them
+    if as_key and all(4 * n < rows for (n, _), (_, rows) in zip(found, sample)):         # values that come often in one row group are mostly in the others as well
+        several = max(n for n, _ in found)
     t = file.schema.field(name).type
-    if several > 256 and (pa.types.is_integer(t) or pa.types.is_temporal(t)):
+    if several > (2 if as_key else 256) and (pa.types.is_integer(t) or pa.types.is_temporal(t)):
         low, high = (c[0] for c in file.query([expr.min(name), expr.max(name)]).columns)
         if low.is_valid:
             low, high = (x.as_py() if pa.types.is_integer(t) else x.value for x in (low, high))

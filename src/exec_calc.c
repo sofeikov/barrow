@@ -543,6 +543,7 @@ static int add_column(planner *p, int last)
     c->max = (int64_t)p->is[last].max;
     for (int k = 0; k < x->ncols; k++) if (x->col[k].calc && same_steps(x->col[k].calc, c)) return k;
     for (int i = 0; i < c->n; i++) if ((c->step[i].op == BRW_X_BYTES || c->step[i].op == BRW_X_CHARS) && c->step[i].col >= 0) c->step[i].table = x->ntables++;
+    if (x->ncols == x->most_cols) return brw_fail("a query that calculates more values than were counted");
     x->col[x->ncols] = col;
     return x->ncols++;
 }

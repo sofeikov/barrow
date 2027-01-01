@@ -70,7 +70,7 @@ static int read_part(parser *p, int above, bool not, int depth)
 
 #define MOST_JOINED 16          /* comparisons in one. Each of them needs some memory while it runs */
 
-/* Comparisons of the same columns that are parts of one AND or OR become one test. Example: length(t) = 3 or length(t) > 9 reads t once. */
+/* Comparisons of the same columns that are parts of one AND or OR may become one test. Example: length(t) = 3 or length(t) > 9 reads t once. */
 static int join_comparisons(brw_filter *f, brw_arena *a)
 {
     bool any = false;
@@ -83,7 +83,7 @@ static int join_comparisons(brw_filter *f, brw_arena *a)
             int part[MOST_JOINED], n = 1;
             for (int o = f->node[k].next; o >= 0 && n < MOST_JOINED; o = f->node[o].next) {
                 const brw_fpred *q = f->node[o].kind == TEST ? &f->test[f->node[o].test] : NULL;
-                if (!q || !q->calc || !brw_ctest_alike(p->calc, q->calc)) continue;
+                if (!q || !q->calc || !brw_ctest_alike(p->calc, p->p.invert, q->calc, q->p.invert, f->node[i].kind)) continue;
                 t[n] = q->calc;
                 invert[n] = q->p.invert;
                 part[n++] = o;

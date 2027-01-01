@@ -224,7 +224,7 @@ typedef struct {
     uint64_t rows;              /* in these */
 
     x_col *col;
-    int ncols;
+    int ncols, most_cols;       /* and for how many there is room */
     brw_filter filter;
     int *test_col;              /* index of an x_col for each column of its tests: filter.col */
     x_cond *cond;

@@ -873,7 +873,7 @@ static int look_at_facts(loader *l)
         free(s.seen[i]);
     }
     if (atomic_load(&x->failed)) return brw_fail("%s", x->error);
-    if (l->left->cls != BRW_CLS_I64) return 0;
+    if (text_key(l->d)) return 0;
     l->bounded = true;
     l->min = INT64_MAX;
     l->max = INT64_MIN;

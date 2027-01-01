@@ -14,7 +14,9 @@ struct brw_ctest {
     int *place, ncols;          /* and the x_col of each */
     double cost;
     int nulls;
-    bool checked;               /* some step may give a number that does not fit, which is an error */
+    bool alone;                 /* it cannot become a part of a larger one: see brw_ctest_alike */
+    bool text;                  /* it reads a string */
+    int way;                    /* BRW_OP_GT to BRW_OP_NE */
     const brw_expr *expr;       /* as it was given, while the filter is compiled */
     int nexpr;
 };
@@ -70,6 +72,7 @@ static int compile(brw_ctest *t, const brw_file *f, const brw_expr *e, int32_t n
     brw_x_count_steps(e, n, &most, &conds);
     x->col = brw_alloc(&x->arena, most * sizeof *x->col);
     x->cond = brw_alloc(&x->arena, (size_t)conds * sizeof *x->cond);
+    x->most_cols = (int)most;
     x->rgs = brw_alloc_raw(&x->arena, brw_num_rgs(f) * sizeof *x->rgs);
     if (!q || !x->col || !x->cond || !x->rgs || brw_filter_compile(&x->filter, f, NULL, 0, &x->arena)) return -1;
     *q = (brw_query){ .file = (brw_file *)f, .nthreads = 1 };
@@ -86,14 +89,18 @@ static int compile(brw_ctest *t, const brw_file *f, const brw_expr *e, int32_t n
     if (!t->col || !t->place) return -1;
     t->expr = e;
     t->nexpr = n;
+    t->way = e[n - 1].col;
     t->cost = 4 * n;
+    for (int i = 0; i < n; i++) for (int k = 0; e[i].op == BRW_X_IF && k < e[i].npreds; k++) t->alone |= e[i].preds[k].op == BRW_OP_TRUE;
     for (int c = 0; c < x->ncols; c++) {
         const x_calc *k = x->col[c].calc;
-        for (int i = 0; k && i < k->n; i++) t->checked |= k->step[i].check;
+        for (int i = 0; k && i < k->n; i++) t->alone |= k->step[i].check;
         if (k) continue;
         t->col[t->ncols] = x->col[c].col;
         t->place[t->ncols++] = c;
-        if (x->col[c].type->cls == BRW_CLS_STR) t->cost += 50;
+        if (x->col[c].type->cls != BRW_CLS_STR) continue;
+        t->cost += 50;
+        t->text = true;
     }
     return t->ncols <= BRW_TEST_COLS ? 0 : brw_fail("a condition that reads %d columns; there can be %d", t->ncols, BRW_TEST_COLS);
 }
@@ -112,9 +119,14 @@ static brw_ctest *make(const brw_file *f, const brw_expr *e, int n, brw_arena *a
 
 const brw_ctest *brw_ctest_compile(const brw_file *f, const brw_expr *e, int32_t n, brw_arena *a) { return check_steps(e, n) ? NULL : make(f, e, n, a); }
 
-bool brw_ctest_alike(const brw_ctest *a, const brw_ctest *b)
+bool brw_ctest_alike(const brw_ctest *a, bool not_a, const brw_ctest *b, bool not_b, int op)
 {
-    bool same = !a->checked && !b->checked && a->ncols == b->ncols;
+    if (a->alone || b->alone || a->ncols != b->ncols) return false;
+    /* One after the other, each test has only the rows that the ones before it leave open. With x = 3 or x = 5, or with x <> 3 and x <> 5,
+     * these are nearly all. With other tests of numbers they may be few, and then it is quicker to read the numbers again. */
+    int few = op == BRW_OP_OR ? BRW_OP_EQ : BRW_OP_NE, other = op == BRW_OP_OR ? BRW_OP_NE : BRW_OP_EQ;
+    if (!a->text && ((not_a ? other : few) != a->way || (not_b ? other : few) != b->way)) return false;
+    bool same = true;
     for (int i = 0; same && i < a->ncols; i++) {
         same = false;
         for (int k = 0; k < b->ncols; k++) same |= a->col[i] == b->col[k];

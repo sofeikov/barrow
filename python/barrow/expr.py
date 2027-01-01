@@ -128,10 +128,13 @@ class Expr:
 
     def is_null(self) -> "Condition":
         """Whether x has no value. When it has an error, such as a number beyond int64, the query has it too."""
-        there = self._itself()
-        if any(op in (_lib.X_IF, _lib.X_NULL) for op, _ in self.steps):
-            return when(there, 1).otherwise(0) == 0
-        return any_of([*(Condition(((name, _lib.OP_IS_NULL, ()),)) for name in dict.fromkeys(x for op, x in self.steps if op == _lib.X_COL)), ~there])
+        steps = self.steps
+        if any(op in (_lib.X_IF, _lib.X_NULL) for op, _ in steps):
+            nulls = _nulls(steps)
+            found = [Expr(nulls) > 0] if nulls else []
+        else:
+            found = [Condition(((name, _lib.OP_IS_NULL, ()),)) for name in dict.fromkeys(x for op, x in steps if op == _lib.X_COL)]
+        return any_of(found if found and not _may_fail(steps) else [*found, ~self._itself()])
 
     def not_null(self) -> "Condition":
         return ~self.is_null()
@@ -139,6 +142,30 @@ class Expr:
     def _itself(self) -> "Condition":
         """True for each value, also for NaN, and null for null."""
         return compared(_lib.OP_EQ, self, self, nan_is_largest=True)
+
+
+def _may_fail(steps) -> bool:
+    """Whether the value may be a number that does not fit."""
+    return any(op in (_lib.X_ADD, _lib.X_SUB, _lib.X_MUL) or op == "cast" and x.kind == "int" for op, x in steps)
+
+
+def _nulls(steps) -> tuple:
+    """The steps of a number that is 0 where the value is there, and larger where it is null. Empty when it is always there. Each condition
+    of `when` is in it once, so it is no longer than the value."""
+    stack: list[tuple] = []
+    for op, x in steps:
+        if op == _lib.X_COL:
+            stack.append(when(Condition(((x, _lib.OP_IS_NULL, ()),)), 1).otherwise(0).steps)
+        elif op in (_lib.X_CONST, _lib.X_NULL):
+            stack.append(((_lib.X_CONST, 1),) if op == _lib.X_NULL else ())
+        elif op in (_lib.X_ADD, _lib.X_SUB, _lib.X_MUL, _lib.X_DIV, _lib.X_IF):
+            b, a = stack.pop(), stack.pop()
+            if op != _lib.X_IF:
+                stack.append((*a, *b, (_lib.X_ADD, None)) if a and b else a or b)
+            else:
+                none = ((_lib.X_CONST, 0),)
+                stack.append((*(a or none), *(b or none), (op, x)) if a or b else ())
+    return stack[0]
 
 
 def _divisor(n) -> int:

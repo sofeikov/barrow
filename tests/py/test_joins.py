@@ -418,11 +418,11 @@ def test_the_best_columns_are_the_key(tmp_path, monkeypatch):
             text = f"SELECT count(*) FROM {', '.join(tables)} WHERE {' AND '.join(where)}"
             assert sorted(joined_on(text, files)) == [[("customer", "id")], [("shop", "id")]]
             assert bw.sql(text, files).to_pylist() == [{"count_star()": sum(i % n % 7 == i % 500 % 7 for i in range(3 * n))}]
-    # a few years and countries for 5,000 rows: each row would meet hundreds of them, and DuckDB gets it if that is much work
+    # a few years and countries for 5,000 rows: each row would meet hundreds of them, and DuckDB gets it if that is very much work
     text = "SELECT count(*) FROM sales s, cities c, customers o WHERE s.year = c.year AND c.country = o.country AND o.id = s.customer"
     assert bw.explain(text, files).startswith("barrow")
     monkeypatch.setattr("barrow.translate._MOST_COMPARED", 100_000)
-    assert "none has many different values" in bw.explain(text, files)
+    assert "circle of tables, and have few different values" in bw.explain(text, files)
     for f in files.values():
         f.close()
 
@@ -447,6 +447,19 @@ def test_a_key_of_several_columns_in_any_order(tmp_path):
                     j = bw.Join(g, on)
                     got = f.query([bw.count(), bw.sum(col("x") + j["x"])], join=j, threads=threads)
                     assert [tuple(got.to_pylist()[0].values())] == want, on
+
+
+def test_many_joins_on_several_columns(tmp_path):
+    """Each of them reads two columns on both sides, and compares them."""
+    n, most = 1000, 12
+    bw.write_table(pa.table({f"{c}{j}": [f"n{(i + j) % 7}" for i in range(n)] if c == "name" else [(i + j) % 5 for i in range(n)] for c in ("name", "year") for j in range(most)} | {"v": range(n)}), tmp_path / "f.brw")
+    bw.write_table(pa.table({"name": [f"n{i % 7}" for i in range(35)], "year": [i % 5 for i in range(35)], "w": range(35)}), tmp_path / "d.brw")
+    with bw.open(tmp_path / "f.brw") as f, bw.open(tmp_path / "d.brw") as d:
+        for joins in (2, 3, 6, most):
+            js = [bw.Join(d, [(f"name{j}", "name"), (f"year{j}", "year")]) for j in range(joins)]
+            got = f.query([bw.count(), bw.sum(js[0]["w"] + js[-1]["w"])], group_by=["name0", js[1]["year"]], join=js)
+            assert got.num_rows == 35 and sum(got["count"].to_pylist()) == n
+            assert sum(got.column(3).to_pylist()) == sum(i % 35 + (i + joins - 1) % 35 for i in range(n))
 
 
 # ---- cases with a name ----

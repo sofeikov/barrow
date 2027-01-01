@@ -950,6 +950,26 @@ def test_hints_that_the_engine_refuses(tmp_path):
             data.agree(text)
 
 
+def test_hints_and_the_condition_of_a_dataset(both):
+    """barrow tests the condition of the query, and that of the dataset stays, also when it is calculated."""
+    d = bw.dataset(both.files["trips"], col("k") * 2 > 7)
+    for test in ("name LIKE '%a%'", "k + 0 < 30 AND name LIKE '%a%'"):
+        got = bw.sql(f"SELECT upper(g) AS u, k FROM trips WHERE {test}", trips=d)
+        want = both.con.sql(f"SELECT upper(g) AS u, k FROM trips WHERE {test} AND k * 2 > 7").fetchall()
+        assert sorted(got["k"].to_pylist()) == sorted(k for _, k in want) and len(want) > 0
+
+
+def test_nulls_of_a_case(both):
+    """A CASE in a CASE has the inner one once, and so the query stays small."""
+    e = "s"
+    for _ in range(16):
+        e = f"CASE WHEN ({e}) IS NULL THEN k ELSE s END"
+    for test, way in ((f"({e}) IS NULL", "barrow"), ("(CASE WHEN k > 3 THEN s + 1 END) IS NULL", "duckdb"), ("length(name) IS NULL", "barrow"), ("(CASE WHEN k > 3 THEN name END) IS NOT NULL", "barrow"), ("(k > s) IS NULL", "barrow"), ("s + k IS NOT NULL", "barrow")):
+        text = f"SELECT count(*) FROM trips WHERE {test}"
+        both.agree(text)
+        assert both.way(text) == way, bw.explain(text, both.files)
+
+
 def test_many_constants(both):
     """A calculated value is compared with each of them, and DuckDB has a hash table."""
     few, many = ", ".join(map(str, range(5))), ", ".join(map(str, range(400)))

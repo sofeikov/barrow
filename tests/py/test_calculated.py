@@ -190,9 +190,16 @@ def test_comparisons_of_the_same_columns(data):
         for threads in (0, 1):
             assert f.scan("id", where, threads=threads).to_arrow()["id"].to_pylist() == want, sql
         assert f.query(bw.sum(when(where, 1).otherwise(0))).column(0).to_pylist() == [len(want)], sql
-    # a number that does not fit is an error, whatever the other parts say of the row
-    with pytest.raises(bw.BarrowError, match="more than int64"):
-        f.query(bw.count(), (col("big") * 4 > 0) | (col("big") * 5 > 0))
+    # a test that may fail sees only the rows that the others leave, also when it is inside of a `when`
+    big = col("big")
+    for part in (big * 2**40 > 0, when(big * 2**40 > 0, 1).otherwise(0) == 1):
+        assert f.query(bw.count(), (abs_less(big, 2**22)) & part).column(0)[0].as_py() == sum(0 < v < 2**22 for v in data[2]["big"].to_pylist())
+        with pytest.raises(bw.BarrowError, match="more than int64"):
+            f.query(bw.count(), (big * 4 > 0) | part)
+
+
+def abs_less(x, n: int):
+    return (x + 0.0 < float(n)) & (x + 0.0 > float(-n))
 
 
 def test_nulls_of_values(data):
@@ -205,6 +212,19 @@ def test_nulls_of_values(data):
             assert f.query(bw.count(), where).column(0).to_pylist() == [want], sql
     with pytest.raises(bw.BarrowError, match="more than int64"):        # not "it has a value", as the value is not known
         f.query(bw.count(), (col("big") * 4).not_null())
+    value = i
+    for _ in range(25):                     # each level has the one before it once
+        value = when(value.is_null(), col("id")).otherwise(i)
+    assert f.query(bw.count(), value.is_null()).column(0).to_pylist() == list(con.sql("SELECT count(*) FROM t WHERE false").fetchall()[0])
+
+
+def test_nulls_of_values_of_two_tables(tmp_path):
+    bw.write_table(pa.table({"a": [1, 2, 3]}), tmp_path / "t.brw")
+    bw.write_table(pa.table({"k": [1, 2], "z": [1, 5]}), tmp_path / "z.brw")
+    with bw.open(tmp_path / "t.brw") as f, bw.open(tmp_path / "z.brw") as g:
+        z = bw.Join(g, ("a", "k"), how="left")
+        x = when(z["z"] > 1, col("a"))
+        assert [f.query(bw.count(), c, join=z).column(0)[0].as_py() for c in (x == 2, x.is_null(), x.not_null(), (x + z["z"]).is_null(), (col("a") + z["z"]).not_null())] == [1, 2, 1, 2, 2]
 
 
 def test_conditions_as_values(data):
@@ -227,6 +247,19 @@ def test_comparisons_of_time_zones(tmp_path):
             f.query(bw.count(), col("u") == col("local"))
         for on in ("u", ["u", "name"], ["name", "u"]):          # alone, and with text, which makes the key a hash
             assert f.query(bw.count(), join=bw.Join(f, [(x, x.replace("u", "p")) for x in on] if isinstance(on, list) else ("u", "p"))).column(0).to_pylist() == [1 if isinstance(on, list) else 3]
+
+
+def test_conditions_deep_in_both_ways(data):
+    """32 levels of `when`, each with conditions that are 95 deep, on threads with a stack of their own."""
+    f, _, _ = data
+    value = col("i") + 0
+    for k in range(32):
+        c = value > col("x")
+        for n in range(47):
+            c = (c | (col("id") == n * 7 + k)) & (col("id") != n * 31 + k)
+        value = when(c, col("i")).otherwise(col("x"))
+    want = f.query(bw.sum(value), threads=1)
+    assert f.query(bw.sum(value), threads=8).num_rows == want.num_rows == 1
 
 
 def test_conditions_deep_inside_of_others(data):

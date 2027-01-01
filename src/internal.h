@@ -582,8 +582,10 @@ const uint32_t *brw_ctest_cols(const brw_ctest *t, int *n);
 double brw_ctest_cost(const brw_ctest *t);
 /* For a row that has only nulls: 0 when a side of the comparison is null, as it mostly is, and otherwise -1, for not known. */
 int brw_ctest_nulls(const brw_ctest *t);
-/* Whether both read the same columns, and no step of them can fail. Then they may become one. */
-bool brw_ctest_alike(const brw_ctest *a, const brw_ctest *b);
+/* Whether both read the same columns, and it is quicker to do them together. `op` joins them, and `not_a` and `not_b` tell if they are
+ * inverted. Never when a step of them can fail, as each test sees only the rows that the others leave open. And never when they have other
+ * comparisons inside, which would be compiled again on each level. */
+bool brw_ctest_alike(const brw_ctest *a, bool not_a, const brw_ctest *b, bool not_b, int op);
 /* Several comparisons as one, by BRW_OP_AND or BRW_OP_OR: then their columns are decoded once, and equal steps are done once. `invert` as
  * below, for each of them. Only while their expressions are still there. NULL when it is too much for one, or on another error. */
 const brw_ctest *brw_ctest_join(const brw_file *f, int op, const brw_ctest *const *t, const bool *invert, int n, brw_arena *a);
