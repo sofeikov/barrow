@@ -367,8 +367,10 @@ typedef struct {
  * of the same kind and unit, both with a time zone or both without, or strings. A null matches nothing.
  *
  * With `nmore`, more pairs of columns must be equal: more[2 * i] is a column of that table, and more[2 * i + 1] one of this table. Then
- * an INNER join takes the same columns as above. The other kinds take no strings there, and the numbers must be near enough to
- * each other to be packed into 62 bits together. NOT_IN takes only one pair.
+ * the numbers are packed into one key of up to 62 bits, and what does not fit there, such as strings, is compared for each match.
+ * This needs an INNER join that is not below a join of another kind. If the first pair has strings, it is the key, and all others are
+ * compared. So the first pair should be the one with the most different values. Example: for pairs of a year and a name, the name
+ * comes first, or each row would be compared with all names of its year. NOT_IN takes only one pair.
  *
  * A table that is joined to a joined one is merged into it. The query fails when this repeats its rows so often
  * that they would need more than 256 MB.

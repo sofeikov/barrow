@@ -44,6 +44,9 @@ _MOST_SORTED = 100_000
 # when that is more. If a condition leaves at most a quarter of the queried rows, barrow needs only a part of the other table, and it may have
 # as many as the first number. DuckDB is faster with more.
 _MOST_JOINED, _MOST_LARGER = 4_000_000, 1_000_000
+# A join on several columns may have to compare some of them for each match of the others. DuckDB is faster with more matches for each row than
+# this, and with more in all than the second number.
+_MOST_MATCHES, _MOST_COMPARED = 10, 4_000_000
 
 
 class Unknown(Exception):
@@ -299,7 +302,7 @@ class _Query:
         full = {x for e in r.edges if e.kind in ("inner", "semi") for a, b in e.pairs for x in ((a, b) if e.kind == "inner" else (a,)) if not r.may_miss(x.side)}      # never null
         aggs = [Call("count_star", a.type, []) if a.op == "count" and _column(a.args[0]) in full else a for a in aggs]
         files = {side: self.tables[name].file for side, name in r.tables.items()}
-        fact = self._facts(r, files, [*keys, *aggs, *r.checks])
+        fact = self._facts(r, files, [*keys, *aggs])
         joins, places = _joins_of(r, files, fact)
         keys, aggs, checks = ([_placed(x, places) for x in some] for some in (keys, aggs, r.checks))
         where = [*([r.where[fact]] if fact in r.where else []), *map(_condition, checks)]
@@ -319,8 +322,9 @@ class _Query:
         """The table whose rows are read one by one, while the others stay in memory: the largest one that can be it."""
         able = [side for side in files if not any(e.kind != "inner" and side in e.below for e in r.edges)]
         fact = max(able, key=lambda side: files[side].num_rows)
+        _choose_keys(r, files, fact)
         rows = files[fact].num_rows
-        largest = max((files[x.side].num_rows for e in used for x in _refs(e) if x.side != fact), default=0)
+        largest = max((files[x.side].num_rows for e in [*used, *r.checks] for x in _refs(e) if x.side != fact), default=0)
         if largest > max(_MOST_LARGER, 10 * rows) and (largest > _MOST_JOINED or not self._leaves_few(files[fact], r.where.get(fact))):
             raise Unknown("columns of a table that is much larger than the one that must be read row by row")       # they would have to stay in memory
         return fact
@@ -1201,7 +1205,8 @@ class _Translation:
 
     def _link(self, r: Rows, kind: str, pairs: list[tuple[Ref, Ref]], below: frozenset[int] = frozenset()) -> Edge:
         for a, b in pairs:
-            self._no_floats(a, b)
+            if why := _not_joined(a, b):
+                raise Unknown(why)
         edge = Edge(kind, pairs, below)
         if any((a.side, b.side) != (edge.a, edge.b) for a, b in pairs):
             raise Unknown("a join on columns of several tables")
@@ -1209,13 +1214,6 @@ class _Translation:
             r.decide(kind, edge.a, edge.b)
         r.edges.append(edge)
         return edge
-
-    def _no_floats(self, *columns: Ref) -> None:
-        if any(x.type in _FLOATS for x in columns):
-            raise Unknown("a join on floats")
-        digits = [_decimal(x.type) for x in columns]
-        if None not in digits and len({scale for _, scale in digits}) > 1:
-            raise Unknown(f"a join of {' and '.join(x.type for x in columns)}")
 
     def logical_materialized_cte(self, n, first, then) -> Rows | Groups:
         """EXISTS (SELECT ... FROM z WHERE z.k = t.k). The plan first makes the rows of `t`, and gives them a number. Then `then` has
@@ -1315,7 +1313,8 @@ class _Translation:
                     return
             outer = _column(e.args[0], Outer) or _column(e.args[1], Outer)
             if outer and (a or b) and r.outer.get(outer.column, outer) is None:
-                self._no_floats(a or b)
+                if why := _not_joined(a or b):
+                    raise Unknown(why)
                 r.must_have((a or b).side)
                 r.outer[outer.column] = a or b
                 return
@@ -1487,6 +1486,66 @@ class _Translation:
         if columns:
             r.cols = [r.cols[i] for i in columns]
         return r
+
+
+def _not_joined(*columns: Ref) -> str | None:
+    """Why barrow cannot join on these columns, if so."""
+    if any(x.type in _FLOATS for x in columns):
+        return "a join on floats"
+    digits = [_decimal(x.type) for x in columns]
+    return f"a join of {' and '.join(x.type for x in columns)}" if None not in digits and len({scale for _, scale in digits}) > 1 else None
+
+
+def _choose_keys(r: Rows, files: dict[int, File], fact: int) -> None:
+    """Which of the equal columns join the tables, and which are only compared for each match. In this query each pair of tables has one:
+
+        FROM orders o, customers c, shops s WHERE o.customer = c.id AND o.shop = s.id AND c.country = s.country
+
+    Two of the three are enough to join. With the countries, each customer would meet all shops of a country. So from the tables that are
+    joined, the next step always goes to the table that has the fewest rows for each value."""
+    equal = [c for c in r.checks if (p := _equal_columns(c)) and p[0].side != p[1].side]
+    if not equal and not any(e.kind == "inner" and len(e.pairs) > 1 and any(a.type == "VARCHAR" for a, _ in e.pairs) for e in r.edges):
+        return                                  # there is nothing to choose
+    pairs: dict[tuple[int, int], list[tuple[Ref, Ref]]] = {}
+    for a, b in [*(p for e in r.edges if e.kind == "inner" for p in e.pairs), *map(_equal_columns, equal)]:
+        pairs.setdefault((a.side, b.side), []).append((a, b))
+        pairs.setdefault((b.side, a.side), []).append((b, a))
+    others, joined, edges, most = [e for e in r.edges if e.kind != "inner"], {fact}, [], 1.0
+    while len(joined) < len(files):
+        if e := next((e for e in others if e.a in joined and e.b not in joined), None):
+            edges.append(e)
+            joined.add(e.b)
+            continue
+        matches, edge = min((_matches(files[b], p) for (a, b), p in pairs.items() if a in joined and b not in joined), key=lambda x: x[0])
+        edges.append(edge)
+        joined.add(edge.b)
+        most *= matches
+    if most > _MOST_MATCHES and most * files[fact].num_rows > _MOST_COMPARED:
+        raise Unknown("a join on several columns, of which none has many different values")
+    used = {frozenset((e.a, e.b)) for e in edges}
+    r.checks = [c for c in r.checks if c not in equal] + [Call("=", "BOOLEAN", [a, b]) for (x, y), p in pairs.items() if x < y and {x, y} not in used for a, b in p]
+    r.edges = edges
+
+
+def _equal_columns(e) -> tuple[Ref, Ref] | None:
+    """The columns x and y when the condition is x = y, and a join can be on them."""
+    a, b = map(_column, e.args) if isinstance(e, Call) and e.op == "=" else (None, None)
+    return None if a is None or b is None or _not_joined(a, b) else (a, b)
+
+
+def _matches(file: File, pairs: list[tuple[Ref, Ref]]) -> tuple[float, Edge]:
+    """About how many rows of `file` there are for one key, and the edge with the pairs in the best order. Numbers make one key, and text
+    is a key on its own."""
+    count = [_different(file, b.name) for _, b in pairs]
+    text = [b.type == "VARCHAR" for _, b in pairs]
+    order = sorted(range(len(pairs)), key=lambda i: -count[i])
+    numbers = math.prod(n for n, t in zip(count, text) if not t) if not all(text) else 0
+    best = next((i for i in order if text[i] and count[i] > numbers), None)
+    if best is None:
+        order.sort(key=lambda i: text[i])
+    else:
+        order.insert(0, order.pop(order.index(best)))
+    return file.num_rows / max(1, min(file.num_rows, numbers if best is None else count[best])), Edge("inner", [pairs[i] for i in order])
 
 
 def _joins_of(r: Rows, files: dict[int, File], fact: int) -> tuple[list[Join], dict[int, Join | None]]:

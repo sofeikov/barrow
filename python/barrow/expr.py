@@ -466,8 +466,10 @@ class Join:
              When several matches for each row make `file` longer, its rows may need 256 MB. If they need more, query `file` and join the
              others to it
 
-    The two columns of `on` are integers, decimals with the same digits behind the point, dates, times, booleans or text. With several
-    pairs, text and numbers that are very far apart are possible only for "inner", and "not in" takes one pair.
+    The two columns of `on` are integers, decimals with the same digits behind the point, dates, times, booleans or text. Several pairs
+    of numbers make one key. Text is compared for each match of this key, or is the key if it comes first: so start with the pair that
+    has the most different values, [("name", "name"), ("year", "year")]. With several pairs, text and numbers that are very far apart
+    are possible only for "inner", and not below a join of another kind. "not in" takes one pair.
 
     join["name"] is a column of `file` for everything in the query: `where`, `group_by`, aggregates and calculated values."""
     file: Any

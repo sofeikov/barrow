@@ -1201,10 +1201,10 @@ int brw_x_join_plan(x_query *x, int i)
         if (check_types(x, d, p)) return -1;
         if (d->up < 0 && (d->cols[p] = brw_x_use_column(x, 0, (int32_t)d->other[p], "a join on")) < 0) return -1;
     }
-    if (n > 1) {                /* the pairs that are packed come first, and the others are compared later */
+    if (n > 1) {                /* the pairs that are packed come first, and the others are compared later. A first pair that cannot be packed is the key */
         uint64_t count = 1;
-        int packed = 0;
-        for (int p = 0; p < d->npairs; p++) if (pack_pair(x, d, p, &count)) swap_pairs(d, p, packed++);
+        int packed = pack_pair(x, d, 0, &count);
+        for (int p = 1; packed && p < d->npairs; p++) if (pack_pair(x, d, p, &count)) swap_pairs(d, p, packed++);
         packed += packed == 0;
         if (packed < d->npairs && !always_there(x, i))
             return brw_fail("join %d: several pairs of columns, of which one has strings or numbers that are too far apart, are possible only for an inner join that is not below a join of another kind", i);

@@ -342,6 +342,92 @@ def test_random_sql(part, tmp_path):
     assert sum(x.startswith("barrow") for x in said) > 0.6 * len(said)
 
 
+# ---- which columns join the tables, when there are more equal ones than it takes ----
+
+def check_circles(seed: int, folder, count: int = 10) -> int:
+    """Random queries where most pairs of tables have equal columns, so that the conditions go round in circles. How many barrow answers."""
+    r, con, files, done = random.Random(seed), duckdb.connect(), {}, 0
+    rng = np.random.default_rng(seed)
+    values = {"i": 400, "j": 3, "s": 200, "t": 4, "w": 50}
+    for name, n in zip("abcd", (r.choice([1, 300, 3000]), r.choice([0, 40, 400]), r.choice([5, 90]), r.choice([20, 700]))):
+        columns = {c: np.minimum(rng.integers(0, v, n), rng.integers(0, v, n)) * (1 << 57 if c == "w" and r.random() < 0.3 else 1) for c, v in values.items()}
+        columns = {c: [f"value {x}" for x in v] if c in "st" else v.tolist() for c, v in columns.items()}
+        table = pa.table({**{c: [None if r.random() < 0.03 else x for x in v] for c, v in columns.items()}, "x": rng.integers(-50, 50, n)})
+        table = table.cast(pa.schema([(c, pa.string() if c in "st" else r.choice([pa.int16(), pa.int32(), pa.int64()]) if c in "ij" else pa.int64()) for c in table.column_names]))
+        bw.write_table(table, folder / f"{seed}{name}.brw", rg_rows=r.choice([1024, 131072]))
+        files[name] = bw.open(folder / f"{seed}{name}.brw")
+        con.register("rows_of", table)
+        con.execute(f"CREATE TABLE {name} AS FROM rows_of")
+        con.unregister("rows_of")
+    for _ in range(count):
+        names = r.sample("abcd", r.choice([2, 3, 3, 4]))
+        equal = [f"{x}.{c} = {y}.{c}" for x, y in itertools.combinations(names, 2) for c in r.sample("ijstw", r.choice([0, 1, 1, 2, 3]))]
+        equal += [f"{x}.{c} = {y}.{c}" for x, y in itertools.pairwise(names) for c in ["i" if r.random() < 0.7 else "s"]]
+        more = [f"{r.choice(names)}.x {r.choice(['<', '>', '<>'])} {r.choice(names)}.{r.choice('xij')}"] * (r.random() < 0.3)
+        where = r.sample(equal, len(equal)) + more
+        begin = ", ".join(r.sample(names, len(names)))
+        if r.random() < 0.3:            # a table that is not in the circle
+            begin = f"(FROM {begin} WHERE {' AND '.join(where)}) {r.choice(['LEFT', 'SEMI', 'ANTI'])} JOIN (SELECT i AS other, j AS number FROM {r.choice('abcd')}) z ON {names[0]}_i = other"
+            where = ["true"]
+            begin = begin.replace("(FROM", "(SELECT " + ", ".join(f"{n}.{c} AS {n}_{c}" for n in names for c in "ijtx") + " FROM", 1)
+            text = f"SELECT {names[1]}_t, count(*), sum({names[0]}_x), min({names[-1]}_i) FROM {begin} GROUP BY ALL"
+        else:
+            text = f"SELECT {r.choice(names)}.{r.choice('jt')}, count(*), sum({names[0]}.x), sum({names[-1]}.x + {names[0]}.i) FROM {begin} WHERE {' AND '.join(where)} GROUP BY ALL"
+        got, want = bw.sql(text, files), con.sql(text).to_arrow_table()
+        assert rows(got) == rows(want), f"seed {seed}: {text}\n{bw.explain(text, files)}\n{rows(got)[:3]}\n{rows(want)[:3]}"
+        done += bw.explain(text, files).startswith("barrow")
+    for f in files.values():
+        f.close()
+    return done
+
+
+def test_circles(tmp_path):
+    assert sum(check_circles(seed, tmp_path) for seed in range(25)) > 150
+
+
+def joined_on(text: str, files) -> list[tuple]:
+    """The pairs of columns on which barrow joins, from the first join on and into its own ones."""
+    from barrow import translate
+    with translate._Query(text, files, {}, 1) as q:
+        q.translate()
+        found, left = [], list(q.answer.arguments["join"])
+        while left:
+            j = left.pop(0)
+            found.append(j.pairs)
+            left += j.join or []
+        return found
+
+
+def test_the_best_columns_are_the_key(tmp_path, monkeypatch):
+    """A year and a name are compared by the name, or each row would meet all names of its year. So are customers and shops by their numbers,
+    and not by their country."""
+    n = 5000
+    tables = {"sales": pa.table({"year": [i % 9 for i in range(3 * n)], "name": [f"name {i % n}" for i in range(3 * n)], "customer": [i % n for i in range(3 * n)], "shop": [i % 500 for i in range(3 * n)]}),
+              "names": pa.table({"year": [i % 9 for i in range(n)], "name": [f"name {i}" for i in range(n)]}),
+              "customers": pa.table({"id": range(n), "country": [i % 7 for i in range(n)]}), "shops": pa.table({"id": range(500), "country": [i % 7 for i in range(500)]}),
+              "cities": pa.table({"year": [i % 9 for i in range(n)], "name": [f"name {i % 9 // 3}" for i in range(n)]})}
+    for name, t in tables.items():
+        bw.write_table(t, tmp_path / f"{name}.brw")
+    files = {name: bw.open(tmp_path / f"{name}.brw") for name in tables}
+    for on in ("s.year = n.year AND s.name = n.name", "s.name = n.name AND s.year = n.year"):
+        text = f"SELECT count(*) FROM sales s JOIN names n ON {on}"
+        assert joined_on(text, files) == [[("name", "name"), ("year", "year")]]
+        assert bw.sql(text, files).to_pylist() == [{"count_star()": sum(i % 9 == i % n % 9 for i in range(3 * n))}]
+    conditions = ["s.customer = c.id", "s.shop = o.id", "c.country = o.country"]
+    for where in itertools.permutations(conditions):
+        for tables in itertools.permutations(["sales s", "customers c", "shops o"]):
+            text = f"SELECT count(*) FROM {', '.join(tables)} WHERE {' AND '.join(where)}"
+            assert sorted(joined_on(text, files)) == [[("customer", "id")], [("shop", "id")]]
+            assert bw.sql(text, files).to_pylist() == [{"count_star()": sum(i % n % 7 == i % 500 % 7 for i in range(3 * n))}]
+    # a few years and names for 5,000 rows: each row would meet hundreds of them, and DuckDB gets it if that is much work
+    text = "SELECT count(*) FROM sales s JOIN cities c ON s.year = c.year AND s.name = c.name"
+    assert bw.explain(text, files).startswith("barrow")
+    monkeypatch.setattr("barrow.translate._MOST_COMPARED", 100_000)
+    assert "none has many different values" in bw.explain(text, files)
+    for f in files.values():
+        f.close()
+
+
 # ---- cases with a name ----
 
 ORDERS = pa.table({"id": range(1, 9), "customer": [1, 1, 2, 3, 3, None, 9, 4], "product": [1, 2, 1, 2, 3, 1, 1, None], "price": [10, 20, 30, 40, 50, 60, 70, 80]})
