@@ -238,6 +238,8 @@ class _Query:
             raise Unknown(f"conditions are nested more than {_lib.MAX_NESTED} deep")
         if isinstance(self.answer, Groups) and (why := _refused(**self.answer.arguments)):
             raise Unknown(why)
+        if isinstance(self.answer, Rows) and self.answer.tables:
+            self.run(self.answer, trial=True)
 
     def check(self, x: "Rows | Groups", trial: bool) -> None:
         """Raise Unknown for what `run` cannot do."""

@@ -653,6 +653,16 @@ def check(random_tables, r, seed, threads):
             assert "does not fit" in str(error) or "more than int64" in str(error), (text, error)
 
 
+
+def test_explain_asks_the_engine(tmp_path):
+    """Some conditions are too much for the engine only because of their types. `explain` knows it without reading a row."""
+    bw.write_table(pa.table({"ts": pa.array([1, 2], pa.timestamp("us")), "ms": pa.array([1, None], pa.timestamp("ms")), "k": [1, 2]}), tmp_path / "t.brw")
+    files = {"t": bw.open(tmp_path / "t.brw")}
+    text = "SELECT k FROM t WHERE CASE WHEN k IN (1, 3) THEN ts ELSE TIMESTAMP '2020-02-02 03:04:05' END {} ms"
+    for more in ("", " ORDER BY k LIMIT 1"):
+        assert "DuckDB answers it. barrow does not do this: a condition: an IF between" in bw.explain(text.format("<=") + more, files)
+        assert bw.sql(text.format("<=") + more, files).to_pylist() == bw.sql(text.format("<=") + more, files, engine="duckdb").to_pylist()
+
 queries = given(r=st.randoms(use_true_random=True), seed=st.integers(0, 5), threads=st.sampled_from([1, 4]))
 
 

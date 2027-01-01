@@ -215,7 +215,7 @@ static inline brw_sv brw_sv_make(const uint8_t *p, size_t len)
     brw_sv v;
     memset(&v, 0, sizeof v);
     v.len = (uint32_t)len;
-    if (len <= 12) brw_copy_short(v.prefix, p, len);
+    if (len <= 12) brw_copy_short((uint8_t *)&v + offsetof(brw_sv, prefix), p, len);      /* it goes on behind `prefix` */
     else { memcpy(v.prefix, p, 4); v.ptr = p; }
     return v;
 }
