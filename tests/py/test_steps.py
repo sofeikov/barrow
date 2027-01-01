@@ -4,6 +4,7 @@ import math
 import os
 import random
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from decimal import Decimal
 
 import duckdb
@@ -164,6 +165,9 @@ def test_with(few):
     assert rows(text + "SELECT a.cust, b.cust AS other FROM s a JOIN s b ON a.n = b.n WHERE a.cust < b.cust", few, 2) == [(4, 9)]
     assert rows(text + "SELECT a.twice, b.s FROM (SELECT n * 2 AS twice, cust AS k FROM s) a JOIN s b ON a.k = b.cust WHERE b.s > (SELECT avg(s) FROM s)", few) == [(4, Decimal("40.00"))]
     assert rows("WITH x AS (FROM o WHERE price > 4) SELECT count(*) FROM x a JOIN x b ON a.cust = b.cust", few, 1) == [(4 + 4 + 1,)]
+    # one with a condition on two tables
+    pairs = "WITH x AS (SELECT id, shop, name FROM c JOIN o ON id = cust WHERE shop > id) "
+    assert rows(pairs + "SELECT a.name, count(*), sum(b.shop) FROM x a JOIN x b ON a.id = b.id GROUP BY a.name", few, 1) == [("Ann", 4, 8), ("Bob", 4, 20), ("Dee", 1, 7)]
     # Each WITH uses the one before it twice. So many tables are for DuckDB.
     deep = "WITH a0 AS (SELECT id FROM c)" + "".join(f", a{i + 1} AS MATERIALIZED (SELECT x.id FROM a{i} x JOIN a{i} y ON x.id = y.id)" for i in range(8))
     with pytest.raises(bw.BarrowError, match="more than 200 tables"):
@@ -212,10 +216,10 @@ def test_first_rows_of_a_join(tmp_path):
         assert f"in {steps} steps" in said if steps > 1 else said == "barrow answers it.", said
         assert bw.sql(text.format(where, offset), files, engine="barrow").equals(bw.sql(text.format(where, offset), files, engine="duckdb")), where
     # Half of `z` satisfies this, but no row that belongs to the first ones of `t`. barrow sees it after the join, and joins again.
-    for where in ("WHERE z.k >= 500", "WHERE z.k >= 500 AND v < 49000"):
+    for where, right in {"WHERE z.k >= 500": [24999, 24998, 24997, 24996, 24995], "WHERE z.k >= 500 AND t.k <> 1": [24999, 24997, 24996, 24995, 24994]}.items():
         last = f"SELECT v, s FROM t JOIN z ON t.part = z.k {where} ORDER BY v DESC LIMIT 5"
         assert "in 2 steps" in bw.explain(last, files)
-        assert bw.sql(last, files, engine="barrow").column(0).to_pylist() == list(range(24999, 24994, -1)) == bw.sql(last, files, engine="duckdb").column(0).to_pylist()
+        assert bw.sql(last, files, engine="barrow").column(0).to_pylist() == right == bw.sql(last, files, engine="duckdb").column(0).to_pylist()
 
 
 def test_too_many_rows(tmp_path, monkeypatch):
@@ -475,11 +479,14 @@ def test_a_refusal_before_the_first_step(tmp_path, monkeypatch, made):
 
 def test_threads(some_tables):
     """Several queries of several steps at once."""
-    texts = [Writer(i).query() for i in range(40)]
-    want = [some_tables[0].con.sql(x).to_arrow_table().num_rows if x else 0 for x in texts]
+    want = {}
+    for i in range(40):
+        text = Writer(i).query()
+        with suppress(duckdb.Error):            # such as a subquery with two rows
+            want[text] = some_tables[0].con.sql(text).to_arrow_table().num_rows
     with ThreadPoolExecutor(6) as pool:
-        got = list(pool.map(lambda x: bw.sql(x, some_tables[0].files, threads=2).num_rows, texts))
-    assert got == want
+        got = list(pool.map(lambda x: bw.sql(x, some_tables[0].files, threads=2).num_rows, want))
+    assert got == list(want.values()) and len(got) > 35
 
 
 # ---- random queries ----
@@ -488,7 +495,7 @@ class Writer:
     """Writes one query. A source is the text for FROM and its columns: {name: kind}."""
 
     def __init__(self, seed):
-        self.r, self.names, self.withs = random.Random(seed), 0, {}
+        self.r, self.names, self.withs, self.single = random.Random(seed), 0, {}, {}     # a WITH in `single` has one row
 
     def one(self, *some): return self.r.choice(some)
     def often(self, p: float) -> bool: return self.r.random() < p
@@ -576,6 +583,11 @@ class Writer:
 
     def scalar(self, kind: str, depth: int, around: dict | None = None) -> str:
         """A subquery with one value of a kind. With `around`, it uses columns of that."""
+        if self.single and self.often(0.4):     # a value of a WITH with one row, or null if a condition leaves it out
+            alias, name = self.name(), self.one(*self.single)
+            scope = {alias: self.single[name]}
+            if c := self.column(scope, kind):
+                return f"(SELECT {c[0]} FROM {name} {alias}{f' WHERE {self.test(scope)}' if self.often(0.5) else ''}{self.one('', '', '', ' LIMIT 1', ' LIMIT 0')})"
         if self.often(0.2):                     # one row without an aggregate, or an error of DuckDB
             alias, name = self.name(), self.one("u", "u", "u", "u", "z")
             scope = {alias: {c: KINDS[c] for c in TABLES[name]}}
@@ -624,6 +636,10 @@ class Writer:
             parts.append(self.hard(scope, depth))
         if depth > 0 and self.often(0.1):
             parts.append(f"({self.test(scope)} OR {self.hard(scope, depth)})")
+        if depth > 0 and self.often(0.12):      # the value of a subquery inside of a boolean expression
+            kind = self.one("int", "float", "dec")
+            inner = f"{self.scalar(kind, 0)} {self.one('<', '>')} {self.constant(kind)}"
+            parts.append(f"({self.one('', 'NOT ')}({inner}) {self.one('AND', 'OR')} {self.test(scope)}) {self.one('= false', '= true', '<> true', 'IS NOT TRUE', 'IS NOT NULL')}")
         self.r.shuffle(parts)
         return " WHERE " + " AND ".join(parts) if parts else ""
 
@@ -723,6 +739,8 @@ class Writer:
             name = f"w{len(self.withs)}"
             begin.append(f"{name} AS ({text})")
             self.withs[name] = columns
+            if all(c.startswith("v") for c in columns):
+                self.single[name] = columns
         depth = self.one(1, 2, 2)
         text, scope = self.tables(depth)
         where, p = self.where(scope, depth), self.r.random()

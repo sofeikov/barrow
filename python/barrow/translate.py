@@ -1730,7 +1730,7 @@ class _Translation:
         """After a trial: what comes after each step that makes groups, by its node in the plan. This goes from the last step to the first
         one, because a column that only an unused column needs is not used, too."""
         uses: dict[int, list] = {}              # by the number of the step
-        found: dict[int, tuple[list, list]] = {}
+        times = Counter(x.origin for _, x, shown in self.made if shown is not None)
         out: dict[int, Later] = {}
 
         def read(x: Rows | Groups) -> None:
@@ -1745,16 +1745,11 @@ class _Translation:
         read(last)
         for number, x, shown in reversed(self.made):
             if shown is not None and x.origin is not None and not x.larger:
-                form, some = found.setdefault(x.origin, (_form(x, shown), []))
-                if form == _form(x, shown):
-                    some += uses.get(number, [])
-                    out[x.origin] = self._all_uses(x, shown, form, some)
-                    later = self._all_uses(x, shown, form, uses.get(number, []))
+                later = self._all_uses(x, shown, _form(x, shown), uses.get(number, []))
+                if times[x.origin] == 1:        # if not, each of them has its own uses, and makes everything
+                    out[x.origin] = later
                     x = self._narrowed(x, shown, later)[0]
-                    self._check_few_groups(x, later)
-                else:
-                    out.pop(x.origin, None)
-                    form.clear()                # it never looks like this again
+                self._check_few_groups(x, later)
             read(x)
         return out
 
