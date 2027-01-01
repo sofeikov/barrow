@@ -403,7 +403,7 @@ Cold `BRW_OPEN_NO_VERIFY` tracks verified cold reads closely across every worklo
 ### Honest verdict: Mixed / Niche
 
 `FP_SPLIT` does **not** meet our unconditional "win everywhere" bar, because of three measured regressions:
-1. **Full `scan` loses zero-copy mmap:** `RAW` exports a direct pointer into the memory map (`src/scan.c:135`), finishing in `0.05–0.24 ms` on `t8`. `FP_SPLIT` must decode and reassemble 80 MB (`2.19–9.38 ms` on `t8`, `0.01x–0.11x`), though it remains 100x–256x faster than DuckDB (`560–938 ms`).
+1. **Full `scan` loses zero-copy mmap:** `RAW` exports a direct pointer into the memory map (`src/scan.c:135`), finishing in `0.05–0.24 ms` on `t8`. `FP_SPLIT` must decode and reassemble 80 MB (`2.19–9.38 ms` on `t8`, `0.01x–0.11x`). (The DuckDB `scan` baseline of `560–938 ms` calls `.fetchall()`, which includes Python tuple boxing, whereas barrow calls `.to_arrow()`.)
 2. **Single-thread medium/boundary-tie filters regress:** `gt_10%`, `btw_10%`, and `tie_gt` run at `0.34x–0.74x` on `t1` because Stream-0 tie buckets still trigger per-row checks against Streams 1 and 2.
 3. **`SUM`/`AVG` and write speed:** `SUM`/`AVG` runs at `0.40x–0.73x` on `t1` (`0.50x–1.50x` on `t8`), and writes are 2.7x–4.8x slower than `RAW` (though still faster than zstd Parquet).
 
