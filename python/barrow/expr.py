@@ -123,7 +123,22 @@ class Expr:
 
     def isin(self, values) -> "Condition":
         """Whether x is one of them."""
-        return any_of([self == x for x in _some(values)])
+        values = _some(values)
+        return any_of([self == x for x in values]) if values else ~self._itself()      # of no values it is none, and of null that is not known
+
+    def is_null(self) -> "Condition":
+        """Whether x has no value. When it has an error, such as a number beyond int64, the query has it too."""
+        there = self._itself()
+        if any(op in (_lib.X_IF, _lib.X_NULL) for op, _ in self.steps):
+            return when(there, 1).otherwise(0) == 0
+        return any_of([*(Condition(((name, _lib.OP_IS_NULL, ()),)) for name in dict.fromkeys(x for op, x in self.steps if op == _lib.X_COL)), ~there])
+
+    def not_null(self) -> "Condition":
+        return ~self.is_null()
+
+    def _itself(self) -> "Condition":
+        """True for each value, also for NaN, and null for null."""
+        return compared(_lib.OP_EQ, self, self, nan_is_largest=True)
 
 
 def _divisor(n) -> int:
@@ -163,9 +178,7 @@ def compared(op: int, a: Expr, b, nan_is_largest: bool = False) -> "Condition":
 def _some(values) -> list:
     if isinstance(values, (str, bytes)):
         raise TypeError(f"isin takes a list of values, not {values!r}")
-    if not (values := list(values)):
-        raise ValueError("isin of a calculated value takes one value or more")
-    return values
+    return list(values)
 
 
 def columns_of(steps) -> set:
@@ -339,7 +352,7 @@ class _Named(Expr):
         return Condition(((self._place, op, constants),))
 
     def _compare(self, op: int, value) -> Condition:
-        return compared(op, self, value) if isinstance(value, Expr) else self._test(op, value)
+        return compared(op, self, value) if isinstance(value, (Expr, Condition)) else self._test(op, value)
 
     def __gt__(self, value): return self._compare(_lib.OP_GT, value)
     def __ge__(self, value): return self._compare(_lib.OP_GE, value)
@@ -351,15 +364,13 @@ class _Named(Expr):
 
     def between(self, low, high) -> Condition:
         """low <= x <= high"""
-        if isinstance(low, Expr) or isinstance(high, Expr):
+        if isinstance(low, (Expr, Condition)) or isinstance(high, (Expr, Condition)):
             return super().between(low, high)
         return self._test(_lib.OP_BETWEEN, low, high)
 
     def isin(self, values) -> Condition:
-        if isinstance(values, (str, bytes)):
-            raise TypeError(f"column '{self.name}': isin takes a list of values, not {values!r}")
-        values = list(values)
-        return super().isin(values) if any(isinstance(x, Expr) for x in values) else self._test(_lib.OP_IN, *values)
+        values = _some(values)
+        return super().isin(values) if any(isinstance(x, (Expr, Condition)) for x in values) else self._test(_lib.OP_IN, *values)
 
     def startswith(self, prefix) -> Condition: return self._test(_lib.OP_PREFIX, prefix)
     def contains(self, part) -> Condition: return self._test(_lib.OP_CONTAINS, part)
@@ -456,7 +467,8 @@ class Join:
 
     file     an open file, best a small one. Its rows that are needed stay in memory
     on       rows match where the column on[0] of the other table equals on[1] of `file`. It may be one name that both have.
-             For several columns that must all be equal, a list of such names and pairs: ["day", ("part", "id")]
+             For several columns that must all be equal, a list of such names and pairs: ["day", ("part", "id")]. So a tuple is one
+             pair, and a list is several
     where    a condition on `file`
     how      "inner": rows without a match go. "left": they stay, and the columns of this table are null for them.
              "semi": rows with a match stay, each of them once, and "anti": those without one. "not in" is "anti" as SQL
@@ -467,9 +479,8 @@ class Join:
              others to it
 
     The two columns of `on` are integers, decimals with the same digits behind the point, dates, times, booleans or text. Several pairs
-    of numbers make one key. Text is compared for each match of this key, or is the key if it comes first: so start with the pair that
-    has the most different values, [("name", "name"), ("year", "year")]. With several pairs, text and numbers that are very far apart
-    are possible only for "inner", and not below a join of another kind. "not in" takes one pair.
+    make one key, in any order. With several pairs, text and numbers that are very far apart are possible only for "inner", and not below
+    a join of another kind. "not in" takes one pair.
 
     join["name"] is a column of `file` for everything in the query: `where`, `group_by`, aggregates and calculated values."""
     file: Any

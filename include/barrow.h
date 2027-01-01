@@ -228,8 +228,8 @@ typedef struct {
  *
  * TRUE compares two columns, or values that are calculated from columns of this table. It uses only `expr`, an expression whose
  * last step is a BRW_X_CMP. Example: shipped > promised + 7 is COL shipped, TYPE l, COL promised, TYPE l, DEC 7, ADD, CMP GT. No
- * step of it may name another table, or be AND or OR. When one of the two values is null, neither the condition nor its opposite
- * holds. */
+ * step of it may name another table, or be AND or OR, and it may read 64 columns. When one of the two values is null, neither the
+ * condition nor its opposite holds. An IF in it has conditions, and these may be TRUE again, up to 32 deep. */
 typedef struct {
     int32_t col;
     int32_t op;
@@ -366,11 +366,10 @@ typedef struct {
  * Two rows match when `col` of that table equals `key` of this one. These are integers, booleans, decimals of the same scale, times
  * of the same kind and unit, both with a time zone or both without, or strings. A null matches nothing.
  *
- * With `nmore`, more pairs of columns must be equal: more[2 * i] is a column of that table, and more[2 * i + 1] one of this table. Then
- * the numbers are packed into one key of up to 62 bits, and what does not fit there, such as strings, is compared for each match.
- * This needs an INNER join that is not below a join of another kind. If the first pair has strings, it is the key, and all others are
- * compared. So the first pair should be the one with the most different values. Example: for pairs of a year and a name, the name
- * comes first, or each row would be compared with all names of its year. NOT_IN takes only one pair.
+ * With `nmore`, more pairs of columns must be equal: more[2 * i] is a column of that table, and more[2 * i + 1] one of this table. There
+ * can be up to 16 pairs, in any order. Numbers are packed into one key of up to 62 bits. When there are strings, or numbers that do not
+ * fit, the key is a hash of all pairs, and the pairs are compared for each match. This needs an INNER join that is not below a join of
+ * another kind. NOT_IN takes only one pair.
  *
  * A table that is joined to a joined one is merged into it. The query fails when this repeats its rows so often
  * that they would need more than 256 MB.
@@ -408,10 +407,11 @@ typedef struct {
  * The rows of `file` are read one after the other, and what is needed of the joined tables stays in memory. So `file` is best the
  * largest one.
  *
- * `where` is for conditions that need several tables: an expression whose last step is a CMP, an AND, an OR, or an IF between integers. It
- * is tested for the rows that the joins leave, and those stay for which it is neither 0 nor null. Example: (a.x = 1 and b.y = 2) or a.z < b.w is IF with the conditions a.x = 1
- * between DEC 1 and DEC 0, the same with b.y = 2, AND, COL a.z, COL b.w, CMP LT, OR. What needs only one table is better in `preds`, or
- * in those of its join: there it leaves out rows before they are read. */
+ * `where` is for conditions that need several tables: an expression whose last step is a CMP, an AND, an OR, or an IF between 1 and 0. What
+ * an AND or an OR joins is such an expression again. It is tested for the rows that the joins leave, and those stay for which it is 1.
+ * Example: (a.x = 1 and b.y = 2) or a.z < b.w is IF with the condition a.x = 1 between DEC 1 and DEC 0, the same with b.y = 2, AND,
+ * COL a.z, COL b.w, CMP LT, OR. What needs only one table is better in `preds`, or in those of its join: there it leaves out rows before
+ * they are read. */
 typedef struct {
     brw_file *file;
     const brw_pred *preds;

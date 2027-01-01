@@ -5,6 +5,8 @@
  * filters take it like a test of a single column: in queries, in joined tables, in the conditions of an IF, in scans and in top. */
 #include "exec.h"
 
+#define MOST_LEVELS 32
+
 struct brw_ctest {
     x_query *x;
     int value;                  /* the x_col that is 1 where the comparison holds */
@@ -12,6 +14,9 @@ struct brw_ctest {
     int *place, ncols;          /* and the x_col of each */
     double cost;
     int nulls;
+    bool checked;               /* some step may give a number that does not fit, which is an error */
+    const brw_expr *expr;       /* as it was given, while the filter is compiled */
+    int nexpr;
 };
 
 /* Whether the value is surely null for a row that has only nulls. */
@@ -25,15 +30,29 @@ static bool is_null_of_nulls(const x_query *x, const brw_expr *e, int n)
         case BRW_X_CONST: case BRW_X_DEC: case BRW_X_STR: null[top++] = false; break;
         case BRW_X_IDIV: case BRW_X_MOD: case BRW_X_MONTHS: case BRW_X_MONTH_START: case BRW_X_BYTES: case BRW_X_CHARS: case BRW_X_TYPE: break;
         case BRW_X_IF: top--; null[top - 1] &= null[top]; break;            /* whichever it chooses */
+        case BRW_X_AND: case BRW_X_OR: top--; null[top - 1] = false; break;
         default: top--; null[top - 1] |= null[top];
         }
     }
     return null[0];
 }
 
+/* Whether the conditions of an IF have an IF with conditions, and so on, more than `most` deep. Each level needs some stack of its own. */
+static bool too_deep(const brw_expr *e, int n, int most)
+{
+    for (int i = 0; e && i < n; i++) {
+        for (int k = 0; e[i].op == BRW_X_IF && e[i].preds && k < e[i].npreds; k++) {
+            const brw_pred *p = &e[i].preds[k];
+            if (p->op == BRW_OP_TRUE && (most == 0 || too_deep(p->expr, p->nexpr, most - 1))) return true;
+        }
+    }
+    return false;
+}
+
 static int check_steps(const brw_expr *e, int n)
 {
     if (!e || n <= 0) return brw_fail("a condition without the steps that it compares");
+    if (too_deep(e, n, MOST_LEVELS)) return brw_fail("a comparison with an IF, whose conditions have a comparison with an IF, and so on, more than %d deep", MOST_LEVELS);
     if (e[n - 1].op != BRW_X_CMP) return brw_fail("a condition that does not end with a comparison");
     for (int i = 0; i < n; i++) {
         if (e[i].op == BRW_X_AND || e[i].op == BRW_X_OR) return brw_fail("a comparison with an AND or an OR in it: these join conditions");
@@ -65,9 +84,13 @@ static int compile(brw_ctest *t, const brw_file *f, const brw_expr *e, int32_t n
     t->col = brw_alloc_raw(&x->arena, (size_t)x->ncols * sizeof *t->col);
     t->place = brw_alloc_raw(&x->arena, (size_t)x->ncols * sizeof *t->place);
     if (!t->col || !t->place) return -1;
+    t->expr = e;
+    t->nexpr = n;
     t->cost = 4 * n;
     for (int c = 0; c < x->ncols; c++) {
-        if (x->col[c].calc) continue;
+        const x_calc *k = x->col[c].calc;
+        for (int i = 0; k && i < k->n; i++) t->checked |= k->step[i].check;
+        if (k) continue;
         t->col[t->ncols] = x->col[c].col;
         t->place[t->ncols++] = c;
         if (x->col[c].type->cls == BRW_CLS_STR) t->cost += 50;
@@ -75,9 +98,8 @@ static int compile(brw_ctest *t, const brw_file *f, const brw_expr *e, int32_t n
     return t->ncols <= BRW_TEST_COLS ? 0 : brw_fail("a condition that reads %d columns; there can be %d", t->ncols, BRW_TEST_COLS);
 }
 
-const brw_ctest *brw_ctest_compile(const brw_file *f, const brw_expr *e, int32_t n, brw_arena *a)
+static brw_ctest *make(const brw_file *f, const brw_expr *e, int n, brw_arena *a)
 {
-    if (check_steps(e, n)) return NULL;
     brw_ctest *t = brw_alloc(a, sizeof *t);
     if (!t || !(t->x = brw_alloc(a, sizeof *t->x))) return NULL;
     /* The query lives in the memory of the filter. */
@@ -86,6 +108,42 @@ const brw_ctest *brw_ctest_compile(const brw_file *f, const brw_expr *e, int32_t
     *a = t->x->arena;
     t->x->arena = (brw_arena){ 0 };
     return bad ? NULL : t;
+}
+
+const brw_ctest *brw_ctest_compile(const brw_file *f, const brw_expr *e, int32_t n, brw_arena *a) { return check_steps(e, n) ? NULL : make(f, e, n, a); }
+
+bool brw_ctest_alike(const brw_ctest *a, const brw_ctest *b)
+{
+    bool same = !a->checked && !b->checked && a->ncols == b->ncols;
+    for (int i = 0; same && i < a->ncols; i++) {
+        same = false;
+        for (int k = 0; k < b->ncols; k++) same |= a->col[i] == b->col[k];
+    }
+    return same;
+}
+
+const brw_ctest *brw_ctest_join(const brw_file *f, int op, const brw_ctest *const *part, const bool *invert, int n, brw_arena *a)
+{
+    size_t steps = 0;
+    for (int i = 0; i < n; i++) steps += (size_t)part[i]->nexpr + 3;
+    brw_expr *e = brw_alloc_raw(a, steps * sizeof *e);
+    if (!e) return NULL;
+    int at = 0;
+    for (int i = 0; i < n; i++) {
+        memcpy(e + at, part[i]->expr, (size_t)part[i]->nexpr * sizeof *e);
+        at += part[i]->nexpr;
+        if (invert[i]) {                /* it is 0, and not null */
+            e[at++] = (brw_expr){ .op = BRW_X_DEC };
+            e[at++] = (brw_expr){ .op = BRW_X_CMP, .col = BRW_OP_EQ };
+        }
+        if (i > 0) e[at++] = (brw_expr){ .op = op == BRW_OP_OR ? BRW_X_OR : BRW_X_AND };
+    }
+    brw_ctest *t = make(f, e, at, a);
+    if (!t) return NULL;
+    int known = 0;
+    for (int i = 0; i < n; i++) known += part[i]->nulls == 0;
+    t->nulls = known == n || (known > 0 && op == BRW_OP_AND) ? 0 : -1;
+    return t;
 }
 
 const uint32_t *brw_ctest_cols(const brw_ctest *t, int *n)

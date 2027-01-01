@@ -195,17 +195,33 @@ static uint32_t with_key(const x_dim *d, const brw_chunk *const *c, uint32_t *ro
     return n;
 }
 
+/* Whether the join key is a string, and not a number. */
+static bool text_key(const x_dim *d) { return !d->hashed && brw_file_col(d->join->file, d->own[0])->cls == BRW_CLS_STR; }
+
+/* Add a column to the keys of n rows. `bias` is 2^63 for a uint64 column, as nodes hold the number - 2^63. */
+static void hash_nums(uint64_t *key, const uint64_t *value, uint64_t bias, size_t n) { for (size_t i = 0; i < n; i++) key[i] = brw_mix(key[i] + (value[i] ^ bias)); }
+static void hash_strs(uint64_t *key, const brw_sv *value, size_t n) { for (size_t i = 0; i < n; i++) key[i] = brw_mix(key[i] + brw_sv_hash(&value[i])); }
+static uint64_t bias_of(const brw_file *f, uint32_t col) { return brw_file_col(f, col)->xform == BRW_XF_U64 ? UINT64_C(1) << 63 : 0; }
+
 /* The join keys of the n rows listed, from the columns of one side: see x_dim.base. All of them have one. */
-static int read_keys(const x_dim *d, int side, const brw_chunk *const *c, const uint32_t *row, uint32_t n, uint32_t count, uint64_t *num, brw_sv *str, brw_heap *heap)
+static int read_keys(const x_dim *d, int side, const brw_file *f, const brw_chunk *const *c, const uint32_t *row, uint32_t n, uint32_t count, uint64_t *num, brw_sv *str, brw_heap *heap)
 {
     if (d->npairs == 1) { read_rows(c[0]->root, row, n, count, num, str, heap); return 0; }
-    uint64_t *value = malloc(brw_blocks(count) * BRW_BLOCK * 8);
+    size_t full = brw_blocks(count) * BRW_BLOCK;
+    brw_heap strings = { .cur = NULL };
+    void *value = malloc(full * (d->hashed ? sizeof(brw_sv) : 8));
     if (!value) return brw_fail("out of memory");
     for (uint32_t i = 0; i < n; i++) num[i] = d->base[side];
     for (int p = 0; p < d->npairs; p++) {
+        const brw_node *nd = c[p]->root;
+        bool text = nd->cls == BRW_CLS_STR;
         uint64_t unit = d->unit[p];
-        read_rows(c[p]->root, row, n, count, value, NULL, heap);
-        for (uint32_t i = 0; i < n; i++) num[i] += unit * value[i];
+        read_rows(nd, row, n, count, text ? NULL : value, text ? value : NULL, &strings);
+        if (text) hash_strs(num, value, n);
+        else if (d->hashed) hash_nums(num, value, bias_of(f, side ? d->own[p] : d->other[p]), n);
+        else for (uint32_t i = 0; i < n; i++) num[i] += unit * ((const uint64_t *)value)[i];
+        brw_heap_free(&strings);
+        strings = (brw_heap){ .cur = NULL };
     }
     free(value);
     return 0;
@@ -266,10 +282,10 @@ static int read_join_keys(const loader *l, uint32_t rg, piece *p)
     p->nrows = n;
     int bad = 0;
     if (n > 0) {
-        bool str = l->key->cls == BRW_CLS_STR;
+        bool str = text_key(d);
         if (str) p->str = brw_alloc_raw(&p->arena, full * sizeof *p->str);
         else p->num = brw_alloc_raw(&p->arena, full * 8);
-        bad = (!p->str && !p->num) || read_keys(d, 1, c, p->row, n, count, p->num, p->str, &d->heap[rg]) ? -1 : 0;
+        bad = (!p->str && !p->num) || read_keys(d, 1, l->f, c, p->row, n, count, p->num, p->str, &d->heap[rg]) ? -1 : 0;
         if (!bad) p->nrows = str ? useful_strs(l, p->str, p->row, n) : useful_keys(l, p->num, p->row, n);
     }
     return chunks_done(l, rg, d->key_use, d->npairs, c, bad ? NULL : p->str, p->nrows) || bad ? -1 : 0;
@@ -300,10 +316,10 @@ static int match_piece(const loader *l, uint32_t rg, piece *p, int k)
     uint32_t *id = brw_alloc_raw(&p->arena, full * sizeof *id);
     brw_arena a = { 0 };
     brw_heap heap = { .cur = NULL };
-    bool some = true, str = brw_file_col(l->f, kid->other[0])->cls == BRW_CLS_STR;
+    bool some = true, str = text_key(kid);
     for (int i = 0; i < kid->npairs; i++) some &= c[i]->root != NULL;
     void *key = brw_alloc_raw(&a, some ? full * (str ? sizeof(brw_sv) : 8) : 1);
-    int bad = !id || !key || (some && read_keys(kid, 0, c, p->row, p->nrows, count, str ? NULL : key, str ? key : NULL, &heap)) ? -1 : 0;
+    int bad = !id || !key || (some && read_keys(kid, 0, l->f, c, p->row, p->nrows, count, str ? NULL : key, str ? key : NULL, &heap)) ? -1 : 0;
     if (!bad) {
         for (uint32_t i = 0; i < p->nrows; i += VEC) {
             size_t m = brw_min(p->nrows - i, VEC);
@@ -756,7 +772,7 @@ static int mark(scouts *s, size_t task, int worker)
     size_t full = brw_blocks(count) * BRW_BLOCK;
     brw_arena a = { 0 };
     brw_heap heap = { .cur = NULL };
-    bool text = l->left->cls == BRW_CLS_STR;
+    bool text = text_key(d);
     if (!s->seen[worker] && !(s->seen[worker] = calloc(l->mask / 64 + 1, 8))) brw_fail("out of memory");
     uint64_t *seen = s->seen[worker];
     uint32_t *row = brw_alloc_raw(&a, n * sizeof *row);
@@ -766,7 +782,7 @@ static int mark(scouts *s, size_t task, int worker)
         if (p->all) for (uint32_t i = 0; i < n; i++) row[i] = i;
         else list_bits(p->mask, full / 64, row);
         n = with_key(d, c, row, n);
-        bad = n > 0 ? read_keys(d, 0, c, row, n, count, text ? NULL : key, text ? key : NULL, &heap) : 0;
+        bad = n > 0 ? read_keys(d, 0, x->f, c, row, n, count, text ? NULL : key, text ? key : NULL, &heap) : 0;
         for (uint32_t i = 0; !bad && i < n; i++) {
             int64_t k = text ? 0 : ((const int64_t *)key)[i];
             uint64_t h = text ? brw_sv_hash((const brw_sv *)key + i) : brw_mix((uint64_t)k);
@@ -941,7 +957,7 @@ static int number_keys(loader *l)
 {
     x_query *x = l->x;
     x_dim *d = l->d;
-    bool str = l->key->cls == BRW_CLS_STR;
+    bool str = text_key(d);
     size_t size = str ? sizeof(brw_sv) : 8, n = brw_max(d->n, 1);
     uint32_t *id = brw_alloc_raw(&l->arena, n * sizeof *id);
     uint8_t *key = brw_alloc_raw(&l->arena, n * size);
@@ -1133,9 +1149,9 @@ static void pair_range(const x_query *x, const x_dim *d, int pair, brw_i128 *min
     }
 }
 
-/* Add a pair to the numbers of the combinations of the values of several columns, which the zone maps bound. Example: for a store in 1 to
- * 50 and a day in 100 to 465, the key is (store - 1) * 366 + (day - 100). So the keys of two rows are equal when all of their columns
- * are. `*count` is how many numbers there are. False when there would be too many, or when the columns have strings. */
+/* Add a pair to the key. It numbers the combinations of the values of several columns, which the zone maps bound. Example: for a store
+ * in 1 to 50 and a day in 100 to 465, the key is (store - 1) * 366 + (day - 100). So the keys of two rows are equal when all of their
+ * columns are. `*count` is how many numbers there are. False when there would be too many, or when the columns have strings. */
 static bool pack_pair(const x_query *x, x_dim *d, int pair, uint64_t *count)
 {
     const brw_col *a = brw_file_col(other_side(x, d), d->other[pair]), *b = brw_file_col(d->join->file, d->own[pair]);
@@ -1152,15 +1168,6 @@ static bool pack_pair(const x_query *x, x_dim *d, int pair, uint64_t *count)
     return true;
 }
 
-static void swap_pairs(x_dim *d, int p, int q)
-{
-    uint32_t other = d->other[p], own = d->own[p];
-    int col = d->cols[p];
-    uint64_t unit = d->unit[p];
-    d->other[p] = d->other[q]; d->own[p] = d->own[q]; d->cols[p] = d->cols[q]; d->unit[p] = d->unit[q];
-    d->other[q] = other; d->own[q] = own; d->cols[q] = col; d->unit[q] = unit;
-}
-
 /* Whether each row of the result has a row of this table. */
 static bool always_there(const x_query *x, int i)
 {
@@ -1168,7 +1175,7 @@ static bool always_there(const x_query *x, int i)
     return true;
 }
 
-/* A pair of columns that is not part of the key is compared after the joins. */
+/* When the key is a hash, its columns are compared after the joins. */
 static int check_pair(x_query *x, const x_dim *d, int pair)
 {
     brw_expr *e = brw_alloc(&x->arena, 3 * sizeof *e);
@@ -1201,15 +1208,13 @@ int brw_x_join_plan(x_query *x, int i)
         if (check_types(x, d, p)) return -1;
         if (d->up < 0 && (d->cols[p] = brw_x_use_column(x, 0, (int32_t)d->other[p], "a join on")) < 0) return -1;
     }
-    if (n > 1) {                /* the pairs that are packed come first, and the others are compared later. A first pair that cannot be packed is the key */
-        uint64_t count = 1;
-        int packed = pack_pair(x, d, 0, &count);
-        for (int p = 1; packed && p < d->npairs; p++) if (pack_pair(x, d, p, &count)) swap_pairs(d, p, packed++);
-        packed += packed == 0;
-        if (packed < d->npairs && !always_there(x, i))
+    uint64_t count = 1;
+    for (int p = 0; n > 1 && p < d->npairs && !d->hashed; p++) d->hashed = !pack_pair(x, d, p, &count);
+    if (d->hashed) {
+        if (!always_there(x, i))
             return brw_fail("join %d: several pairs of columns, of which one has strings or numbers that are too far apart, are possible only for an inner join that is not below a join of another kind", i);
-        for (int p = packed; p < d->npairs; p++) if (check_pair(x, d, p)) return -1;
-        d->npairs = packed;
+        d->base[0] = d->base[1] = 0;
+        for (int p = 0; p < d->npairs; p++) if (check_pair(x, d, p)) return -1;
     }
     for (int p = 0; d->up < 0 && p < d->npairs; p++) {
         if (d->npairs > 1) x->col[d->cols[p]].values = true;
@@ -1347,8 +1352,11 @@ static void find_packed(x_worker *w, const x_dim *d, const x_vec *v, uint32_t *i
     for (int p = 0; p < d->npairs; p++) if (!w->chunk[d->cols[p]]->root) { memset(id, 0xff, v->n * sizeof *id); return; }
     for (size_t i = 0; i < v->n; i++) key[i] = d->base[0];
     for (int p = 0; p < d->npairs; p++) {
-        const uint64_t *value = brw_x_num(w, d->cols[p], v), unit = d->unit[p];
-        for (size_t i = 0; i < v->n; i++) key[i] += unit * value[i];
+        int c = d->cols[p];
+        if (w->chunk[c]->root->cls == BRW_CLS_STR) { hash_strs(key, brw_x_str(w, c, v), v->n); continue; }
+        const uint64_t *value = brw_x_num(w, c, v), unit = d->unit[p];
+        if (d->hashed) hash_nums(key, value, bias_of(w->x->f, d->other[p]), v->n);
+        else for (size_t i = 0; i < v->n; i++) key[i] += unit * value[i];
     }
     find_ints(d, key, v->n, id);
     for (int p = 0; p < d->npairs; p++) {

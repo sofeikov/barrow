@@ -68,6 +68,53 @@ static int read_part(parser *p, int above, bool not, int depth)
     return 0;
 }
 
+#define MOST_JOINED 16          /* comparisons in one. Each of them needs some memory while it runs */
+
+/* Comparisons of the same columns that are parts of one AND or OR become one test. Example: length(t) = 3 or length(t) > 9 reads t once. */
+static int join_comparisons(brw_filter *f, brw_arena *a)
+{
+    bool any = false;
+    for (int i = 0; i < f->nnodes; i++) {
+        for (int k = f->node[i].kind == TEST ? -1 : f->node[i].first; k >= 0; k = f->node[k].next) {
+            brw_fpred *p = f->node[k].kind == TEST ? &f->test[f->node[k].test] : NULL;
+            if (!p || !p->calc) continue;
+            const brw_ctest *t[MOST_JOINED] = { p->calc };
+            bool invert[MOST_JOINED] = { p->p.invert };
+            int part[MOST_JOINED], n = 1;
+            for (int o = f->node[k].next; o >= 0 && n < MOST_JOINED; o = f->node[o].next) {
+                const brw_fpred *q = f->node[o].kind == TEST ? &f->test[f->node[o].test] : NULL;
+                if (!q || !q->calc || !brw_ctest_alike(p->calc, q->calc)) continue;
+                t[n] = q->calc;
+                invert[n] = q->p.invert;
+                part[n++] = o;
+            }
+            const brw_ctest *all = n > 1 ? brw_ctest_join(f->file, f->node[i].kind, t, invert, n, a) : NULL;
+            if (!all) continue;
+            p->calc = all;
+            p->p.invert = false;
+            for (int j = 1, o = k; j < n; j++) {        /* `part` is in the order of the list */
+                while (f->node[o].next != part[j]) o = f->node[o].next;
+                f->node[o].next = f->node[part[j]].next;
+                f->node[part[j]].test = -1;
+            }
+            any = true;
+        }
+    }
+    if (!any) return 0;
+    int *to = brw_alloc_raw(a, (size_t)f->ntests * sizeof *to), n = 0;
+    if (!to) return -1;
+    for (int t = 0; t < f->ntests; t++) to[t] = -1;
+    for (int i = 0; i < f->nnodes; i++) if (f->node[i].kind == TEST && f->node[i].test >= 0) to[f->node[i].test] = 0;
+    for (int t = 0; t < f->ntests; t++) {
+        if (to[t] < 0) continue;
+        f->test[n] = f->test[t];
+        to[t] = n++;
+    }
+    for (int i = 0; i < f->nnodes; i++) if (f->node[i].kind == TEST && f->node[i].test >= 0) f->node[i].test = to[f->node[i].test];
+    f->ntests = n;
+    return 0;
+}
+
 /* Which columns each test reads. */
 static int list_columns(brw_filter *f, brw_arena *a)
 {
@@ -100,7 +147,7 @@ int brw_filter_compile(brw_filter *f, const brw_file *file, const brw_pred *in, 
     f->ntests = p.tests;
     add_node(f, -1, BRW_OP_AND);
     while (p.at > 0) if (read_part(&p, 0, false, 1)) return -1;
-    return list_columns(f, a);
+    return join_comparisons(f, a) || list_columns(f, a) ? -1 : 0;
 }
 
 int brw_filter_work(const brw_filter *f, brw_fwork *w, brw_arena *a)

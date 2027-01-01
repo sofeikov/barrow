@@ -169,6 +169,7 @@ class File:
               join: Join | list[Join] | None = None, threads: int = 0, zonemap: bool = True, pushdown: bool = True, late: bool = True, dict_group: bool = True) -> pa.Table:
         """Aggregates of the rows that satisfy `where`, for each group: first the keys, then `select`.
 
+        where      conditions on columns of this file, and of joined ones too: col("price") > part["limit"]
         group_by   names of columns, and values that are calculated, such as col("time").hour().alias("hour")
         order_by   the name of a column of the result, or the index of an aggregate in `select`. For several, a list, the first
                    one first: ["year", col("n").desc()]. Groups that are equal in all of them go by their keys. Nulls come last,

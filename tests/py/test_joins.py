@@ -399,19 +399,18 @@ def joined_on(text: str, files) -> list[tuple]:
 
 
 def test_the_best_columns_are_the_key(tmp_path, monkeypatch):
-    """A year and a name are compared by the name, or each row would meet all names of its year. So are customers and shops by their numbers,
-    and not by their country."""
+    """A year and a name are one key, in any order. Customers and shops are joined by their numbers, and not by their country."""
     n = 5000
     tables = {"sales": pa.table({"year": [i % 9 for i in range(3 * n)], "name": [f"name {i % n}" for i in range(3 * n)], "customer": [i % n for i in range(3 * n)], "shop": [i % 500 for i in range(3 * n)]}),
               "names": pa.table({"year": [i % 9 for i in range(n)], "name": [f"name {i}" for i in range(n)]}),
               "customers": pa.table({"id": range(n), "country": [i % 7 for i in range(n)]}), "shops": pa.table({"id": range(500), "country": [i % 7 for i in range(500)]}),
-              "cities": pa.table({"year": [i % 9 for i in range(n)], "name": [f"name {i % 9 // 3}" for i in range(n)]})}
+              "cities": pa.table({"country": [i % 7 for i in range(n)], "year": [i % 9 for i in range(n)]})}
     for name, t in tables.items():
         bw.write_table(t, tmp_path / f"{name}.brw")
     files = {name: bw.open(tmp_path / f"{name}.brw") for name in tables}
     for on in ("s.year = n.year AND s.name = n.name", "s.name = n.name AND s.year = n.year"):
         text = f"SELECT count(*) FROM sales s JOIN names n ON {on}"
-        assert joined_on(text, files) == [[("name", "name"), ("year", "year")]]
+        assert sorted(*joined_on(text, files)) == [("name", "name"), ("year", "year")]
         assert bw.sql(text, files).to_pylist() == [{"count_star()": sum(i % 9 == i % n % 9 for i in range(3 * n))}]
     conditions = ["s.customer = c.id", "s.shop = o.id", "c.country = o.country"]
     for where in itertools.permutations(conditions):
@@ -419,13 +418,35 @@ def test_the_best_columns_are_the_key(tmp_path, monkeypatch):
             text = f"SELECT count(*) FROM {', '.join(tables)} WHERE {' AND '.join(where)}"
             assert sorted(joined_on(text, files)) == [[("customer", "id")], [("shop", "id")]]
             assert bw.sql(text, files).to_pylist() == [{"count_star()": sum(i % n % 7 == i % 500 % 7 for i in range(3 * n))}]
-    # a few years and names for 5,000 rows: each row would meet hundreds of them, and DuckDB gets it if that is much work
-    text = "SELECT count(*) FROM sales s JOIN cities c ON s.year = c.year AND s.name = c.name"
+    # a few years and countries for 5,000 rows: each row would meet hundreds of them, and DuckDB gets it if that is much work
+    text = "SELECT count(*) FROM sales s, cities c, customers o WHERE s.year = c.year AND c.country = o.country AND o.id = s.customer"
     assert bw.explain(text, files).startswith("barrow")
     monkeypatch.setattr("barrow.translate._MOST_COMPARED", 100_000)
     assert "none has many different values" in bw.explain(text, files)
     for f in files.values():
         f.close()
+
+
+def test_a_key_of_several_columns_in_any_order(tmp_path):
+    """Text, or numbers that are far apart, are hashed together with the others. Rows that have only some of them in common do not match,
+    though a few values are in many rows."""
+    n, rng = 20_000, random.Random(4)
+    far = [rng.randrange(-2**63, 2**63) for _ in range(40)]
+    rows = lambda: pa.table({"name": [rng.choice(["", "", "", f"name {i % 300}", None]) for i in range(n)], "far": [rng.choice(far) for _ in range(n)], "near": [rng.randrange(20) for _ in range(n)], "u": pa.array([rng.choice([0, 2**64 - 1, 2**63, None]) for _ in range(n)], pa.uint64()), "x": range(n)})  # noqa: E731
+    a, b = rows(), rows()
+    for name, t in (("a", a), ("b", b)):
+        bw.write_table(t, tmp_path / f"{name}.brw", rg_rows=4096)
+    con = duckdb.connect()
+    con.register("a", a)
+    con.register("b", b)
+    with bw.open(tmp_path / "a.brw") as f, bw.open(tmp_path / "b.brw") as g:
+        for names in (["name", "far", "near"], ["far", "near", "u"], ["far", "x"], ["name", "far", "near", "u"]):
+            want = con.sql(f"SELECT count(*), sum(a.x + b.x)::BIGINT FROM a JOIN b USING ({', '.join(names)})").fetchall()
+            for on in (names, names[::-1]):
+                for threads in (0, 1):
+                    j = bw.Join(g, on)
+                    got = f.query([bw.count(), bw.sum(col("x") + j["x"])], join=j, threads=threads)
+                    assert [tuple(got.to_pylist()[0].values())] == want, on
 
 
 # ---- cases with a name ----

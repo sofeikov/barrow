@@ -630,10 +630,11 @@ def check(random_tables, r, seed, threads):
     try:
         data.con.sql(text).fetchall()
         bw.sql(text, data.files, engine="duckdb")       # its statistics on its own tables may tell DuckDB that it needs no row
-    except duckdb.Error as error:           # such as a sum that does not fit
+    except duckdb.Error:                    # such as a sum that does not fit
         # barrow may have no error: for a row that FILTER leaves out, for a part of a value that is null, and for a decimal of 19 digits
-        # that int64 holds. See test_numbers_that_do_not_fit for those that must be there.
-        with contextlib.suppress(type(error)):
+        # that int64 holds. See test_numbers_that_do_not_fit for those that must be there. And a query may have two: DuckDB does not always meet
+        # the same one first.
+        with contextlib.suppress(duckdb.Error):
             bw.sql(text, data.files, threads=threads)
         return
     if near_ties(data, text):
@@ -926,6 +927,40 @@ def test_what_only_the_engine_refuses(tmp_path):
         data.agree(text)
         with pytest.raises(bw.BarrowError, match=why):
             bw.sql(text, data.files, engine="barrow")
+
+
+def test_a_column_that_a_join_made_null(tmp_path):
+    """WHERE z.k IS NULL keeps the rows without a match. What else a condition says of that table is then about nulls."""
+    data = Both(tmp_path, pa.table({"k": range(-3, 40), "x": range(7, 50)}))
+    for test in ("z.k IS NULL AND z.w IS NULL", "z.k IS NULL AND z.w > 3", "z.w IS NULL AND z.k IS NULL", "z.k IS NULL AND t.x > 30", "z.k IS NULL AND t.x > z.w", "z.k IS NULL AND (z.w IS NULL OR t.x = 30)", "z.w > 3 AND z.k IS NULL", "z.k IS NULL AND NOT (z.w IS NULL)"):
+        for text in (f"WITH m AS (SELECT t.x, {test} AS missing FROM trips t LEFT JOIN zones z ON t.k = z.k) SELECT count(*), sum(x) FROM m WHERE missing",
+                     f"SELECT count(*), sum(x) FROM trips t LEFT JOIN zones z ON t.k = z.k WHERE {test}"):
+            data.agree(text)
+
+
+def test_hints_that_the_engine_refuses(tmp_path):
+    """When DuckDB answers, it gets only conditions that barrow can test."""
+    times = [dt.datetime(2020, m, 1, tzinfo=dt.timezone.utc) for m in (1, 6)]
+    data = Both(tmp_path, pa.table({"u": pa.array(times, pa.timestamp("us", "UTC")), "p": pa.array(times, pa.timestamp("us", "Europe/Paris")), "q": pa.array([Decimal("1e-22"), Decimal(0)], pa.decimal128(38, 25)), "i": pa.array([0, 1], pa.int32())}))
+    deep = "i"
+    for _ in range(60):
+        deep = f"CASE WHEN {deep} > q THEN i ELSE 1 END"
+    for test in ("u <= p", "q <= i", f"{deep} > q"):
+        for text in (f"SELECT count(*) FROM trips WHERE {test}", f"SELECT i FROM trips WHERE {test} ORDER BY i LIMIT 1", f"SELECT median(i) FROM trips WHERE {test}"):
+            data.agree(text)
+
+
+def test_many_constants(both):
+    """A calculated value is compared with each of them, and DuckDB has a hash table."""
+    few, many = ", ".join(map(str, range(5))), ", ".join(map(str, range(400)))
+    for test, way in ((f"k % 7 IN ({few})", "barrow"), (f"k % 7 IN ({many})", "duckdb"), (f"k % 7 NOT IN ({many})", "duckdb"), (f"k IN ({many})", "barrow"), (f"k IN ({many}, s)", "barrow"), (f"k NOT IN ({few}, s)", "barrow")):
+        text = f"SELECT count(*) FROM trips WHERE {test}"
+        both.agree(text)
+        assert both.way(text) == way, text
+    for n, way in ((2, "barrow"), (3, "both")):             # each condition reads the text again, and there are few names
+        text = f"SELECT CASE {' '.join(f'WHEN length(name) < {i + 2} THEN {i}' for i in range(n))} ELSE 9 END AS v, count(*) FROM trips GROUP BY 1 ORDER BY 1"
+        both.agree(text)
+        assert both.way(text) == way, text
 
 
 def test_groups_that_are_nearly_rows(tmp_path):

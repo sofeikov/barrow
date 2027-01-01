@@ -198,6 +198,12 @@ def ssb() -> dict:
     return {"rows": [r for r in rows if r["query"] != "all"], "all": next(r for r in rows if r["query"] == "all")}
 
 
+def tpch() -> dict:
+    """The queries of TPC-H that barrow answers or makes the groups for, in ms, and the sums of these and of the others."""
+    rows = _rows("tpch")
+    return {"rows": [r for r in rows if r.get("by") in ("barrow", "both")], "all": {r["all_by"]: r for r in rows if "all_by" in r}}
+
+
 def switches() -> list[dict]:
     """How many times longer each query takes without one idea."""
     names = ("zonemap", "pushdown", "late", "dict_group")
@@ -243,6 +249,7 @@ def collect() -> dict:
         "sql": {**sql(), "run": SQL_RUN},
         "many": many(),
         "ssb": ssb(),
+        "tpch": tpch(),
         "switches": switches(),
         "encodings": encodings(),
         "wide": {r["reader"]: r for r in _rows("wide")},

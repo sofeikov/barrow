@@ -167,10 +167,11 @@ typedef struct {
 typedef struct {
     const brw_join *join;
     int up;                     /* the x_dim that it is joined to, or -1 for the facts */
-    int npairs;                 /* of columns that must be equal. Several are packed into one int64, which is the join key then */
+    int npairs;                 /* of columns that must be equal. Several become one int64, which is the join key then */
     uint32_t *other, *own;      /* these columns: of the table that it is joined to, and of its own */
     int *cols;                  /* when it is joined to the facts: the x_cols of `other` */
     uint64_t *unit, base[2];    /* several: the key is base + the sum of unit * value, for the values of `other` [0] and of `own` [1] */
+    bool hashed;                /* or it is a hash of all values. Then rows with equal keys may differ, and all pairs are compared after the joins */
     brw_filter filter;
     uint32_t *use;              /* columns that are read: of its predicates, the join key, those of the tables joined to it, and values */
     int nuses;

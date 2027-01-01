@@ -129,6 +129,12 @@ static int add_conditions(planner *p, const brw_pred *in, int n)
 
 static bool same_type(const brw_col *a, const brw_col *b) { return a == b || (a && b && strcmp(a->format, b->format) == 0); }
 
+/* Timestamps of one unit, such as "tsu:UTC" and "tsu:Europe/Paris". The zone tells how they are shown, and not when they are. */
+static bool differ_in_zone(const brw_col *a, const brw_col *b)
+{
+    return a && b && strncmp(a->format, "ts", 2) == 0 && strncmp(a->format, b->format, 4) == 0 && a->format[3] == ':' && a->format[4] && b->format[4];
+}
+
 /* Whether the two sides of a step can be values of one type: 0, or an error. None of them is NULL. Strings are compared byte by byte, so
  * text may be compared with binary data. */
 static int check_sides(const planner *p, const known *r, const char *step, bool compared)
@@ -137,7 +143,7 @@ static int check_sides(const planner *p, const known *r, const char *step, bool 
     int f = p->step[r->a].form, g = p->step[r->b].form;
     if (!compared && f == X_STR && g == X_STR && a->type && b->type && !same_type(a->type, b->type)) return brw_fail("%s: %s between text and binary data", p->what, step);
     if ((f == X_STR) != (g == X_STR)) return brw_fail("%s: %s between a string and a number", p->what, step);
-    if (f != X_STR && !same_type(a->type, b->type) && !(is_number(p, r->a) && is_number(p, r->b)))
+    if (f != X_STR && !same_type(a->type, b->type) && !(is_number(p, r->a) && is_number(p, r->b)) && !(compared && differ_in_zone(a->type, b->type)))
         return brw_fail("%s: %s between a value of type '%s' and one of type '%s'", p->what, step, a->type ? a->type->format : "l", b->type ? b->type->format : "l");
     return 0;
 }
@@ -230,6 +236,11 @@ static int plan_step(planner *p, int i, const brw_expr *given)
         if (given->str.len >= UINT32_MAX) return brw_fail("%s: a string of 4 GB or more", p->what);
         e->form = X_STR;
         e->str = brw_sv_make(given->str.p, (size_t)given->str.len);
+        if (given->str.len > 12) {      /* a stream still needs it when the caller has freed it */
+            uint8_t *copy = brw_alloc_raw(&p->x->arena, (size_t)given->str.len);
+            if (!copy) return -1;
+            e->str = brw_sv_make(memcpy(copy, given->str.p, (size_t)given->str.len), (size_t)given->str.len);
+        }
         return 0;
     case BRW_X_IDIV: case BRW_X_MOD:
         if (given->i64 <= 0) return brw_fail("%s: a division of integers by %lld; the divisor must be a positive constant", p->what, (long long)given->i64);

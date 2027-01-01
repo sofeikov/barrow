@@ -439,7 +439,7 @@ A table that is open keeps the rows that it had. Open it again to see the new on
 | count, count different values, add up or average, by group, with simple conditions | `f.query`. It is the fastest way |
 | ask the same in SQL, or use `having`, `median`, windows, or any other SQL | `bw.sql`. It takes about a millisecond more than `f.query` where barrow answers, because DuckDB reads the text first |
 | ask many files at once | a pattern: `bw.open("logs/*.brw")`, and `from 'logs/*.brw'` in SQL |
-| join files | `bw.sql`, or `f.query` with `bw.Join`. Each join compares one pair of columns |
+| join files | `bw.sql`, or `f.query` with `bw.Join`, on one or several pairs of columns |
 | use a file next to other tables in DuckDB | `bw.dataset` on your connection. Joins can be [very slow](/report/sql/#joins-or-what-happens-when-nobody-knows-the-size) there |
 | work with polars expressions | `bw.scan_polars` |
 | hand many rows to another program | `f.scan(columns, where=...)` |
@@ -492,7 +492,7 @@ The same SQL runs on both files, in DuckDB on the first and in barrow on the sec
 
 **Some types are refused.** Lists, structs, half floats and binary of a fixed length raise a `BarrowError` that names the column. Integers, floats, decimals, booleans, text, binary, dates, times, timestamps and durations work. A column of categories comes back as plain text.
 
-**Some questions are refused.** `f.query` has no `having` and no `offset`, and it cannot compare two columns. If you write `and` for `&` or `or` for `|`, you get an error and not half of your filter. SQL is the way around all of these.
+**Some questions are refused.** `f.query` has no `having` and no `offset`. If you write `and` for `&` or `or` for `|`, you get an error and not half of your filter. SQL is the way around all of these.
 
 **Money is exact.** A column of decimals stays exact, and so do its sums. Compare it with `Decimal("19.99")` and not with the float `19.99`, which is a slightly smaller number. barrow raises an error for such a float. [More about decimals](/api/#decimals).
 

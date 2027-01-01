@@ -552,7 +552,7 @@ typedef struct {
     double *rank;
     uint64_t *masks;             /* two for each level */
 } brw_fwork;
-/* `in` as brw_query has it. The tests keep its order. */
+/* `in` as brw_query has it. The tests keep its order, but comparisons of the same columns that are parts of one AND or OR become one test. */
 int brw_filter_compile(brw_filter *f, const brw_file *file, const brw_pred *in, int32_t n, brw_arena *a);
 int brw_filter_work(const brw_filter *f, brw_fwork *w, brw_arena *a);
 /* Whether every row satisfies it, because there are no conditions. */
@@ -582,6 +582,11 @@ const uint32_t *brw_ctest_cols(const brw_ctest *t, int *n);
 double brw_ctest_cost(const brw_ctest *t);
 /* For a row that has only nulls: 0 when a side of the comparison is null, as it mostly is, and otherwise -1, for not known. */
 int brw_ctest_nulls(const brw_ctest *t);
+/* Whether both read the same columns, and no step of them can fail. Then they may become one. */
+bool brw_ctest_alike(const brw_ctest *a, const brw_ctest *b);
+/* Several comparisons as one, by BRW_OP_AND or BRW_OP_OR: then their columns are decoded once, and equal steps are done once. `invert` as
+ * below, for each of them. Only while their expressions are still there. NULL when it is too much for one, or on another error. */
+const brw_ctest *brw_ctest_join(const brw_file *f, int op, const brw_ctest *const *t, const bool *invert, int n, brw_arena *a);
 /* As brw_test_mask. `invert`: the rows that satisfy the opposite. */
 int brw_ctest_mask(const brw_ctest *t, uint32_t rg, const brw_chunk *const *c, bool invert, const uint64_t *sel, uint64_t *words);
 

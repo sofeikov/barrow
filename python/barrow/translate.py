@@ -47,6 +47,9 @@ _MOST_JOINED, _MOST_LARGER = 4_000_000, 1_000_000
 # A join on several columns may have to compare some of them for each match of the others. DuckDB is faster with more matches for each row than
 # this, and with more in all than the second number.
 _MOST_MATCHES, _MOST_COMPARED = 10, 4_000_000
+# Values that a calculated one is compared with, as in length(x) IN (3, 5, 9). DuckDB has a hash table for more of them. And conditions of one
+# CASE on values that are calculated from text: barrow reads the text again for each.
+_MOST_COMPARISONS, _MOST_CASES = 10, 2
 
 
 class Unknown(Exception):
@@ -205,14 +208,8 @@ class _Query:
         rows = self.answer if isinstance(self.answer, Rows) else self.answer.rows
         if any(_levels(c) > _lib.MAX_NESTED for c in rows.where.values()):
             raise Unknown(f"conditions are nested more than {_lib.MAX_NESTED} deep")
-        if isinstance(self.answer, Groups):
-            args = dict(self.answer.arguments)
-            file, where = args.pop("file"), args.pop("where")
-            never = Column(file.column_names[0]).isin([])
-            try:
-                file.query(**args, where=never if where is None or _levels(where) == _lib.MAX_NESTED else where & never)
-            except (BarrowError, TypeError, ValueError, OverflowError) as why:
-                raise Unknown(str(why)) from why
+        if isinstance(self.answer, Groups) and (why := _refused(**self.answer.arguments)):
+            raise Unknown(why)
 
     def run_barrow(self) -> pa.Table:
         self.translate()
@@ -382,7 +379,7 @@ class _Query:
         reads = Counter(x.get("function_data", {}).get("table") for x in _dicts(self.plan) if x.get("type") == "LOGICAL_GET") if self.where else {}
         safe = {name: [x for x in _parts(c) if _cannot_fail(x)] for name, c in self.where.items() if reads[name] == 1}
         found = {name: all_of(some) for name, some in safe.items() if some}
-        return {name: c for name, c in found.items() if any(op in _KEPT for _, op, _ in c.steps) and _levels(c) < _lib.MAX_NESTED}
+        return {name: c for name, c in found.items() if any(op in _KEPT for _, op, _ in c.steps) and _refused(self.tables[name].file, c) is None}
 
     @contextmanager
     def duckdb(self, hints: dict[str, Condition]):
@@ -721,11 +718,14 @@ _WAYS = {"<": _lib.OP_LT, ">": _lib.OP_GT, "<=": _lib.OP_LE, ">=": _lib.OP_GE, "
 def _comparison(op: str, args: list) -> Condition:
     """The same for a test of two columns, or of a value that is calculated."""
     if op in ("OPERATOR_IS_NULL", "OPERATOR_IS_NOT_NULL"):
-        _calculated(args[0])            # other functions may have a value for a null, or none for a value
-        there = _present(args[0])
-        return there if op == "OPERATOR_IS_NOT_NULL" else ~there
+        x = _calculated(args[0])
+        if not isinstance(x, Expr):
+            raise Unknown("a constant condition")
+        return x.is_null() if op == "OPERATOR_IS_NULL" else x.not_null()
     if op == "COMPARE_IN":
-        return any_of([_comparison("=", [args[0], a]) for a in args[1:]])
+        if len(args) - 1 > _MOST_COMPARISONS and _column(args[0]) is None:
+            raise Unknown(f"a calculated value that is compared with more than {_MOST_COMPARISONS} others")
+        return any_of([_condition(Call("=", "BOOLEAN", [args[0], a])) for a in args[1:]])
     if op not in _WAYS:
         raise Unknown(f"{_shown(op)} of an expression")
     if any(isinstance(a, Const) and a.value is None for a in args):
@@ -786,6 +786,16 @@ def _parts(c: Condition) -> list[Condition]:
             del begins[-count:]
         begins.append(first)
     return [Condition(tuple(steps[i:k])) for i, k in zip(begins, [*begins[1:], len(steps)])]
+
+
+def _refused(file: File, where: Condition | None, select=expr.count(), **more) -> str | None:
+    """Why the engine does not take a query, if so. No row is read."""
+    never = Column(file.column_names[0]).isin([])
+    try:
+        file.query(select, where=never if where is None or _levels(where) == _lib.MAX_NESTED else where & never, **more)
+    except (BarrowError, TypeError, ValueError, OverflowError, RecursionError) as why:
+        return str(why)
+    return None
 
 
 def _cannot_fail(c: Condition) -> bool:
@@ -853,8 +863,14 @@ def _calculated(e) -> Any:
             x = _cast(e, t)
             return x.cast(_OTHER_UNITS[t]) if t in _OTHER_UNITS and isinstance(x, Expr) else x
 
-        given = zip(args[:-1:2], args[1:-1:2]) if op == "CASE_EXPR" else ((None, a) for a in args[:-1])
-        return expr.When(tuple(case for c, x in given for case in when(_condition(c) if c else _present(x), value(x)).cases)).otherwise(value(args[-1]))
+        if op == "CASE_EXPR":
+            given = [(_condition(c), x) for c, x in zip(args[:-1:2], args[1:-1:2])]
+            texts = sum(any(x.type == "VARCHAR" for x in _refs(c)) and any(isinstance(name, expr.Compared) for name, _, _ in done.steps) for c, (done, _) in zip(args[:-1:2], given))
+            if texts > _MOST_CASES:
+                raise Unknown(f"CASE with more than {_MOST_CASES} conditions on values that are calculated from text")
+        else:
+            given = [(_present(x), x) for x in args[:-1]]
+        return expr.When(tuple(case for c, x in given for case in when(c, value(x)).cases)).otherwise(value(args[-1]))
     if t == "BOOLEAN":
         return as_value(_condition(e))
     if op in ("+", "-", "*", "/", "//", "%"):
@@ -1287,6 +1303,9 @@ class _Translation:
 
     def _keep(self, r: Rows, e) -> None:
         """Only the rows for which `e` is true."""
+        gone = {side for x in r.edges if x.kind == "anti" for side in x.below}
+        if any(x.side in gone for x in _refs(e)):
+            raise Unknown("a column that is always null")
         no = isinstance(e, Call) and e.op == "OPERATOR_NOT" and isinstance(e.args[0], Mark)
         if no or isinstance(e, Mark):
             edge, otherwise = (e.args[0] if no else e).edge
@@ -1504,7 +1523,7 @@ def _choose_keys(r: Rows, files: dict[int, File], fact: int) -> None:
     Two of the three are enough to join. With the countries, each customer would meet all shops of a country. So from the tables that are
     joined, the next step always goes to the table that has the fewest rows for each value."""
     equal = [c for c in r.checks if (p := _equal_columns(c)) and p[0].side != p[1].side]
-    if not equal and not any(e.kind == "inner" and len(e.pairs) > 1 and any(a.type == "VARCHAR" for a, _ in e.pairs) for e in r.edges):
+    if not equal:
         return                                  # there is nothing to choose
     pairs: dict[tuple[int, int], list[tuple[Ref, Ref]]] = {}
     for a, b in [*(p for e in r.edges if e.kind == "inner" for p in e.pairs), *map(_equal_columns, equal)]:
@@ -1534,18 +1553,9 @@ def _equal_columns(e) -> tuple[Ref, Ref] | None:
 
 
 def _matches(file: File, pairs: list[tuple[Ref, Ref]]) -> tuple[float, Edge]:
-    """About how many rows of `file` there are for one key, and the edge with the pairs in the best order. Numbers make one key, and text
-    is a key on its own."""
-    count = [_different(file, b.name) for _, b in pairs]
-    text = [b.type == "VARCHAR" for _, b in pairs]
-    order = sorted(range(len(pairs)), key=lambda i: -count[i])
-    numbers = math.prod(n for n, t in zip(count, text) if not t) if not all(text) else 0
-    best = next((i for i in order if text[i] and count[i] > numbers), None)
-    if best is None:
-        order.sort(key=lambda i: text[i])
-    else:
-        order.insert(0, order.pop(order.index(best)))
-    return file.num_rows / max(1, min(file.num_rows, numbers if best is None else count[best])), Edge("inner", [pairs[i] for i in order])
+    """About how many rows of `file` there are for one key, and the edge with these pairs."""
+    keys = math.prod(_different(file, b.name) for _, b in pairs)
+    return file.num_rows / max(1, min(file.num_rows, keys)), Edge("inner", pairs)
 
 
 def _joins_of(r: Rows, files: dict[int, File], fact: int) -> tuple[list[Join], dict[int, Join | None]]:

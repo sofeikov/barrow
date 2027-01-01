@@ -70,7 +70,9 @@ bool brw_x_int_range(const x_query *x, int c, int64_t *min, int64_t *max)
 const brw_col *brw_x_type(x_query *x, const char *format)
 {
     brw_col *t = brw_alloc(&x->arena, sizeof *t);
-    return t && brw_col_parse(format, t) == 0 ? t : NULL;
+    size_t n = strlen(format) + 1;
+    char *copy = brw_alloc_raw(&x->arena, n);           /* the one of the caller may go before the query does */
+    return t && copy && brw_col_parse(memcpy(copy, format, n), t) == 0 ? t : NULL;
 }
 
 const brw_col *brw_x_decimal(x_query *x, int scale)
@@ -214,7 +216,7 @@ static int add_joins(x_query *x, size_t most)
     const brw_query *q = x->q;
     size_t checks = (size_t)q->nwhere;
     x->ndims = q->njoins;
-    for (int i = 0; i < x->ndims; i++) checks += (size_t)q->joins[i].nmore;
+    for (int i = 0; i < x->ndims; i++) checks += q->joins[i].nmore ? (size_t)q->joins[i].nmore + 1 : 0;
     x->dim = brw_alloc(&x->arena, (size_t)x->ndims * sizeof *x->dim);
     x->joined = brw_alloc(&x->arena, most * sizeof *x->joined);
     x->where = brw_alloc(&x->arena, checks * sizeof *x->where);

@@ -37,7 +37,7 @@ All means of speed-ups are geometric means. These limits belong next to the numb
 | 4. Engine | Pruning, filters on encoded data, late materialization, hash group-by, hash join, threads that share row groups and parts of them | Works, with a small query language |
 | 5. Access | `take` by row number, Arrow C data interface. pyarrow, DuckDB and polars read the results | Works |
 
-AI agents wrote the code. No person has reviewed all of it. The core has about 17,500 lines of C, without the kernels and zstd. A thin Python layer sits on top.
+AI agents wrote the code. No person has reviewed all of it. The core has about 18,800 lines of C, without the kernels and zstd. A thin Python layer sits on top.
 
 ## Queries
 
@@ -393,6 +393,33 @@ Other kinds of joins, on a made-up table of 2 million rows, with 8 threads:
 
 `bench/ssb.py` measures the first table, and `bench/results/ssb.json` has its numbers. The second one is from single tries during the work.
 
+### TPC-H
+
+TPC-H has 22 queries over eight tables. They are harder than those above: they compare columns with one another, join on two columns, and nine of them have queries inside of queries. `bench/tpch.py` makes the data itself, as `bench/ssb.py` does, with 6 million order lines. So these are no official results. barrow answers 10 queries alone. In 2 more, 8 and 14, it makes the groups, and DuckDB does the last calculation. Here are these 12, measured like the table above:
+
+| ms, 8 threads | What is in it | barrow | DuckDB's tables | zstd Parquet | x86-64: barrow | DuckDB's tables | zstd Parquet |
+|---|---|---|---|---|---|---|---|
+| 1 | one table, 8 aggregates | 17.2 | 30.2 | 61.7 | 14.1 | 27.3 | 42.8 |
+| 3 | 3 tables, the ten largest groups | 8.4 | 12.7 | 46.1 | 11.7 | 13.5 | 41.7 |
+| 4 | `exists`, and `commit < receipt` in it | 11.4 | 9.9 | 24.0 | 15.3 | 10.9 | 24.0 |
+| 5 | 6 tables, a circle of conditions | 10.9 | 13.7 | 52.5 | 14.6 | 13.6 | 43.1 |
+| 6 | one table, one sum | 2.5 | 4.7 | 27.2 | 3.7 | 6.1 | 25.4 |
+| 7 | 6 tables, `or` over two of them | 8.8 | 12.8 | 46.6 | 12.0 | 15.5 | 47.2 |
+| 8 | 8 tables, `case` | 8.9 | 11.9 | 48.3 | 10.8 | 13.6 | 48.9 |
+| 9 | 6 tables, a join on two columns | 22.9 | 30.4 | 81.7 | 43.2 | 36.4 | 77.2 |
+| 10 | 4 tables, 7 keys | 13.3 | 23.3 | 72.8 | 19.2 | 26.9 | 70.7 |
+| 12 | 2 tables, two comparisons of dates | 7.6 | 11.8 | 27.7 | 8.8 | 12.0 | 23.4 |
+| 14 | 2 tables, `case` with `like` | 5.7 | 10.0 | 37.3 | 7.8 | 11.0 | 33.3 |
+| 19 | 2 tables, `or` over both | 5.9 | 19.6 | 39.6 | 6.4 | 18.8 | 38.0 |
+| sum of 12 | | 124 | 191 | 566 | 168 | 206 | 516 |
+| the other 10, by DuckDB | | 365 | 143 | 352 | 417 | 156 | 346 |
+
+- **barrow is faster in 11 of the 12 on the M1 Pro, and in 9 on the x86-64 desktop.** The mean is 1.6x and 1.3x against DuckDB's own tables, and 4.9x and 3.4x against zstd Parquet.
+- **The other 10 queries are a loss.** DuckDB answers them, and reads the columns from barrow files. This takes about as long as from Parquet, and 2.6 times as long as from its own tables. So for all 22 queries together, DuckDB on its own tables needs 334 ms, and barrow 489.
+- **Six of the 12 went to DuckDB before.** These are 4, 5, 7, 9, 12 and 19. They compare two columns, have a condition over two tables, or join on two columns. In a run of its own they took 279 ms in sum when DuckDB read the barrow files, and 69 now. The gain is 1.9x for query 12, and 7.3x for query 5.
+- **What is missing for the others:** a query that is used twice (2, 15, 17, 20), a join with the groups of another query (11, 18, 22), groups of groups (13), a pattern with text on both sides, such as `like '%a%b%'` (16), and an `exists` that compares with `<>` (21).
+- **Query 4 is slower** than in DuckDB, because it must compare two dates for each of the 6 million order lines. Such a comparison unpacks both columns, and no block can be skipped.
+
 ## On x86-64
 
 All tables above are from the Apple M1 Pro. The same scripts ran on an x86-64 desktop with AVX2 and Linux, with the same versions of all programs. Other programs used little of it. The runs in this section are older than two changes: the default for long text was `text="auto"` (203 MB for ClickBench), and barrow did not compare checksums. They were not repeated. Only `bench/many.py` and `bench/ssb.py` are newer. So do not compare these numbers directly with the tables above. With checksums, the means of all 33 were 1.8x and 1.5x: see "What checksums cost". New file handle, against DuckDB's own file:
@@ -504,7 +531,7 @@ One wrong result was found and fixed before the reviews. It appeared only with t
 ### Known limits
 
 - **Damage after the check is not noticed.** An open file checks each chunk once. When another program changes the file after that, a result can be wrong without an error.
-- **Queries:** no `having` or `offset`, no conditions on a calculated value, and no comparison of two columns. Sorted rows need a limit: `f.top` keeps the first `n`, and sorts them on one thread. A join compares one pair of columns. There are no full joins, and `where` cannot compare columns of two tables.
+- **Queries:** no `having` or `offset`. Sorted rows need a limit: `f.top` keeps the first `n`, and sorts them on one thread. There are no full joins, and no joins with the groups of another query. A join on several columns with text among them must be an inner one.
 - **Types:** list and struct columns are refused. A decimal must fit into 64 bits without its point, so it may have 18 digits.
 - **Different from DuckDB:** `x > 5` does not find NaN, and a sum of integers beyond 64 bits is an error.
 - **Parallel work:** all 42 queries together get 4.9x faster with 8 threads, with a new handle and with an open file. DuckDB gets 4.7x. One thread adds sums of floats in a row group, so that results do not depend on the threads. Queries with very many groups gain little.
@@ -538,7 +565,7 @@ In order of value:
 ## Where things are
 
 - [README](../README.md): build and use.
-- [DECISIONS.md](DECISIONS.md): 148 decisions with reasons.
+- [DECISIONS.md](DECISIONS.md): 161 decisions with reasons.
 - [FORMAT.md](FORMAT.md): the file format.
 - [reviews/](reviews): the full review reports and the list of fixes.
 - `bench/`: all scripts. `bench/results/`: the raw numbers, with those of the x86-64 desktop in `x86-64/`. The files `*_checked.json` are with checksums. `bench/summary.py` computes the means.
