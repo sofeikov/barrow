@@ -108,9 +108,14 @@ Tracing `"g"` + `"oo"` + `"gle/"`:
 
 ### Edge cases
 
-- **`m == 1`:** Reduce to pure 256-entry membership. Set `whole[c] = 1` iff byte `pat[0]` occurs in symbol `c`. No state `M` is needed. A non-escaped code hits iff `whole[c] != 0`; an escape `FSST_ESC` hits iff `p + 1 < stop && p[1] == pat[0]`.
-- **`2 <= m <= 63`:** Bit 63 is unused by the pattern mask. Keep sentinel bit `SENTINEL = UINT64_C(1) << 63` set in `M` during scalar matching: set `C[c] |= SENTINEL` for all codes and `H[c] |= SENTINEL` whenever `whole[c] != 0`. The hit check merges into one test: `if (M & H[c]) return true;`.
-- **`m == 64`:** Bit 63 is pattern bit `m - 1`, so no sentinel bit is free. Keep `whole[c]` separate and test `if (whole[c] || (M & H[c])) return true;`. Every shift is `L[c] <= 8` or `k <= 63`, so shift-by-64 UB never occurs.
+- **`m == 1`:** Reduce to pure 256-entry membership. Set `whole[c] = 1` iff byte `pat[0]` occurs in symbol `c`, and leave `C[c] = 0` for all codes so `trigger[c]` marks only `FSST_ESC` and `whole[c] == 1` (not `C_prefix`). No state `M` is needed. A non-escaped code hits iff `whole[c] != 0`; an escape `FSST_ESC` hits iff `p + 1 < stop && p[1] == pat[0]`.
+- **`2 <= m <= 63` (`use_sentinel == 1`):** Bit 63 is unused by the pattern mask. Keep sentinel bit `SENTINEL = UINT64_C(1) << 63` set in `M` during scalar matching:
+  - Set `C[c] |= SENTINEL` for all codes and `H[c] |= SENTINEL` whenever `whole[c] != 0`.
+  - Initialize rows and re-enter scalar mode from trigger-skip with `M = SENTINEL`.
+  - On a non-escaped symbol code, the hit test merges into one check: `if (M & H[c]) return true;`.
+  - On `FSST_ESC`, because `B[p[1]]` only sets bits `0..m-1`, re-OR `SENTINEL` after the step: `M = (((M << 1) | 1) & B[p[1]]) | SENTINEL; if (M & hit_bit) return true;`.
+  - Return from scalar mode back to SIMD trigger-skip when `M == SENTINEL` (not `M == 0`).
+- **`m == 64`:** Bit 63 is pattern bit `m - 1`, so no sentinel bit is free (`use_sentinel == 0`). Keep `whole[c]` separate and test `if (whole[c] || (M & H[c])) return true;`. Return to trigger-skip when `M == 0`. Every shift is `L[c] <= 8` or `k <= 63`, so shift-by-64 UB never occurs.
 - **`m > 64`:** Run Shift-And on the 64-byte prefix `pat[0..63]` (`is_prefix_filter = 1`). Only for candidate rows where the 64-byte prefix matches, decode that row with `brw_fsst_decode()` into `heap` and verify the full needle `pat[0..full_len - 1]` with `find()`.
 - **Unused or corrupt codes (`t->len[c] == 0`):** The composition loop runs zero times, leaving `A[c] = ~UINT64_C(0)`, `C[c] = 0`, `H[c] = 0`, `whole[c] = 0`. Transitioning on code `c` is an exact identity no-op (`M = M`) and never produces a match or out-of-bounds read.
 - **Escape byte (`FSST_ESC = 255`):** When `*p == FSST_ESC`:
@@ -138,13 +143,17 @@ Therefore `M` stays `0` across `[p, q)` and `q` is guaranteed to be a valid code
 This holds across row boundaries too:
 
 - If `q < off[i + 1]`: enter scalar Shift-And at `q` inside row `i`.
-- If `q >= off[i + 1]`: row `i` contains no trigger and definitely does not match. Every row `j` with `off[j + 1] <= q` also lies entirely inside `[p, q)` and can be skipped without scanning. If the row `k` containing `q` (`off[k] <= q < off[k + 1]`) is selected, enter scalar Shift-And directly at `q`.
+- If `q >= off[i + 1]`: row `i` contains no trigger and definitely does not match. Every row `j` with `off[j + 1] <= q` also lies entirely inside `[p, q)` and can be skipped without scanning. For the row `k` containing `q` (`off[k] <= q < off[k + 1]`):
+  - If row `k` is selected (or `sel == NULL`): enter scalar Shift-And directly at `q`.
+  - If row `k` is unselected in `sel`: advance to the next selected row `k' > k` and restart trigger-skip at `data + off[k']` (do not reuse `q` or assume bytes after `off[k']` were scanned from a valid code boundary).
 
 Example: for `P = "google"` on ClickBench `URL`, typically only 2 to 6 codes contain `'g'` at the end or contain `"google"` itself (plus `FSST_ESC`). SIMD skips over 95% of all compressed bytes without touching `A`, `C`, `H`, or row loop control.
 
 ### Vectorized scan
 
 We store `0xFF` (not `1`) in `trigger[256]` so nibble extraction works directly with existing repo helpers.
+
+Guard every 16-byte SIMD load with `p + 16 <= end` (where `end = data + off[rows]`), and scan the remaining `< 16`-byte tail with a scalar `trigger[*p]` loop. That guarantees zero out-of-bounds reads even when a caller provides no 16-byte slack past `data + off[rows]`.
 
 - **aarch64 NEON (`ntrig <= 4` fast path):** Record the trigger values in `trig_codes[0..ntrig - 1]` and scan 16 bytes at a time using 1 to 4 `vceqq_u8` instructions ORed together. Because `ntrig` is small for selective substrings (especially 3–8 byte words), this avoids table lookups.
 - **aarch64 NEON (general path):** Load `trigger[256]` as four `uint8x16x4_t` tables (`t0`..`t3`, covering byte ranges `0..63`, `64..127`, `128..191`, `192..255`). For each 16-byte chunk `v`:
@@ -176,7 +185,7 @@ For each selected row `i` with bytes `[p, stop)`:
 2. Read `first_code[*p]`:
    - `0`: reject immediately.
    - `2`: accept immediately.
-   - `1`: walk subsequent codes comparing `t->sym[c]` (length `t->len[c]`) against the remaining pattern bytes `pat[pos..len - 1]`. Return `true` as soon as `pos == len`, or `false` on mismatch or end of row.
+   - `1`: walk subsequent codes comparing `t->sym[c]` (length `t->len[c]`) against the remaining pattern bytes `pat[pos..len - 1]`. Unused or corrupt codes with `t->len[c] == 0` are identity no-ops (advance `p += 1`, leave `pos` unchanged). Return `true` as soon as `pos == len`, or `false` on mismatch or end of row.
    - `3`: handle `FSST_ESC` (if `p + 1 >= stop`, reject; otherwise compare `p[1]` against `pat[0]` and continue walking if `len > 1`).
 
 Example: for `PREFIX "https://"`, if symbol `42` is `"https://"` (or `"https://w"`), `first_code[42] == 2`, so every matching row resolves with one array load and zero decompression.
@@ -190,7 +199,13 @@ We add `BRW_OP_LIKE = 16` and `BRW_OP_NOT_LIKE = 17` to `include/barrow.h`, pres
 Semantics match DuckDB SQL `LIKE` with no implicit escape character:
 
 - `%` matches zero or more bytes (or code points).
-- `_` matches exactly one UTF-8 code point (1–4 valid UTF-8 bytes) when the column is UTF-8 (`col->is_utf8`, Arrow format `"u"`), or exactly one byte (`0x00..0xFF`) when the column is binary (`"z"`).
+- `_` matches exactly one valid UTF-8 code point (RFC 3629) when the column is UTF-8 (`col->is_utf8`, Arrow format `"u"`), or exactly one byte (`0x00..0xFF`) when the column is binary (`"z"`).
+  - Exact RFC 3629 byte sequences for one code point:
+    - 1 byte: `0x00..0x7F`
+    - 2 bytes: `0xC2..0xDF`, `0x80..0xBF`
+    - 3 bytes: `0xE0` + `0xA0..0xBF` + `0x80..0xBF`; or `(0xE1..0xEC | 0xEE..0xEF)` + `0x80..0xBF` + `0x80..0xBF`; or `0xED` + `0x80..0x9F` + `0x80..0xBF`
+    - 4 bytes: `0xF0` + `0x90..0xBF` + `0x80..0xBF` + `0x80..0xBF`; or `0xF1..0xF3` + three `0x80..0xBF`; or `0xF4` + `0x80..0x8F` + two `0x80..0xBF`
+  - Overlong encodings, UTF-16 surrogates (`U+D800..U+DFFF`), code points above `U+10FFFF`, and stray continuation bytes fail to match `_` when `is_utf8` is true. Both the DFA and `brw_like_match()` enforce this exact rule so they agree on all byte inputs. (DuckDB rejects `BLOB LIKE` and requires valid UTF-8 for `VARCHAR`.)
 - All other bytes match literally.
 - Patterns are full-string anchored (unlike `CONTAINS`).
 
@@ -211,7 +226,7 @@ Example: `URL LIKE '%google%'` simplifies to `BRW_LIKE_CONTAINS` and runs the SI
 
 ### Byte-level DFA compilation
 
-- **`%`-only patterns (no `_`):** Split on `%` into literal segments $s_0, s_1, \dots, s_k$. If the pattern does not start with `%`, match $s_0$ anchored at position 0 (mismatch goes to `dead_state`). For each remaining non-empty segment $s_i$, build a linear KMP automaton of $|s_i|$ states. Reaching the end of a non-final segment transitions directly to state 0 of the next segment (or `accept_state` if a trailing `%` follows). For a final segment without trailing `%`, KMP failure links handle overlapping suffixes. Total states are at most $2 + \sum |s_i|$.
+- **`%`-only patterns (no `_`):** Split on `%` into literal segments $s_0, s_1, \dots, s_k$. If the pattern does not start with `%`, match $s_0$ anchored at position 0 (mismatch goes to `dead_state`). For each remaining non-empty segment $s_i$, build a linear KMP automaton of $|s_i|$ states. Reaching the end of a non-final segment transitions directly to state 0 of the next segment (or `accept_state` if a trailing `%` follows). For a final segment without trailing `%`, KMP failure links handle overlapping suffixes. Total states are at most $2 + \sum |s_i|$. If `nstates > BRW_LIKE_Q_MAX`, fall back to `BRW_LIKE_FALLBACK`.
   - Example: `%aba` has 4 states (`0`..`3`, where `3` is accepting). From state `3`, seeing `'b'` follows the longest proper prefix-suffix (`lps[2] = 1`, `"a"`) to state `2` (`"ab"`), and `'a'` goes to state `1`. Thus `"ababa"` transitions `0 -> 1 -> 2 -> 3 -> 2 -> 3` (accept), while `"abab"` ends at state `2` (reject).
 - **Patterns with `_`:** Compile to a byte-level NFA using exact UTF-8 1-to-4-byte code-point transitions when `is_utf8` is true (single byte `0x00..0xFF` when false), then run subset construction. Abort and return `BRW_LIKE_FALLBACK` as soon as the number of reachable DFA states exceeds `BRW_LIKE_Q_MAX = 64`.
 
@@ -362,11 +377,13 @@ void brw_fsst_dfa_mask_sparse(const brw_fsst_dfa *dfa, const uint8_t *data, cons
 
 Notes on contract usage:
 
+- Precondition: `len >= 1` for both `brw_fsst_shift_and_build()` and `brw_fsst_prefix_build()` (empty patterns simplify to `OP_ALL` or `EQ ""` before reaching FSST search).
 - `heap` may be `NULL` in `brw_fsst_shift_and_*` when `!sa->is_prefix_filter`; when `sa->is_prefix_filter` is `1`, `heap` provides candidate decode buffers for exact verification.
 - `words` receives `brw_words(rows)` 64-bit words with trailing bits above `rows` cleared.
 - When `sel` is non-NULL, bits outside `sel` may be left cleared or unspecified (the caller masks with `sel` and `valid`).
 - All functions are stateless and re-entrant after `build`; threads may share a built `brw_fsst_shift_and`, `brw_fsst_prefix`, `brw_like_plan`, or `brw_fsst_dfa` read-only.
 - Per-chunk tables (`brw_fsst_shift_and`, `brw_fsst_prefix`, `brw_fsst_dfa`) are built once per `mask_text()` call, not once per block.
+- `brw_like_compile()` is called inside `src/node_str.c` (`mask_text()` / `test_views()` / `mask_dict()`) rather than storing a `brw_like_plan` inside `brw_cpred`. This keeps `brw_cpred` small and ensures direct `brw_str_mask()` / `brw_str_test()` callers work without extra setup.
 
 ## Query switch and ablation
 
@@ -376,13 +393,14 @@ To measure FSST search directly without global mutable state:
 - Add `uint8_t is_utf8;` and `uint8_t no_fsst_search;` to `brw_cpred` in `src/internal.h`.
   - `brw_pred_compile()` in `src/file.c` sets `p->is_utf8 = c->is_utf8` and `p->no_fsst_search = 0`.
   - `brw_x_test_rows()` in `src/exec_scan.c` copies `*p` to a local `brw_fpred` and sets `local.p.no_fsst_search = 1` when `w->x->q->flags & BRW_Q_NO_FSST_SEARCH` is set.
+  - When `no_fsst_search == 1`, `BRW_ENC_FSST` bypasses all direct FSST search kernels (`CONTAINS`, `NOT_CONTAINS`, `PREFIX`, `LIKE`, and `NOT_LIKE`, including `PREFIX`/`CONTAINS` specializations of `LIKE`) and decodes with `brw_fsst_decode()` before running plain-byte matching (`find()`, `starts_with()`, `brw_like_plan_match()`).
   - `brw_scan`, `brw_top`, and `brw_join` leave `no_fsst_search = 0`, so direct FSST search stays enabled there.
 - Add `fsst_search: bool = True` to `File.query()` in `python/barrow/file.py`.
 - Add `"fsst_search"` to `SWITCHES` in `bench/ablation.py`.
 
 ## Verification and benchmark plan
 
-### C unit and fuzz tests (`tests/c/test_fsst_search.c`)
+### C unit and fuzz tests (`tests/c/test_str.c`)
 
 Run under both `-O3` (`make test-c`) and ASan/UBSan (`make asan`):
 
