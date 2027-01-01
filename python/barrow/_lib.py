@@ -136,7 +136,7 @@ class QueryStats(C.Structure):      # brw_query_stats
 
 ENCODINGS = {
     "const": 0, "raw": 1, "bitpack": 2, "decimal": 3, "dict": 4, "rle": 5, "sparse": 6, "str_raw": 7, "fsst": 8,
-    "scale": 9, "front": 10, "zstd": 11,
+    "scale": 9, "front": 10, "zstd": 11, "bitplane": 12,
 }
 TEXT_FAST, TEXT_AUTO, TEXT_SMALL = range(3)
 OPEN_NO_VERIFY = 2
@@ -144,12 +144,12 @@ OP_GT, OP_GE, OP_LT, OP_LE, OP_EQ, OP_NE, OP_BETWEEN, OP_IN, OP_PREFIX, OP_CONTA
 OP_AND, OP_OR, OP_NOT, OP_TRUE = range(13, 17)
 MAX_NESTED = 100
 STR_VIEW, STR_UTF8, STR_DICT, STR_AUTO = range(4)
-AGG_COUNT_STAR, AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_AVG, AGG_COUNT_DISTINCT = range(7)
+AGG_COUNT_STAR, AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_AVG, AGG_COUNT_DISTINCT, AGG_MEDIAN = range(8)
 JOIN_INNER, JOIN_LEFT, JOIN_SEMI, JOIN_ANTI, JOIN_NOT_IN = range(5)
 X_COL, X_CONST, X_ADD, X_SUB, X_MUL, X_DIV, X_DEC, X_NULL, X_IDIV, X_MOD, X_MONTHS, X_MONTH_START, X_BYTES, X_CHARS, X_IF, X_STR, X_TYPE, \
     X_CMP, X_AND, X_OR = range(20)
 ORDER_DESC, ORDER_NULLS_FIRST = 1, 2
-Q_NO_ZONEMAP, Q_NO_PUSHDOWN, Q_NO_LATE, Q_NO_DICT_GROUP = 1, 2, 4, 8
+Q_NO_ZONEMAP, Q_NO_PUSHDOWN, Q_NO_LATE, Q_NO_DICT_GROUP, Q_NO_BITPLANE = 1, 2, 4, 8, 16
 
 
 # ---- functions ----

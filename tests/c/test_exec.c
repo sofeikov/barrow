@@ -1700,7 +1700,7 @@ static void test_errors(void)
     FAILS((q.norder = 1, q.order = &BY[2]), "unknown flags 4");
     FAILS(q.norder = 1, "without the array");
     FAILS(q.limit = -2, "limit");
-    FAILS(q.flags = 16, "flags");
+    FAILS(q.flags = 32, "flags");
     FAILS((q.preds = &pred, q.npreds = 1, pred.col = 9), "column 9");
     pred.col = 0;
     FAILS((q.preds = &pred, q.npreds = 1, pred.op = BRW_OP_PREFIX, pred.nvals = 1), "PREFIX");
@@ -1755,7 +1755,7 @@ static void test_errors(void)
     JOIN_FAILS(1, (joins[0].kind = BRW_JOIN_SEMI, q.keys = &bad_key), "only tells which rows stay");
     JOIN_FAILS(2, (joins[0].kind = BRW_JOIN_ANTI, joins[1].table = 1, bad_key.table = 2, q.keys = &bad_key), "only tells which rows stay");
     static const struct { brw_agg a; const char *why; } AGG[] = {
-        { { .kind = 7, .col = 0 }, "unknown kind" }, { { .kind = -1, .col = 0 }, "unknown kind" }, { { .kind = BRW_AGG_SUM, .col = 1 }, "not a number" },
+        { { .kind = 8, .col = 0 }, "unknown kind" }, { { .kind = -1, .col = 0 }, "unknown kind" }, { { .kind = BRW_AGG_SUM, .col = 1 }, "not a number" },
         { { .kind = BRW_AGG_AVG, .col = 2 }, "not a number" }, { { .kind = BRW_AGG_MIN, .col = 6 }, "column 6" }, { { .kind = BRW_AGG_SUM, .col = -1 }, "column -1" },
         { { .kind = BRW_AGG_SUM, .col = 0 }, "fit into int64" }, { { .kind = BRW_AGG_COUNT_DISTINCT, .col = 6 }, "column 6" },
     };
@@ -2209,6 +2209,72 @@ static void test_damaged_frames(void)
     table_free(&t);
 }
 
+static void test_bitplane_queries(void)
+{
+    enum { N = 4096 };
+    table t = { .n = N, .ncols = 4, .col = calloc(4, sizeof *t.col) };
+    const char *fmts[] = { "l", "l", "l", "g" };
+    for (int c = 0; c < 4; c++) {
+        t.col[c].format = fmts[c];
+        snprintf(t.col[c].name, sizeof t.col[c].name, "c%d", c);
+        NEED(brw_col_parse(fmts[c], &t.col[c].type) == 0, "parse");
+        t.col[c].num = mem(N * 8);
+        t.col[c].valid = c < 2 ? mem(N) : NULL;
+    }
+    for (size_t i = 0; i < N; i++) {
+        t.col[0].num[i] = (uint64_t)(1 + (int64_t)(i % 50));
+        t.col[1].num[i] = (uint64_t)(int64_t)(i % 11);
+        t.col[2].num[i] = (uint64_t)(100 + (int64_t)(i % 200));
+        t.col[3].num[i] = brw_f64_bits((double)(i % 100));
+        t.col[0].valid[i] = (uint8_t)(i % 10 != 0);
+        t.col[1].valid[i] = (uint8_t)(i % 13 != 0);
+    }
+    disable = 0;
+    write_table(&t, FACTS, 1024);
+    brw_file *f = brw_open(FACTS, 0);
+    NEED(f, "%s", brw_last_error());
+    /* Test filtered/nullable SUM, AVG, SUM(a*b), SUM(a*(1-b)), SUM(x*x), MEDIAN + MEDIAN(x+1), a < b, NOT (a < b), NO_BITPLANE */
+    const brw_expr mul_ab[] = { { .op = BRW_X_COL, .col = 0 }, { .op = BRW_X_COL, .col = 1 }, { .op = BRW_X_MUL } };
+    const brw_expr mul_a1b[] = { { .op = BRW_X_COL, .col = 0 }, { .op = BRW_X_DEC, .i64 = 10 }, { .op = BRW_X_COL, .col = 1 }, { .op = BRW_X_SUB }, { .op = BRW_X_MUL } };
+    const brw_expr sq_a[] = { { .op = BRW_X_COL, .col = 0 }, { .op = BRW_X_COL, .col = 0 }, { .op = BRW_X_MUL } };
+    const brw_expr a_plus1[] = { { .op = BRW_X_COL, .col = 0 }, { .op = BRW_X_DEC, .i64 = 1 }, { .op = BRW_X_ADD } };
+    const brw_expr cmp_lt[] = { { .op = BRW_X_COL, .col = 0 }, { .op = BRW_X_COL, .col = 1 }, { .op = BRW_X_CMP, .col = BRW_OP_LT } };
+    const brw_agg aggs[] = {
+        { .kind = BRW_AGG_SUM, .col = 0 },
+        { .kind = BRW_AGG_AVG, .col = 0 },
+        { .kind = BRW_AGG_SUM, .col = -1, .expr = mul_ab, .nexpr = 3 },
+        { .kind = BRW_AGG_SUM, .col = -1, .expr = mul_a1b, .nexpr = 5 },
+        { .kind = BRW_AGG_SUM, .col = -1, .expr = sq_a, .nexpr = 3 },
+        { .kind = BRW_AGG_MEDIAN, .col = 0 },
+        { .kind = BRW_AGG_MEDIAN, .col = -1, .expr = a_plus1, .nexpr = 3 },
+    };
+    const brw_pred p_not_lt[] = { { .op = BRW_OP_TRUE, .expr = cmp_lt, .nexpr = 3 }, { .op = BRW_OP_NOT, .nvals = 1 } };
+    for (int mode = 0; mode < 2; mode++) {
+        brw_query q_on = { .file = f, .aggs = aggs, .naggs = 7, .limit = -1, .preds = mode ? p_not_lt : NULL, .npreds = mode ? 2 : 0, .nthreads = 4 };
+        brw_query q_off = q_on;
+        q_off.flags = BRW_Q_NO_BITPLANE;
+        struct ArrowArray a1, a2;
+        struct ArrowSchema s1, s2;
+        NEED(brw_query_run(&q_on, &a1, &s1, NULL) == 0, "%s", brw_last_error());
+        NEED(brw_query_run(&q_off, &a2, &s2, NULL) == 0, "%s", brw_last_error());
+        for (int c = 0; c < 7; c++) {
+            const struct ArrowArray *k1 = a1.children[c], *k2 = a2.children[c];
+            CHECK(k1->null_count == k2->null_count, "mode %d agg %d null_count", mode, c);
+            if (k1->null_count == 0) {
+                CHECK(memcmp(k1->buffers[1], k2->buffers[1], 8) == 0, "mode %d agg %d value mismatch", mode, c);
+            }
+        }
+        double m0, m1;
+        memcpy(&m0, a1.children[5]->buffers[1], 8);
+        memcpy(&m1, a1.children[6]->buffers[1], 8);
+        CHECK(a1.children[5]->null_count != 0 || m1 == m0 + 1.0, "mode %d median(x+1) != median(x)+1: %.1f vs %.1f", mode, m1, m0);
+        a1.release(&a1); s1.release(&s1);
+        a2.release(&a2); s2.release(&s2);
+    }
+    brw_close(f);
+    table_free(&t);
+}
+
 int main(int argc, char **argv)
 {
     snprintf(FACTS, sizeof FACTS, "%s.%d.brw", argv[0], (int)getpid());
@@ -2218,7 +2284,7 @@ int main(int argc, char **argv)
     if (argc > 3) rng_state = strtoull(argv[3], NULL, 10) * 0x9E3779B97F4A7C15u + 1;
     static const struct { const char *name; void (*run)(void); } TESTS[] = {
         { "errors", test_errors }, { "calendar", test_calendar }, { "memory", test_memory }, { "corrupt", test_corrupt }, { "random", test_random }, { "callers", test_callers }, { "large_dim", test_large_dim }, { "frames", test_damaged_frames }, { "groups", test_many_groups },
-        { "failures", test_failures }, { "rising", test_rising_text },
+        { "failures", test_failures }, { "rising", test_rising_text }, { "bitplane", test_bitplane_queries },
     };
     for (size_t i = 0; i < sizeof TESTS / sizeof *TESTS; i++) {
         if (argc > 1 && strcmp(argv[1], TESTS[i].name) != 0 && strcmp(argv[1], "all") != 0) continue;     /* the first argument: one test */

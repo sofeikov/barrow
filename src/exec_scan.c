@@ -122,7 +122,7 @@ int brw_x_test_rows(x_worker *w, const brw_filter *f, const int *test_col, int t
     const brw_chunk *c[BRW_TEST_COLS];
     for (int k = f->at[test]; k < f->at[test + 1]; k++) if (!(c[k - f->at[test]] = brw_x_chunk(w, test_col[k]))) return -1;
     if ((w->x->q->flags & BRW_Q_NO_PUSHDOWN) && !p->calc) return mask_decoded(w, *c, p, sel, out);
-    return brw_test_mask(f, test, w->rg, c, sel, out);
+    return brw_test_mask(f, test, w->rg, c, sel, out, !(w->x->q->flags & BRW_Q_NO_BITPLANE));
 }
 
 static int test_rows(void *ctx, int test, const uint64_t *sel, uint64_t *out)

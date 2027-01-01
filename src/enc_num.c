@@ -324,6 +324,40 @@ static int put_bitpack(const values *s, brw_buf *out, uint16_t *flags)
     return bad;
 }
 
+static int put_bitplane(const values *s, brw_buf *out, uint16_t *flags)
+{
+    size_t nb = brw_blocks(s->n);
+    int64_t *mins = malloc(nb * 8), *maxs = malloc(nb * 8);
+    uint8_t *widths = malloc(nb), *tags = malloc(nb * 16 + 1);
+    uint64_t *tag_offs = malloc((nb + 1) * 8), *offs = malloc((nb + 1) * 8);
+    if (!mins || !maxs || !widths || !tags || !tag_offs || !offs) {
+        free(mins); free(maxs); free(widths); free(tags); free(tag_offs); free(offs);
+        return brw_fail("out of memory for bitplane header");
+    }
+    vp_header h = { .mins = mins, .maxs = maxs, .widths = widths, .tag_offsets = tag_offs, .offsets = offs };
+    size_t tag_bytes = 0;
+    int has_const = 0;
+    vp_plan((const int64_t *)s->v, s->n, &h, tags, &tag_bytes, &has_const);
+    *flags = has_const ? VP_FLAG_TAGS : 0;
+    subtract(maxs, mins, nb);
+    put_padded(out, widths, nb);
+    brw_put_narrow(out, mins, nb);
+    brw_put_narrow(out, maxs, nb);
+    if (has_const) put_padded(out, tags, tag_bytes);
+    size_t pbytes = offs[nb];
+    uint8_t *to = brw_buf_grow(out, pbytes);
+    if (to) {
+        vp_col c = {
+            .n = s->n, .payload = to, .mins = mins, .maxs = maxs,
+            .widths = widths, .tags = has_const ? tags : NULL,
+            .tag_offsets = has_const ? tag_offs : NULL, .offsets = offs,
+        };
+        vp_pack((const int64_t *)s->v, &c, to);
+    }
+    free(mins); free(maxs); free(widths); free(tags); free(tag_offs); free(offs);
+    return to || pbytes == 0 ? 0 : -1;
+}
+
 static int put_decimal(const values *s, brw_buf *out)
 {
     dec_owned d;
@@ -359,8 +393,8 @@ static int put_dict(const values *s, brw_buf *out)
     if (!wide) return brw_fail("out of memory for %zu bytes", s->n * 8);
     for (size_t i = 0; i < s->n; i++) wide[i] = s->codes[i];
     brw_buf_put(out, &size, 8);
-    int bad = put_kid(s, BRW_CLS_I64, wide, s->n, s->depth - 1, BIT(BRW_ENC_DICT), out)
-           || put_kid(s, s->cls, s->dict, s->distinct, 0, 0, out);
+    int bad = put_kid(s, BRW_CLS_I64, wide, s->n, s->depth - 1, BIT(BRW_ENC_DICT) | BIT(BRW_ENC_BITPLANE), out)
+           || put_kid(s, s->cls, s->dict, s->distinct, 0, BIT(BRW_ENC_BITPLANE), out);
     free(wide);
     return bad ? -1 : 0;
 }
@@ -369,16 +403,16 @@ static int put_rle(const values *s, brw_buf *out)
 {
     uint64_t runs = s->runs;
     brw_buf_put(out, &runs, 8);
-    return put_kid(s, BRW_CLS_I64, s->ends, s->runs, 0, 0, out)
-        || put_kid(s, s->cls, s->run_val, s->runs, s->depth - 1, BIT(BRW_ENC_RLE), out) ? -1 : 0;
+    return put_kid(s, BRW_CLS_I64, s->ends, s->runs, 0, BIT(BRW_ENC_BITPLANE), out)
+        || put_kid(s, s->cls, s->run_val, s->runs, s->depth - 1, BIT(BRW_ENC_RLE) | BIT(BRW_ENC_BITPLANE), out) ? -1 : 0;
 }
 
 static int put_sparse(const values *s, brw_buf *out)
 {
     uint64_t head[2] = { s->others, s->top };
     brw_buf_put(out, head, 16);
-    return put_kid(s, BRW_CLS_I64, s->pos, s->others, 0, 0, out)
-        || put_kid(s, s->cls, s->other_val, s->others, s->depth - 1, 0, out) ? -1 : 0;
+    return put_kid(s, BRW_CLS_I64, s->pos, s->others, 0, BIT(BRW_ENC_BITPLANE), out)
+        || put_kid(s, s->cls, s->other_val, s->others, s->depth - 1, BIT(BRW_ENC_BITPLANE), out) ? -1 : 0;
 }
 
 static int put_scale(const values *s, brw_buf *out)
@@ -397,7 +431,9 @@ static int put_node(const values *s, int enc, brw_buf *out)
     uint16_t flags = 0;
     size_t at = brw_node_begin(out, enc, s->cls, 0, s->n);
     int bad = enc == BRW_ENC_CONST ? put_const(s, out) : enc == BRW_ENC_RAW ? put_raw(s, out)
-            : enc == BRW_ENC_BITPACK ? put_bitpack(s, out, &flags) : enc == BRW_ENC_DECIMAL ? put_decimal(s, out)
+            : enc == BRW_ENC_BITPACK ? put_bitpack(s, out, &flags)
+            : enc == BRW_ENC_BITPLANE ? put_bitplane(s, out, &flags)
+            : enc == BRW_ENC_DECIMAL ? put_decimal(s, out)
             : enc == BRW_ENC_DICT ? put_dict(s, out) : enc == BRW_ENC_RLE ? put_rle(s, out)
             : enc == BRW_ENC_SCALE ? put_scale(s, out) : put_sparse(s, out);
     if (!out->oom) memcpy(out->p + at + offsetof(brw_node_hdr, flags), &flags, 2);
@@ -471,6 +507,7 @@ static double scan_cost(const values *s, int enc)
     double n = (double)s->n, cost;
     switch (enc) {
     case BRW_ENC_RAW: return 1;
+    case BRW_ENC_BITPLANE: return 1.65;
     case BRW_ENC_BITPACK: return 1.7;
     case BRW_ENC_DECIMAL: case BRW_ENC_SCALE: return 2;
     case BRW_ENC_DICT: return 2.4;
@@ -508,7 +545,7 @@ static bool has_deltas(const uint8_t *node)
 
 /* The options so far. */
 typedef struct {
-    option o[8];
+    option o[10];
     size_t n;
 } menu;
 
@@ -528,6 +565,16 @@ static int estimate(values *s, uint32_t allowed, bool any, menu *m)
     offer(m, s, BRW_ENC_RAW, raw_bytes(s->cls, span, n));
     leaf = leaf_bytes(s, s->cls, s->v, n, span, 1);
     if (allowed & BIT(leaf_encoding(s->cls))) offer(m, s, leaf_encoding(s->cls), leaf);
+    if (s->cls == BRW_CLS_I64 && (allowed & BIT(BRW_ENC_BITPLANE))) {
+        double avg_w = 0.0;
+        double vp_bits = vp_probe_bits((const int64_t *)s->v, n, SAMPLE_PACKED, &avg_w);
+        if (any || avg_w <= 16.0) {
+            size_t nb = brw_blocks(n);
+            size_t vp_est = 56 + nb * (1 + 2 * (size_t)((bit_length(span) + 7) / 8)) + (size_t)(vp_bits * (double)n / 8);
+            offer(m, s, BRW_ENC_BITPLANE, vp_est);
+            leaf = brw_min(leaf, vp_est);
+        }
+    }
     if (s->factor > 1) {
         size_t bytes = leaf_bytes(s, s->cls, s->v, n, span, s->factor);
         offer(m, s, BRW_ENC_SCALE, bytes);
@@ -613,7 +660,8 @@ static int write_best(const values *s, menu *m, brw_buf *out)
 static int choose(values *s, brw_buf *out)
 {
     uint32_t scale = s->cls == BRW_CLS_I64 ? BIT(BRW_ENC_SCALE) : 0;
-    uint32_t allowed = (BIT(leaf_encoding(s->cls)) | scale | CASCADES) & ~s->disable;
+    uint32_t bp_bit = s->cls == BRW_CLS_I64 ? BIT(BRW_ENC_BITPLANE) : 0;
+    uint32_t allowed = (BIT(leaf_encoding(s->cls)) | bp_bit | scale | CASCADES) & ~s->disable;
     bool force = s->disable & BRW_FORCE, given = force || __builtin_popcount(allowed) == 1;
     if (s->depth <= 0) allowed &= ~CASCADES;
     scan(s);

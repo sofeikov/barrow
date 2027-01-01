@@ -271,7 +271,7 @@ def test_long_path(good, tmp_path):
     for content, why in ((b"", "too short"), (b"x" * 200, "not a barrow file"), (data[:-5], "the end is missing")):
         path.write_bytes(content)
         fails(why)
-    for at, why in ((4, "corrupt, the format version is 17 in front"), (len(data) - 100, "the footer does not match"), (9, "byte 9 belongs to no chunk"),
+    for at, why in ((4, f"corrupt, the format version is {data[4] ^ 16} in front"), (len(data) - 100, "the footer does not match"), (9, "byte 9 belongs to no chunk"),
                     (layout(data)[2][0][0] + 20, "column 0 'id', row group 0: .*checksum$")):
         changed(good, path, at)
         fails(why)

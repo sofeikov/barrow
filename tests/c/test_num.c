@@ -407,7 +407,7 @@ static void check_bytes(const brw_buf *b, const uint64_t *v, bool floats)
 }
 
 #define ALL_BUT(enc) (0x7FFFFFFFu & ~(1u << (enc)))
-static const int ENC[] = { BRW_ENC_CONST, BRW_ENC_RAW, BRW_ENC_BITPACK, BRW_ENC_DECIMAL, BRW_ENC_DICT, BRW_ENC_RLE, BRW_ENC_SPARSE, BRW_ENC_SCALE };
+static const int ENC[] = { BRW_ENC_CONST, BRW_ENC_RAW, BRW_ENC_BITPACK, BRW_ENC_DECIMAL, BRW_ENC_DICT, BRW_ENC_RLE, BRW_ENC_SPARSE, BRW_ENC_SCALE, BRW_ENC_BITPLANE };
 #define NENC (sizeof ENC / sizeof *ENC)
 
 static void check_data(int cls, const uint64_t *v, size_t n, bool floats)
@@ -432,7 +432,7 @@ static void check_data(int cls, const uint64_t *v, size_t n, bool floats)
         b.len = 0;
         encode(cls, v, n, depth, 0, &b);
         CHECK(b.len <= raw.len, "larger than RAW: %zu, %zu", b.len, raw.len);
-        CHECK(depth > 0 || b.p[0] <= BRW_ENC_DECIMAL || b.p[0] == BRW_ENC_SCALE, "encoding %d at depth 0", b.p[0]);
+        CHECK(depth > 0 || b.p[0] <= BRW_ENC_DECIMAL || b.p[0] == BRW_ENC_SCALE || b.p[0] == BRW_ENC_BITPLANE, "encoding %d at depth 0", b.p[0]);
         check_bytes(&b, v, floats);
     }
     context[name] = 0;
@@ -476,11 +476,11 @@ static void test_data(void)
  * not pick: a file may hold them. */
 static void test_kids(void)
 {
-    static const int KID[] = { BRW_ENC_RAW, BRW_ENC_BITPACK, BRW_ENC_DICT, BRW_ENC_RLE, BRW_ENC_SPARSE };
+    static const int KID[] = { BRW_ENC_RAW, BRW_ENC_BITPACK, BRW_ENC_DICT, BRW_ENC_RLE, BRW_ENC_SPARSE, BRW_ENC_BITPLANE };
     static const uint32_t SIZES[] = { 2, 5, 200, 256, 257, 1500, 60000 };
     size_t n = 20000;
     uint64_t *v = get(n * 8), *codes = get(n * 8), *dict = get(BRW_MAX_DICT * 8);
-    for (int k = 0; k < 5; k++) {
+    for (int k = 0; k < 6; k++) {
         for (int z = 0; z < 7; z++) {
             uint64_t size = SIZES[z], cur = 0;
             for (int shape = 0; shape < 3; shape++) {
@@ -521,7 +521,7 @@ static void test_bounds_of_blocks(void)
         snprintf(context, sizeof context, "bounds of blocks, kind %d", kind);
         encode(BRW_CLS_I64, v, n, 0, 0, &b);
         const brw_node *nd = brw_node_open(b.p, b.len, &a);
-        CHECK(nd && nd->enc == (kind == 3 ? BRW_ENC_SCALE : BRW_ENC_BITPACK), "a packed node");
+        CHECK(nd && (nd->enc == (kind == 3 ? BRW_ENC_SCALE : BRW_ENC_BITPACK) || nd->enc == BRW_ENC_BITPLANE), "a packed node");
         for (size_t k = 0; k < 5; k++) {
             for (int i = 0; i < 25; i++) {
                 int64_t lo, hi;
@@ -788,7 +788,7 @@ static void bench(void)
         bench_one(F_NAME[FLOATS[k]], BRW_CLS_F64, v, n, 0);
     }
     /* The same column in the encodings that compete for it. */
-    static const int RIVALS[] = { BRW_ENC_RAW, BRW_ENC_BITPACK, BRW_ENC_DICT, BRW_ENC_RLE, BRW_ENC_SPARSE };
+    static const int RIVALS[] = { BRW_ENC_RAW, BRW_ENC_BITPACK, BRW_ENC_BITPLANE, BRW_ENC_DICT, BRW_ENC_RLE, BRW_ENC_SPARSE };
     for (int every = 2; every <= 128; every *= 4) {
         uint64_t cur = 0;
         for (size_t i = 0; i < n; i++) v[i] = below((size_t)every) ? 500 : below(200) * 1000;

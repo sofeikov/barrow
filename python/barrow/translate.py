@@ -829,11 +829,13 @@ def _aggregate(a: Call) -> expr.Agg:
     e, = a.args
     if a.op == "count" and isinstance(e, Const) and e.value is not None:
         return expr.count()
-    if a.op in ("sum", "avg") and e.type not in _INTS and e.type not in _FLOATS and not e.type.startswith("DECIMAL("):
+    if a.op in ("sum", "avg", "median") and e.type not in _INTS and e.type not in _FLOATS and not e.type.startswith("DECIMAL("):
         raise Unknown(f"{a.op} of {e.type}")
+    if a.op == "median" and e.type.startswith("DECIMAL("):
+        raise Unknown("median of DECIMAL")
     if not _refs(e):
         raise Unknown(f"{a.op} of a constant")
-    make = {"count": expr.count, "count_distinct": expr.count_distinct, "sum": expr.sum, "avg": expr.avg, "min": expr.min, "max": expr.max}[a.op]
+    make = {"count": expr.count, "count_distinct": expr.count_distinct, "sum": expr.sum, "avg": expr.avg, "median": expr.median, "min": expr.min, "max": expr.max}[a.op]
     return make(_calculated(e))
 
 
@@ -1385,11 +1387,21 @@ class _Translation:
         aggs, distinct = [], None
         for e in n.get("expressions", []):
             *schema, name = e["qname"]["path"]
-            if schema != ["system", "main"] or name not in ("count_star", "count", "sum", "avg", "min", "max"):
+            if schema != ["system", "main"] or name not in ("count_star", "count", "sum", "avg", "median", "min", "max"):
                 raise Unknown(f"the aggregate {name}")
+            if name == "median" and (keys or e.get("aggregate_type") != "NON_DISTINCT"):
+                raise Unknown("median with GROUP BY" if keys else "median(DISTINCT)")
             if e["type"] != "BOUND_AGGREGATE" or e.get("aggregate_type") not in ("NON_DISTINCT", "DISTINCT"):
                 raise Unknown(f"{e['type']} of type {e.get('aggregate_type')}")
-            _only(e, *_FUNCTION, "aggregate_type", "filter")
+            if name == "median":
+                _only(e, *_FUNCTION, "aggregate_type", "filter", "function_data")
+                fd = e.get("function_data", {})
+                qs = fd.get("quantiles", ())
+                if (set(fd) > {"quantiles", "order", "desc"} or fd.get("desc")
+                        or fd.get("order") not in (None, [0]) or len(qs) != 1 or qs[0].get("is_null")):
+                    raise Unknown("median with options")
+            else:
+                _only(e, *_FUNCTION, "aggregate_type", "filter")
             if e["aggregate_type"] == "DISTINCT" and name not in ("min", "max"):
                 if name != "count":
                     raise Unknown(f"{name}(DISTINCT)")
@@ -1591,7 +1603,7 @@ def _sample(file: File) -> list[tuple[int, int]]:
 
 def _in_row_group(file: File, name: str, rg: int) -> tuple[float, int]:
     """About how many different values a column can have in a row group, by its encoding, and a divisor of their distances."""
-    found = re.match(r"(?:scale\[(\d+)\]\()?(?:(const)|(?:dict|rle|sparse)\[(\d+)\]|raw(8|16)\b|bitpack<for:([\d.]+))?", file.describe(name, rg))
+    found = re.match(r"(?:scale\[(\d+)\]\()?(?:(const)|(?:dict|rle|sparse)\[(\d+)\]|raw(8|16)\b|(?:bitpack<for:|bitplane<)([\d.]+))?", file.describe(name, rg))
     scale, const, count, bits, width = found.groups()
     blocks = math.ceil(lib.brw_rg_rows(file._handle(), rg) / 1024)          # each one has a smallest value of its own
     return 1 if const else int(count) + 1 if count else 2 ** int(bits) if bits else blocks * 2 ** float(width) if width else math.inf, int(scale or 1)

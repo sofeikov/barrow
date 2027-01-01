@@ -230,7 +230,7 @@ BOTH = [
     "SELECT sum(d) * 1.1, sum(d) - min(d), -sum(d), sum(s) * 1.5, sum(k) // 3, count(*) % 7, sum(y)::float, max(name) || 'x', upper(min(g)) FROM trips",
 ]
 DUCKDB = {
-    "SELECT median(k) FROM trips": "the aggregate median",
+    "SELECT mode(k) FROM trips": "the aggregate arg_max",
     "SELECT sum(DISTINCT k) FROM trips": "sum(DISTINCT)",
     "SELECT DISTINCT g FROM trips LIMIT 10": "the first different values",
     "SELECT sum(length(upper(name))) FROM trips": "the function upper",
@@ -317,10 +317,10 @@ def test_condition_for_duckdb(both):
         both.agree(text, False)
         said = bw.explain(text, both.files)
         return said.split("barrow tests the WHERE of ")[1][:-1].split(", ") if "barrow tests" in said else []
-    assert tested("SELECT median(k) FROM trips WHERE name LIKE '%a%'") == ["trips"]
-    assert tested("SELECT median(k) FROM trips WHERE name LIKE '%a%' AND k % 2 = 1") == ["trips"]
-    assert tested("SELECT median(k) FROM trips WHERE name LIKE '%a%' OR k % 2 = 1") == []
-    assert tested("SELECT median(k) FROM trips WHERE k = 1") == []            # DuckDB hands this over itself
+    assert tested("SELECT mode(k) FROM trips WHERE name LIKE '%a%'") == ["trips"]
+    assert tested("SELECT mode(k) FROM trips WHERE name LIKE '%a%' AND k % 2 = 1") == ["trips"]
+    assert tested("SELECT mode(k) FROM trips WHERE name LIKE '%a%' OR k % 2 = 1") == []
+    assert tested("SELECT mode(k) FROM trips WHERE k = 1") == []            # DuckDB hands this over itself
     assert tested("SELECT t.g, z.w FROM trips t JOIN zones z ON t.k = z.k WHERE t.name LIKE 'a%' AND z.name LIKE '%1'") == ["trips"]
     assert tested("SELECT t.g, z.w FROM trips t LEFT JOIN (FROM zones WHERE name LIKE 'n%') z ON t.k = z.k WHERE t.x > 1") == ["zones", "trips"]
     # The other reader of the same table needs all rows.
@@ -685,7 +685,7 @@ def test_tables(both, tmp_path):
 def test_a_table_with_a_condition(both):
     """bw.dataset(file, where) has only these rows, whoever answers."""
     some = bw.dataset(both.files["trips"], where=col("name").contains("a"))
-    for select, way in (("count(*), sum(k)", "barrow"), ("median(k)", "DuckDB"), ("sum(k) / count(*)", "barrow makes")):
+    for select, way in (("count(*), sum(k)", "barrow"), ("mode(k)", "DuckDB"), ("sum(k) / count(*)", "barrow makes")):
         for where in ("", " AND y > 1", " AND g LIKE 'p%'", " AND k % 2 = 0"):
             text = f"SELECT {select} FROM trips WHERE true{where}"
             assert bw.explain(text, trips=some).startswith(way)
@@ -815,8 +815,8 @@ def test_documentation(tmp_path, monkeypatch):
     assert names["second"].equals(con.sql(two).to_arrow_table()) and names["second"].num_rows == 2
     assert bw.explain(one) == "barrow answers it." in part
     assert bw.explain(two, trips="trips.brw", zones="zones.brw").startswith("barrow makes the groups, and DuckDB does the rest: SELECT ")
-    assert "`select median(extra) from trips`" in part
-    assert bw.explain("select median(extra) from trips", trips="trips.brw").startswith("DuckDB answers it. barrow does not do this: ")
+    assert "`select mode(extra) from trips`" in part
+    assert bw.explain("select mode(extra) from trips", trips="trips.brw").startswith("DuckDB answers it. barrow does not do this: ")
 
 
 # ---- found by reviews ----
@@ -1140,10 +1140,10 @@ def test_a_query_inside_of_another(both):
 
 def test_threads_share_connections(both):
     """A thread that asks after another one takes its connections, and does not start databases of its own."""
-    bw.sql("SELECT median(k) FROM trips", both.files)
+    bw.sql("SELECT mode(k) FROM trips", both.files)
     before = len(barrow.translate._free)
     for _ in range(5):
-        worker = threading.Thread(target=bw.sql, args=("SELECT median(k) FROM trips", both.files))
+        worker = threading.Thread(target=bw.sql, args=("SELECT mode(k) FROM trips", both.files))
         worker.start()
         worker.join()
     assert len(barrow.translate._free) == before
@@ -1161,7 +1161,7 @@ def test_fork(both):
         warnings.simplefilter("ignore")
         import barrow as bw
         files = {{"trips": {both.files["trips"].path!r}}}
-        ask = lambda *_: bw.sql("SELECT median(k), count(*) FROM trips", files).num_rows
+        ask = lambda *_: bw.sql("SELECT mode(k), count(*) FROM trips", files).num_rows
         ask()
         def work(i): return ask()
         with multiprocessing.get_context("fork").Pool(2) as pool:

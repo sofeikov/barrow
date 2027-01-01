@@ -111,7 +111,8 @@ def every_encoding(n: int = 20000) -> pa.Table:
     rare[rng.integers(0, n, n // 200)] = rng.integers(1, 1 << 40, n // 200)
     phrases = [rng.bytes(int(k)).hex() for k in rng.integers(10, 40, 400)]
     return pa.table({
-        "const": np.full(n, 7), "raw": rng.integers(-1 << 62, 1 << 62, n), "bitpack": rng.integers(0, 1000, n),
+        "const": np.full(n, 7), "raw": rng.integers(-1 << 62, 1 << 62, n), "bitpack": rng.integers(0, 1 << 20, n),
+        "bitplane": rng.integers(0, 1000, n),
         "decimal": np.round(rng.uniform(0, 1e6, n), 2), "dict": (rng.integers(0, 50, n) ** 9).astype(np.float64),
         "rle": np.repeat(rng.integers(0, 1 << 40, n // 100), 100), "sparse": rare,
         "scale": 1_500_000_000_000 + 1000 * rng.integers(0, 1 << 20, n),
@@ -174,7 +175,7 @@ def column_bytes(path) -> dict[str, list[bytes]]:
 
 def test_text_of_columns(tmp_path):
     """With a dict, each column has the same bytes as in a file where all columns have its profile."""
-    table, path = every_encoding(), tmp_path / "t.brw"
+    table, path = every_encoding().drop_columns(["bitplane"]), tmp_path / "t.brw"
     whole = {}
     for text in ("fast", "auto", "small"):
         barrow.write_table(table, path, text=text, rg_rows=8192)

@@ -99,7 +99,7 @@ static int check_shape(const brw_query *q)
         if (q->order[i].flags & ~(BRW_ORDER_DESC | BRW_ORDER_NULLS_FIRST)) return brw_fail("unknown flags %d in the order", q->order[i].flags);
     }
     if (q->limit < -1) return brw_fail("the limit is %lld", (long long)q->limit);
-    if (q->flags & ~(uint32_t)(BRW_Q_NO_ZONEMAP | BRW_Q_NO_PUSHDOWN | BRW_Q_NO_LATE | BRW_Q_NO_DICT_GROUP))
+    if (q->flags & ~(uint32_t)(BRW_Q_NO_ZONEMAP | BRW_Q_NO_PUSHDOWN | BRW_Q_NO_LATE | BRW_Q_NO_DICT_GROUP | BRW_Q_NO_BITPLANE))
         return brw_fail("unknown flags %#x", q->flags);
     for (int i = 0; i < q->njoins; i++) {
         const brw_join *j = &q->joins[i];
@@ -296,9 +296,10 @@ static int add_input(x_query *x, int i)
     x_agg *out = &x->agg[i];
     x_value v;
     if (read_value(x, a->table, a->col, a->expr, a->nexpr, "aggregate", i, &v)) return -1;
-    if ((a->kind == BRW_AGG_SUM || a->kind == BRW_AGG_AVG) && !brw_x_is_number(v.type)) {
-        if (a->expr) return brw_fail("%s of a calculated value of type '%s', which is not a number", NAME[a->kind], v.type->format);
-        return brw_fail("%s of column '%s' of type '%s', which is not a number", NAME[a->kind], v.type->name, v.type->format);
+    if ((a->kind == BRW_AGG_SUM || a->kind == BRW_AGG_AVG || a->kind == BRW_AGG_MEDIAN) && !brw_x_is_number(v.type)) {
+        const char *nm = a->kind == BRW_AGG_MEDIAN ? "MEDIAN" : NAME[a->kind];
+        if (a->expr) return brw_fail("%s of a calculated value of type '%s', which is not a number", nm, v.type->format);
+        return brw_fail("%s of column '%s' of type '%s', which is not a number", nm, v.type->name, v.type->format);
     }
     out->type = v.type;
     out->factor = v.factor;
@@ -339,6 +340,7 @@ static bool is_biased(const x_query *x, const x_input *in) { return x->col[in->c
 /* `minus`: the output is larger when the value is smaller. */
 static int value_op(const x_query *x, const x_input *in, int kind, bool minus)
 {
+    if (kind == BRW_AGG_MEDIAN) return S_MEDIAN;
     if (kind == BRW_AGG_MIN || kind == BRW_AGG_MAX) return ((kind == BRW_AGG_MIN) != minus ? S_MIN : S_MAX) + (in->form == X_STR ? S_MINS - S_MIN : 0);
     return in->form == X_F64 ? S_SUMF : sum_fits(x, in) && !is_biased(x, in) ? S_SUM64 : S_SUM128;
 }
@@ -369,7 +371,7 @@ static const brw_col *agg_type(x_query *x, const brw_col *v, int kind)
 {
     if (kind == BRW_AGG_MIN || kind == BRW_AGG_MAX) return v;
     if (kind == BRW_AGG_SUM && v->is_dec) return brw_x_decimal(x, v->scale);
-    return brw_x_type(x, kind == BRW_AGG_AVG || (kind == BRW_AGG_SUM && brw_x_is_float(v)) ? "g" : "l");
+    return brw_x_type(x, kind == BRW_AGG_AVG || kind == BRW_AGG_MEDIAN || (kind == BRW_AGG_SUM && brw_x_is_float(v)) ? "g" : "l");
 }
 
 /* Which of the columns whose different values are counted the aggregate reads, or -1. */
@@ -393,13 +395,15 @@ static int add_aggs(x_query *x)
     int *input = brw_alloc(&x->arena, n * sizeof *input);
     x->input = brw_alloc(&x->arena, n * sizeof *x->input);
     x->agg = brw_alloc(&x->arena, n * sizeof *x->agg);
+    x->med = brw_alloc(&x->arena, n * sizeof *x->med);
     x->slot = brw_alloc(&x->arena, (1 + 2 * n) * sizeof *x->slot);
-    if (!input || !x->input || !x->agg || !x->slot) return -1;
+    if (!input || !x->input || !x->agg || !x->med || !x->slot) return -1;
     x->naggs = q->naggs;
     x->count_rows = q->nkeys == 0;
     for (int i = 0; i < q->naggs; i++) {
         int kind = x->agg[i].kind = q->aggs[i].kind;
-        if (kind < BRW_AGG_COUNT_STAR || kind > BRW_AGG_COUNT_DISTINCT) return brw_fail("aggregate %d: unknown kind %d", i, kind);
+        if (kind < BRW_AGG_COUNT_STAR || kind > BRW_AGG_MEDIAN) return brw_fail("aggregate %d: unknown kind %d", i, kind);
+        if (kind == BRW_AGG_MEDIAN && q->nkeys > 0) return brw_fail("MEDIAN with GROUP BY is not supported");
         if (kind == BRW_AGG_COUNT_DISTINCT) {
             if ((input[i] = add_distinct(x, i)) < 0 || !(x->agg[i].type = brw_x_type(x, "l"))) return -1;
             continue;
@@ -415,8 +419,22 @@ static int add_aggs(x_query *x)
     for (int k = 0; k < x->ninputs; k++) {
         x_input *in = &x->input[k];
         in->slot = x->nslots;
-        for (int i = 0; i < q->naggs; i++)
-            if (x->agg[i].kind != BRW_AGG_COUNT_STAR && x->agg[i].kind != BRW_AGG_COUNT_DISTINCT && input[i] == k) add_slots(x, i, k);
+        for (int i = 0; i < q->naggs; i++) {
+            if (x->agg[i].kind != BRW_AGG_COUNT_STAR && x->agg[i].kind != BRW_AGG_COUNT_DISTINCT && input[i] == k) {
+                add_slots(x, i, k);
+                if (x->agg[i].kind == BRW_AGG_MEDIAN) {
+                    int slot = x->agg[i].value;
+                    bool have = false;
+                    for (int mi = 0; mi < x->nmed; mi++) if (x->med[mi].slot == slot) { have = true; break; }
+                    if (!have) {
+                        const x_col *col = &x->col[in->col];
+                        bool fast = !brw_x_is_staged(x) && !col->calc && !col->joined
+                                 && !brw_x_is_float(col->type) && !(q->flags & BRW_Q_NO_BITPLANE);
+                        x->med[x->nmed++] = (x_median){ .input = k, .slot = slot, .agg = i, .fast = fast };
+                    }
+                }
+            }
+        }
         if (in->slots > 0) brw_x_use_values(x, in->col);
     }
     for (int d = 0; d < x->ndistinct; d++) x->slot[x->nslots + d] = (x_slot){ S_DISTINCT, 8, -1 };
@@ -558,6 +576,13 @@ static bool agg_cell(const x_query *x, const x_agg *a, const x_part *p, size_t g
     if (is_count(op)) { *v = ((const uint64_t *)state)[g]; return true; }
     uint64_t count = a->count >= 0 ? ((const uint64_t *)p->state[a->count])[g] : 1;
     if (count == 0) return false;
+    if (op == S_MEDIAN) {
+        double m = brw_bits_f64(((const uint64_t *)state)[g]);
+        const x_input *in = &x->input[x->slot[a->value].input];
+        if (in->form == X_I64) m = (m * (double)a->factor + (double)a->offset) / brw_pow10[a->scale];
+        *v = brw_f64_bits(m);
+        return true;
+    }
     if (op == S_SUMF) {
         double d = ((const double *)state)[g];
         *v = brw_f64_bits(a->kind == BRW_AGG_AVG ? d / (double)count : d);
@@ -1165,9 +1190,10 @@ static int run(x_query *x, struct ArrowArray *out, struct ArrowSchema *schema)
     x->nthreads = x->q->nthreads;
     x->nworkers = brw_workers(x->nthreads);
     x->worker = brw_alloc(&x->arena, (size_t)x->nworkers * sizeof *x->worker);
-    if (!x->worker || (!x->nkeys && alloc_totals(x)) || order_tasks(x)) return -1;
+    if (!x->worker || (!x->nkeys && alloc_totals(x)) || (x->nmed && brw_x_median_init(x)) || order_tasks(x)) return -1;
     brw_parallel(x->nthreads, x->nrgs, run_task, x);
     int bad = atomic_load(&x->failed) ? -1 : 0;
+    if (!bad && x->nmed) bad = brw_x_median_finish(x);
     if (!bad) bad = x->nkeys ? brw_x_merge(x, begin_result, keep_groups, &r) : merge_scalars(x, &r);
     if (!bad) bad = write_result(&r, out, schema);
     if (atomic_load(&x->failed)) brw_fail("%s", x->error);
@@ -1200,6 +1226,7 @@ int brw_query_run(const brw_query *q, struct ArrowArray *out, struct ArrowSchema
     if (!bad && stats) fill_stats(x, stats);
     for (int i = 0; x->worker && i < x->nworkers; i++) if (x->worker[i]) free_worker(x->worker[i]);
     pthread_mutex_destroy(&x->lock);
+    brw_x_median_free(x);
     brw_x_join_free(x);
     brw_arena_free(&x->arena);
     free(x);

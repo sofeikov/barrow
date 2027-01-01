@@ -1221,7 +1221,7 @@ static int put_const(brw_strs s, brw_buf *out)
 /* The offsets kid. It may not have kids itself: every read of the strings goes through it. */
 static int put_offsets(const uint64_t *off, size_t n, const brw_enc_opts *o, brw_buf *out)
 {
-    brw_enc_opts leaf = { .disable = (o->disable & ~BRW_FORCE) | 1u << BRW_ENC_SCALE };
+    brw_enc_opts leaf = { .disable = (o->disable & ~BRW_FORCE) | 1u << BRW_ENC_SCALE | 1u << BRW_ENC_BITPLANE };
     return brw_enc_num(BRW_CLS_I64, off, n + 1, &leaf, out);
 }
 
@@ -1364,7 +1364,7 @@ static int put_dict(brw_strs s, const distinct *d, const brw_enc_opts *o, brw_bu
     uint64_t size = d->size;
     brw_buf_put(out, &size, 8);
     uint32_t disable = o->disable & ~BRW_FORCE;
-    brw_enc_opts ko = { .depth = o->depth - 1, .disable = disable }, vo = ko;
+    brw_enc_opts ko = { .depth = o->depth - 1, .disable = disable | 1u << BRW_ENC_BITPLANE }, vo = ko;
     vo.text = o->text;
     vo.entries = true;
     vo.disable |= 1u << BRW_ENC_DICT;

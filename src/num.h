@@ -9,4 +9,7 @@
 #define BP_FLAG_BASES 2
 #define BP_FLAG_PATCHES 4
 
+/* Flags of a BITPLANE node (docs/BIT_PLANES.md). */
+#define VP_FLAG_TAGS 1
+
 #endif

@@ -16,6 +16,8 @@ struct brw_ctest {
     int nulls;
     bool alone;                 /* it cannot become a part of a larger one: see brw_ctest_alike */
     bool text;                  /* it reads a string */
+    bool direct_cmp;            /* 3-step plain I64 a op b eligible for bit-plane comparison */
+    int cmp_a, cmp_b, cmp_op;   /* indices into `c[]` passed to brw_ctest_mask, and BRW_OP_* */
     int way;                    /* BRW_OP_GT to BRW_OP_NE */
     const brw_expr *expr;       /* as it was given, while the filter is compiled */
     int nexpr;
@@ -101,6 +103,28 @@ static int compile(brw_ctest *t, const brw_file *f, const brw_expr *e, int32_t n
         if (x->col[c].type->cls != BRW_CLS_STR) continue;
         t->cost += 50;
         t->text = true;
+    }
+    if (n == 3 && e[0].op == BRW_X_COL && e[1].op == BRW_X_COL && e[2].op == BRW_X_CMP) {
+        const x_calc *k = x->col[t->value].calc;
+        if (k && k->n == 3 && k->step[2].op == BRW_X_CMP && k->step[2].way == 0 /* CMP_I64 */
+            && k->step[2].up_a == 1 && k->step[2].up_b == 1) {
+            int ca = k->step[0].col, cb = k->step[1].col;
+            const brw_col *ta = x->col[ca].type, *tb = x->col[cb].type;
+            if (ta->cls == BRW_CLS_I64 && tb->cls == BRW_CLS_I64
+                && ta->xform == tb->xform && ta->xform != BRW_XF_F32) {
+                int ia = -1, ib = -1;
+                for (int i = 0; i < t->ncols; i++) {
+                    if (t->place[i] == ca) ia = i;
+                    if (t->place[i] == cb) ib = i;
+                }
+                if (ia >= 0 && ib >= 0) {
+                    t->direct_cmp = true;
+                    t->cmp_a = ia;
+                    t->cmp_b = ib;
+                    t->cmp_op = e[2].col;
+                }
+            }
+        }
     }
     return t->ncols <= BRW_TEST_COLS ? 0 : brw_fail("a condition that reads %d columns; there can be %d", t->ncols, BRW_TEST_COLS);
 }
@@ -194,8 +218,32 @@ static int walk(x_worker *w, const brw_ctest *t, bool invert, uint64_t *words)
     return 0;
 }
 
-int brw_ctest_mask(const brw_ctest *t, uint32_t rg, const brw_chunk *const *c, bool invert, const uint64_t *sel, uint64_t *words)
+int brw_ctest_mask(const brw_ctest *t, uint32_t rg, const brw_chunk *const *c, bool invert, const uint64_t *sel, uint64_t *words, bool use_bitplane)
 {
+    if (use_bitplane && t->direct_cmp) {
+        _Static_assert(BRW_OP_GT == BM_CMP_GT && BRW_OP_GE == BM_CMP_GE && BRW_OP_LT == BM_CMP_LT
+                       && BRW_OP_LE == BM_CMP_LE && BRW_OP_EQ == BM_CMP_EQ && BRW_OP_NE == BM_CMP_NE,
+                       "BRW_OP matches BM_CMP");
+        const brw_chunk *ca = c[t->cmp_a], *cb = c[t->cmp_b];
+        size_t rows = brw_rg_rows(t->x->f, rg);
+        if (!ca->root || !cb->root) {
+            memset(words, 0, brw_words(rows) * 8);
+            return 0;
+        }
+        bool a_bp = ca->root->enc == BRW_ENC_BITPLANE, b_bp = cb->root->enc == BRW_ENC_BITPLANE;
+        bool a_ok = a_bp || ca->root->enc == BRW_ENC_CONST;
+        bool b_ok = b_bp || cb->root->enc == BRW_ENC_CONST;
+        if (a_ok && b_ok && (a_bp || b_bp)) {
+            int op = t->cmp_op;
+            if (invert) {
+                op = op == BRW_OP_GT ? BRW_OP_LE : op == BRW_OP_GE ? BRW_OP_LT :
+                     op == BRW_OP_LT ? BRW_OP_GE : op == BRW_OP_LE ? BRW_OP_GT :
+                     op == BRW_OP_EQ ? BRW_OP_NE : BRW_OP_EQ;
+            }
+            brw_bitplane_cmp_cols(ca->root, ca->valid, cb->root, cb->valid, op, sel, rows, words);
+            return 0;
+        }
+    }
     x_worker *w = calloc(1, sizeof *w);
     if (!w) return brw_fail("out of memory");
     w->x = t->x;

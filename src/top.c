@@ -558,6 +558,116 @@ static int without_bound(top *t, worker *w)
     return (slow ? offer_rows : offer_all)(t, w, w->near);
 }
 
+static int vp_topk_rg(top *t, worker *w, const vp_col *vp, int64_t sbase, uint64_t sfactor,
+                      const uint64_t *sel, uint32_t left)
+{
+    const order *o = &t->by[0];
+    const brw_chunk *c = w->chunk[0];
+    const uint32_t rows = brw_rg_rows(t->f, w->rg);
+    const size_t nb = brw_blocks(rows);
+    const int64_t first = (int64_t)first_row(t, w);
+    const uint64_t *valid = c->valid;
+
+    if (left <= t->want) return offer_all(t, w, sel);
+
+    /* Offer null rows matching sel when NULLS FIRST. */
+    if (o->nulls_first && valid) {
+        size_t n = 0;
+        for (size_t b = 0; b < nb; b++) {
+            size_t len = brw_block_len(rows, b), nw = brw_words(len);
+            for (size_t wi = 0; wi < nw; wi++) {
+                uint64_t s = sel ? sel[b * BRW_BLOCK_WORDS + wi] : (wi + 1 < nw ? ~UINT64_C(0) : vp_tail_mask(len));
+                uint64_t nulls = s & ~valid[b * BRW_BLOCK_WORDS + wi];
+                for (; nulls; nulls &= nulls - 1u) {
+                    w->idx[n++] = (uint32_t)(b * BRW_BLOCK + wi * 64 + (size_t)__builtin_ctzll(nulls));
+                    if (n == VEC) {
+                        if (offer(t, w, &(vec){ .idx = w->idx, .n = n })) return -1;
+                        if (w->best.n >= t->want && cut(t, &w->best)) return -1;
+                        n = 0;
+                    }
+                }
+            }
+        }
+        if (n && offer(t, w, &(vec){ .idx = w->idx, .n = n })) return -1;
+        if (w->best.n >= t->want && cut(t, &w->best)) return -1;
+        if (w->best.bounded && w->best.key[0].cls && w->best.key[0].cls[w->best.room] == NULLS_BEFORE) return 0;
+    }
+
+    promise *p = w->blocks;
+    for (size_t b = 0; b < nb; b++) {
+        int64_t ext = o->desc ? vp->maxs[b] : vp->mins[b];
+        if (sfactor > 1) ext = (int64_t)((uint64_t)sbase + (uint64_t)ext * sfactor);
+        p[b] = (promise){ .head = ((uint64_t)ext ^ (UINT64_C(1) << 63)) ^ o->flip, .at = (uint32_t)b };
+    }
+    qsort(p, nb, sizeof *p, by_promise);
+
+    size_t done = 0;
+    for (size_t i = 0; i < nb && !w->best.bounded; i++) {
+        size_t b = p[i].at;
+        size_t len = brw_block_len(rows, b), nw = brw_words(len);
+        done = i + 1;
+        uint64_t bsel[BRW_BLOCK_WORDS], win[BRW_BLOCK_WORDS];
+        uint64_t any = 0;
+        for (size_t wi = 0; wi < nw; wi++) {
+            uint64_t s = sel ? sel[b * BRW_BLOCK_WORDS + wi] : (wi + 1 < nw ? ~UINT64_C(0) : vp_tail_mask(len));
+            if (valid) s &= valid[b * BRW_BLOCK_WORDS + wi];
+            bsel[wi] = s;
+            any |= s;
+        }
+        if (!any) continue;
+        int64_t kth = 0;
+        size_t nwin = vp_select_topk_block(vp, b, bsel, t->want, o->desc, t->nby > 1, win, &kth);
+        if (nwin == 0) continue;
+        size_t n = 0;
+        for (size_t wi = 0; wi < nw; wi++) {
+            for (uint64_t m = win[wi]; m; m &= m - 1u) {
+                w->idx[n++] = (uint32_t)(b * BRW_BLOCK + wi * 64 + (size_t)__builtin_ctzll(m));
+                if (n == VEC) {
+                    if (offer(t, w, &(vec){ .idx = w->idx, .n = n })) return -1;
+                    n = 0;
+                }
+            }
+        }
+        if (n && offer(t, w, &(vec){ .idx = w->idx, .n = n })) return -1;
+        if (w->best.n >= t->want && cut(t, &w->best)) return -1;
+    }
+
+    if (w->best.bounded && done < nb) {
+        best *bst = &w->best;
+        size_t nw_rg = nb * BRW_BLOCK_WORDS;
+        size_t mid = t->nby > 1 ? nb : (size_t)(bst->row[bst->room] - first) / BRW_BLOCK + 1;
+        near before = near_bound(t, bst, first), after = near_bound(t, bst, first + (int64_t)(mid * BRW_BLOCK));
+        near_rows(w->chunk[0], &before, 0, mid, w->near);
+        if (mid < nb) near_rows(w->chunk[0], &after, mid, nb - mid, w->near);
+        for (size_t j = 0; j < done; j++) memset(w->near + (size_t)p[j].at * BRW_BLOCK_WORDS, 0, BRW_BLOCK_WORDS * 8);
+        for (size_t j = 0; sel && j < nw_rg; j++) w->near[j] &= sel[j];
+        /* Null rows were already offered above when nulls_first. */
+        for (size_t j = 0; valid && o->nulls_first && j < nw_rg; j++) w->near[j] &= valid[j];
+        if (bm_any(w->near, rows) && offer_all(t, w, w->near)) return -1;
+        return 0;
+    }
+
+    if (!o->nulls_first && valid && w->best.n < t->want) {
+        size_t n = 0;
+        for (size_t b = 0; b < nb; b++) {
+            size_t len = brw_block_len(rows, b), nw = brw_words(len);
+            for (size_t wi = 0; wi < nw; wi++) {
+                uint64_t s = sel ? sel[b * BRW_BLOCK_WORDS + wi] : (wi + 1 < nw ? ~UINT64_C(0) : vp_tail_mask(len));
+                uint64_t nulls = s & ~valid[b * BRW_BLOCK_WORDS + wi];
+                for (; nulls; nulls &= nulls - 1u) {
+                    w->idx[n++] = (uint32_t)(b * BRW_BLOCK + wi * 64 + (size_t)__builtin_ctzll(nulls));
+                    if (n == VEC) {
+                        if (offer(t, w, &(vec){ .idx = w->idx, .n = n })) return -1;
+                        n = 0;
+                    }
+                }
+            }
+        }
+        if (n && offer(t, w, &(vec){ .idx = w->idx, .n = n })) return -1;
+    }
+    return 0;
+}
+
 static int group(top *t, worker *w)
 {
     best *b = &w->best;
@@ -571,6 +681,17 @@ static int group(top *t, worker *w)
     }
     if (!brw_filter_none(&t->filter) && brw_filter_zone(&t->filter, &w->filter, w->rg) == 0) return 0;
     for (int k = 0; k < t->nby; k++) if (!(w->chunk[k] = brw_file_chunk(t->f, w->rg, t->by[k].col))) return -1;
+    const vp_col *vp = NULL;
+    int64_t sbase = 0;
+    uint64_t sfactor = 1;
+    if (!b->bounded && t->by[0].type->cls == BRW_CLS_I64 && t->by[0].type->xform != BRW_XF_F32
+        && w->chunk[0]->root && brw_node_is_bitplane(w->chunk[0]->root, &vp, &sbase, &sfactor)) {
+        uint32_t left = rows;
+        if (filter_rows(t, w, NULL, &sel, &left)) return -1;
+        if (left == 0) return 0;
+        if (vp_topk_rg(t, w, vp, sbase, sfactor, sel, left)) return -1;
+        return b->n > t->want && cut(t, b) ? -1 : hand_in(t, b);
+    }
     if (!b->bounded) {
         if (without_bound(t, w)) return -1;
     } else {

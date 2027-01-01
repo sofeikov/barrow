@@ -1,5 +1,6 @@
 /* Serialized encoding nodes: their header, opening them, and describing them as text. */
 #include "frames.h"
+#include "num.h"
 
 #include <stdio.h>
 
@@ -21,13 +22,40 @@ void brw_node_end(brw_buf *out, size_t at)
 
 uint32_t brw_node_version(const uint8_t *node)
 {
-    brw_node_hdr h;
+    brw_node_hdr h, k0;
+    uint32_t v = 1;
     memcpy(&h, node, sizeof h);
+    if (h.enc == BRW_ENC_BITPLANE) return 4;
     if (h.enc == BRW_ENC_ZSTD) return 2;
-    if (h.enc != BRW_ENC_DICT || h.cls != BRW_CLS_STR) return 1;
-    node += sizeof h + 8;                       /* over the number of entries */
-    memcpy(&h, node, sizeof h);
-    return brw_node_version(node + h.bytes);    /* and over the codes */
+    if (h.enc == BRW_ENC_SCALE) return brw_node_version(node + sizeof h + 16);
+    if (h.enc == BRW_ENC_DICT || h.enc == BRW_ENC_RLE) {
+        const uint8_t *p = node + sizeof h + 8;
+        memcpy(&k0, p, sizeof k0);
+        v = brw_node_version(p);
+        uint32_t v2 = brw_node_version(p + k0.bytes);
+        return v2 > v ? v2 : v;
+    }
+    if (h.enc == BRW_ENC_SPARSE) {
+        const uint8_t *p = node + sizeof h + 16;
+        memcpy(&k0, p, sizeof k0);
+        v = brw_node_version(p);
+        uint32_t v2 = brw_node_version(p + k0.bytes);
+        return v2 > v ? v2 : v;
+    }
+    if (h.enc == BRW_ENC_STR_RAW) {
+        uint64_t len;
+        memcpy(&len, node + sizeof h, 8);
+        return brw_node_version(node + sizeof h + 8 + brw_align8((size_t)len));
+    }
+    if (h.enc == BRW_ENC_FSST) {
+        uint64_t tlen, dlen;
+        const uint8_t *p = node + sizeof h;
+        memcpy(&tlen, p, 8);
+        p += 8 + brw_align8((size_t)tlen);
+        memcpy(&dlen, p, 8);
+        return brw_node_version(p + 8 + brw_align8((size_t)dlen));
+    }
+    return v;
 }
 
 /* Kids nest at most this deep, so that corrupt bytes cannot exhaust the stack. */
@@ -74,7 +102,7 @@ brw_node *brw_kid_open(brw_in *in, brw_arena *a)
 int brw_node_describe(const brw_node *nd, char *out, size_t cap)
 {
     static const char *const NAME[BRW_ENC_COUNT] = {
-        "const", "raw", "bitpack", "decimal", "dict", "rle", "sparse", "str", "fsst", "scale", "front", "zstd",
+        "const", "raw", "bitpack", "decimal", "dict", "rle", "sparse", "str", "fsst", "scale", "front", "zstd", "bitplane",
     };
     size_t len = 0;
 #define ADD(...) do { \
@@ -92,6 +120,16 @@ int brw_node_describe(const brw_node *nd, char *out, size_t cap)
         for (size_t b = 0; b < nb; b++) { deltas += nd->u.bp.modes[b] == BP_MODE_DELTA; bits += nd->u.bp.widths[b]; }
         ADD("<%s%.1f%s>", deltas == 0 ? "for:" : deltas == nb ? "delta:" : "mixed:", (double)bits / (double)nb,
             nd->u.bp.patch_ends[nb] ? "+patches" : "");
+    }
+    if (nd->enc == BRW_ENC_BITPLANE) {
+        size_t nb = brw_blocks(nd->n), raw_planes = 0;
+        const vp_col *vp = &nd->u.vp;
+        for (size_t b = 0; b < nb; b++) {
+            unsigned w = vp->widths[b];
+            if (!vp->tags) raw_planes += w;
+            else for (unsigned p = 0; p < w; p++) raw_planes += vp_tag_at(vp->tags, vp->tag_offsets[b], p) == VP_PLANE_RAW;
+        }
+        ADD("<%.1f%s>", (double)raw_planes / (double)nb, nd->flags & VP_FLAG_TAGS ? "+tags" : "");
     }
     for (int k = 0; k < 2; k++) {
         if (!nd->kid[k]) continue;

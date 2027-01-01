@@ -259,9 +259,71 @@ Its scan cost in the cost model is `1.65`, slightly below `BITPACK` (`1.7`), bec
 
 ## Verification and benchmarks
 
-Planned verification:
-- Standalone kernel unit and fuzz suite (`tests/c/test_bitplane.c`) under default build and ASan/UBSan across widths `0..64`, edge sizes `1..3073`, extreme `int64` values, injected `VP_PLANE_ONE` tags, and random masks.
-- Full C test suite (`test_num` including corrupt-node fuzzing, `test_file`, `test_exec`, `test_scan`, `test_str`, `test_frames`, `test_pool`) and Python pytest suite (`tests/py/test_bitplane.py` against DuckDB across 1 and 8 threads).
-- Benchmarks (`bench/bitplane.py`) comparing `BITPLANE`, horizontal `BITPACK` (`disable=["bitplane"]`), `bitplane=False`, and DuckDB on filtered/nullable `SUM`, `SUM(a * b)` (including TPC-H Q6), `SUM(x * x)`, exact `MEDIAN` (real Taxi and synthetic), filtered/unfiltered `TOP-K`, two-column `a < b` (including TPC-H Q12), full `scan`, and random `take`.
+### Verification
 
-*(Measured benchmark tables and final verdict will be recorded here after implementation.)*
+- `src/kernels/_bitplane.{h,c}` passed `tests/c/test_bitplane.c` (4,162,820 checks across `n = 1..3073`, `w = 0..64`, extreme `int64` values, injected `VP_PLANE_ONE` tags, masks, and nulls) under `-O3` and ASan/UBSan.
+- All 8 C test suites (`test_bitplane`, `test_frames`, `test_file`, `test_pool`, `test_exec`, `test_scan`, `test_num`, `test_str`) passed under `-O3` and ASan/UBSan. Extended corrupt-node fuzzing (`build/tests/test_num 2 5000`) passed with 0 failures.
+- `tests/py/test_bitplane.py` (15 tests, DuckDB oracle across 1 and 8 threads, including integer `DICT` `MEDIAN`) and `tests/py/test_sql.py` passed cleanly.
+
+### Benchmarks (Apple Silicon, 4,000,000 synthetic rows & 7,667,255 Taxi rows)
+
+Run with `PYTHONPATH=python .venv/bin/python bench/bitplane.py` (saved in `bench/results/bitplane.json`). Every column in the synthetic table selected `BITPLANE` (exact 8-bit and 16-bit uniform spans intentionally prefer byte-aligned `RAW` due to lower scan cost). Total file size is identical (`59.66 MB` vs `59.66 MB`) and write time is faster (`0.091 s` vs `0.124 s`, and `0.057 s` vs `0.069 s` on warm runs).
+
+Times are medians in milliseconds: `bp` = default (`BITPLANE` on), `off` = `bitplane=False`, `hp` = horizontal `BITPACK` (`disable=["bitplane"]`), `dk` = DuckDB in-memory.
+
+| Query | 1T bp (ms) | 1T off | 1T hp | bp vs hp | bp vs dk | 8T bp (ms) | 8T hp | bp vs hp | bp vs dk |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `sum_w4_1%` | 0.38 | 0.87 | 0.72 | 1.89x | 13.32x | 0.13 | 0.18 | 1.34x | 12.95x |
+| `sum_w4_50%` | 0.39 | 5.37 | 2.45 | 6.22x | 14.10x | 0.25 | 0.52 | 2.14x | 7.98x |
+| `sum_w4_90%` | 0.37 | 6.22 | 3.35 | 9.07x | 15.31x | 0.22 | 0.60 | 2.74x | 8.60x |
+| `sum_w7_50%` | 0.42 | 6.79 | 2.45 | 5.88x | 13.77x | 0.26 | 0.54 | 2.10x | 8.00x |
+| `sum_w7_90%` | 0.44 | 7.72 | 3.37 | 7.67x | 14.03x | 0.31 | 0.66 | 2.10x | 6.42x |
+| `sum_w7_null_50%` | 0.44 | 10.10 | 5.83 | 13.34x | 16.14x | 0.21 | 0.84 | 4.00x | 10.21x |
+| `sum_w12_50%` | 0.50 | 9.10 | 2.63 | 5.22x | 11.10x | 0.23 | 0.52 | 2.27x | 8.15x |
+| `sum_w12_90%` | 0.48 | 9.92 | 3.40 | 7.12x | 11.89x | 0.28 | 0.77 | 2.78x | 8.26x |
+| `sum_w15_50%` | 0.55 | 10.12 | 2.70 | 4.91x | 9.96x | 0.25 | 0.46 | 1.86x | 8.98x |
+| `sum_w15_90%` | 0.53 | 11.01 | 3.51 | 6.60x | 11.16x | 0.26 | 0.59 | 2.31x | 8.42x |
+| `dot_4x4_50%` | 0.72 | 10.12 | 4.27 | 5.91x | 11.16x | 0.30 | 0.74 | 2.49x | 8.66x |
+| `dot_6x4_50%` | 0.77 | 11.06 | 4.19 | 5.45x | 10.33x | 0.28 | 0.70 | 2.52x | 9.34x |
+| `dot_7x7_50%` | 0.74 | 7.35 | 3.07 | 4.15x | 8.71x | 0.30 | 0.51 | 1.71x | 7.17x |
+| `dot_tpch_q6` | 2.40 | 9.23 | 2.39 | 1.00x | 4.42x | 0.60 | 0.49 | 0.81x | 5.27x |
+| `dot_12x12_50%` | 1.35 | 9.67 | 3.17 | 2.36x | 4.73x | 0.36 | 0.56 | 1.55x | 5.83x |
+| `dot_a_1_minus_b` | 1.16 | 14.78 | 4.47 | 3.84x | 7.75x | 0.40 | 0.92 | 2.30x | 7.15x |
+| `dot_w6_sq_all` | 0.38 | 5.90 | 2.02 | 5.25x | 10.62x | 0.13 | 0.35 | 2.66x | 10.22x |
+| `median_w7_all` | 1.34 | 67.14 | 2.23 | 1.66x | 50.52x | 0.94 | 1.36 | 1.44x | 46.52x |
+| `median_w12_all` | 4.13 | 69.40 | 4.18 | 1.01x | 17.62x | 1.83 | 1.85 | 1.01x | 25.17x |
+| `median_w15_all` | 4.17 | 68.53 | 4.81 | 1.15x | 17.30x | 2.09 | 2.22 | 1.06x | 21.65x |
+| `topk_w15_d10_all` | 0.18 | — | 0.04 | 0.23x | 4.14x | 0.27 | 0.05 | 0.17x | 4.96x |
+| `topk_w15_d10_50%` | 0.20 | — | 0.08 | 0.40x | 7.20x | 0.26 | 0.16 | 0.61x | 7.36x |
+| `topk_w15_d100_all` | 0.50 | — | 0.19 | 0.38x | 12.23x | 0.56 | 0.28 | 0.49x | 4.42x |
+| `topk_w15_d100_50%` | 0.66 | — | 0.31 | 0.46x | 12.77x | 0.66 | 0.30 | 0.46x | 4.78x |
+| `cmp_commit_lt_receipt` | 1.52 | 15.78 | 2.49 | 1.64x | 3.46x | 0.37 | 0.56 | 1.52x | 4.68x |
+| `cmp_tpch_q12_both` | 3.13 | 38.17 | 12.34 | 3.95x | 2.88x | 0.60 | 2.05 | 3.42x | 4.03x |
+| `cmp_w7_eq_qty` | 1.04 | 10.31 | 2.21 | 2.11x | 4.92x | 0.22 | 0.45 | 2.00x | 7.91x |
+| `taxi_median_fare_all` (`dict`) | 14.24 | 97.76 | 14.13 | 0.99x | 9.10x | 4.90 | 4.84 | 0.99x | 14.87x |
+| `taxi_median_fare_pax1` (`dict`) | 15.09 | 76.40 | 14.97 | 0.99x | 6.10x | 5.30 | 4.82 | 0.91x | 11.45x |
+| `taxi_median_pax_all` (`bitplane<3.0>`) | 3.31 | 46.57 | 4.54 | 1.37x | 27.15x | 1.27 | 1.50 | 1.18x | 35.57x |
+
+**Full-scan and random-take tradeoffs (8 threads, 4M rows):**
+
+| Column | `scan` bp (ms) | `scan` hp (ms) | ratio | `take` 10k bp (ms) | `take` 10k hp (ms) | ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| `w4` | 0.81 | 0.51 | 0.64x | 0.10 | 0.07 | 0.66x |
+| `w7` | 1.04 | 0.47 | 0.45x | 0.11 | 0.08 | 0.71x |
+| `w12` | 1.38 | 0.48 | 0.35x | 0.08 | 0.07 | 0.92x |
+| `w15` | 1.59 | 0.52 | 0.33x | 0.10 | 0.07 | 0.62x |
+
+**Ablation on real ClickBench and Taxi workloads (1 thread, `bench/ablation.py hits_0 taxi_1`):**
+
+| Dataset | Variant | Size (MB) | Write (s) | Warm sum (ms) | Fresh sum (ms) |
+|---|---|---:|---:|---:|---:|
+| `hits_0` (1M rows, 29 queries) | `default` | 80.4 | 0.29 | 174.5 | 345.5 |
+| `hits_0` (1M rows, 29 queries) | `no bitplane` | 80.4 | 0.33 | 175.8 | 346.4 |
+| `taxi_1` (7.67M rows, 8 queries) | `default` | 92.6 | 0.28 | 95.0 | 131.9 |
+| `taxi_1` (7.67M rows, 8 queries) | `no bitplane` | 92.6 | 0.27 | 94.7 | 130.4 |
+
+### Verdict
+
+`BITPLANE` matches `BITPACK` in file size and writes slightly faster. It delivers large wins without unpacking on filtered/nullable `SUM` (up to `13.3x` vs `BITPACK` and `16.1x` vs DuckDB on 1 thread), dot products (`2.4x–5.9x` vs `BITPACK` on 1 thread), exact scalar `MEDIAN` (`9.1x–50.5x` vs DuckDB), and two-column comparisons (`1.6x–4.0x` vs `BITPACK`). Real ClickBench and Taxi suites show no warm-query regression.
+
+The honest costs are decode-heavy workloads: full-column `scan` is `1.6x–3.0x` slower than horizontal `BITPACK`, random `take` is `1.1x–1.6x` slower, and `TOP-K` on uniform `w15` data is `0.17x–0.61x` vs `BITPACK` (still `4.1x–12.8x` faster than DuckDB) because `vp_range_block` scans more slowly than SIMD `BP256`. On `dot_tpch_q6`, the three chained range filters equalize 1-thread speed (`1.00x` vs `BITPACK`) and leave 8-thread speed at `0.81x` (`5.27x` vs DuckDB). Keeping structural kids horizontal (`DICT` codes, `RLE` ends, `SPARSE` positions, string offsets) avoids decode regressions where vertical layout does not help.
