@@ -1,0 +1,255 @@
+{
+ "machine": {
+  "cpu": "Apple M1 Pro",
+  "cores": 10,
+  "versions": {
+   "python": "3.13.12",
+   "numpy": "2.5.5",
+   "pyarrow": "27.0.0",
+   "duckdb": "2.0.1",
+   "polars": "2.2.0",
+   "vortex": "0.99.0",
+   "lance": "15.0.0"
+  }
+ },
+ "rows": [
+  {
+   "table": "region",
+   "rows": 5,
+   "mb_brw": 0.0,
+   "mb_parquet": 0.0
+  },
+  {
+   "table": "nation",
+   "rows": 25,
+   "mb_brw": 0.0,
+   "mb_parquet": 0.0
+  },
+  {
+   "table": "supplier",
+   "rows": 10000,
+   "mb_brw": 0.34,
+   "mb_parquet": 0.47
+  },
+  {
+   "table": "customer",
+   "rows": 150000,
+   "mb_brw": 4.56,
+   "mb_parquet": 6.9
+  },
+  {
+   "table": "part",
+   "rows": 200000,
+   "mb_brw": 3.12,
+   "mb_parquet": 4.87
+  },
+  {
+   "table": "partsupp",
+   "rows": 800000,
+   "mb_brw": 11.28,
+   "mb_parquet": 26.97
+  },
+  {
+   "table": "orders",
+   "rows": 1500000,
+   "mb_brw": 21.04,
+   "mb_parquet": 42.28
+  },
+  {
+   "table": "lineitem",
+   "rows": 6000558,
+   "mb_brw": 108.14,
+   "mb_parquet": 158.05
+  },
+  {
+   "query": 1,
+   "by": "barrow",
+   "rows": 4,
+   "barrow": 12.396,
+   "duckdb": 21.346,
+   "parquet": 46.618
+  },
+  {
+   "query": 2,
+   "by": "duckdb",
+   "rows": 100,
+   "barrow": 28.704,
+   "duckdb": 5.831,
+   "parquet": 16.436
+  },
+  {
+   "query": 3,
+   "by": "barrow",
+   "rows": 10,
+   "barrow": 7.124,
+   "duckdb": 10.632,
+   "parquet": 37.667
+  },
+  {
+   "query": 4,
+   "by": "barrow",
+   "rows": 5,
+   "barrow": 10.713,
+   "duckdb": 9.211,
+   "parquet": 22.219
+  },
+  {
+   "query": 5,
+   "by": "barrow",
+   "rows": 5,
+   "barrow": 10.452,
+   "duckdb": 10.871,
+   "parquet": 39.642
+  },
+  {
+   "query": 6,
+   "by": "barrow",
+   "rows": 1,
+   "barrow": 2.418,
+   "duckdb": 4.399,
+   "parquet": 24.517
+  },
+  {
+   "query": 7,
+   "by": "barrow",
+   "rows": 4,
+   "barrow": 8.099,
+   "duckdb": 11.475,
+   "parquet": 39.955
+  },
+  {
+   "query": 8,
+   "by": "both",
+   "rows": 2,
+   "barrow": 8.032,
+   "duckdb": 10.717,
+   "parquet": 42.587
+  },
+  {
+   "query": 9,
+   "by": "barrow",
+   "rows": 175,
+   "barrow": 21.063,
+   "duckdb": 28.245,
+   "parquet": 72.782
+  },
+  {
+   "query": 10,
+   "by": "barrow",
+   "rows": 20,
+   "barrow": 12.447,
+   "duckdb": 21.066,
+   "parquet": 67.013
+  },
+  {
+   "query": 11,
+   "by": "duckdb",
+   "rows": 867,
+   "barrow": 10.376,
+   "duckdb": 3.629,
+   "parquet": 11.055
+  },
+  {
+   "query": 12,
+   "by": "barrow",
+   "rows": 2,
+   "barrow": 7.178,
+   "duckdb": 11.566,
+   "parquet": 26.494
+  },
+  {
+   "query": 13,
+   "by": "duckdb",
+   "rows": 35,
+   "barrow": 46.989,
+   "duckdb": 32.632,
+   "parquet": 55.047
+  },
+  {
+   "query": 14,
+   "by": "both",
+   "rows": 1,
+   "barrow": 5.26,
+   "duckdb": 9.701,
+   "parquet": 33.467
+  },
+  {
+   "query": 15,
+   "by": "duckdb",
+   "rows": 1,
+   "barrow": 9.165,
+   "duckdb": 6.429,
+   "parquet": 27.351
+  },
+  {
+   "query": 16,
+   "by": "duckdb",
+   "rows": 18270,
+   "barrow": 28.931,
+   "duckdb": 12.201,
+   "parquet": 17.066
+  },
+  {
+   "query": 17,
+   "by": "duckdb",
+   "rows": 1,
+   "barrow": 21.723,
+   "duckdb": 9.884,
+   "parquet": 39.334
+  },
+  {
+   "query": 18,
+   "by": "duckdb",
+   "rows": 64,
+   "barrow": 72.119,
+   "duckdb": 22.645,
+   "parquet": 42.766
+  },
+  {
+   "query": 19,
+   "by": "barrow",
+   "rows": 1,
+   "barrow": 5.754,
+   "duckdb": 19.132,
+   "parquet": 37.406
+  },
+  {
+   "query": 20,
+   "by": "duckdb",
+   "rows": 201,
+   "barrow": 15.188,
+   "duckdb": 9.838,
+   "parquet": 31.833
+  },
+  {
+   "query": 21,
+   "by": "duckdb",
+   "rows": 100,
+   "barrow": 86.951,
+   "duckdb": 20.672,
+   "parquet": 63.258
+  },
+  {
+   "query": 22,
+   "by": "duckdb",
+   "rows": 7,
+   "barrow": 23.688,
+   "duckdb": 12.933,
+   "parquet": 28.821
+  },
+  {
+   "all_by": "barrow",
+   "queries": 12,
+   "barrow": 110.9,
+   "duckdb": 168.4,
+   "parquet": 490.4
+  },
+  {
+   "all_by": "duckdb",
+   "queries": 10,
+   "barrow": 343.8,
+   "duckdb": 136.7,
+   "parquet": 333.0
+  }
+ ]
+}

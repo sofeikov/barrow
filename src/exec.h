@@ -3,6 +3,7 @@
  *   exec.c        checks a query, runs its row groups, sorts and writes the result
  *   exec_scan.c   which rows of a row group pass, and the values of these rows
  *   exec_calc.c   values that are calculated from these, such as x + 1 or the minute of a time
+ *   exec_test.c   conditions that compare such values: a < b
  *   exec_join.c   the other tables of a join
  *   exec_agg.c    aggregates
  *   exec_group.c  group keys, groups, and the merge of what the workers found
@@ -58,6 +59,8 @@ typedef struct {
     bool to_double;             /* it is calculated as X_I64, and becomes X_F64 at the end */
     bool check;                 /* it may leave int64, or its type, as far as the zone maps tell */
     int table;                  /* of BYTES and CHARS: which of the worker's tables */
+    int way;                    /* of CMP: what it compares, CMP_* in exec_calc.c */
+    uint8_t large;              /* of CMP: 1 when the first side is a uint64 column with numbers beyond int64, and 2 for the second one */
     double value;               /* of a constant, in float64 */
     int64_t i64;                /* of DEC, IDIV and MOD; of IF: 1 when the second value is for the rows that satisfy the conditions */
     /* These bring the two sides of an exact +, - or IF to one scale: 1.5 + 0.25 is 15 * 10 + 25 * 1, with two
@@ -164,11 +167,16 @@ typedef struct {
 typedef struct {
     const brw_join *join;
     int up;                     /* the x_dim that it is joined to, or -1 for the facts */
-    int col;                    /* then this is the x_col of the facts with the join key */
+    int npairs;                 /* of columns that must be equal. Several become one int64, which is the join key then */
+    uint32_t *other, *own;      /* these columns: of the table that it is joined to, and of its own */
+    int *cols;                  /* when it is joined to the facts: the x_cols of `other` */
+    uint64_t *unit, base[2];    /* several: the key is base + the sum of unit * value, for the values of `other` [0] and of `own` [1] */
+    bool hashed;                /* or it is a hash of all values. Then rows with equal keys may differ, and all pairs are compared after the joins */
     brw_filter filter;
     uint32_t *use;              /* columns that are read: of its predicates, the join key, those of the tables joined to it, and values */
     int nuses;
     uint8_t *used;              /* those of them that were opened, for each of its row groups */
+    int key_use;                /* where the columns of the join key begin in `use` */
 
     uint32_t n, nheaps;
     brw_heap *heap;             /* strings of each of its row groups */
@@ -216,11 +224,14 @@ typedef struct {
     uint64_t rows;              /* in these */
 
     x_col *col;
-    int ncols;
+    int ncols, most_cols;       /* and for how many there is room */
     brw_filter filter;
-    int *test_col;              /* index of an x_col for each of its tests */
+    int *test_col;              /* index of an x_col for each column of its tests: filter.col */
     x_cond *cond;
     int nconds;
+    struct { const brw_expr *expr; int n; } *where;     /* what must hold after the joins */
+    int *check;                 /* the x_col of each of them, which is 1 where it does */
+    int nchecks;
     int depth;                  /* most values an expression keeps at once */
     int ntables;                /* of lengths */
     x_input *input;
@@ -484,6 +495,8 @@ struct x_worker {
     uint32_t *join_rg;          /* row group + 1 that it is for */
     x_level *level;             /* for each of x->walks */
     const uint32_t **dim_row;   /* for each x_dim that is one of them: its rows for the rows of the vector */
+    x_vec given;                /* without x->walks: the vector, until it is taken */
+    uint32_t *kept;             /* after x->check: the rows that are left, and then those of each of x->walks for them */
 
     x_groups g;
     x_strings s;
@@ -526,6 +539,20 @@ static inline bool brw_x_is_number(const brw_col *c) { return c->is_dec || (c->f
  * workers of their own, which get the row group of w, and `begin` makes such a worker ready for it. */
 int brw_x_walk(x_worker *w, int (*begin)(x_worker *w), int (*walk)(x_worker *w));
 
+/* One bit for each of 1,024 bytes that are 0 or 1. */
+static inline void brw_x_pack_bytes(const uint8_t *hit, uint64_t *out)
+{
+    for (size_t i = 0; i < BRW_BLOCK_WORDS; i++) {
+        uint64_t word = 0;
+        for (size_t k = 0; k < 8; k++) {
+            uint64_t eight;
+            memcpy(&eight, hit + i * 64 + k * 8, 8);
+            word |= (eight * UINT64_C(0x0102040810204080) >> 56) << (k * 8);
+        }
+        out[i] = word;
+    }
+}
+
 /* ---- exec_scan.c ---- */
 
 int brw_x_scan_init(x_worker *w);
@@ -560,6 +587,8 @@ bool brw_x_str_fades(const x_worker *w, int c);
 int brw_x_calc(x_query *x, const brw_expr *e, int n, const char *what, x_value *out);
 /* Whether two lists of conditions on the same file are equal. Both were compiled. */
 bool brw_x_same_conditions(const brw_file *f, const brw_pred *a, int na, const brw_pred *b, int nb);
+/* The room that n steps need: for the columns that they read and the one that they become, and for the conditions of each IF. */
+void brw_x_count_steps(const brw_expr *e, int n, size_t *cols, int *conds);
 /* Mark what an x_col needs as columns whose values are read. */
 void brw_x_use_values(x_query *x, int c);
 int brw_x_calc_init(x_worker *w);
@@ -574,6 +603,8 @@ void brw_x_decimals(const uint64_t *v, size_t n, int scale, double *restrict out
 
 /* ---- exec_join.c ---- */
 
+/* Plan the join keys of x->dim[i], before any table is read. Pairs of columns that are not part of the key go to x->where. */
+int brw_x_join_plan(x_query *x, int i);
 /* Read the joined tables. The columns of x->joined are known. */
 int brw_x_join_load(x_query *x);
 uint64_t brw_x_join_bytes(const x_query *x);
@@ -582,10 +613,13 @@ int brw_x_join_init(x_worker *w);
 /* Leave out the rows of a row group that have no match, or for ANTI those that have one, with x->filters[from] and those after it.
  * 0 or -1. */
 int brw_x_join_filter(x_worker *w, int from);
+/* Whether the vectors of brw_x_next go through the three functions below. */
+static inline bool brw_x_is_staged(const x_query *x) { return x->nwalks > 0 || x->nchecks > 0; }
 int brw_x_join_begin(x_worker *w);                       /* a row group */
 void brw_x_join_start(x_worker *w, const x_vec *v);      /* a vector */
-/* The next rows of facts with a match in each of x->walks, and w->dim_row for them. False when there are no more. */
-bool brw_x_join_next(x_worker *w, x_vec *out);
+/* The next rows of facts with a match in each of x->walks that pass x->check, and w->dim_row for them. 1, or 0 when there are no more,
+ * or -1 on error. */
+int brw_x_join_next(x_worker *w, x_vec *out);
 
 /* ---- exec_agg.c ---- */
 

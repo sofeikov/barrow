@@ -155,6 +155,175 @@ def test_when(data):
             f.query(bw.count(), group_by=x)
 
 
+def test_comparisons(data):
+    """Of columns, and of values that are calculated: in queries, scans, top and `when`."""
+    f, con, _ = data
+    i, x, day, us, text, c = col("i"), col("x"), col("day"), col("us"), col("text"), col("i") * 2 + 1
+    for where, sql in (
+            (i < x, "i < x"), (~(i < x), "NOT i < x"), (i * 2 >= x + 1, "i * 2 >= x + 1"), (col("dec") > i, "dec > i"), (col("dec") * col("dec") <= col("big"), "dec::DECIMAL(18,2) * dec <= big"),
+            (c == 5, "i * 2 + 1 = 5"), (c != 5, "i * 2 + 1 <> 5"), (5 < c, "5 < i * 2 + 1"), (c.between(-3, 99), "i * 2 + 1 BETWEEN -3 AND 99"), (c.isin([1, 3, 2001]), "i * 2 + 1 IN (1, 3, 2001)"), (~c.isin([1, 3]), "i * 2 + 1 NOT IN (1, 3)"),
+            (text.length() == i % 5, "length(text) = (i % 5 + 5) % 5"), (text.length() > 2, "length(text) > 2"), (us.year() == day.year(), "year(us) = year(day)"), (us.trunc("month") == dt.datetime(1970, 1, 1), "date_trunc('month', us) = '1970-01-01'"),
+            (us.cast(pa.date32()) >= dt.date(1999, 12, 31), "us::DATE >= '1999-12-31'"), (day <= us, "day <= us"), (day == us, "day = us"), (col("ms") < us, "ms < us"), (us.cast(pa.date32()) == day, "us::DATE = day"),
+            (text > text, "text > text"), (text == when(i > 0, "é").otherwise("a"), "text = CASE WHEN i > 0 THEN 'é' ELSE 'a' END"), (when(i > x, i).otherwise(x) > 50, "CASE WHEN i > x THEN i ELSE x END > 50"),
+            ((i < x) & (col("b") == True) | (day.month() == 2), "i < x AND b OR month(day) = 2"), ((i > 0) & ~((i < x) | (text.length() == 2)), "i > 0 AND NOT (i < x OR length(text) = 2)")):  # noqa: E712
+        want = [v for v, in con.sql(f"SELECT id FROM t WHERE {sql} ORDER BY id").fetchall()]
+        assert f.scan("id", where).to_arrow()["id"].to_pylist() == want, sql
+        assert f.query(bw.count(), where).column(0).to_pylist() == [len(want)] and f.top(7, "id", where=where)["id"].to_pylist() == want[:7], sql
+        assert f.query(bw.sum(when(where, 1).otherwise(0))).column(0).to_pylist() == [len(want)], sql
+        assert f.query(bw.count(), where, threads=1, late=False).column(0).to_pylist() == [len(want)], sql
+    # as a key it is true, false or null
+    for where, sql in ((i < x, "i < x"), (~(i < x), "NOT i < x"), (c == 5, "i * 2 + 1 = 5")):
+        assert f.query(bw.count(), group_by=where).to_pydict() == {"expr": [False, True, None], "count": [n for n, in con.sql(f"SELECT count(*) FROM t GROUP BY {sql} ORDER BY {sql} NULLS LAST").fetchall()]}
+
+
+def test_comparisons_of_the_same_columns(data):
+    """Those that AND or OR joins become one test. Nulls, NOT, and parts that read other columns change nothing."""
+    f, con, _ = data
+    n, i, x = col("text").length(), col("i"), col("x")
+    for where, sql in (
+            ((n == 0) | (n == 2) | (n == 4), "length(text) IN (0, 2, 4)"), ((n > 0) & (n < 4) & ~(n == 2), "length(text) > 0 AND length(text) < 4 AND length(text) <> 2"),
+            (~((n == 0) | (n == 2)), "NOT (length(text) = 0 OR length(text) = 2)"), (~((n > 0) & (n < 3)), "NOT (length(text) > 0 AND length(text) < 3)"),
+            ((n == 1) | (i < x) | (n == 3) | ~(i < x + 50), "length(text) = 1 OR i < x OR length(text) = 3 OR NOT i < x + 50"),
+            ((n == 1) | (i + 1 < x) & (n > 2) & (i * 2 > x) & (i > 0), "length(text) = 1 OR i + 1 < x AND length(text) > 2 AND i * 2 > x AND i > 0"),
+            (n.isin(range(20)), "length(text) < 20"), ((i < x) & (x > i), "i < x"), ((i < x) | (x <= i), "i IS NOT NULL")):
+        want = [v for v, in con.sql(f"SELECT id FROM t WHERE {sql} ORDER BY id").fetchall()]
+        for threads in (0, 1):
+            assert f.scan("id", where, threads=threads).to_arrow()["id"].to_pylist() == want, sql
+        assert f.query(bw.sum(when(where, 1).otherwise(0))).column(0).to_pylist() == [len(want)], sql
+    # a test that may fail sees only the rows that the others leave, also when it is inside of a `when`
+    big = col("big")
+    for part in (big * 2**40 > 0, when(big * 2**40 > 0, 1).otherwise(0) == 1):
+        assert f.query(bw.count(), (abs_less(big, 2**22)) & part).column(0)[0].as_py() == sum(0 < v < 2**22 for v in data[2]["big"].to_pylist())
+        with pytest.raises(bw.BarrowError, match="more than int64"):
+            f.query(bw.count(), (big * 4 > 0) | part)
+
+
+def abs_less(x, n: int):
+    return (x + 0.0 < float(n)) & (x + 0.0 > float(-n))
+
+
+def test_nulls_of_values(data):
+    f, con, _ = data
+    i, text = col("i"), col("text")
+    for value, sql in ((i + col("x"), "i + x"), (text.length() * i, "length(text) * i"), (when(i > 0, text), "CASE WHEN i > 0 THEN text END"), (when(i > 0, i + 1).otherwise(col("id")), "CASE WHEN i > 0 THEN i + 1 ELSE id END"), (col("us").year(), "year(us)")):
+        null, = con.sql(f"SELECT count(*) FROM t WHERE ({sql}) IS NULL").fetchall()[0]
+        for where, want in ((value.is_null(), null), (value.not_null(), N - null), (~value.is_null(), N - null), (~value.not_null(), null), (value.is_null() | (col("id") < 0), null),
+                            (value.isin([]), 0), (~value.isin([]), N - null)):
+            assert f.query(bw.count(), where).column(0).to_pylist() == [want], sql
+    with pytest.raises(bw.BarrowError, match="more than int64"):        # not "it has a value", as the value is not known
+        f.query(bw.count(), (col("big") * 4).not_null())
+    value = i
+    for _ in range(25):                     # each level has the one before it once
+        value = when(value.is_null(), col("id")).otherwise(i)
+    assert f.query(bw.count(), value.is_null()).column(0).to_pylist() == list(con.sql("SELECT count(*) FROM t WHERE false").fetchall()[0])
+
+
+def test_nulls_of_values_of_two_tables(tmp_path):
+    bw.write_table(pa.table({"a": [1, 2, 3]}), tmp_path / "t.brw")
+    bw.write_table(pa.table({"k": [1, 2], "z": [1, 5]}), tmp_path / "z.brw")
+    with bw.open(tmp_path / "t.brw") as f, bw.open(tmp_path / "z.brw") as g:
+        z = bw.Join(g, ("a", "k"), how="left")
+        x = when(z["z"] > 1, col("a"))
+        assert [f.query(bw.count(), c, join=z).column(0)[0].as_py() for c in (x == 2, x.is_null(), x.not_null(), (x + z["z"]).is_null(), (col("a") + z["z"]).not_null())] == [1, 2, 1, 2, 2]
+
+
+def test_conditions_as_values(data):
+    """A condition is a value, so a column can be compared with it."""
+    f, con, _ = data
+    b, c = col("b"), col("i") < col("x")
+    for where, sql in ((b == c, "b = (i < x)"), (b != c, "b <> (i < x)"), (c == b, "b = (i < x)"), (b.isin([c, True]), "b IN ((i < x), true)"), (b.between(False, c), "b <= (i < x)")):
+        assert f.query(bw.count(), where).column(0).to_pylist() == list(con.sql(f"SELECT count(*) FROM t WHERE {sql}").fetchall()[0]), sql
+
+
+def test_comparisons_of_time_zones(tmp_path):
+    """The zone is how a time is shown, and not when it is."""
+    times = [dt.datetime(2020, m, 1, tzinfo=dt.timezone.utc) for m in (1, 6, 9)]
+    table = pa.table({"u": pa.array(times, pa.timestamp("us", "UTC")), "p": pa.array(times[::-1], pa.timestamp("us", "Europe/Paris")), "ms": pa.array(times, pa.timestamp("ms", "Asia/Tokyo")), "local": pa.array([t.replace(tzinfo=None) for t in times], pa.timestamp("us")),
+                      "name": ["a", "b", "c"]})
+    bw.write_table(table, tmp_path / "t.brw")
+    with bw.open(tmp_path / "t.brw") as f:
+        assert [f.query(bw.count(), w).column(0)[0].as_py() for w in (col("u") < col("p"), col("u") == col("p"), col("u") == col("ms"), col("ms") >= col("p"))] == [1, 1, 3, 2]
+        with pytest.raises(bw.BarrowError, match="a comparison"):
+            f.query(bw.count(), col("u") == col("local"))
+        for on in ("u", ["u", "name"], ["name", "u"]):          # alone, and with text, which makes the key a hash
+            assert f.query(bw.count(), join=bw.Join(f, [(x, x.replace("u", "p")) for x in on] if isinstance(on, list) else ("u", "p"))).column(0).to_pylist() == [1 if isinstance(on, list) else 3]
+
+
+def test_conditions_deep_in_both_ways(data):
+    """32 levels of `when`, each with conditions that are 95 deep, on threads with a stack of their own."""
+    f, _, _ = data
+    value = col("i") + 0
+    for k in range(32):
+        c = value > col("x")
+        for n in range(47):
+            c = (c | (col("id") == n * 7 + k)) & (col("id") != n * 31 + k)
+        value = when(c, col("i")).otherwise(col("x"))
+    want = f.query(bw.sum(value), threads=1)
+    assert f.query(bw.sum(value), threads=8).num_rows == want.num_rows == 1
+
+
+def test_conditions_deep_inside_of_others(data):
+    """Each level of `when` in a condition in a `when` needs some stack of a thread, so there is a limit."""
+    f, _, _ = data
+    def chain(n: int):
+        value = col("i") + 0
+        for _ in range(n):
+            value = when(value > col("x"), col("i")).otherwise(col("x"))
+        return value
+    assert f.query(bw.sum(chain(30))) is not None
+    for where in (None, chain(60) > 0):
+        with pytest.raises(bw.BarrowError, match="more than 32 deep"):
+            f.query(bw.sum(chain(60)), where)
+
+
+def test_constants_outlive_the_scan(tmp_path):
+    """A stream still compares with a string when nobody else has it."""
+    n, long = 50_000, "a constant of more than twelve bytes "
+    bw.write_table(pa.table({"k": [i % 2 for i in range(n)], "s": ["x"] * n, "u": [long + "1"] * n, "id": range(n)}), tmp_path / "t.brw", rg_rows=1024)
+    with bw.open(tmp_path / "t.brw") as f:
+        stream = pa.RecordBatchReader.from_stream(f.scan(["id"], where=when(col("k") == 1, col("s")).otherwise(long + str(1)) == col("u"), threads=1))
+        junk = [("#" * len(long) + str(i % 10)).encode() for i in range(100_000)]
+        assert stream.read_all().num_rows == n // 2 and junk
+
+
+def test_comparisons_of_floats(tmp_path):
+    """NaN satisfies only <>, as in numpy. To `bw.sql` it is the largest number, as in DuckDB."""
+    nan, inf = float("nan"), float("inf")
+    a, b = (np.array(v) for v in zip(*((v, w) for v in (nan, 1.0, -0.0, inf, 2**53 + 0.0) for w in (nan, 0.0, 1.0, inf))))
+    bw.write_table(pa.table({"a": a, "b": b, "f": a.astype("f4"), "n": pa.array([2**53 + 1] * len(a))}), tmp_path / "t.brw")
+    with bw.open(tmp_path / "t.brw") as f:
+        for name, other in (("b", b), ("f", a.astype("f4"))):
+            for op in ("__lt__", "__le__", "__gt__", "__ge__", "__eq__", "__ne__"):
+                with np.errstate(invalid="ignore"):
+                    hits = getattr(a, op)(other)
+                where = getattr(col("a"), op)(col(name))
+                assert [f.query(bw.count(), w).column(0)[0].as_py() for w in (where, ~where)] == [hits.sum(), (~hits).sum()], (op, name)
+        for op in ("<", "<=", ">", ">=", "=", "<>"):
+            text = f"SELECT count(*) FROM t WHERE a {op} b"
+            source = f.scan().to_arrow()  # noqa: F841
+            assert bw.sql(text, t=f, engine="barrow").column(0).to_pylist() == [duckdb.sql(text.replace(" t ", " source ")).fetchall()[0][0]], op
+        assert f.query(bw.count(), col("n") > 2**53).column(0)[0].as_py() == len(a)         # as int64, and with a float as float64
+        assert f.query(bw.count(), col("n") > col("b")).column(0)[0].as_py() == (b < 2**53).sum()
+
+
+def test_comparisons_of_large_numbers(tmp_path):
+    """They are exact: also for unsigned numbers beyond int64, and where a common scale needs more than 64 bits."""
+    u, i = [0, 5, 2**63 - 1, 2**63, 2**64 - 1, None], [-1, 5, 2**63 - 1, 2**62, None, 3]
+    dec = [D("92233720368547758.07"), D("-0.01"), D("5.00"), D("0.01"), D("1.00"), None]
+    pairs = [(x, y, z) for x in u for y in i for z in dec]
+    table = pa.table({"u": pa.array([p[0] for p in pairs], pa.uint64()), "i": [p[1] for p in pairs], "dec": pa.array([p[2] for p in pairs], pa.decimal128(19, 2)), "v": pa.array([p[0] for p in pairs][::-1], pa.uint64())})
+    bw.write_table(table, tmp_path / "t.brw")
+    rows = table.to_pylist()
+    with bw.open(tmp_path / "t.brw") as f:
+        for x, y in (("u", "i"), ("i", "u"), ("u", "v"), ("u", "dec"), ("dec", "u"), ("i", "dec"), ("dec", "i")):
+            for op in ("lt", "le", "gt", "ge", "eq", "ne"):
+                want = sum(r[x] is not None and r[y] is not None and getattr(operator, op)(r[x], r[y]) for r in rows)
+                assert f.query(bw.count(), getattr(operator, op)(col(x), col(y))).column(0)[0].as_py() == want, (x, op, y)
+        for wrong in (col("u") + 1 > col("i"), col("u").cast("int64") > col("i"), col("i") * 3 > col("v")):       # but what is calculated has to fit
+            with pytest.raises(bw.BarrowError, match="does not fit|more than int64"):
+                f.query(bw.count(), wrong)
+
+
 def test_conditions_as_keys(data):
     """True, false, or null as in SQL."""
     f, con, _ = data
@@ -366,7 +535,8 @@ def test_wrong_expressions(data):
             (ValueError, "a positive constant, not 0", lambda: i // 0), (ValueError, "fits into int64", lambda: i // 2**63), (ValueError, "fits into int64", lambda: i % 2**64),
             (TypeError, "cast takes a type of pyarrow", lambda: i.cast(int)), (TypeError, "cast takes a type of pyarrow", lambda: i.cast(None)), (TypeError, "no values of type dictionary", lambda: i.cast(pa.dictionary(pa.int32(), pa.string()))), (ValueError, "not -2", lambda: i % -2), (TypeError, "integer", lambda: i // 2.5), (TypeError, "a constant on the right", lambda: i // i),
             (ValueError, "the unit is 'fortnight'; it can be year", lambda: col("us").trunc("fortnight")), (TypeError, "when takes a condition", lambda: when(True, 1)), (TypeError, "when takes a condition", lambda: when(i > 1, 1).when(i, 2)),
-            (TypeError, "an expression has columns and numbers", lambda: when(i > 1, b"x")), (TypeError, "not an expression", lambda: when(i + 1 > 5, 1)), (TypeError, "the year of a value of type int32", lambda: f.query(bw.count(), group_by=i.year())),
+            (TypeError, "isin takes a list of values, not 'ab'", lambda: (i + 1).isin("ab")), (TypeError, "isin takes a list of values, not 'ab'", lambda: i.isin("ab")),
+            (TypeError, "an expression has columns and numbers", lambda: when(i > 1, b"x")), (bw.BarrowError, "a comparison", lambda: f.query(bw.count(), i + 1 > col("text"))), (bw.BarrowError, "a comparison", lambda: f.query(bw.count(), col("day") > col("i"))), (TypeError, "the year of a value of type int32", lambda: f.query(bw.count(), group_by=i.year())),
             (TypeError, "the length of a value of type int32", lambda: f.query(bw.count(), group_by=i.length())), (TypeError, "the day of a value of type time64", lambda: f.query(bw.count(), group_by=col("time").trunc("day"))),
             (bw.BarrowError, "needs an integer", lambda: f.query(bw.count(), group_by=col("x") // 2)), (bw.BarrowError, "not a number", lambda: f.query(bw.sum(col("us") + 1))), (bw.BarrowError, "no column 'nope'", lambda: f.query(bw.count(), group_by=col("nope") // 2)),
             (bw.BarrowError, "more than int64 in some row", lambda: f.query(bw.sum(col("big") * 3))), (ValueError, "too long", lambda: f.query(bw.count(), group_by=weeks(20)))):

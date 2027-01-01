@@ -115,6 +115,14 @@ struct brw_arena_block {
 #define ARENA_HEAD 64          /* the block's own fields, padded so that the memory after it is aligned */
 #define ARENA_BLOCK 65536      /* the size that blocks grow to */
 #define ARENA_FIRST 1024       /* A table of many small files has very many small chunks, and each has an arena */
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+#if defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer)
+#define ARENA_SEPARATE true    /* each piece is a block of its own, so that the sanitizer sees who leaves it */
+#else
+#define ARENA_SEPARATE false
+#endif
 
 void *brw_alloc_raw(brw_arena *a, size_t bytes)
 {
@@ -124,9 +132,9 @@ void *brw_alloc_raw(brw_arena *a, size_t bytes)
     }
     size_t need = (bytes + 63) & ~(size_t)63;
     brw_arena_block *b = a->head;
-    if (!b || b->cap - b->used < need) {
+    if (!b || b->cap - b->used < need || ARENA_SEPARATE) {
         size_t cap = brw_min(brw_max(b ? 2 * b->cap : ARENA_FIRST, 2 * need), ARENA_BLOCK);
-        if (need > ARENA_BLOCK / 4) cap = need;
+        if (need > ARENA_BLOCK / 4 || ARENA_SEPARATE) cap = need;
         void *mem;
         if (posix_memalign(&mem, 64, ARENA_HEAD + cap) != 0) {
             brw_fail("out of memory for %zu bytes", cap);
@@ -468,6 +476,8 @@ static void *pool_main(void *unused)
     return NULL;
 }
 
+#define STACK ((size_t)4 << 20)        /* On macOS it would be 512 KB. Conditions in conditions, as deep as is allowed, need more. What is not used takes no memory */
+
 /* Let others join, work, and wait until all tasks are done. */
 static void run_job(job *j)
 {
@@ -475,12 +485,16 @@ static void run_job(job *j)
     pthread_mutex_lock(&pool.lock);
     /* A thread that wakes up and finds nothing costs about as much as a small task. So there are no more
      * than can join, and no more are woken. */
+    pthread_attr_t attr;
+    bool set = pthread_attr_init(&attr) == 0;
+    if (set) pthread_attr_setstacksize(&attr, STACK);
     while (pool.threads < (j == root ? j->workers : root->most) - 1) {
         pthread_t t;
-        if (pthread_create(&t, NULL, pool_main, NULL) != 0) break;
+        if (pthread_create(&t, set ? &attr : NULL, pool_main, NULL) != 0) break;
         pthread_detach(t);
         pool.threads++;
     }
+    if (set) pthread_attr_destroy(&attr);
     j->link = pool.jobs;
     pool.jobs = j;
     int help = __builtin_popcountll(root->numbers);

@@ -1,7 +1,10 @@
 """Queries over several tables: random ones against DuckDB, and the cases that are worth a name."""
 
 import datetime
+import functools
 import gc
+import itertools
+import operator
 import random
 import re
 from decimal import Decimal
@@ -50,7 +53,14 @@ def a_table(rng, r: random.Random, n: int, kinds: dict[str, tuple]) -> pa.Table:
 CONDITIONS = [lambda r, c, t: ((k := r.randrange(-100, 100)), (c("x") > k, f"{t}x > {k}"))[1], lambda r, c, t: (c("g") == "group 3", f"{t}g = 'group 3'"),
               lambda r, c, t: (c("g").isin(["group 1", "group 2", "group 5"]), f"{t}g IN ('group 1', 'group 2', 'group 5')"), lambda r, c, t: (c("x").is_null(), f"{t}x IS NULL"),
               lambda r, c, t: ((c("f") < 0) | (c("g") == "group 4"), f"({t}f < 0 OR {t}g = 'group 4')"), lambda r, c, t: (c("x") > 1000, f"{t}x > 1000"),
+              lambda r, c, t: (c("x") < c("f"), f"{t}x < {t}f"), lambda r, c, t: (c("d") * 3 >= c("x"), f"{t}d * 3 >= {t}x"), lambda r, c, t: (c("g").length() != c("x"), f"length({t}g) <> {t}x"),
+              lambda r, c, t: (~(c("x") * 2 == c("d")) | (c("f") <= c("d")), f"(NOT {t}x * 2 = {t}d OR {t}f <= {t}d)"),
               lambda r, c, t: (c("x").between(-90, 95), f"{t}x BETWEEN -90 AND 95"), lambda r, c, t: (~((c("x") > 5) & c("g").not_null()), f"NOT ({t}x > 5 AND {t}g IS NOT NULL)")]
+
+
+# The same for columns `a` and `b` of two tables.
+BETWEEN = [lambda r, a, b, s, t: (a("x") < b("x"), f"{s}x < {t}x"), lambda r, a, b, s, t: (a("x") + 7 >= b("d"), f"{s}x + 7 >= {t}d"), lambda r, a, b, s, t: (a("g") == b("g"), f"{s}g = {t}g"),
+           lambda r, a, b, s, t: (a("f") != b("x"), f"{s}f <> {t}x"), lambda r, a, b, s, t: (a("g") > b("g"), f"{s}g > {t}g"), lambda r, a, b, s, t: (a("d") * b("x") <= 50, f"{s}d * {t}x <= 50")]
 
 
 class Case:
@@ -60,7 +70,7 @@ class Case:
         r, rng = random.Random(seed), np.random.default_rng(seed)
         self.r, self.con, self.large = r, duckdb.connect(), large
         self.tables = 1 + r.choice([1, 1, 2, 2, 3, 4])
-        kinds, self.links = [{} for _ in range(self.tables)], []
+        kinds, self.links, self.pairs = [{} for _ in range(self.tables)], [], {}
         for t in range(1, self.tables):
             up = 0 if r.random() < 0.6 else r.randrange(t)
             values, kind, spread = r.choice([1, 3, 40, 400] + [30000] * large), r.choice(list(KEYS)), r.choice([1, 1, 1, 7, 10**9])
@@ -69,6 +79,12 @@ class Case:
             kinds[up][f"to{t}"] = (kind, values, None, spread)
             kinds[t]["id"] = (kind, values, r.choice(["one each", "one each", "one each", "random"]), spread)
             self.links.append((t, up, how))
+            self.pairs[t] = [(f"to{t}", "id")]
+            for k in range(r.choice([0, 0, 1, 1, 2]) if how == "inner" or how != "not in" and kind != "text" else 0):
+                other, few = r.choice(list(KEYS) if how == "inner" else ["int32", "int64", "uint64", "day", "dec"]), r.choice([1, 2, 5, 30])
+                far = r.choice([1, 1, 10**9]) if other in ("int64", "uint64") and how == "inner" else 1
+                kinds[up][f"to{t}_{k}"] = kinds[t][f"id_{k}"] = (other, few, None, far)
+                self.pairs[t].append((f"to{t}_{k}", f"id_{k}"))
         self.data, self.files = [], []
         for t, k in enumerate(kinds):
             n = r.choice([0, 1, 700, 3000, 9000]) if t == 0 else r.choice([0, 1, 5, 40, 40, 400, 1500] + [20000, 40000] * large)
@@ -95,13 +111,14 @@ class Case:
             if up != t:
                 continue
             below, sql = self.relation(k)
-            joins.append(bw.Join(self.files[k], (f"to{k}", "id"), self.where[k], how, below))
+            pairs = self.pairs[k]
+            joins.append(bw.Join(self.files[k], pairs if len(pairs) > 1 or self.r.random() < 0.5 else pairs[0], self.where[k], how, below))
             self.join[k] = joins[-1]
             a, b = f"t{t}_to{k}", f"t{k}_id"
             if how == "not in":
                 text = f"(SELECT * FROM {text} WHERE {a} NOT IN (SELECT {b} FROM {sql}))"
             else:
-                text = f"(SELECT * FROM {text} {how.upper()} JOIN {sql} ON {a} = {b})"
+                text = f"(SELECT * FROM {text} {how.upper()} JOIN {sql} ON {' AND '.join(f't{t}_{a} = t{k}_{b}' for a, b in pairs)})"
         return joins, text
 
     def seen(self) -> list[int]:
@@ -112,6 +129,20 @@ class Case:
                 out.append(t)
         return out
 
+    def above(self, tables: list[int]) -> tuple:
+        """A condition on all tables, which is tested for the joined rows."""
+        r, parts = self.r, []
+        for _ in range(r.choice([1, 2, 2, 3, 4])):
+            (a, s), (b, t) = ((functools.partial(lambda t, name: self.column(t, name)[0], t), f"t{t}_") for t in (r.choice(tables), r.choice(tables)))
+            parts.append(r.choice(CONDITIONS)(r, a, s) if r.random() < 0.5 else r.choice(BETWEEN)(r, a, b, s, t))
+            if r.random() < 0.2:
+                c, text = parts.pop()
+                parts.append((~c, f"NOT ({text})"))
+            while len(parts) > 1 and r.random() < 0.6:
+                (c, text), (d, more) = parts.pop(), parts.pop()
+                parts.append((c & d, f"({text} AND {more})") if r.random() < 0.5 else (c | d, f"({text} OR {more})"))
+        return functools.reduce(operator.and_, [c for c, _ in parts]), " AND ".join(text for _, text in parts)
+
     def column(self, t: int, name: str):
         return (col(name) if t == 0 else self.join[t][name]), f"t{t}_{name}"
 
@@ -121,6 +152,10 @@ class Case:
         self.fact_where = self.condition(0.5)
         joins, source = self.relation(0)
         tables = self.seen()
+        where = self.fact_where[0]
+        if r.random() < 0.5:
+            c, text = self.above(tables)
+            where, source = c if where is None else where & c, f"{source} WHERE {text}"
         keys, aggs = [], [(bw.count(), "count(*)")]
         for _ in range(r.choice([0, 1, 1, 2, 3])):
             c, name = self.column(r.choice(tables), r.choice(["x", "g", "d", "g"]))
@@ -141,7 +176,7 @@ class Case:
         aggs = [(a.alias(f"a{i}"), text) for i, (a, text) in enumerate(aggs)]
         sql = f"SELECT {', '.join([k for _, k in keys] + [a for _, a in aggs])} FROM {source}" + (f" GROUP BY {', '.join(str(i + 1) for i in range(len(keys)))}" if keys else "")
         flags = {f: False for f in ("zonemap", "pushdown", "late", "dict_group") if r.random() < 0.1}
-        return dict(select=[a for a, _ in aggs], where=self.fact_where[0], group_by=[k for k, _ in keys], join=joins, threads=r.choice([0, 1, 3]), **flags), sql
+        return dict(select=[a for a, _ in aggs], where=where, group_by=[k for k, _ in keys], join=joins, threads=r.choice([0, 1, 3]), **flags), sql
 
 
 def rows(result) -> list[tuple]:
@@ -154,7 +189,11 @@ def check(seed: int, folder, large: bool = False) -> None:
     case = Case(seed, folder, large)
     for _ in range(4):
         asked, sql = case.query()
-        got = rows(case.files[0].query(**asked))
+        try:
+            got = rows(case.files[0].query(**asked))
+        except bw.BarrowError as e:         # with text in one of the pairs
+            assert "is not below a join of another kind" in str(e) and any(len(p) > 1 for p in case.pairs.values()) and any(how != "inner" for _, _, how in case.links), f"seed {seed}: {e}"
+            continue
         want = rows(case.con.sql(sql).to_arrow_table())
         assert got == want, f"seed {seed}: {sql}\n{asked}\n{len(got)} rows, not {len(want)}\n{got[:3]}\n{want[:3]}"
     for f in case.files:
@@ -204,6 +243,13 @@ class Texts:
         return r.choice([f"{a}.x > {r.randint(-9, 9)}", f"{a}.x IS NOT NULL", f"{a}.g = 'g{r.randint(1, 6)}'", f"{a}.g IN ('g1', 'g2', 'g4')", f"NOT ({a}.x < 0 OR {a}.g = 'g3')", f"{a}.x IS NULL",
                          f"({a}.f > 0 OR {a}.g IS NULL)", f"{a}.k < 50", f"{a}.g LIKE '%2%'", f"{a}.k IS NULL", f"{a}.l IS NULL", f"{a}.m IS NULL", f"{a}.l IS NOT NULL"])
 
+    def between(self, a: str, b: str) -> str:
+        """A condition on two tables."""
+        r = self.r
+        one = lambda: r.choice([f"{a}.x {r.choice(['<', '>=', '<>', '='])} {b}.x", f"{a}.f > {b}.x", f"{a}.g = {b}.g", f"{a}.g < {b}.g", f"{a}.{r.choice('klm')} = {b}.{r.choice('klm')}", f"{a}.x + {b}.x > 3", f"coalesce({a}.x, {b}.x) < 5",  # noqa: E731
+                                f"({self.condition(a)} AND {self.condition(b)})"])
+        return r.choice([one(), one(), f"({one()} OR {one()})", f"({one()} OR {self.condition(a)})", f"NOT ({one()} AND {one()})", f"({one()} OR ({self.condition(b)} AND {one()}))"])
+
     def table(self) -> tuple[str, str]:
         self.count += 1
         name, alias = f"t{self.r.choice([0, 1, 1, 2, 2, 3, 3]) if self.count > 1 else 0}", f"a{self.count}"
@@ -229,8 +275,12 @@ class Texts:
                 text, seen, where = f"{text} CROSS JOIN {other}", seen + more, where + [on]
                 continue
             text += f" {how} {other} ON {on}"
+            while r.random() < 0.2:
+                text += f" AND {r.choice(seen)}.{r.choice('klm')} = {r.choice(more)}.{r.choice('klm')}"
             if r.random() < 0.25:
                 text += f" AND {self.condition(r.choice(more if r.random() < 0.8 else seen))}"
+            if r.random() < (0.15 if how == "JOIN" else 0.03):
+                text += f" AND {self.between(r.choice(seen), r.choice(more))}"
             seen += [] if how in ("SEMI JOIN", "ANTI JOIN") else more
         return seen, text, where
 
@@ -244,7 +294,10 @@ class Texts:
             self.count += 1
             source += f" JOIN t{r.randint(1, 3)} a{self.count} ON {s}.{r.choice('klm')} = a{self.count}.{r.choice('klm')}"
         if r.random() < 0.6:
+            if r.random() < 0.2:
+                return f"({a}.{r.choice('klm')}, {a}.{r.choice('klmx')}) {no}IN (SELECT {s}.{k}, {s}.{r.choice('klmx')} FROM {source}{' WHERE ' + where[0] if where else ''})"
             return f"{a}.{r.choice('klm')} {no}IN (SELECT {r.choice(['', '', 'DISTINCT '])}{s}.{k} FROM {source}{' WHERE ' + where[0] if where else ''})"
+        where += [f"{s}.{r.choice('klmxg')} {r.choice(['=', '=', '=', '<>'])} {a}.{r.choice('klmxg')}".replace(".g = ", ".k = ").replace(".g <> ", ".k <> ").replace(f"{a}.g", f"{a}.k") for _ in range(r.choice([0, 0, 1]))]
         return f"{no}EXISTS (SELECT 1 FROM {source} WHERE {' AND '.join([f'{s}.{k} = {a}.{r.choice("klm")}', *where])})"
 
     def text(self) -> str:
@@ -254,6 +307,7 @@ class Texts:
             source = source.replace(" CROSS JOIN", ",")
         where += [self.condition(r.choice(seen)) for _ in range(r.choice([0, 0, 1, 2]))]
         where += [self.subquery(r.choice(seen)) for _ in range(r.choice([0, 0, 1, 1, 2]))]
+        where += [self.between(r.choice(seen), r.choice(seen)) for _ in range(r.choice([0, 0, 0, 1, 1, 2]))]
         r.shuffle(where)
         keys = [f"{r.choice(seen)}.{r.choice('gggxkl')}" for _ in range(r.choice([0, 1, 1, 2]))]
         keys += [f"{r.choice(['length', 'upper'])}({r.choice(seen)}.g)"] if r.random() < 0.1 else []
@@ -268,7 +322,10 @@ def check_texts(seed: int, folder, count: int = 12) -> list[str]:
     t, said = Texts(seed, folder), []
     for _ in range(count):
         text = t.text()
-        want = t.con.sql(text).to_arrow_table()
+        try:
+            want = t.con.sql(text).to_arrow_table()
+        except duckdb.Error:                # a few of these queries end in an internal error, also on its own tables
+            continue
         for engine in ("auto", "duckdb") if t.r.random() < 0.1 else ("auto",):
             got = bw.sql(text, t.files, engine=engine)
             assert got.schema == want.schema, text
@@ -283,6 +340,126 @@ def check_texts(seed: int, folder, count: int = 12) -> list[str]:
 def test_random_sql(part, tmp_path):
     said = [x for seed in range(part * 1000, part * 1000 + 25) for x in check_texts(seed, tmp_path)]
     assert sum(x.startswith("barrow") for x in said) > 0.6 * len(said)
+
+
+# ---- which columns join the tables, when there are more equal ones than it takes ----
+
+def check_circles(seed: int, folder, count: int = 10) -> int:
+    """Random queries where most pairs of tables have equal columns, so that the conditions go round in circles. How many barrow answers."""
+    r, con, files, done = random.Random(seed), duckdb.connect(), {}, 0
+    rng = np.random.default_rng(seed)
+    values = {"i": 400, "j": 3, "s": 200, "t": 4, "w": 50}
+    for name, n in zip("abcd", (r.choice([1, 300, 3000]), r.choice([0, 40, 400]), r.choice([5, 90]), r.choice([20, 700]))):
+        columns = {c: np.minimum(rng.integers(0, v, n), rng.integers(0, v, n)) * (1 << 57 if c == "w" and r.random() < 0.3 else 1) for c, v in values.items()}
+        columns = {c: [f"value {x}" for x in v] if c in "st" else v.tolist() for c, v in columns.items()}
+        table = pa.table({**{c: [None if r.random() < 0.03 else x for x in v] for c, v in columns.items()}, "x": rng.integers(-50, 50, n)})
+        table = table.cast(pa.schema([(c, pa.string() if c in "st" else r.choice([pa.int16(), pa.int32(), pa.int64()]) if c in "ij" else pa.int64()) for c in table.column_names]))
+        bw.write_table(table, folder / f"{seed}{name}.brw", rg_rows=r.choice([1024, 131072]))
+        files[name] = bw.open(folder / f"{seed}{name}.brw")
+        con.register("rows_of", table)
+        con.execute(f"CREATE TABLE {name} AS FROM rows_of")
+        con.unregister("rows_of")
+    for _ in range(count):
+        names = r.sample("abcd", r.choice([2, 3, 3, 4]))
+        equal = [f"{x}.{c} = {y}.{c}" for x, y in itertools.combinations(names, 2) for c in r.sample("ijstw", r.choice([0, 1, 1, 2, 3]))]
+        equal += [f"{x}.{c} = {y}.{c}" for x, y in itertools.pairwise(names) for c in ["i" if r.random() < 0.7 else "s"]]
+        more = [f"{r.choice(names)}.x {r.choice(['<', '>', '<>'])} {r.choice(names)}.{r.choice('xij')}"] * (r.random() < 0.3)
+        where = r.sample(equal, len(equal)) + more
+        begin = ", ".join(r.sample(names, len(names)))
+        if r.random() < 0.3:            # a table that is not in the circle
+            begin = f"(FROM {begin} WHERE {' AND '.join(where)}) {r.choice(['LEFT', 'SEMI', 'ANTI'])} JOIN (SELECT i AS other, j AS number FROM {r.choice('abcd')}) z ON {names[0]}_i = other"
+            where = ["true"]
+            begin = begin.replace("(FROM", "(SELECT " + ", ".join(f"{n}.{c} AS {n}_{c}" for n in names for c in "ijtx") + " FROM", 1)
+            text = f"SELECT {names[1]}_t, count(*), sum({names[0]}_x), min({names[-1]}_i) FROM {begin} GROUP BY ALL"
+        else:
+            text = f"SELECT {r.choice(names)}.{r.choice('jt')}, count(*), sum({names[0]}.x), sum({names[-1]}.x + {names[0]}.i) FROM {begin} WHERE {' AND '.join(where)} GROUP BY ALL"
+        got, want = bw.sql(text, files), con.sql(text).to_arrow_table()
+        assert rows(got) == rows(want), f"seed {seed}: {text}\n{bw.explain(text, files)}\n{rows(got)[:3]}\n{rows(want)[:3]}"
+        done += bw.explain(text, files).startswith("barrow")
+    for f in files.values():
+        f.close()
+    return done
+
+
+def test_circles(tmp_path):
+    assert sum(check_circles(seed, tmp_path) for seed in range(25)) > 150
+
+
+def joined_on(text: str, files) -> list[tuple]:
+    """The pairs of columns on which barrow joins, from the first join on and into its own ones."""
+    from barrow import translate
+    with translate._Query(text, files, {}, 1) as q:
+        q.translate()
+        found, left = [], list(q.answer.arguments["join"])
+        while left:
+            j = left.pop(0)
+            found.append(j.pairs)
+            left += j.join or []
+        return found
+
+
+def test_the_best_columns_are_the_key(tmp_path, monkeypatch):
+    """A year and a name are one key, in any order. Customers and shops are joined by their numbers, and not by their country."""
+    n = 5000
+    tables = {"sales": pa.table({"year": [i % 9 for i in range(3 * n)], "name": [f"name {i % n}" for i in range(3 * n)], "customer": [i % n for i in range(3 * n)], "shop": [i % 500 for i in range(3 * n)]}),
+              "names": pa.table({"year": [i % 9 for i in range(n)], "name": [f"name {i}" for i in range(n)]}),
+              "customers": pa.table({"id": range(n), "country": [i % 7 for i in range(n)]}), "shops": pa.table({"id": range(500), "country": [i % 7 for i in range(500)]}),
+              "cities": pa.table({"country": [i % 7 for i in range(n)], "year": [i % 9 for i in range(n)]})}
+    for name, t in tables.items():
+        bw.write_table(t, tmp_path / f"{name}.brw")
+    files = {name: bw.open(tmp_path / f"{name}.brw") for name in tables}
+    for on in ("s.year = n.year AND s.name = n.name", "s.name = n.name AND s.year = n.year"):
+        text = f"SELECT count(*) FROM sales s JOIN names n ON {on}"
+        assert sorted(*joined_on(text, files)) == [("name", "name"), ("year", "year")]
+        assert bw.sql(text, files).to_pylist() == [{"count_star()": sum(i % 9 == i % n % 9 for i in range(3 * n))}]
+    conditions = ["s.customer = c.id", "s.shop = o.id", "c.country = o.country"]
+    for where in itertools.permutations(conditions):
+        for tables in itertools.permutations(["sales s", "customers c", "shops o"]):
+            text = f"SELECT count(*) FROM {', '.join(tables)} WHERE {' AND '.join(where)}"
+            assert sorted(joined_on(text, files)) == [[("customer", "id")], [("shop", "id")]]
+            assert bw.sql(text, files).to_pylist() == [{"count_star()": sum(i % n % 7 == i % 500 % 7 for i in range(3 * n))}]
+    # a few years and countries for 5,000 rows: each row would meet hundreds of them, and DuckDB gets it if that is very much work
+    text = "SELECT count(*) FROM sales s, cities c, customers o WHERE s.year = c.year AND c.country = o.country AND o.id = s.customer"
+    assert bw.explain(text, files).startswith("barrow")
+    monkeypatch.setattr("barrow.translate._MOST_COMPARED", 100_000)
+    assert "circle of tables, and have few different values" in bw.explain(text, files)
+    for f in files.values():
+        f.close()
+
+
+def test_a_key_of_several_columns_in_any_order(tmp_path):
+    """Text, or numbers that are far apart, are hashed together with the others. Rows that have only some of them in common do not match,
+    though a few values are in many rows."""
+    n, rng = 20_000, random.Random(4)
+    far = [rng.randrange(-2**63, 2**63) for _ in range(40)]
+    rows = lambda: pa.table({"name": [rng.choice(["", "", "", f"name {i % 300}", None]) for i in range(n)], "far": [rng.choice(far) for _ in range(n)], "near": [rng.randrange(20) for _ in range(n)], "u": pa.array([rng.choice([0, 2**64 - 1, 2**63, None]) for _ in range(n)], pa.uint64()), "x": range(n)})  # noqa: E731
+    a, b = rows(), rows()
+    for name, t in (("a", a), ("b", b)):
+        bw.write_table(t, tmp_path / f"{name}.brw", rg_rows=4096)
+    con = duckdb.connect()
+    con.register("a", a)
+    con.register("b", b)
+    with bw.open(tmp_path / "a.brw") as f, bw.open(tmp_path / "b.brw") as g:
+        for names in (["name", "far", "near"], ["far", "near", "u"], ["far", "x"], ["name", "far", "near", "u"]):
+            want = con.sql(f"SELECT count(*), sum(a.x + b.x)::BIGINT FROM a JOIN b USING ({', '.join(names)})").fetchall()
+            for on in (names, names[::-1]):
+                for threads in (0, 1):
+                    j = bw.Join(g, on)
+                    got = f.query([bw.count(), bw.sum(col("x") + j["x"])], join=j, threads=threads)
+                    assert [tuple(got.to_pylist()[0].values())] == want, on
+
+
+def test_many_joins_on_several_columns(tmp_path):
+    """Each of them reads two columns on both sides, and compares them."""
+    n, most = 1000, 12
+    bw.write_table(pa.table({f"{c}{j}": [f"n{(i + j) % 7}" for i in range(n)] if c == "name" else [(i + j) % 5 for i in range(n)] for c in ("name", "year") for j in range(most)} | {"v": range(n)}), tmp_path / "f.brw")
+    bw.write_table(pa.table({"name": [f"n{i % 7}" for i in range(35)], "year": [i % 5 for i in range(35)], "w": range(35)}), tmp_path / "d.brw")
+    with bw.open(tmp_path / "f.brw") as f, bw.open(tmp_path / "d.brw") as d:
+        for joins in (2, 3, 6, most):
+            js = [bw.Join(d, [(f"name{j}", "name"), (f"year{j}", "year")]) for j in range(joins)]
+            got = f.query([bw.count(), bw.sum(js[0]["w"] + js[-1]["w"])], group_by=["name0", js[1]["year"]], join=js)
+            assert got.num_rows == 35 and sum(got["count"].to_pylist()) == n
+            assert sum(got.column(3).to_pylist()) == sum(i % 35 + (i + joins - 1) % 35 for i in range(n))
 
 
 # ---- cases with a name ----
@@ -346,6 +523,58 @@ def test_kinds(shop):
     assert [f.query(bw.count(), join=j)["count"][0].as_py() for j in twice] == [4 * 2 + 2 * 2, 6]
     left = bw.Join(shop["customers"], ("customer", "id"), few, "left")
     assert values(f.query([bw.count(), bw.count(left["name"]), bw.sum(left["since"])], group_by=left["name"], join=left)) == [("Ann", 2, 2, 4002), ("Ben", 1, 1, 2002), (None, 5, 0, None)]
+
+
+def test_several_columns(shop, tmp_path):
+    f, customers = shop["orders"], shop["customers"]
+    def orders(on, how="inner", **more):
+        return [i for i, in values(f.query(group_by="id", join=bw.Join(customers, on, how=how, **more)))]
+    both = [("customer", "id"), ("product", "nation")]
+    assert orders(both) == orders(both, "semi") == [1, 3, 4] and orders(both, "anti") == [2, 5, 6, 7, 8] and orders(both, "left") == list(range(1, 9))
+    assert orders([("customer", "id")]) == orders(("customer", "id")) == [1, 2, 3, 4, 5, 8]
+    assert orders(["id", ("product", "nation")]) == [i + 1 for i in range(5) if ORDERS["product"][i].as_py() == CUSTOMERS["nation"][i].as_py()]
+    assert orders(both, where=col("id") > 1) == [3, 4] and orders(both, join=bw.Join(shop["nations"], ("nation", "id"), col("name") == "Oman")) == [4]
+    # Text, and numbers that are too far apart to number the pairs: these are compared after the joins.
+    far = 2**61
+    left = pa.table({"k": [1, 1, 2, 2, None, 3], "t": ["a", "b", "a", None, "a", "c"], "far": [far, -far, far, 5, 5, None], "u": pa.array([2**64 - 1, 0, 2**63, 1, 1, 1], pa.uint64())})
+    right = pa.table({"k": [1, 2, 1, None, 2, 3], "t": ["a", "a", "b", "a", None, "c"], "far": [far, far, far, 5, 5, 7], "u": pa.array([2**64 - 1, 1, 0, 1, 1, 1], pa.uint64()), "v": [1, 2, 4, 8, 16, 32]})
+    files = {}
+    for name, table in {"l": left, "r": right}.items():
+        bw.write_table(table, tmp_path / f"{name}.brw")
+        files[name] = bw.open(tmp_path / f"{name}.brw")
+    for names in (names for n in (1, 2, 3, 4) for names in itertools.permutations(["k", "t", "far", "u"], n)):
+        want = sum(b["v"] for a in left.to_pylist() for b in right.to_pylist() if all(a[x] is not None and a[x] == b[x] for x in names))
+        join = bw.Join(files["r"], list(names))
+        assert files["l"].query(bw.sum(join["v"]), join=join).column(0).to_pylist() == [want or None], names
+        text = f"SELECT sum(v) FROM l {{}} JOIN r ON {' AND '.join(f'l.{x} = r.{x}' for x in names)}"
+        assert bw.sql(text.format(""), files, engine="barrow").column(0).to_pylist() == [want or None], names
+        assert bw.sql(text.format("LEFT"), files).column(0).to_pylist() == [want or None], names         # by DuckDB, where barrow cannot
+    for x in files.values():
+        x.close()
+
+
+def test_conditions_on_several_tables(shop):
+    f = shop["orders"]
+    nation = bw.Join(shop["nations"], ("nation", "id"), how="left")
+    customer, product = bw.Join(shop["customers"], ("customer", "id"), how="left", join=nation), bw.Join(shop["products"], ("product", "id"))
+    def orders(where, *joins):
+        return [i for i, in values(f.query(where=where, group_by="id", join=list(joins)))]
+    name, since = customer["name"], customer["since"]
+    assert orders(product["since"] > since, customer, product) == [2, 4, 5]
+    assert orders(~(product["since"] > since), customer, product) == [1, 3]             # not where there is no customer
+    assert orders((product["since"] > since) | name.is_null(), customer, product) == [2, 4, 5, 6, 7]
+    assert orders(((name == "Ann") & (product["name"] == "ink")) | ((name == "Cid") & (product["name"] == "cup")), customer, product) == [2, 5]
+    assert orders(~(((name == "Ann") & (product["name"] == "ink")) | ((name == "Cid") & (product["name"] == "cup"))), customer, product) == [1, 3, 4, 6, 7]     # false AND null is false
+    assert orders(since - 2000 == col("customer"), customer) == [1, 2, 3, 4, 5, 8] and orders(since - 2000 < col("id"), customer) == [2, 3, 4, 5, 8]
+    assert orders((col("price") > 20) & (nation["id"] == col("product")), customer) == [3, 4]
+    assert orders(name.is_null(), customer) == [6, 7] and orders(nation["name"].is_null() & name.not_null(), customer) == [8]
+    assert orders(name > nation["name"], customer) == [] and orders(name < nation["name"], customer) == [1, 2, 3, 4, 5]
+    assert orders((name == "Ann") & (col("price") > 10), customer) == [2]               # each part on one table
+    # a condition on one table that its Join could have: the same rows
+    inner = bw.Join(shop["customers"], ("customer", "id"))
+    assert orders(inner["name"] == "Cid", inner) == orders(None, bw.Join(shop["customers"], ("customer", "id"), col("name") == "Cid")) == [4, 5]
+    big = f.query([bw.count(), bw.sum("price")], product["since"] > since, group_by=name, join=[customer, product], order_by=col("sum_price").desc(), limit=1)
+    assert values(big) == [("Cid", 2, 90)]
 
 
 def test_order(shop):
@@ -428,9 +657,12 @@ def test_wrong_joins(shop):
             (ValueError, "none of the joined tables has a column 'color'", lambda: f.query(bw.count(), group_by=bw.dim("color"), join=[customer, product])),
             (ValueError, "a Join that the query does not have", lambda: f.query(bw.count(), group_by=product["name"], join=customer)),
             (ValueError, "there is no join", lambda: f.query(bw.count(), group_by=product["name"])),
-            (TypeError, "goes to `where` of its Join, where it is col('name')", lambda: f.query(bw.count(), customer["name"] == "Ann", join=customer)),
-            (TypeError, "goes to `where` of its Join", lambda: f.query(bw.count(), join=bw.Join(shop["customers"], ("customer", "id"), bw.dim("name") == "Ann"))),
-            (TypeError, "is not the name of a column", lambda: f.top(1, customer["name"])), (TypeError, "on is ('customer',)", lambda: bw.Join(f, ("customer",))),
+            (TypeError, "In `where` of its Join it is col('name')", lambda: f.query(bw.count(), join=bw.Join(shop["customers"], ("customer", "id"), bw.dim("name") == "Ann"))),
+            (TypeError, "is not the name of a column", lambda: f.top(1, customer["name"])), (TypeError, "on is ('customer',)", lambda: bw.Join(f, ("customer",))), (TypeError, "on is []", lambda: bw.Join(f, [])),
+            (TypeError, "on is [('customer', 'id'), ('id',)]", lambda: bw.Join(f, [("customer", "id"), ("id",)])), (TypeError, "on is (('customer', 'id'),)", lambda: bw.Join(f, (("customer", "id"),))), (ValueError, "only tells which rows stay", lambda: f.query(bw.count(), col("price") > tested["since"], join=tested)),
+            (bw.BarrowError, "a NOT_IN on several columns", lambda: f.query(bw.count(), join=bw.Join(shop["customers"], [("customer", "id"), ("product", "nation")], how="not in"))),
+            (bw.BarrowError, "is not below a join of another kind", lambda: f.query(bw.count(), join=bw.Join(shop["customers"], ("customer", "id"), how="left", join=bw.Join(shop["customers"], [("name", "name"), ("id", "id")])))),
+            (TypeError, "a column of a joined table, and only those of one file", lambda: f.scan(where=customer["name"] == "Ann")),
             (bw.BarrowError, "orders.brw: there is no column 'since'", lambda: f.query(bw.count(), join=bw.Join(shop["customers"], "since"))),
             (bw.BarrowError, "customers.brw: there is no column 'price'", lambda: f.query(bw.count(), join=bw.Join(shop["customers"], "price"))),
             (ValueError, "columns of several tables", lambda: f.query(bw.count(bw.when((customer["name"] == "Ann") & (col("price") > 1), 1)), join=customer)),

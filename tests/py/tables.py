@@ -183,6 +183,37 @@ class Test:
 
 
 @dataclass
+class Pair:
+    """A comparison of two columns in the same three forms."""
+    a: str
+    op: str
+    b: str
+    floats: bool = False
+
+    @property
+    def condition(self) -> bw.Condition:
+        return getattr(col(self.a), f"__{self.op}__")(col(self.b))
+
+    def sql(self, params: dict) -> str:
+        a, b, op = self.a, self.b, self.op
+        text = f"{a} {OPS[op]} {b}"
+        if self.floats:                 # see Test.sql
+            text = f"{text} OR isnan({a})" if op == "ne" else f"{text} AND NOT isnan({a if op in ('gt', 'ge', 'eq') else b})"
+        return f"CASE WHEN {a} IS NOT NULL AND {b} IS NOT NULL THEN {text} END"
+
+    def truth(self, value) -> bool | None:
+        a, b = value(self.a), value(self.b)
+        return None if a is None or b is None else getattr(operator, self.op)(a, b)
+
+
+def comparable(a: pa.DataType, b: pa.DataType) -> bool:
+    """Whether both barrow and DuckDB compare two such columns, and do it exactly."""
+    if abs(getattr(a, "scale", 0) - getattr(b, "scale", 0)) > 18:
+        return False
+    return a == b or any(a in some and b in some for some in ([*INTS, pa.null()], DECIMALS, FLOATS, [*INTS, *DECIMALS[:3]]))
+
+
+@dataclass
 class Joined:
     """Conditions joined by AND or OR, or the opposite of one, in the same three forms."""
     op: str
@@ -264,9 +295,11 @@ def tests(draw, name: str, c: Column):
 
 @st.composite
 def all_tests(draw, cols: list[Column], prefix: str, most: int = 4):
-    picked = draw(st.lists(st.sampled_from(range(len(cols))), max_size=most))
-    return join_some([draw(tests(f"{prefix}{i}", cols[i])) for i in picked], lambda some: draw(st.sampled_from(some)))
+    pairs = [(i, k) for i, a in enumerate(cols) for k, b in enumerate(cols) if comparable(a.type, b.type)]
+    picked = draw(st.lists(st.sampled_from(range(len(cols))) | st.sampled_from(pairs), max_size=most))
+    found = [draw(tests(f"{prefix}{x}", cols[x])) if isinstance(x, int) else Pair(f"{prefix}{x[0]}", draw(st.sampled_from([*OPS])), f"{prefix}{x[1]}", cols[x[0]].type in FLOATS) for x in picked]
+    return join_some(found, lambda some: draw(st.sampled_from(some)))
 
 
-def join(tests: list[Test | Joined]) -> bw.Condition | None:
+def join(tests: list[Test | Pair | Joined]) -> bw.Condition | None:
     return Joined("and", tests).condition if tests else None

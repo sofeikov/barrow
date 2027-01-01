@@ -38,6 +38,10 @@ typedef struct {
 } planner;
 
 static bool is_arithmetic(int op) { return op >= BRW_X_ADD && op <= BRW_X_DIV; }
+static bool takes_two(int op) { return is_arithmetic(op) || op == BRW_X_IF || op >= BRW_X_CMP; }
+
+/* How CMP compares: see x_step.way. */
+enum { CMP_I64, CMP_WIDE, CMP_F64, CMP_STR, CMP_NULL };
 
 static int not_a_number(const planner *p, int i)
 {
@@ -65,10 +69,27 @@ static int read_column(planner *p, int i, int32_t table, int32_t col)
     return 0;
 }
 
+static bool same_bytes(const brw_bytes *a, const brw_bytes *b) { return a->len == b->len && (a->len == 0 || memcmp(a->p, b->p, (size_t)a->len) == 0); }
+
+static bool same_expr(const brw_file *f, const brw_expr *a, int na, const brw_expr *b, int nb)
+{
+    if (a == b && na == nb) return true;
+    if (na != nb) return false;
+    for (int i = 0; i < na; i++) {
+        const brw_expr *p = &a[i], *q = &b[i];
+        if (p->op != q->op || p->col != q->col || p->table != q->table || p->i64 != q->i64 || brw_f64_bits(p->value) != brw_f64_bits(q->value)) return false;
+        if (p->op == BRW_X_STR && !same_bytes(&p->str, &q->str)) return false;
+        if (p->op == BRW_X_TYPE && strcmp(p->type, q->type) != 0) return false;
+        if (p->op == BRW_X_IF && !brw_x_same_conditions(f, p->preds, p->npreds, q->preds, q->npreds)) return false;
+    }
+    return true;
+}
+
 /* Both were compiled, so they have the values that they need. */
 static bool same_condition(const brw_file *f, const brw_pred *a, const brw_pred *b)
 {
     if (a->op != b->op) return false;
+    if (a->op == BRW_OP_TRUE) return same_expr(f, a->expr, a->nexpr, b->expr, b->nexpr);
     if (a->op >= BRW_OP_AND) return a->nvals == b->nvals;
     if (a->col != b->col) return false;
     if (a->op == BRW_OP_IS_NULL || a->op == BRW_OP_NOT_NULL) return true;
@@ -77,7 +98,7 @@ static bool same_condition(const brw_file *f, const brw_pred *a, const brw_pred 
     for (int i = 0; i < a->nvals; i++) {
         if (type->cls != BRW_CLS_STR) {
             if (brw_x_is_float(type) ? brw_f64_bits(a->f64[i]) != brw_f64_bits(b->f64[i]) : a->i64[i] != b->i64[i]) return false;
-        } else if (a->str[i].len != b->str[i].len || (a->str[i].len && memcmp(a->str[i].p, b->str[i].p, (size_t)a->str[i].len) != 0)) {
+        } else if (!same_bytes(&a->str[i], &b->str[i])) {
             return false;
         }
     }
@@ -99,14 +120,33 @@ static int add_conditions(planner *p, const brw_pred *in, int n)
     *c = (x_cond){ .in = in, .n = n };
     if (brw_filter_compile(&c->filter, x->f, in, n, &x->arena)) return -1;
     for (int k = 0; k < x->nconds; k++) if (brw_x_same_conditions(x->f, in, n, x->cond[k].in, x->cond[k].n)) return k;
-    c->test_col = brw_alloc(&x->arena, (size_t)c->filter.ntests * sizeof *c->test_col);
+    c->test_col = brw_alloc(&x->arena, (size_t)c->filter.ncols * sizeof *c->test_col);
     if (!c->test_col) return -1;
-    for (int t = 0; t < c->filter.ntests; t++)
-        if ((c->test_col[t] = brw_x_use_column(x, 0, c->filter.test[t].col, "a condition on")) < 0) return -1;
+    for (int t = 0; t < c->filter.ncols; t++)
+        if ((c->test_col[t] = brw_x_use_column(x, 0, (int32_t)c->filter.col[t], "a condition on")) < 0) return -1;
     return x->nconds++;
 }
 
 static bool same_type(const brw_col *a, const brw_col *b) { return a == b || (a && b && strcmp(a->format, b->format) == 0); }
+
+/* Timestamps of one unit, such as "tsu:UTC" and "tsu:Europe/Paris". The zone tells how they are shown, and not when they are. */
+static bool differ_in_zone(const brw_col *a, const brw_col *b)
+{
+    return a && b && strncmp(a->format, "ts", 2) == 0 && strncmp(a->format, b->format, 4) == 0 && a->format[3] == ':' && a->format[4] && b->format[4];
+}
+
+/* Whether the two sides of a step can be values of one type: 0, or an error. None of them is NULL. Strings are compared byte by byte, so
+ * text may be compared with binary data. */
+static int check_sides(const planner *p, const known *r, const char *step, bool compared)
+{
+    const known *a = &p->is[r->a], *b = &p->is[r->b];
+    int f = p->step[r->a].form, g = p->step[r->b].form;
+    if (!compared && f == X_STR && g == X_STR && a->type && b->type && !same_type(a->type, b->type)) return brw_fail("%s: %s between text and binary data", p->what, step);
+    if ((f == X_STR) != (g == X_STR)) return brw_fail("%s: %s between a string and a number", p->what, step);
+    if (f != X_STR && !same_type(a->type, b->type) && !(is_number(p, r->a) && is_number(p, r->b)) && !(compared && differ_in_zone(a->type, b->type)))
+        return brw_fail("%s: %s between a value of type '%s' and one of type '%s'", p->what, step, a->type ? a->type->format : "l", b->type ? b->type->format : "l");
+    return 0;
+}
 
 /* The form and the type of what IF gives. */
 static int plan_choice(planner *p, int i)
@@ -119,14 +159,31 @@ static int plan_choice(planner *p, int i)
     r->is_dec = a->is_dec || b->is_dec;
     p->step[i].form = (uint8_t)(a->none ? g : b->none ? f : f == X_F64 || g == X_F64 ? X_F64 : f);
     if (a->none || b->none) return 0;
-    if (f == X_STR && g == X_STR && !r->type) {         /* a constant goes with both types */
-        if (a->type && b->type) return brw_fail("%s: an IF between text and binary data", p->what);
-        r->type = a->type ? a->type : b->type;
-    }
-    if ((f == X_STR) != (g == X_STR)) return brw_fail("%s: an IF between a string and a number", p->what);
-    if (f != X_STR && !same_type(a->type, b->type) && !(is_number(p, r->a) && is_number(p, r->b)))
-        return brw_fail("%s: an IF between a value of type '%s' and one of type '%s'", p->what, a->type ? a->type->format : "l", b->type ? b->type->format : "l");
+    if (check_sides(p, r, "an IF", false)) return -1;
+    if (f == X_STR && !r->type) r->type = a->type ? a->type : b->type;      /* a constant goes with both types */
     return 0;
+}
+
+static int plan_comparison(planner *p, int i, int op, int64_t nan_is_largest)
+{
+    const known *r = &p->is[i], *a = &p->is[r->a], *b = &p->is[r->b];
+    x_step *e = &p->step[i];
+    int f = p->step[r->a].form, g = p->step[r->b].form;
+    if (op < BRW_OP_GT || op > BRW_OP_NE) return brw_fail("%s: a comparison in the unknown way %d", p->what, op);
+    if (nan_is_largest != 0 && nan_is_largest != 1) return brw_fail("%s: a comparison with an unknown order of floats", p->what);
+    e->col = op;
+    e->i64 = nan_is_largest;
+    e->way = a->none || b->none ? CMP_NULL : f == X_STR ? CMP_STR : f == X_F64 || g == X_F64 ? CMP_F64 : CMP_I64;
+    return e->way == CMP_NULL ? 0 : check_sides(p, r, "a comparison", true);
+}
+
+/* AND and OR take what is 0 or something else. */
+static int plan_truth(const planner *p, int i)
+{
+    for (int side = p->is[i].a; ; side = p->is[i].b) {
+        if (p->step[side].form != X_I64 || !is_number(p, side)) return brw_fail("%s: an AND or an OR of a value that is not true or false", p->what);
+        if (side == p->is[i].b) return 0;
+    }
 }
 
 /* What TYPE allows. The values of a date and a time that stand for infinity are left out. */
@@ -179,6 +236,11 @@ static int plan_step(planner *p, int i, const brw_expr *given)
         if (given->str.len >= UINT32_MAX) return brw_fail("%s: a string of 4 GB or more", p->what);
         e->form = X_STR;
         e->str = brw_sv_make(given->str.p, (size_t)given->str.len);
+        if (given->str.len > 12) {      /* a stream still needs it when the caller has freed it */
+            uint8_t *copy = brw_alloc_raw(&p->x->arena, (size_t)given->str.len);
+            if (!copy) return -1;
+            e->str = brw_sv_make(memcpy(copy, given->str.p, (size_t)given->str.len), (size_t)given->str.len);
+        }
         return 0;
     case BRW_X_IDIV: case BRW_X_MOD:
         if (given->i64 <= 0) return brw_fail("%s: a division of integers by %lld; the divisor must be a positive constant", p->what, (long long)given->i64);
@@ -198,6 +260,8 @@ static int plan_step(planner *p, int i, const brw_expr *given)
         e->col = e->joined ? brw_x_find_conditions(p->x, given->table, given->preds, given->npreds) : add_conditions(p, given->preds, given->npreds);
         return e->col < 0 ? -1 : plan_choice(p, i);
     case BRW_X_TYPE: return plan_type(p, i, given->type);
+    case BRW_X_CMP: return plan_comparison(p, i, given->col, given->i64);
+    case BRW_X_AND: case BRW_X_OR: return plan_truth(p, i);
     default:
         for (int side = r->a; ; side = r->b) {
             if (!is_number(p, side)) return not_a_number(p, side);
@@ -217,6 +281,11 @@ static void spread_doubles(planner *p)
     for (int i = p->n; i-- > 0;) {
         x_step *e = &p->step[i];
         const known *r = &p->is[i];
+        if (e->op == BRW_X_CMP && e->way == CMP_F64) {
+            if (p->step[r->a].form == X_I64) p->step[r->a].to_double = true;
+            if (p->step[r->b].form == X_I64) p->step[r->b].to_double = true;
+            continue;
+        }
         if (e->to_double && (e->op <= BRW_X_NULL || e->op == BRW_X_IF)) { e->form = X_F64; e->to_double = false; }
         if (e->form != X_F64 || !(is_arithmetic(e->op) || e->op == BRW_X_IF || e->op == BRW_X_TYPE)) continue;
         if (p->step[r->a].form == X_I64) p->step[r->a].to_double = true;
@@ -263,7 +332,7 @@ static void clamp(x_step *e, known *r, int64_t low, int64_t high)
 static int raise(x_step *e, brw_i128 *min, brw_i128 *max, int scale, int digits, int64_t *factor)
 {
     *factor = 1;
-    if (digits > 18) return brw_fail("an expression adds numbers with %d and %d digits behind the point, which are too far apart; " WAY_OUT, scale, scale + digits);
+    if (digits > 18) return brw_fail("an expression adds or compares numbers with %d and %d digits behind the point, which are too far apart; " WAY_OUT, scale, scale + digits);
     for (int i = 0; i < digits; i++) *factor *= 10;
     known side = { .min = *min * *factor, .max = *max * *factor };
     clamp(e, &side, INT64_MIN, INT64_MAX);
@@ -298,6 +367,28 @@ static int range_of_two(x_step *e, known *r, const known *a, const known *b)
         r->max = a1;
         if (!b->none) { widen(r, b0); widen(r, b1); }
     }
+    return 0;
+}
+
+/* Bring the two sides of a comparison of exact numbers to one scale. Where this leaves int64, 128 bits are compared. So are the numbers
+ * of a uint64 column, which are an error in all other steps when they are beyond int64. */
+static int range_of_comparison(planner *p, int i, const known *a, const known *b)
+{
+    x_step *e = &p->step[i];
+    p->is[i].max = 1;
+    if (e->op != BRW_X_CMP || e->way != CMP_I64) return 0;
+    brw_i128 a0 = a->min, a1 = a->max, b0 = b->min, b1 = b->max;
+    int scale = a->scale > b->scale ? a->scale : b->scale;
+    if (raise(e, &a0, &a1, a->scale, scale - a->scale, &e->up_a) || raise(e, &b0, &b1, b->scale, scale - b->scale, &e->up_b)) return -1;
+    for (int side = 0; side < 2; side++) {
+        int k = side ? p->is[i].b : p->is[i].a;
+        x_step *s = &p->step[k];        /* not that of a cast to int64, which must fail */
+        if (s->op != BRW_X_COL || !s->check) continue;
+        s->check = false;
+        e->large |= (uint8_t)(1 << side);
+    }
+    if (e->check || e->large) e->way = CMP_WIDE;
+    e->check = false;
     return 0;
 }
 
@@ -395,6 +486,7 @@ static int plan_range(planner *p, int i)
         low = e->min;
         high = e->max;
         break;
+    case BRW_X_CMP: case BRW_X_AND: case BRW_X_OR: if (range_of_comparison(p, i, a, b)) return -1; break;
     default: if (range_of_two(e, r, a, b)) return -1;
     }
     clamp(e, r, low, high);
@@ -412,7 +504,7 @@ static bool same_steps(const x_calc *c, const x_calc *d)
     for (int i = 0; i < c->n; i++) {
         const x_step *p = &c->step[i], *q = &d->step[i];
         if (p->op != q->op || p->col != q->col || p->joined != q->joined || p->form != q->form || p->to_double != q->to_double || p->i64 != q->i64 || p->up_a != q->up_a
-            || p->up_b != q->up_b || p->min != q->min || p->max != q->max || brw_f64_bits(p->value) != brw_f64_bits(q->value) || !brw_sv_eq(&p->str, &q->str))
+            || p->up_b != q->up_b || p->way != q->way || p->min != q->min || p->max != q->max || brw_f64_bits(p->value) != brw_f64_bits(q->value) || !brw_sv_eq(&p->str, &q->str))
             return false;
     }
     return true;
@@ -451,6 +543,7 @@ static int add_column(planner *p, int last)
     c->max = (int64_t)p->is[last].max;
     for (int k = 0; k < x->ncols; k++) if (x->col[k].calc && same_steps(x->col[k].calc, c)) return k;
     for (int i = 0; i < c->n; i++) if ((c->step[i].op == BRW_X_BYTES || c->step[i].op == BRW_X_CHARS) && c->step[i].col >= 0) c->step[i].table = x->ntables++;
+    if (x->ncols == x->most_cols) return brw_fail("a query that calculates more values than were counted");
     x->col[x->ncols] = col;
     return x->ncols++;
 }
@@ -474,8 +567,8 @@ static int read_steps(planner *p, const brw_expr *in)
         known *r = &p->is[i];
         *e = (x_step){ .op = in[i].op, .col = -1, .up_a = 1, .up_b = 1 };
         *r = (known){ .a = -1, .b = -1, .first = i, .same = i };
-        if (e->op < BRW_X_COL || e->op > BRW_X_TYPE) return brw_fail("an expression with the unknown operation %d", e->op);
-        int takes = is_arithmetic(e->op) || e->op == BRW_X_IF ? 2 : e->op <= BRW_X_NULL || e->op == BRW_X_STR ? 0 : 1;
+        if (e->op < BRW_X_COL || e->op > BRW_X_OR) return brw_fail("an expression with the unknown operation %d", e->op);
+        int takes = takes_two(e->op) ? 2 : e->op <= BRW_X_NULL || e->op == BRW_X_STR ? 0 : 1;
         if (depth < takes) return brw_fail("an expression with too few operands at step %d", i);
         if (takes == 2) r->b = stack[--depth];
         if (takes > 0) { r->a = stack[--depth]; r->first = p->is[r->a].first; }
@@ -1047,6 +1140,135 @@ static operand choose_values(const place *p, const x_step *e, const operand *a, 
     return r;
 }
 
+/* An operand of int64 or of doubles, as operand_i64. At most one of the two is a constant. */
+#define EACH(EXPR) for (size_t i = 0; i < n; i++) out[i] = EXPR; break
+#define BY(SIGN) \
+    if (!x) { EACH(a->c SIGN y[i]); } \
+    if (!y) { EACH(x[i] SIGN b->c); } \
+    EACH(x[i] SIGN y[i])
+#define COMPARE(NAME, TYPE) \
+    typedef struct { const TYPE *v; TYPE c; } side_##NAME; \
+    static void compare_##NAME(int op, const side_##NAME *a, const side_##NAME *b, uint64_t *restrict out, size_t n) \
+    { \
+        const TYPE *x = a->v, *y = b->v; \
+        switch (op) { \
+        case BRW_OP_GT: BY(>); \
+        case BRW_OP_GE: BY(>=); \
+        case BRW_OP_LT: BY(<); \
+        case BRW_OP_LE: BY(<=); \
+        case BRW_OP_EQ: BY(==); \
+        default: BY(!=); \
+        } \
+    }
+COMPARE(i64, int64_t)
+COMPARE(f64, double)
+#undef COMPARE
+#undef BY
+#undef EACH
+
+/* Whether a comparison holds for a value that is below (-1), equal to (0) or above (1) the other one. */
+static inline uint64_t is_so(int op, int sign)
+{
+    static const uint8_t SIGNS[] = { [BRW_OP_GT] = 4, [BRW_OP_GE] = 6, [BRW_OP_LT] = 1, [BRW_OP_LE] = 3, [BRW_OP_EQ] = 2, [BRW_OP_NE] = 5 };
+    return SIGNS[op] >> (sign + 1) & 1;
+}
+
+/* NaN is larger than every other number here, and equal to itself. */
+static void compare_ordered(int op, const side_f64 *a, const side_f64 *b, uint64_t *restrict out, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        double x = a->v ? a->v[i] : a->c, y = b->v ? b->v[i] : b->c;
+        bool no_x = x != x, no_y = y != y;
+        out[i] = is_so(op, ((x > y) | (no_x & !no_y)) - ((x < y) | (no_y & !no_x)));
+    }
+}
+
+static void compare_strings(const x_step *e, const operand *a, const operand *b, const uint8_t *flag, uint64_t *out, size_t n)
+{
+    static const brw_sv EMPTY;                      /* of a null */
+    const brw_sv *x = a->v ? a->v : a->str ? a->str : &EMPTY, *y = b->v ? b->v : b->str ? b->str : &EMPTY;
+    size_t dx = a->v ? 1 : 0, dy = b->v ? 1 : 0;
+    bool equal = e->col == BRW_OP_EQ || e->col == BRW_OP_NE;
+    for (size_t i = 0; i < n; i++) {
+        const brw_sv s = x[i * dx], t = y[i * dy];  /* the result may go where `x` is: see of_string */
+        int sign = flag && flag[i] ? 0 : equal ? !brw_sv_eq(&s, &t) : brw_sv_cmp(&s, &t);
+        out[i] = is_so(e->col, (sign > 0) - (sign < 0));
+    }
+}
+
+/* Bring one side of an exact comparison to the scale of the other one. */
+static side_i64 to_scale(const operand *a, int64_t up, int64_t *room, size_t n)
+{
+    side_i64 r = { a->v, (int64_t)(a->c * (uint64_t)up) };
+    const uint64_t *v = a->v;
+    if (!v || up == 1) return r;
+    for (size_t i = 0; i < n; i++) room[i] = (int64_t)(v[i] * (uint64_t)up);
+    r.v = room;
+    return r;
+}
+
+static operand compare(const place *p, const x_step *e, const operand *a, const operand *b)
+{
+    operand r = { .flag = join_flags(p, a, b) };
+    bool constant = !a->v && !b->v;
+    size_t n = constant ? 1 : p->n;
+    uint64_t *out = constant ? &r.c : e->way != CMP_STR ? room_for(p, a) : p->out ? p->out : p->room;
+    switch (e->way) {
+    case CMP_I64: {
+        int64_t room[VEC];                          /* one side at most has another scale */
+        side_i64 x = to_scale(a, e->up_a, room, n), y = to_scale(b, e->up_b, room, n);
+        if (constant) x.v = &x.c;
+        compare_i64(e->col, &x, &y, out, n);
+        break;
+    }
+    case CMP_F64: {
+        side_f64 x = { a->v, brw_bits_f64(a->c) }, y = { b->v, brw_bits_f64(b->c) };
+        if (constant) x.v = &x.c;
+        (e->i64 ? compare_ordered : compare_f64)(e->col, &x, &y, out, n);
+        break;
+    }
+    case CMP_WIDE: {
+        const int64_t *x = a->v, *y = b->v;
+        for (size_t i = 0; i < n; i++) {
+            int64_t u = x ? x[i] : (int64_t)a->c, v = y ? y[i] : (int64_t)b->c;
+            brw_i128 s = (e->large & 1 ? (brw_i128)(uint64_t)u : u) * e->up_a, t = (e->large & 2 ? (brw_i128)(uint64_t)v : v) * e->up_b;
+            out[i] = is_so(e->col, (s > t) - (s < t));
+        }
+        break;
+    }
+    case CMP_STR: compare_strings(e, a, b, r.flag, out, n); break;
+    default: memset(out, 0, n * sizeof *out);       /* all are null */
+    }
+    if (!constant) r.v = out;
+    return r;
+}
+
+/* AND and OR. What is wrong with one side does not count where the other one settles it. */
+static operand both(const place *p, const x_step *e, const operand *a, const operand *b)
+{
+    operand r = { 0 };
+    bool any = e->op == BRW_X_OR;                   /* a side with this value settles it */
+    const uint64_t *x = a->v, *y = b->v;
+    uint64_t *out = room_for(p, a);
+    r.v = out;
+    if (!a->flag && !b->flag) {
+        if (any) for (size_t i = 0; i < p->n; i++) out[i] = ((x ? x[i] : a->c) != 0) | ((y ? y[i] : b->c) != 0);
+        else for (size_t i = 0; i < p->n; i++) out[i] = ((x ? x[i] : a->c) != 0) & ((y ? y[i] : b->c) != 0);
+        return r;
+    }
+    for (size_t i = 0; i < p->n; i++) {
+        uint8_t f = a->flag ? a->flag[i] : 0, g = b->flag ? b->flag[i] : 0;
+        bool s = !f && (x ? x[i] : a->c) != 0, t = !g && (y ? y[i] : b->c) != 0;
+        if (f & NULL_ROW) f = 0;
+        if (g & NULL_ROW) g = 0;
+        bool settled = (!f && s == any) || (!g && t == any);
+        out[i] = settled == any;
+        p->flag[i] = settled ? 0 : f ? f : g;
+    }
+    r.flag = p->flag;
+    return r;
+}
+
 /* Integers that a double is made of. */
 static void as_doubles(const place *p, operand *a)
 {
@@ -1094,7 +1316,7 @@ int brw_x_ready(x_worker *w, int c, const x_vec *v)
     void *out = w->str[c] ? (void *)w->str[c] : w->num[c];
     for (int i = 0; i < k->n; i++) {
         const x_step *e = &k->step[i];
-        bool two = is_arithmetic(e->op) || e->op == BRW_X_IF, length = (e->op == BRW_X_BYTES || e->op == BRW_X_CHARS) && e->col >= 0;
+        bool two = takes_two(e->op), length = (e->op == BRW_X_BYTES || e->op == BRW_X_CHARS) && e->col >= 0;
         if (two) top--;
         else if (e->op <= BRW_X_NULL || e->op == BRW_X_STR || length) top++;
         size_t at = (size_t)top - 1;
@@ -1107,6 +1329,8 @@ int brw_x_ready(x_worker *w, int c, const x_vec *v)
         case BRW_X_NULL: memset(p.flag, NULL_ROW, p.n); r.flag = p.flag; break;
         case BRW_X_STR: r.str = &e->str; break;
         case BRW_X_IF: r = choose_values(&p, e, a, a + 1); break;
+        case BRW_X_CMP: r = compare(&p, e, a, a + 1); break;
+        case BRW_X_AND: case BRW_X_OR: r = both(&p, e, a, a + 1); break;
         case BRW_X_BYTES: case BRW_X_CHARS:
             if (length) read_lengths(&p, e, &r);
             else r = of_string(&p, e, a);

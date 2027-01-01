@@ -9,7 +9,6 @@ says: 19.99 is no float64, so a column of decimals is compared with Decimal("19.
 import ctypes as C
 import datetime as dt
 import math
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from fractions import Fraction
@@ -96,15 +95,7 @@ _TYPES = {
 }
 
 
-def make_preds(where, find: Callable[..., tuple[int, Type]]) -> tuple:
-    """A condition, or None, as the library takes it: an array and its length. `find` gives first the number and the type of a column."""
-    if where is None:
-        return None, 0
-    preds = [Pred(-1, op, x) if name is None else _pred(*find(name)[:2], name, op, x) for name, op, x in where.steps]
-    return (Pred * len(preds))(*preds), len(preds)
-
-
-def _pred(column: int, t: Type, name: str, op: int, constants: tuple) -> Pred:
+def make_pred(column: int, t: Type, name: str, op: int, constants: tuple) -> Pred:
     """Raises TypeError or ValueError for constants that do not go with the column."""
     pred = Pred(column, op, len(constants))
     if op in (_lib.OP_IS_NULL, _lib.OP_NOT_NULL):

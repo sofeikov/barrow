@@ -15,7 +15,8 @@ import pyarrow.compute as pc
 import pyarrow.dataset
 
 from . import _lib
-from .convert import _NS, Type, in_128_bits, make_preds, parse_type
+from .calculate import make_preds
+from .convert import _NS, Type, in_128_bits, parse_type
 from .expr import Condition, all_of, any_of
 from .file import File, Scan, _type_at, open
 

@@ -272,6 +272,30 @@ What about dates? A year has 365 or 366 days, and a month 28 to 31. There is a f
 
 And errors? If one row needs a number that does not fit into 64 bits, the query stops with an error. But this holds only for rows that count. In `when(x < 100, x * x).otherwise(0)`, the product of a huge `x` is too large, and nobody asked for it. So a value that does not fit is only marked at first. `when` drops the marks of the values that it does not take ([decision 122](/decisions/#n122)).
 
+### A comparison of two columns
+
+Which rides had more bags than riders? The filters of [chapter 6](/report/filters/) cannot tell. They translate a constant into the encoding once, and compare it with all packed numbers. Here both sides change from row to row, and each column is packed in its own way.
+
+But a list of small steps can do it. The last step compares two numbers, and its result is 1 or 0:
+
+```python
+taxis = pa.table({"riders": [1, 3, 2, 6, 1], "bags": [2, 3, 0, 9, None]})
+bw.write_table(taxis, "taxis.brw")
+
+with bw.open("taxis.brw") as f:
+    print(f.query(bw.count(), where=col("bags") > col("riders")).to_pylist())
+    print(f.scan(where=col("bags") + col("riders") >= 6).to_arrow().to_pylist())
+```
+
+```text
+[{'count': 2}]
+[{'riders': 3, 'bags': 3}, {'riders': 6, 'bags': 9}]
+```
+
+The fifth ride has no number of bags, so nobody knows the answer, and the row goes. From the list of ones and zeros, barrow makes a bitmap, as every other condition does. So the rest of the engine sees no difference ([decision 151](/decisions/#n151)).
+
+Such a condition costs more than one with a constant. Both columns are unpacked, and no block falls away by its bounds. So barrow tests the conditions with constants first, and compares only in the rows that they leave.
+
 ## A join in small steps
 
 The taxi file has only a number for the place where a trip began. The names are in a second, small table: `4 Manhattan`, `7 Queens`, `9 Queens`, and so on.
@@ -375,6 +399,24 @@ This idea made the 13 queries of a well-known test for such tables 1.7 times as 
 
 **A condition inside of a sum.** How much of the fares comes from Queens? `sum(case when borough = 'Queens' then fare end)` gives the answer, and here the condition is about a zone and not about a trip. The answer is the same for all trips of one zone. So barrow tests each of the 265 zones once, when it reads them, and writes a 1 or a 0 beside it. For the 15 million trips, this number is one more column of the zones ([decision 149](/decisions/#n149)).
 
+### A join on several columns
+
+A price list has one price for each part *and* each supplier. To find the price of an order line, two columns must be equal. Looking for the part first would give several rows, one for each of its suppliers.
+
+barrow makes one number out of both. Say that the parts are numbered from 1 to 200,000, and the suppliers from 1 to 10,000. Then the key is
+
+```text
+(part - 1) * 10,000 + (supplier - 1)
+```
+
+Two rows have the same key only when the part and the supplier are the same. The smallest and the largest number of each column are in the footer, so barrow knows in advance that the largest key is below 2,000,000,000. There is room for keys of up to 62 bits. From here on, it is a join like any other ([decision 153](/decisions/#n153)).
+
+A text has no such number. Take a year and a name, with 50,000 names in ten years. The first version of barrow joined on the year, and compared the name for each match. So each row met the 5,000 names of its year. For a million rows, this took 2.7 seconds.
+
+Now barrow makes a **hash** of both: a number of 64 bits that is calculated from the year and the name, and that looks random. The same year and name always give the same hash. Two different pairs almost never do. So each row meets only the rows that it is looking for, and the same query takes 4 milliseconds ([decision 155](/decisions/#n155)). "Almost never" is not enough for a right answer, though. So barrow still compares the year and the name of each match ([decision 154](/decisions/#n154)).
+
+The `where` of a query may use columns of all tables, such as `fare > limit_of_zone`. It is cut into parts at each "and", and every part runs as early as possible. What one table can decide alone, it decides before the join. Only what needs two tables waits until the rows are together ([decision 152](/decisions/#n152)).
+
 ### Rows without a match
 
 What happens to a trip whose zone is not in the list? There are several good answers, and each one is a kind of join:
@@ -388,7 +430,7 @@ What happens to a trip whose zone is not in the list? There are several good ans
 
 There is a fifth kind, `"not in"`. It is `anti` with the strange rule of SQL for nulls. In SQL, `5 not in (1, 2, null)` is not true, because the null stands for an unknown number, and that might be 5. So a single null in the second table removes every row. barrow has both kinds, because you probably want `anti`, and SQL asks for the other one ([decision 143](/decisions/#n143)).
 
-What a join cannot do: it compares one pair of columns, and they must be equal. A condition cannot use columns of two tables, such as `fare > limit_of_zone`. There is no full join, which would also keep the zones without a trip. DuckDB does all of these [in SQL](/report/sql/).
+What a join cannot do: at least one pair of columns must be equal, so there is no join on `a.x < b.y` alone. There is no full join, which would also keep the zones without a trip. And a left join on several columns takes no text. DuckDB does all of these [in SQL](/report/sql/).
 
 ## The same answer as a database
 
@@ -446,7 +488,7 @@ DuckDB agrees with most of this, but not with all. For the last filter it counts
 
 ## What a query cannot say
 
-The query language of barrow is small. It has filters with "and", "or" and "not", the aggregates, values that are calculated for each row, joins, and an order of the groups with a limit. For rows, there is `f.top`. There is no `HAVING`, no `OFFSET` for groups, no condition on a calculated value, no comparison of two columns, and no regular expression.
+The query language of barrow is small. It has filters with "and", "or" and "not", the aggregates, values that are calculated for each row, joins, and an order of the groups with a limit. For rows, there is `f.top`. There is no `HAVING`, no `OFFSET` for groups, no join with the groups of another query, and no regular expression.
 
 For all of these, there is [SQL](/report/sql/). `bw.sql` lets barrow do what it can of a query, and DuckDB does the rest.
 
