@@ -6,6 +6,7 @@
  *                                     string, then the bytes */
 #include "frames.h"
 #include "fsst.h"
+#include "fsst_search.h"
 #include "zstd/zstd.h"
 
 #include <stdio.h>
@@ -1254,6 +1255,584 @@ static void test_keep(void)
     brw_heap_free(&heap);
 }
 
+/* ---- FSST direct search & LIKE DFA oracle tests ---- */
+
+/* Independent RFC 3629 UTF-8 code-point length at s[0..rem), or 0 if invalid. */
+static size_t oracle_utf8_len(const uint8_t *s, size_t rem)
+{
+    if (rem == 0) return 0;
+    uint8_t b0 = s[0];
+    if (b0 <= 0x7F) return 1;
+    if (b0 >= 0xC2 && b0 <= 0xDF) {
+        if (rem < 2) return 0;
+        return (s[1] & 0xC0) == 0x80 ? 2 : 0;
+    }
+    if (b0 == 0xE0) {
+        if (rem < 3) return 0;
+        return (s[1] >= 0xA0 && s[1] <= 0xBF && (s[2] & 0xC0) == 0x80) ? 3 : 0;
+    }
+    if ((b0 >= 0xE1 && b0 <= 0xEC) || b0 == 0xEE || b0 == 0xEF) {
+        if (rem < 3) return 0;
+        return ((s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) ? 3 : 0;
+    }
+    if (b0 == 0xED) {
+        if (rem < 3) return 0;
+        return (s[1] >= 0x80 && s[1] <= 0x9F && (s[2] & 0xC0) == 0x80) ? 3 : 0;
+    }
+    if (b0 == 0xF0) {
+        if (rem < 4) return 0;
+        return (s[1] >= 0x90 && s[1] <= 0xBF && (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80) ? 4 : 0;
+    }
+    if (b0 >= 0xF1 && b0 <= 0xF3) {
+        if (rem < 4) return 0;
+        return ((s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80) ? 4 : 0;
+    }
+    if (b0 == 0xF4) {
+        if (rem < 4) return 0;
+        return (s[1] >= 0x80 && s[1] <= 0x8F && (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80) ? 4 : 0;
+    }
+    return 0;
+}
+
+/* Independent DP SQL LIKE oracle matching RFC 3629 UTF-8 `_` when is_utf8 is true. */
+static bool oracle_like(const uint8_t *pat, size_t plen, bool is_utf8, const uint8_t *s, size_t slen)
+{
+    uint8_t *dp = xmalloc((plen + 1) * (slen + 1));
+    memset(dp, 0, (plen + 1) * (slen + 1));
+    dp[0] = 1;
+    for (size_t i = 0; i < plen; i++) {
+        uint8_t pc = pat[i];
+        uint8_t *cur = dp + i * (slen + 1);
+        uint8_t *nxt = dp + (i + 1) * (slen + 1);
+        if (pc == '%') {
+            bool seen = false;
+            for (size_t j = 0; j <= slen; j++) {
+                if (cur[j]) seen = true;
+                if (seen) nxt[j] = 1;
+            }
+        } else if (pc == '_') {
+            for (size_t j = 0; j < slen; j++) {
+                if (!cur[j]) continue;
+                size_t step = is_utf8 ? oracle_utf8_len(s + j, slen - j) : 1;
+                if (step > 0 && j + step <= slen) nxt[j + step] = 1;
+            }
+        } else {
+            for (size_t j = 0; j < slen; j++) {
+                if (cur[j] && s[j] == pc) nxt[j + 1] = 1;
+            }
+        }
+    }
+    bool ok = dp[plen * (slen + 1) + slen] != 0;
+    free(dp);
+    return ok;
+}
+
+static bool oracle_contains(const uint8_t *s, size_t slen, const uint8_t *p, size_t plen)
+{
+    if (plen == 0) return true;
+    if (plen > slen) return false;
+    for (size_t i = 0; i + plen <= slen; i++) {
+        if (memcmp(s + i, p, plen) == 0) return true;
+    }
+    return false;
+}
+
+static bool oracle_prefix(const uint8_t *s, size_t slen, const uint8_t *p, size_t plen)
+{
+    return plen <= slen && (plen == 0 || memcmp(s, p, plen) == 0);
+}
+
+/* Decode a single FSST row using the exact reference rule (lone trailing 0xFF = nothing, len[c]==0 = 0 bytes). */
+static size_t oracle_fsst_decode_one(const brw_fsst *t, const uint8_t *p, const uint8_t *stop, uint8_t *out)
+{
+    size_t n = 0;
+    while (p < stop) {
+        uint8_t c = *p++;
+        if (c == FSST_ESC) {
+            if (p == stop) break;
+            out[n++] = *p++;
+        } else {
+            uint8_t k = t->len[c];
+            if (k) {
+                memcpy(out + n, &t->sym[c], k);
+                n += k;
+            }
+        }
+    }
+    return n;
+}
+
+static void fsst_put_sym(brw_fsst *t, uint8_t code, const char *s, uint8_t len)
+{
+    t->len[code] = len;
+    t->sym[code] = 0;
+    memcpy(&t->sym[code], s, len);
+}
+
+static void test_fsst_search_contains_prefix_edges(void)
+{
+    /* Crafted symbol table exercising:
+     * - multi-byte symbols (1..8 bytes)
+     * - unused codes (len[c] == 0), e.g., codes 200..254
+     * - 0x00 and 0xFF literal bytes inside symbols
+     * - cross-symbol patterns of 2..8 symbols
+     * - overlapping symbols ("aa", "ab", "ba")
+     */
+    brw_fsst t;
+    memset(&t, 0, sizeof t);
+    fsst_put_sym(&t, 0, "g", 1);
+    fsst_put_sym(&t, 1, "oo", 2);
+    fsst_put_sym(&t, 2, "gle/", 4);
+    fsst_put_sym(&t, 3, "google.c", 8);
+    fsst_put_sym(&t, 4, "goo", 3);
+    fsst_put_sym(&t, 5, "a", 1);
+    fsst_put_sym(&t, 6, "aa", 2);
+    fsst_put_sym(&t, 7, "ab", 2);
+    fsst_put_sym(&t, 8, "ba", 2);
+    fsst_put_sym(&t, 9, "bc", 2);
+    fsst_put_sym(&t, 10, "01234567", 8);
+    fsst_put_sym(&t, 11, "89abcdef", 8);
+    fsst_put_sym(&t, 12, "xyz", 3);
+    fsst_put_sym(&t, 13, "\x00\xff\x00", 3);
+    fsst_put_sym(&t, 14, "\xff", 1);
+    fsst_put_sym(&t, 15, "\x00", 1);
+    fsst_put_sym(&t, 16, "http://", 7);
+    fsst_put_sym(&t, 17, "https://", 8);
+    fsst_put_sym(&t, 18, "www.", 4);
+    fsst_put_sym(&t, 19, "Q", 1);
+    fsst_put_sym(&t, 20, "Z", 1);
+    /* Codes 21..254 are unused (len[c] == 0). */
+
+    /* Build rows with exact-size buffer (zero slack past off[rows]) so ASan catches over-reads. */
+    enum { NROWS = 200 };
+    uint8_t *enc[NROWS];
+    size_t elen[NROWS];
+    uint8_t *dec[NROWS];
+    size_t dlen[NROWS];
+    size_t total = 0;
+
+    static const uint8_t R0[] = { 0 };                                      /* empty */
+    static const uint8_t R1[] = { 4, 2 };                                   /* "goo"+"gle/" = "google/" */
+    static const uint8_t R2[] = { 0, 1, 2 };                                /* "g"+"oo"+"gle/" */
+    static const uint8_t R3[] = { 3 };                                      /* whole[3] = "google.c" */
+    static const uint8_t R4[] = { 255, 'g', 255, 'o', 255, 'o', 2 };        /* escapes + cross-sym */
+    static const uint8_t R5[] = { 255, 'x', 3 };                            /* escape THEN whole[c] (tests sentinel!) */
+    static const uint8_t R6[] = { 255, 'g', 255 };                          /* lone trailing 0xFF */
+    static const uint8_t R7[] = { 255 };                                    /* single lone 0xFF */
+    static const uint8_t R8[] = { 200, 4, 201, 2, 202 };                    /* unused len==0 codes */
+    static const uint8_t R9[] = { 200, 201, 202 };                          /* only unused codes -> "" */
+    static const uint8_t R10[] = { 5, 6, 5 };                               /* "aaaa" */
+    static const uint8_t R11[] = { 7, 7, 7, 9 };                            /* "abababbc" */
+    static const uint8_t R12[] = { 7, 7, 9 };                               /* "ababbc" */
+    static const uint8_t R13[] = { 5, 8, 8, 9 };                            /* "abababc" */
+    static const uint8_t R14[] = { 13, 14, 15, 255, 0xFF, 255, 0x00 };      /* 0x00 and 0xFF */
+    static const uint8_t R15[] = { 16, 18, 3 };                             /* "http://www.google.c" */
+    static const uint8_t R16[] = { 17, 255, 'w', 255, 'w', 255, 'w', 255, '.' };
+    static const uint8_t R17[] = { 255, 'h', 255, 't', 255, 't', 255, 'p', 255, ':', 255, '/', 255, '/' };
+    static const uint8_t R18[] = { 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11 }; /* 128B */
+    static const uint8_t R19[] = { 255, '0', 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 255 };
+    static const uint8_t R20[] = { 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20 };
+
+    const struct { const uint8_t *p; size_t n; } FIXED[] = {
+        { R0, 0 }, { R1, sizeof R1 }, { R2, sizeof R2 }, { R3, sizeof R3 }, { R4, sizeof R4 },
+        { R5, sizeof R5 }, { R6, sizeof R6 }, { R7, sizeof R7 }, { R8, sizeof R8 }, { R9, sizeof R9 },
+        { R10, sizeof R10 }, { R11, sizeof R11 }, { R12, sizeof R12 }, { R13, sizeof R13 }, { R14, sizeof R14 },
+        { R15, sizeof R15 }, { R16, sizeof R16 }, { R17, sizeof R17 }, { R18, sizeof R18 }, { R19, sizeof R19 },
+        { R20, sizeof R20 },
+    };
+    const size_t nfixed = sizeof FIXED / sizeof FIXED[0];
+    for (size_t i = 0; i < NROWS; i++) {
+        if (i < nfixed) {
+            elen[i] = FIXED[i].n;
+            enc[i] = xmalloc(elen[i] ? elen[i] : 1);
+            if (elen[i]) memcpy(enc[i], FIXED[i].p, elen[i]);
+        } else {
+            size_t k = below(40);
+            enc[i] = xmalloc(k ? k : 1);
+            size_t at = 0;
+            while (at < k) {
+                if (below(5) == 0) {
+                    enc[i][at++] = FSST_ESC;
+                    if (at < k && below(6) != 0) enc[i][at++] = (uint8_t)(below(4) == 0 ? (below(2) ? 0x00 : 0xFF) : 'a' + below(26));
+                } else if (below(10) == 0) {
+                    enc[i][at++] = (uint8_t)(21 + below(234)); /* unused code */
+                } else {
+                    enc[i][at++] = (uint8_t)below(21);
+                }
+            }
+            elen[i] = at;
+        }
+        dec[i] = xmalloc(elen[i] * 8 + 16);
+        dlen[i] = oracle_fsst_decode_one(&t, enc[i], enc[i] + elen[i], dec[i]);
+        total += elen[i];
+    }
+    uint8_t *data = xmalloc(total ? total : 1);
+    uint64_t off[NROWS + 1];
+    off[0] = 0;
+    for (size_t i = 0; i < NROWS; i++) {
+        if (elen[i]) memcpy(data + off[i], enc[i], elen[i]);
+        off[i + 1] = off[i] + elen[i];
+    }
+
+    /* CONTAINS length sweep: 1, 2, 3, 6, 7, 8, 9, 15, 16, 31, 32, 63, 64, 65, 128, 256 (plus m==0 via brw_str_mask). */
+    static const size_t LENS[] = { 1, 2, 3, 6, 7, 8, 9, 15, 16, 31, 32, 63, 64, 65, 128, 256 };
+    uint8_t pat_buf[256];
+    uint64_t words[brw_words(NROWS)], sel[brw_words(NROWS)];
+    brw_heap heap = { .cur = NULL };
+    for (size_t li = 0; li < sizeof LENS / sizeof LENS[0]; li++) {
+        size_t m = LENS[li];
+        /* Build up to 5 patterns of length m covering repeating digits, "google", "aaaa", "abababc", 0x00/0xFF. */
+        for (int variant = 0; variant < 5; variant++) {
+            if (variant == 0) {
+                for (size_t k = 0; k < m; k++) pat_buf[k] = (uint8_t)("0123456789abcdef"[k % 16]);
+            } else if (variant == 1) {
+                for (size_t k = 0; k < m; k++) pat_buf[k] = (uint8_t)("google.c"[k % 8]);
+            } else if (variant == 2) {
+                memset(pat_buf, 'a', m);
+            } else if (variant == 3) {
+                for (size_t k = 0; k < m; k++) pat_buf[k] = (uint8_t)(k + 1 == m ? 'c' : (k % 2 ? 'b' : 'a'));
+            } else {
+                for (size_t k = 0; k < m; k++) pat_buf[k] = (uint8_t)(k % 2 ? 0xFF : 0x00);
+            }
+            brw_fsst_shift_and sa;
+            brw_fsst_shift_and_build(&t, pat_buf, m, &sa);
+            CHECK(sa.m == (m > 64 ? 64 : m), "m=%zu", m);
+            CHECK(sa.is_prefix_filter == (m > 64), "prefix_filter mismatch for m=%zu", m);
+            CHECK(sa.use_sentinel == (m >= 2 && m <= 63), "sentinel mismatch for m=%zu", m);
+
+            for (size_t i = 0; i < NROWS; i++) {
+                bool want = oracle_contains(dec[i], dlen[i], pat_buf, m);
+                bool got = brw_fsst_shift_and_match_one(&sa, &t, data + off[i], data + off[i + 1], &heap);
+                CHECK(got == want, "shift_and_match_one m=%zu var=%d row=%zu: got %d want %d", m, variant, i, got, want);
+            }
+            /* Block scan with sel == NULL */
+            memset(words, 0xAA, sizeof words);
+            brw_fsst_shift_and_mask_block(&sa, &t, data, off, NROWS, NULL, &heap, words);
+            for (size_t i = 0; i < brw_words(NROWS) * 64; i++) {
+                bool want = i < NROWS && oracle_contains(dec[i], dlen[i], pat_buf, m);
+                bool got = (words[i / 64] >> (i % 64)) & 1;
+                CHECK(got == want, "shift_and_mask_block m=%zu var=%d row=%zu", m, variant, i);
+            }
+            /* Block scan & sparse scan with sparse sel (including skipping rows that contain trigger bytes). */
+            memset(sel, 0, sizeof sel);
+            for (size_t i = 0; i < NROWS; i++) if (i % 7 == 0 || i == 5 || i == 6 || i == 19) sel[i / 64] |= UINT64_C(1) << (i % 64);
+            memset(words, 0xAA, sizeof words);
+            brw_fsst_shift_and_mask_block(&sa, &t, data, off, NROWS, sel, &heap, words);
+            for (size_t i = 0; i < NROWS; i++) {
+                if (!((sel[i / 64] >> (i % 64)) & 1)) continue;
+                bool want = oracle_contains(dec[i], dlen[i], pat_buf, m);
+                bool got = (words[i / 64] >> (i % 64)) & 1;
+                CHECK(got == want, "shift_and_mask_block sel m=%zu var=%d row=%zu", m, variant, i);
+            }
+            memset(words, 0xAA, sizeof words);
+            brw_fsst_shift_and_mask_sparse(&sa, &t, data, off, NROWS, sel, &heap, words);
+            for (size_t i = 0; i < NROWS; i++) {
+                if (!((sel[i / 64] >> (i % 64)) & 1)) continue;
+                bool want = oracle_contains(dec[i], dlen[i], pat_buf, m);
+                bool got = (words[i / 64] >> (i % 64)) & 1;
+                CHECK(got == want, "shift_and_mask_sparse m=%zu var=%d row=%zu", m, variant, i);
+            }
+        }
+    }
+
+    /* Extra specific sentinel test: escape byte followed by whole[3] ("google.c") with m = 6 ("google"). */
+    {
+        brw_fsst_shift_and sa;
+        brw_fsst_shift_and_build(&t, (const uint8_t *)"google", 6, &sa);
+        CHECK(sa.use_sentinel == 1 && sa.whole[3] == 1, "expected sentinel mode and whole[3]=1");
+        CHECK(brw_fsst_shift_and_match_one(&sa, &t, R5, R5 + sizeof R5, &heap) == true, "escape before whole[c] failed");
+        CHECK(brw_fsst_shift_and_match_one(&sa, &t, R1, R1 + sizeof R1, &heap) == true, "goo+gle/ failed");
+        CHECK(brw_fsst_shift_and_match_one(&sa, &t, R2, R2 + sizeof R2, &heap) == true, "g+oo+gle/ failed");
+        CHECK(brw_fsst_shift_and_match_one(&sa, &t, R4, R4 + sizeof R4, &heap) == true, "esc+gle/ failed");
+        CHECK(brw_fsst_shift_and_match_one(&sa, &t, R6, R6 + sizeof R6, &heap) == false, "lone trailing 0xFF");
+        CHECK(brw_fsst_shift_and_match_one(&sa, &t, R8, R8 + sizeof R8, &heap) == true, "unused codes around match");
+        /* Test ntrig > 4 path too: single-byte pattern 'o' hits multiple codes or add more below. */
+        brw_fsst_shift_and_build(&t, (const uint8_t *)"a", 1, &sa);
+        CHECK(sa.m == 1 && sa.use_sentinel == 0, "m==1");
+        for (size_t i = 0; i < NROWS; i++) {
+            CHECK(brw_fsst_shift_and_match_one(&sa, &t, data + off[i], data + off[i + 1], NULL) == oracle_contains(dec[i], dlen[i], (const uint8_t *)"a", 1),
+                  "m==1 row %zu", i);
+        }
+    }
+
+    /* PREFIX tests: 1B, exact symbol, cross-symbol, escape inside prefix, unused code, longer than string, 0x00/0xFF. */
+    static const char *const PREFIXES[] = {
+        "h", "http://", "https://", "http://www.", "http://www.google.c", "http://www.google.com/long",
+        "g", "goo", "google/", "google.c", "aaa", "abab", "abababc", "0123456789abcdef",
+    };
+    for (size_t pi = 0; pi < sizeof PREFIXES / sizeof PREFIXES[0]; pi++) {
+        const uint8_t *pat = (const uint8_t *)PREFIXES[pi];
+        size_t plen = strlen(PREFIXES[pi]);
+        brw_fsst_prefix px;
+        brw_fsst_prefix_build(&t, pat, plen, &px);
+        for (size_t i = 0; i < NROWS; i++) {
+            bool want = oracle_prefix(dec[i], dlen[i], pat, plen);
+            bool got = brw_fsst_prefix_match_one(&px, &t, data + off[i], data + off[i + 1]);
+            CHECK(got == want, "prefix '%s' row %zu: got %d want %d", PREFIXES[pi], i, got, want);
+        }
+        brw_fsst_prefix_mask_block(&px, &t, data, off, NROWS, NULL, words);
+        for (size_t i = 0; i < NROWS; i++) {
+            CHECK(((words[i / 64] >> (i % 64)) & 1) == oracle_prefix(dec[i], dlen[i], pat, plen), "prefix mask '%s' row %zu", PREFIXES[pi], i);
+        }
+        memset(sel, 0, sizeof sel);
+        for (size_t i = 0; i < NROWS; i += 5) sel[i / 64] |= UINT64_C(1) << (i % 64);
+        brw_fsst_prefix_mask_block(&px, &t, data, off, NROWS, sel, words);
+        for (size_t i = 0; i < NROWS; i += 5) {
+            CHECK(((words[i / 64] >> (i % 64)) & 1) == oracle_prefix(dec[i], dlen[i], pat, plen), "prefix sel '%s' row %zu", PREFIXES[pi], i);
+        }
+    }
+    /* Prefix with 0x00 and 0xFF */
+    {
+        static const uint8_t BP[] = { 0x00, 0xFF, 0x00, 0xFF };
+        brw_fsst_prefix px;
+        brw_fsst_prefix_build(&t, BP, sizeof BP, &px);
+        for (size_t i = 0; i < NROWS; i++) {
+            CHECK(brw_fsst_prefix_match_one(&px, &t, data + off[i], data + off[i + 1]) == oracle_prefix(dec[i], dlen[i], BP, sizeof BP),
+                  "binary prefix row %zu", i);
+        }
+    }
+
+    /* Clean up */
+    brw_heap_free(&heap);
+    free(data);
+    for (size_t i = 0; i < NROWS; i++) { free(enc[i]); free(dec[i]); }
+}
+
+static void test_like_and_dfa(void)
+{
+    static const char *const PATS[] = {
+        "", "%", "%%", "%%%", "abc", "abc%", "%abc", "%abc%", "%%abc%%",
+        "%a%b%", "%a%b%c%", "a%b", "%aba", "_", "__", "___", "a_b", "_%", "%_",
+        "a_b%c_d", "%a_b%", "h%://%.c_m", "____", "\xc3\xa9_x", "%\xf0\x9f\x98\x80%",
+        /* > Q_MAX = 64 states (both KMP %-only and _ NFA subset construction) */
+        "%abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ01234567890",
+        "%a______b",
+        "a_______b",
+        "%a________________b",
+    };
+    static const char *const SAMPLES[] = {
+        "", "a", "ab", "aba", "ababa", "abab", "abc", "abcd", "xabcy", "axb", "aXb", "a\x01""b",
+        "a\xc3\xa9""b", "a\xe2\x82\xac""b", "a\xf0\x9f\x98\x80""b",
+        "\xc3\xa9\xc3\xa9x", "\xf0\x9f\x98\x80", "xx\xf0\x9f\x98\x80yy",
+        "http://example.com", "https://foo.cim", "a1b2c3d", "a123456b", "a1234567b",
+        "zzzz", "zzz", "zzzzz",
+        /* Invalid UTF-8 sequences */
+        "a\x80""b", "a\xc0\xaf""b", "a\xc1\xbf""b", "a\xe0\x9f\xbf""b",
+        "a\xed\xa0\x80""b", "a\xed\xbf\xbf""b", "a\xf0\x8f\xbf\xbf""b", "a\xf4\x90\x80\x80""b",
+        "a\xf5\x80\x80\x80""b", "a\xc3""b", "a\xe2\x82""b", "a\xf0\x9f\x98""b",
+        "a\xff""b",
+        /* Long match for > Q_MAX KMP */
+        "xxxabcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ01234567890",
+        "xxxabcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ01234567891",
+    };
+
+    /* Build an FSST table over valid & invalid UTF-8 symbols + unused codes. */
+    brw_fsst t;
+    memset(&t, 0, sizeof t);
+    fsst_put_sym(&t, 0, "a", 1);
+    fsst_put_sym(&t, 1, "b", 1);
+    fsst_put_sym(&t, 2, "ab", 2);
+    fsst_put_sym(&t, 3, "aba", 3);
+    fsst_put_sym(&t, 4, "http://", 7);
+    fsst_put_sym(&t, 5, "\xc3\xa9", 2);         /* valid 2-byte UTF-8 */
+    fsst_put_sym(&t, 6, "\xe2\x82\xac", 3);     /* valid 3-byte UTF-8 */
+    fsst_put_sym(&t, 7, "\xf0\x9f\x98\x80", 4); /* valid 4-byte UTF-8 */
+    fsst_put_sym(&t, 8, "\xed\xa0\x80", 3);     /* surrogate (invalid UTF-8) */
+    fsst_put_sym(&t, 9, "\xf4\x90\x80\x80", 4); /* > U+10FFFF (invalid UTF-8) */
+    fsst_put_sym(&t, 10, ".com", 4);
+    fsst_put_sym(&t, 11, "xyz", 3);
+    fsst_put_sym(&t, 12, "abc", 3);
+    fsst_put_sym(&t, 13, "zzzz", 4);
+    fsst_put_sym(&t, 14, "\xc3", 1);            /* split 2-byte UTF-8 lead */
+    fsst_put_sym(&t, 15, "\xa9", 1);            /* split 2-byte UTF-8 cont */
+    /* Codes 16..254 unused */
+
+    /* Encode samples with FSST (exact-size buffer). */
+    const size_t nsamples = sizeof SAMPLES / sizeof SAMPLES[0];
+    uint8_t *packed = xmalloc(nsamples * 64 + 1);
+    uint64_t off[sizeof SAMPLES / sizeof SAMPLES[0] + 1];
+    off[0] = 0;
+    for (size_t i = 0; i < nsamples; i++) {
+        size_t slen = strlen(SAMPLES[i]);
+        size_t k = brw_fsst_encode_one(&t, (const uint8_t *)SAMPLES[i], slen, packed + off[i]);
+        off[i + 1] = off[i] + k;
+    }
+    /* Append a lone trailing 0xFF sample and an unused-code sample. */
+    uint8_t extra_buf[32];
+    uint64_t extra_off[3] = { 0, 1, 5 };
+    extra_buf[0] = FSST_ESC;
+    extra_buf[1] = 200; extra_buf[2] = 0; extra_buf[3] = 201; extra_buf[4] = 1; /* unused + "ab" */
+
+    bool saw_fallback = false, saw_dfa = false;
+    for (int utf8 = 0; utf8 < 2; utf8++) {
+        bool is_utf8 = utf8 != 0;
+        for (size_t pi = 0; pi < sizeof PATS / sizeof PATS[0]; pi++) {
+            const uint8_t *pat = (const uint8_t *)PATS[pi];
+            size_t plen = strlen(PATS[pi]);
+            brw_arena a = { NULL };
+            brw_like_plan plan;
+            CHECK(brw_like_compile(pat, plen, is_utf8, &plan, &a) == 0, "like_compile '%s'", PATS[pi]);
+            if (plan.kind == BRW_LIKE_FALLBACK) saw_fallback = true;
+            if (plan.kind == BRW_LIKE_DFA) saw_dfa = true;
+            CHECK(plan.kind != BRW_LIKE_DFA || (plan.nstates >= 1 && plan.nstates <= BRW_LIKE_Q_MAX), "bad nstates %u for '%s'", plan.nstates, PATS[pi]);
+
+            for (size_t si = 0; si < nsamples; si++) {
+                const uint8_t *s = (const uint8_t *)SAMPLES[si];
+                size_t slen = strlen(SAMPLES[si]);
+                bool want = oracle_like(pat, plen, is_utf8, s, slen);
+                CHECK(brw_like_match(pat, plen, is_utf8, s, slen) == want, "brw_like_match utf8=%d pat='%s' s='%s'", utf8, PATS[pi], SAMPLES[si]);
+                CHECK(brw_like_plan_match(&plan, s, slen) == want, "brw_like_plan_match utf8=%d pat='%s' s='%s'", utf8, PATS[pi], SAMPLES[si]);
+            }
+            if (plan.kind == BRW_LIKE_DFA) {
+                brw_fsst_dfa dfa;
+                brw_fsst_dfa_build(&plan, &t, &dfa);
+                uint64_t words[brw_words(sizeof SAMPLES / sizeof SAMPLES[0])];
+                brw_fsst_dfa_mask_block(&dfa, packed, off, nsamples, NULL, words);
+                for (size_t si = 0; si < nsamples; si++) {
+                    bool want = oracle_like(pat, plen, is_utf8, (const uint8_t *)SAMPLES[si], strlen(SAMPLES[si]));
+                    bool got = brw_fsst_dfa_match_one(&dfa, packed + off[si], packed + off[si + 1]);
+                    CHECK(got == want, "dfa_match_one utf8=%d pat='%s' s=%zu: got %d want %d", utf8, PATS[pi], si, got, want);
+                    CHECK(((words[si / 64] >> (si % 64)) & 1) == want, "dfa_mask_block utf8=%d pat='%s' s=%zu", utf8, PATS[pi], si);
+                }
+                /* Sparse sel */
+                uint64_t sel[brw_words(sizeof SAMPLES / sizeof SAMPLES[0])];
+                memset(sel, 0, sizeof sel);
+                for (size_t si = 0; si < nsamples; si += 3) sel[si / 64] |= UINT64_C(1) << (si % 64);
+                brw_fsst_dfa_mask_sparse(&dfa, packed, off, nsamples, sel, words);
+                for (size_t si = 0; si < nsamples; si += 3) {
+                    bool want = oracle_like(pat, plen, is_utf8, (const uint8_t *)SAMPLES[si], strlen(SAMPLES[si]));
+                    CHECK(((words[si / 64] >> (si % 64)) & 1) == want, "dfa_mask_sparse utf8=%d pat='%s' s=%zu", utf8, PATS[pi], si);
+                }
+                /* Lone trailing 0xFF and unused codes */
+                CHECK(brw_fsst_dfa_match_one(&dfa, extra_buf, extra_buf + extra_off[1]) == oracle_like(pat, plen, is_utf8, (const uint8_t *)"", 0),
+                      "dfa lone 0xFF pat='%s'", PATS[pi]);
+                CHECK(brw_fsst_dfa_match_one(&dfa, extra_buf + extra_off[1], extra_buf + extra_off[2]) == oracle_like(pat, plen, is_utf8, (const uint8_t *)"ab", 2),
+                      "dfa unused codes pat='%s'", PATS[pi]);
+            }
+            brw_arena_free(&a);
+        }
+    }
+    CHECK(saw_dfa && saw_fallback, "expected both DFA and FALLBACK plans (dfa=%d fallback=%d)", saw_dfa, saw_fallback);
+
+    /* Randomized fuzz of LIKE against oracle_like (both UTF-8 and binary). */
+    for (int round = 0; round < 300; round++) {
+        bool is_utf8 = round % 2 == 0;
+        uint8_t pat[24];
+        size_t plen = below(12);
+        for (size_t i = 0; i < plen; i++) {
+            size_t k = below(8);
+            if (k < 2) pat[i] = '%';
+            else if (k < 4) pat[i] = '_';
+            else if (k < 6) pat[i] = (uint8_t)('a' + below(3));
+            else pat[i] = (uint8_t)(below(2) ? 'a' + below(3) : 0xC3);
+        }
+        brw_arena a = { NULL };
+        brw_like_plan plan;
+        CHECK(brw_like_compile(pat, plen, is_utf8, &plan, &a) == 0, "fuzz like_compile");
+        brw_fsst_dfa dfa;
+        if (plan.kind == BRW_LIKE_DFA) brw_fsst_dfa_build(&plan, &t, &dfa);
+        for (int sround = 0; sround < 20; sround++) {
+            uint8_t s[32];
+            size_t slen = 0;
+            size_t pieces = below(10);
+            for (size_t i = 0; i < pieces && slen + 4 <= sizeof s; i++) {
+                size_t k = below(8);
+                if (k < 4) s[slen++] = (uint8_t)('a' + below(3));
+                else if (k == 4) { s[slen++] = 0xC3; s[slen++] = 0xA9; }
+                else if (k == 5) { s[slen++] = 0xE2; s[slen++] = 0x82; s[slen++] = 0xAC; }
+                else if (k == 6) { s[slen++] = 0xF0; s[slen++] = 0x9F; s[slen++] = 0x98; s[slen++] = 0x80; }
+                else s[slen++] = (uint8_t)(0x80 + below(0x80)); /* possibly invalid UTF-8 */
+            }
+            bool want = oracle_like(pat, plen, is_utf8, s, slen);
+            CHECK(brw_like_match(pat, plen, is_utf8, s, slen) == want, "fuzz brw_like_match r=%d sr=%d", round, sround);
+            CHECK(brw_like_plan_match(&plan, s, slen) == want, "fuzz brw_like_plan_match r=%d sr=%d", round, sround);
+            if (plan.kind == BRW_LIKE_DFA) {
+                uint8_t enc[64];
+                size_t elen = brw_fsst_encode_one(&t, s, slen, enc);
+                CHECK(brw_fsst_dfa_match_one(&dfa, enc, enc + elen) == want, "fuzz dfa r=%d sr=%d utf8=%d", round, sround, is_utf8);
+            }
+        }
+        brw_arena_free(&a);
+    }
+
+    /* End-to-end brw_str_mask parity: no_fsst_search = 0 vs no_fsst_search = 1 across encodings & LIKE/CONTAINS/PREFIX. */
+    column c = make_column("url", 5000);
+    brw_buf raw_buf;
+    brw_arena nd_a = { NULL };
+    const size_t ENCS[] = { 4, 6, 8, 10 }; /* raw, fsst, zstd, dict */
+    static const char *const E2E_PATS[] = {
+        "%", "%%", "http://%", "%example%", "%example%catalog%", "http://%example%.com%",
+        "http://www.example.com/________%", "http://_%", "no_such_pattern_%", "%abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789%",
+    };
+    for (size_t ei = 0; ei < sizeof ENCS / sizeof ENCS[0]; ei++) {
+        size_t f = ENCS[ei];
+        size_t len;
+        uint8_t *file = encode(&c, f, &len);
+        const brw_node *nd = brw_node_open(file, len, &nd_a);
+        CHECK(nd != NULL, "e2e open %s", FORCED[f].name);
+        size_t nb = brw_blocks(c.n);
+        uint64_t *w_fast = xmalloc(brw_words(c.n) * 8);
+        uint64_t *w_slow = xmalloc(brw_words(c.n) * 8);
+        uint64_t *sel = xmalloc(brw_words(c.n) * 8);
+        make_sel(sel, c.n);
+        for (size_t pi = 0; pi < sizeof E2E_PATS / sizeof E2E_PATS[0]; pi++) {
+            brw_sv pat_sv = brw_sv_make((const uint8_t *)E2E_PATS[pi], strlen(E2E_PATS[pi]));
+            for (int op_i = 0; op_i < 2; op_i++) {
+                uint8_t op = op_i == 0 ? BRW_OP_LIKE : BRW_OP_NOT_LIKE;
+                for (int inv = 0; inv < 2; inv++) {
+                    brw_cpred p0 = { .dom = BRW_DOM_STR, .kind = BRW_P_STR, .op1 = op, .invert = (uint8_t)inv, .is_utf8 = 1, .no_fsst_search = 0, .str = &pat_sv };
+                    brw_cpred p1 = p0;
+                    p1.no_fsst_search = 1;
+                    for (int use_sel = 0; use_sel < 2; use_sel++) {
+                        const uint64_t *s = use_sel ? sel : NULL;
+                        memset(w_fast, 0x55, brw_words(c.n) * 8);
+                        memset(w_slow, 0xAA, brw_words(c.n) * 8);
+                        brw_parallel(4, 1, mask_task, &(mask_job){ nd, &p0, s, w_fast });
+                        brw_str_mask(nd, &p1, 0, nb, s, w_slow);
+                        for (size_t i = 0; i < c.n; i++) {
+                            if (s && !((s[i / 64] >> (i % 64)) & 1)) continue;
+                            bool bf = (w_fast[i / 64] >> (i % 64)) & 1;
+                            bool bs = (w_slow[i / 64] >> (i % 64)) & 1;
+                            bool want = oracle_like((const uint8_t *)E2E_PATS[pi], strlen(E2E_PATS[pi]), true, brw_sv_data(&c.v[i]), c.v[i].len);
+                            if (op == BRW_OP_NOT_LIKE) want = !want;
+                            if (inv) want = !want;
+                            CHECK(bf == want && bs == want, "e2e %s pat='%s' op=%d inv=%d sel=%d row=%zu: fast=%d slow=%d want=%d",
+                                  FORCED[f].name, E2E_PATS[pi], op, inv, use_sel, i, bf, bs, want);
+                        }
+                    }
+                }
+            }
+        }
+        /* Also compare CONTAINS/PREFIX with no_fsst_search=0 vs 1 including empty needle. */
+        static const char *const CP_PATS[] = { "", "g", "http://", "example.com", "catalog/item-" };
+        for (size_t pi = 0; pi < sizeof CP_PATS / sizeof CP_PATS[0]; pi++) {
+            brw_sv pat_sv = brw_sv_make((const uint8_t *)CP_PATS[pi], strlen(CP_PATS[pi]));
+            static const uint8_t OPS[] = { BRW_OP_CONTAINS, BRW_OP_NOT_CONTAINS, BRW_OP_PREFIX };
+            for (size_t oi = 0; oi < 3; oi++) {
+                brw_cpred p0 = { .dom = BRW_DOM_STR, .kind = BRW_P_STR, .op1 = OPS[oi], .is_utf8 = 1, .no_fsst_search = 0, .str = &pat_sv };
+                brw_cpred p1 = p0;
+                p1.no_fsst_search = 1;
+                brw_parallel(4, 1, mask_task, &(mask_job){ nd, &p0, sel, w_fast });
+                brw_str_mask(nd, &p1, 0, nb, sel, w_slow);
+                for (size_t i = 0; i < c.n; i++) {
+                    if (!((sel[i / 64] >> (i % 64)) & 1)) continue;
+                    bool bf = (w_fast[i / 64] >> (i % 64)) & 1;
+                    bool bs = (w_slow[i / 64] >> (i % 64)) & 1;
+                    CHECK(bf == bs, "e2e cp %s op=%d pat='%s' row=%zu: fast=%d slow=%d", FORCED[f].name, OPS[oi], CP_PATS[pi], i, bf, bs);
+                }
+            }
+        }
+        free(w_fast);
+        free(w_slow);
+        free(sel);
+        brw_arena_free(&nd_a);
+        free(file);
+    }
+    (void)raw_buf;
+    column_free(&c);
+    free(packed);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "bench")) {
@@ -1271,6 +1850,8 @@ int main(int argc, char **argv)
     brw_help_ns = 0;
     brw_piece = 2;
     test_fsst();
+    test_fsst_search_contains_prefix_edges();
+    test_like_and_dfa();
     test_front();
     test_overlap(BIT(FSST), 0);
     test_overlap(BIT(FSST), BIT(FRONT));

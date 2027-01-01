@@ -168,14 +168,19 @@ Guard every 16-byte SIMD load with `p + 16 <= end` (where `end = data + off[rows
 
 The scalar Shift-And loop runs only while `M` is active (has a nonzero prefix bit) inside the active row. It exits immediately back to SIMD trigger-skip when `M` drops back to zero, or jumps straight to `off[i + 1]` on a hit. Unselected rows in `sel` are skipped without entering scalar matching.
 
+Two implementation optimizations avoid worst-case slowdowns on high-frequency prefixes:
+
+- **Hoisted NEON constants (`sa_skip_ctx`):** `brw_fsst_shift_and_mask_block()` loads the `vceqq_u8` vectors or four `vqtbl4q_u8` tables once before the row loop instead of reloading them after every trigger.
+- **Rare sub-window prefilter (`alt`):** When `len >= 8` and `ntrig > 4` (for example, `"http://www.googl"` where `"http://"` triggers on nearly every URL), `brw_fsst_shift_and_build()` scans interior offsets `1..min(len - 5, 60)` for a strictly rarer contiguous sub-window and stores its Shift-And tables in `sa->alt` (`use_alt = 1`). Candidate rows matched by `alt` are always verified against the full pattern `full_pat[0..full_len - 1]`.
+
 ## Zero-decompression `BRW_OP_PREFIX` on FSST
 
 For `BRW_OP_PREFIX` with non-empty pattern `pat[0..len - 1]`, build a 256-entry `first_code[256]` lookup table against `brw_fsst *t`:
 
 | Value | Meaning | Condition |
 |---:|---|---|
-| `0` | Reject | `t->len[c] == 0`, or first `min(t->len[c], len)` bytes of `t->sym[c]` differ from `pat` |
-| `1` | Partial match | `t->len[c] < len` and all `t->len[c]` bytes of `t->sym[c]` match `pat[0..t->len[c]-1]` |
+| `0` | Reject | `t->len[c] > 0` and first `min(t->len[c], len)` bytes of `t->sym[c]` differ from `pat` |
+| `1` | Partial match / no-op | `t->len[c] == 0` (unused or corrupt code; advances `p += 1` with `pos = 0`), or `t->len[c] < len` and all `t->len[c]` bytes of `t->sym[c]` match `pat[0..t->len[c]-1]` |
 | `2` | Immediate full match | `t->len[c] >= len` and the first `len` bytes of `t->sym[c]` match `pat` |
 | `3` | Escape | `c == FSST_ESC` |
 
@@ -189,6 +194,8 @@ For each selected row `i` with bytes `[p, stop)`:
    - `3`: handle `FSST_ESC` (if `p + 1 >= stop`, reject; otherwise compare `p[1]` against `pat[0]` and continue walking if `len > 1`).
 
 Example: for `PREFIX "https://"`, if symbol `42` is `"https://"` (or `"https://w"`), `first_code[42] == 2`, so every matching row resolves with one array load and zero decompression.
+
+In `brw_fsst_prefix_mask_block()`, the block scan writes one byte per row into `uint8_t hit[BRW_BLOCK]` and packs the result with `bm_pack()`, avoiding loop-carried read-modify-write on `words`. Follow-up symbol comparisons in `prefix_walk_after_first()` use masked `uint64_t` word comparisons (`load64` / `load_upto8`) instead of `memcmp`.
 
 ## Symbol-striding DFA over FSST (`BRW_OP_LIKE` / `BRW_OP_NOT_LIKE`)
 
@@ -279,6 +286,21 @@ The kernel implementation (`src/fsst_search.c`) exposes the following self-conta
 /* ---- Shift-And (Shift-Or dual) for CONTAINS / NOT_CONTAINS on FSST ---- */
 
 typedef struct {
+    _Alignas(64) uint8_t trigger[256];
+    uint64_t A[256];
+    uint64_t C[256];
+    uint64_t H[256];
+    uint64_t B[256];
+    uint8_t L[256];
+    uint8_t whole[256];
+    uint8_t trig_codes[4];
+    uint16_t ntrig;
+    uint8_t m;
+    uint8_t use_sentinel;
+    uint64_t hit_bit;
+} brw_fsst_sa_core;
+
+typedef struct {
     _Alignas(64) uint8_t trigger[256]; /* 0xFF iff c == FSST_ESC || whole[c] || C_prefix[c] != 0 */
     uint64_t A[256];                   /* per-symbol propagation mask */
     uint64_t C[256];                   /* per-symbol injection mask (with sentinel bit if use_sentinel) */
@@ -295,6 +317,8 @@ typedef struct {
     uint64_t hit_bit;                  /* UINT64_C(1) << (m - 1) */
     const uint8_t *full_pat;           /* borrowed pointer to full pattern when is_prefix_filter */
     size_t full_len;                   /* full pattern length in bytes */
+    uint8_t use_alt;                   /* 1 iff a rarer sub-window prefilter in `alt` is active */
+    brw_fsst_sa_core alt;              /* rarer contiguous sub-window (always requires full verify) */
 } brw_fsst_shift_and;
 
 void brw_fsst_shift_and_build(const brw_fsst *t, const uint8_t *pat, size_t len, brw_fsst_shift_and *out);
@@ -421,3 +445,70 @@ Run under both `-O3` (`make test-c`) and ASan/UBSan (`make asan`):
 2. **`bench/text.py` and `bench/queries.py`** (`cb20`, `cb21`, `adv7`, `adv9`) to verify no regressions on dictionary or zstd text columns.
 3. **`bench/ablation.py switches`** with the new `"fsst_search"` switch.
 4. **Microbenchmark** over non-dictionary FSST columns across `m = 1, 2, 3, 6, 16, 64, 100` for `CONTAINS`, `PREFIX`, and multi-wildcard `LIKE` (both `%`-only and with `_`), reporting ms and GB/s of uncompressed input scanned.
+
+## Measured results
+
+Measured on `hits.text-fast.brw` (`URL` = 175.04 MB uncompressed, best of 7 rounds, Apple Silicon / aarch64 NEON).
+
+### ClickBench queries (`fsst_search=True` vs `False`)
+
+| Query | Order | Threads | On (ms) | Off (ms) | Speedup |
+|---|---|---:|---:|---:|---:|
+| Q20 | stored | 1 | 10.46 | 16.63 | 1.59x |
+| Q20 | stored | 8 | 2.57 | 3.88 | 1.51x |
+| Q20 | shuffled | 1 | 39.62 | 71.50 | 1.80x |
+| Q20 | shuffled | 8 | 6.35 | 12.36 | 1.95x |
+| Q21 | stored | 1 | 4.75 | 5.26 | 1.11x |
+| Q21 | stored | 8 | 1.37 | 1.44 | 1.05x |
+| Q21 | shuffled | 1 | 10.91 | 19.63 | 1.80x |
+| Q21 | shuffled | 8 | 2.47 | 4.21 | 1.70x |
+| Q22 | stored | 1 | 3.76 | 3.70 | 0.98x |
+| Q22 | stored | 8 | 1.74 | 1.64 | 0.94x |
+| Q22 | shuffled | 1 | 5.10 | 4.96 | 0.97x |
+| Q22 | shuffled | 8 | 1.74 | 1.54 | 0.88x |
+| `adv7` | stored | 1 | 11.62 | 17.47 | 1.50x |
+| `adv7` | stored | 8 | 2.59 | 4.14 | 1.60x |
+| `adv7` | shuffled | 1 | 3.79 | 3.82 | 1.01x |
+| `adv7` | shuffled | 8 | 1.45 | 1.49 | 1.02x |
+
+In Q22 and shuffled `adv7`, `Title` and `OriginalURL` are dictionary-encoded, so FSST search does not run there; the small differences around 1.5 ms are measurement noise.
+
+With `fsst_search=True`:
+
+- Q23 (`bw.sql`): stored 3.33 ms (1T) / 3.42 ms (8T); shuffled 15.18 ms (1T) / 7.82 ms (8T).
+- `adv9` (`scan`): stored 41.10 ms (1T) / 9.82 ms (8T); shuffled 70.91 ms (1T) / 15.30 ms (8T).
+
+### `URL` FSST microbenchmark (shuffled, pure FSST, 1 thread)
+
+| Kind | Pattern | Hits | On (ms) | Off (ms) | On (GB/s) | Off (GB/s) | Speedup |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `CONTAINS` | `g` | 1,222,341 | 40.15 | 100.60 | 4.36 | 1.74 | 2.51x |
+| `CONTAINS` | `go` | 348,604 | 46.15 | 81.37 | 3.79 | 2.15 | 1.76x |
+| `CONTAINS` | `goo` | 10,017 | 39.42 | 69.41 | 4.44 | 2.52 | 1.76x |
+| `CONTAINS` | `google` | 232 | 39.95 | 72.11 | 4.38 | 2.43 | 1.80x |
+| `CONTAINS` | `http://www.googl` | 0 | 38.99 | 70.72 | 4.49 | 2.48 | 1.81x |
+| `CONTAINS` | `len=64` | 0 | 36.11 | 67.01 | 4.85 | 2.61 | 1.86x |
+| `CONTAINS` | `len=100` | 0 | 36.85 | 73.09 | 4.75 | 2.39 | 1.98x |
+| `PREFIX` | `http://` | 1,397,617 | 9.28 | 11.90 | 18.86 | 14.70 | 1.28x |
+| `PREFIX` | `https://` | 481,935 | 9.81 | 12.00 | 17.85 | 14.59 | 1.22x |
+| `PREFIX` | `http://www.` | 0 | 13.64 | 15.23 | 12.83 | 11.49 | 1.12x |
+| `LIKE` | `%google%` | 232 | 39.46 | 71.96 | 4.44 | 2.43 | 1.82x |
+| `LIKE` | `%http%google%` | 232 | 198.15 | 434.80 | 0.88 | 0.40 | 2.19x |
+| `LIKE` | `http://%google%` | 191 | 149.61 | 341.40 | 1.17 | 0.51 | 2.28x |
+| `LIKE` | `%.html` | 18,363 | 198.76 | 433.78 | 0.88 | 0.40 | 2.18x |
+
+Before hoisting the NEON lookup tables and adding the rare sub-window prefilter (`alt`), common-prefix `CONTAINS` (`m = 16, 64, 100`) ran at 111–112 ms (0.58x–0.63x); after tuning, all three run at 36–39 ms (1.81x–1.98x). Before switching `PREFIX` to word comparisons and `bm_pack()`, `PREFIX` ran at 13.2–20.5 ms (0.72x–0.87x); after tuning, it runs at 9.3–13.6 ms (1.12x–1.28x).
+
+### Ablation and comparison against DuckDB
+
+- `bench/ablation.py switches` (1 thread): `cb20` 1.6x (10.43 ms), `cb21` 1.3x (4.66 ms), `adv7` 1.5x (11.80 ms).
+- `bench/text.py queries` (new handle, `DuckDB / fast`):
+  - 1 thread: `cb20` 2.71x (39.06 vs 106.00 ms), `cb21` 2.56x (33.83 vs 86.58 ms), `adv7` 2.28x (24.10 vs 55.07 ms).
+  - 8 threads: `cb20` 2.96x (7.89 vs 23.37 ms), `cb21` 2.57x (7.10 vs 18.24 ms), `adv7` 3.16x (5.92 vs 18.71 ms).
+
+### Test verification
+
+- `make -j4 test-c`: all 7 C test suites passed.
+- `make -j4 asan`: all 7 C test suites passed under ASan/UBSan.
+- `build/tests/test_str 2000 2`: passed (`151458 of 442000 corrupt nodes opened`).
+- `make test-py`: 842 passed, 1 skipped (including 37/37 in `tests/py/test_fsst_search.py` and 86/86 in `tests/py/test_clickbench.py`).

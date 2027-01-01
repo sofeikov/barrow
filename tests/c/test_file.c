@@ -1249,7 +1249,7 @@ static void test_compile(void)
     REFUSED("'i'", .col = 0, .op = BRW_OP_EQ, .nvals = 0, .i64 = i);
     REFUSED("'i'", .col = 0, .op = BRW_OP_BETWEEN, .nvals = 1, .i64 = i);
     REFUSED("'i'", .col = 0, .op = BRW_OP_IN, .nvals = -1, .i64 = i);
-    REFUSED("unknown", .col = 0, .op = 16, .nvals = 1, .i64 = i);
+    REFUSED("unknown", .col = 0, .op = 18, .nvals = 1, .i64 = i);
     REFUSED("bytes", .col = 4, .op = BRW_OP_EQ, .nvals = 1, .str = &broken);
     brw_arena_free(&a);
     brw_close(f);

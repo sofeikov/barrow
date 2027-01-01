@@ -6,6 +6,7 @@
  */
 #include "frames.h"
 #include "fsst.h"
+#include "fsst_search.h"
 
 #include <stdio.h>
 #if defined(__aarch64__)
@@ -532,15 +533,18 @@ void brw_str_ahead_of(const brw_node *nd, const uint32_t *idx, size_t m)
 /* A predicate in fewer forms: GT, GE, NE and NOT_CONTAINS are the others with `neg`. */
 #define OP_ALL (-1)
 typedef struct {
-    int op;               /* OP_ALL or BRW_OP_LT, LE, EQ, BETWEEN, IN, PREFIX, CONTAINS */
+    int op;               /* OP_ALL or BRW_OP_LT, LE, EQ, BETWEEN, IN, PREFIX, CONTAINS, LIKE */
     bool neg;
+    bool is_utf8;
+    bool no_fsst_search;
     const brw_sv *str;
     size_t nstr;          /* sorted, for IN */
+    const brw_like_plan *like;
 } test;
 
 static test simplify(const brw_cpred *p)
 {
-    test t = { OP_ALL, p->invert, p->str, p->nset };
+    test t = { OP_ALL, p->invert, p->is_utf8 != 0, p->no_fsst_search != 0, p->str, p->nset, NULL };
     if (p->kind == BRW_P_ALL) return t;
     if (p->kind == BRW_P_SET) {
         if (p->nset == 0) t.neg = !t.neg;
@@ -554,6 +558,7 @@ static test simplify(const brw_cpred *p)
     case BRW_OP_GE: t.op = BRW_OP_LT; t.neg = !t.neg; break;
     case BRW_OP_NE: t.op = BRW_OP_EQ; t.neg = !t.neg; break;
     case BRW_OP_NOT_CONTAINS: t.op = BRW_OP_CONTAINS; t.neg = !t.neg; break;
+    case BRW_OP_NOT_LIKE: t.op = BRW_OP_LIKE; t.neg = !t.neg; break;
     default: break;
     }
     if ((t.op == BRW_OP_CONTAINS || t.op == BRW_OP_PREFIX) && p->str[0].len == 0) t.op = OP_ALL;
@@ -657,6 +662,13 @@ static void test_views(const test *t, const brw_sv *v, size_t n, uint64_t *words
         EACH(find(&y, brw_sv_data(&v[i]), brw_sv_data(&v[i]) + v[i].len) != NULL);
         break;
     }
+    case BRW_OP_LIKE:
+        if (t->like) {
+            EACH(brw_like_plan_match(t->like, brw_sv_data(&v[i]), v[i].len));
+        } else {
+            EACH(brw_like_match(brw_sv_data(x), x->len, t->is_utf8, brw_sv_data(&v[i]), v[i].len));
+        }
+        break;
     }
 #undef EACH
     if (t->neg) flip(words, n);
@@ -859,13 +871,50 @@ static void mask_all(uint32_t n, size_t b0, size_t nb, const uint64_t *sel, bool
     }
 }
 
+/* Per-chunk FSST search plan, built once in mask_text() and shared read-only across threads. */
+enum { FSST_NONE = 0, FSST_SHIFT_AND = 1, FSST_PREFIX = 2, FSST_DFA = 3 };
+typedef struct {
+    int kind;
+    union {
+        brw_fsst_shift_and sa;
+        brw_fsst_prefix px;
+        brw_fsst_dfa dfa;
+    } u;
+} fsst_plan;
+
+static const fsst_plan *build_fsst_plan(const brw_node *nd, const test *t, brw_heap *heap)
+{
+    if (nd->enc != BRW_ENC_FSST || t->no_fsst_search) return NULL;
+    const brw_fsst *tab = nd->u.str.table;
+    if (t->op == BRW_OP_CONTAINS) {
+        fsst_plan *fp = need(brw_alloc(&heap->arena, sizeof *fp));
+        fp->kind = FSST_SHIFT_AND;
+        brw_fsst_shift_and_build(tab, brw_sv_data(t->str), t->str[0].len, &fp->u.sa);
+        return fp;
+    }
+    if (t->op == BRW_OP_PREFIX) {
+        fsst_plan *fp = need(brw_alloc(&heap->arena, sizeof *fp));
+        fp->kind = FSST_PREFIX;
+        brw_fsst_prefix_build(tab, brw_sv_data(t->str), t->str[0].len, &fp->u.px);
+        return fp;
+    }
+    if (t->op == BRW_OP_LIKE && t->like && t->like->kind == BRW_LIKE_DFA) {
+        fsst_plan *fp = need(brw_alloc(&heap->arena, sizeof *fp));
+        fp->kind = FSST_DFA;
+        brw_fsst_dfa_build(t->like, tab, &fp->u.dfa);
+        return fp;
+    }
+    return NULL;
+}
+
 /* `keys` are those of make_keys for EQ and IN, and NULL for the other tests. */
-static void mask_blocks(const brw_node *nd, const test *t, const key *keys, size_t b0, size_t nb, const uint64_t *sel, uint64_t *words)
+static void mask_blocks(const brw_node *nd, const test *t, const key *keys, const fsst_plan *fp, size_t b0, size_t nb, const uint64_t *sel, uint64_t *words)
 {
     brw_heap heap = { .cur = NULL };
     needle x = { NULL, 0 };
     size_t limit = SIZE_MAX;         /* how much of each string decides the test */
     if (t->op == BRW_OP_CONTAINS) x = (needle){ brw_sv_data(t->str), t->str[0].len };
+    else if (t->op == BRW_OP_LIKE) limit = SIZE_MAX;
     else if (!keys) limit = (size_t)brw_max(t->str[0].len, t->str[t->nstr - 1].len) + 1;
 
     uint8_t *text = NULL;            /* a decompressed block; reused, and grown when needed */
@@ -874,6 +923,22 @@ static void mask_blocks(const brw_node *nd, const test *t, const key *keys, size
         size_t rows = brw_block_len(nd->n, b), wanted = sel ? bm_count(sel, rows) : rows;
         if (wanted == 0) {
             memset(words, 0, brw_words(rows) * 8);
+            continue;
+        }
+        if (fp) {
+            uint64_t off[BRW_BLOCK + 1];
+            block_offsets(nd, b, off);
+            bool sparse = wanted <= FEW_ROWS && wanted < rows;
+            if (fp->kind == FSST_SHIFT_AND) {
+                if (sparse) brw_fsst_shift_and_mask_sparse(&fp->u.sa, nd->u.str.table, nd->u.str.data, off, rows, sel, &heap, words);
+                else brw_fsst_shift_and_mask_block(&fp->u.sa, nd->u.str.table, nd->u.str.data, off, rows, sel, &heap, words);
+            } else if (fp->kind == FSST_PREFIX) {
+                brw_fsst_prefix_mask_block(&fp->u.px, nd->u.str.table, nd->u.str.data, off, rows, sel, words);
+            } else {
+                if (sparse) brw_fsst_dfa_mask_sparse(&fp->u.dfa, nd->u.str.data, off, rows, sel, words);
+                else brw_fsst_dfa_mask_block(&fp->u.dfa, nd->u.str.data, off, rows, sel, words);
+            }
+            if (t->neg) flip(words, rows);
             continue;
         }
         if (!keys && wanted <= FEW_ROWS && wanted < rows) {
@@ -914,6 +979,7 @@ typedef struct {
     const brw_node *nd;
     const test *t;
     const key *keys;
+    const fsst_plan *fp;
     size_t b0, nb;
     const uint64_t *sel;
     uint64_t *words;
@@ -923,14 +989,16 @@ static void mask_piece(void *ctx, size_t piece, int worker)
 {
     const text_job *j = ctx;
     size_t at = piece * brw_piece, word = at * BRW_BLOCK_WORDS;
-    mask_blocks(j->nd, j->t, j->keys, j->b0 + at, brw_min(brw_piece, j->nb - at), j->sel ? j->sel + word : NULL, j->words + word);
+    mask_blocks(j->nd, j->t, j->keys, j->fp, j->b0 + at, brw_min(brw_piece, j->nb - at), j->sel ? j->sel + word : NULL, j->words + word);
 }
 
 static void mask_text(const brw_node *nd, const test *t, size_t b0, size_t nb, const uint64_t *sel, uint64_t *words)
 {
     bool equal = t->op == BRW_OP_EQ || t->op == BRW_OP_IN;
     brw_heap heap = { .cur = NULL };
-    text_job j = { nd, t, equal ? make_keys(nd, t, &heap) : NULL, b0, nb, sel, words };
+    const key *keys = equal ? make_keys(nd, t, &heap) : NULL;
+    const fsst_plan *fp = equal ? NULL : build_fsst_plan(nd, t, &heap);
+    text_job j = { nd, t, keys, fp, b0, nb, sel, words };
     if (!equal) brw_str_ahead(nd, b0, nb, sel);
     brw_share_late((nb + brw_piece - 1) / brw_piece, false, mask_piece, &j);
     brw_heap_free(&heap);
@@ -986,8 +1054,8 @@ static void mask_hits(const brw_node *nd, uint8_t *hit, bool neg, size_t b0, siz
     }
 }
 
-/* CONTAINS on few rows of a large dictionary: test only the entries that occur in them. */
-static void contains_in_rows(const brw_node *nd, const test *t, size_t b0, size_t nb, const uint64_t *sel, uint8_t *hit)
+/* CONTAINS or LIKE on few rows of a large dictionary: test only the entries that occur in them. */
+static void match_in_rows(const brw_node *nd, const test *t, size_t b0, size_t nb, const uint64_t *sel, uint8_t *hit)
 {
     enum { UNKNOWN, NO, YES };
     const brw_sv *sv = nd->u.dict.sv;
@@ -1002,7 +1070,14 @@ static void contains_in_rows(const brw_node *nd, const test *t, size_t b0, size_
         for (size_t i = 0; i < rows; i++) {
             const brw_sv *v = &sv[code[i]];
             if (hit[code[i]] != UNKNOWN || (s && !(s[i / 64] >> (i % 64) & 1))) continue;
-            hit[code[i]] = find(&x, brw_sv_data(v), brw_sv_data(v) + v->len) ? YES : NO;
+            bool ok;
+            if (t->op == BRW_OP_LIKE) {
+                ok = t->like ? brw_like_plan_match(t->like, brw_sv_data(v), v->len)
+                             : brw_like_match(brw_sv_data(t->str), t->str[0].len, t->is_utf8, brw_sv_data(v), v->len);
+            } else {
+                ok = find(&x, brw_sv_data(v), brw_sv_data(v) + v->len) != NULL;
+            }
+            hit[code[i]] = ok ? YES : NO;
         }
     }
     for (size_t c = 0; c < nd->u.dict.size; c++) hit[c] = hit[c] == YES;
@@ -1036,7 +1111,7 @@ static void mask_dict(const brw_node *nd, const test *t, size_t b0, size_t nb, c
                 if (lo < size && brw_sv_eq(&nd->u.dict.sv[lo], &x[k])) hit[lo] = 1;
             }
         } else if (nb * BRW_BLOCK * 4 < size) {
-            contains_in_rows(nd, t, b0, nb, sel, hit);
+            match_in_rows(nd, t, b0, nb, sel, hit);
         } else {
             uint64_t bits[BRW_MAX_DICT / 64];
             const brw_node *text = dict_text(nd);
@@ -1056,6 +1131,41 @@ static void mask_dict(const brw_node *nd, const test *t, size_t b0, size_t nb, c
 void brw_str_mask(const brw_node *nd, const brw_cpred *p, size_t b0, size_t nb, const uint64_t *sel, uint64_t *words)
 {
     test t = simplify(p);
+    brw_arena like_arena = { NULL };
+    brw_like_plan like_plan;
+    brw_sv lit;
+    if (t.op == BRW_OP_LIKE) {
+        if (brw_like_compile(brw_sv_data(t.str), t.str[0].len, t.is_utf8, &like_plan, &like_arena)) {
+            fprintf(stderr, "barrow: %s\n", brw_last_error());
+            abort();
+        }
+        switch (like_plan.kind) {
+        case BRW_LIKE_ALL:
+            t.op = OP_ALL;
+            break;
+        case BRW_LIKE_EQ:
+            lit = brw_sv_make(like_plan.lit, like_plan.lit_len);
+            t.op = BRW_OP_EQ;
+            t.str = &lit;
+            t.nstr = 1;
+            break;
+        case BRW_LIKE_PREFIX:
+            lit = brw_sv_make(like_plan.lit, like_plan.lit_len);
+            t.op = lit.len ? BRW_OP_PREFIX : OP_ALL;
+            t.str = &lit;
+            t.nstr = 1;
+            break;
+        case BRW_LIKE_CONTAINS:
+            lit = brw_sv_make(like_plan.lit, like_plan.lit_len);
+            t.op = lit.len ? BRW_OP_CONTAINS : OP_ALL;
+            t.str = &lit;
+            t.nstr = 1;
+            break;
+        default:
+            t.like = &like_plan;
+            break;
+        }
+    }
     if (t.op == OP_ALL) {
         mask_all(nd->n, b0, nb, sel, !t.neg, words);
     } else if (nd->enc == BRW_ENC_CONST) {
@@ -1067,6 +1177,7 @@ void brw_str_mask(const brw_node *nd, const brw_cpred *p, size_t b0, size_t nb, 
     } else {
         mask_text(nd, &t, b0, nb, sel, words);
     }
+    brw_arena_free(&like_arena);
 }
 
 /* ---- sorting distinct strings ---- */

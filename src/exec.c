@@ -96,7 +96,7 @@ static int check_shape(const brw_query *q)
         if (q->order[i].flags & ~(BRW_ORDER_DESC | BRW_ORDER_NULLS_FIRST)) return brw_fail("unknown flags %d in the order", q->order[i].flags);
     }
     if (q->limit < -1) return brw_fail("the limit is %lld", (long long)q->limit);
-    if (q->flags & ~(uint32_t)(BRW_Q_NO_ZONEMAP | BRW_Q_NO_PUSHDOWN | BRW_Q_NO_LATE | BRW_Q_NO_DICT_GROUP))
+    if (q->flags & ~(uint32_t)(BRW_Q_NO_ZONEMAP | BRW_Q_NO_PUSHDOWN | BRW_Q_NO_LATE | BRW_Q_NO_DICT_GROUP | BRW_Q_NO_FSST_SEARCH))
         return brw_fail("unknown flags %#x", q->flags);
     for (int i = 0; i < q->njoins; i++) {
         const brw_join *j = &q->joins[i];

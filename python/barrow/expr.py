@@ -309,6 +309,8 @@ class _Named(Expr):
     def startswith(self, prefix) -> Condition: return self._test(_lib.OP_PREFIX, prefix)
     def contains(self, part) -> Condition: return self._test(_lib.OP_CONTAINS, part)
     def not_contains(self, part) -> Condition: return self._test(_lib.OP_NOT_CONTAINS, part)
+    def like(self, pattern) -> Condition: return self._test(_lib.OP_LIKE, pattern)
+    def not_like(self, pattern) -> Condition: return self._test(_lib.OP_NOT_LIKE, pattern)
     def is_null(self) -> Condition: return self._test(_lib.OP_IS_NULL)
     def not_null(self) -> Condition: return self._test(_lib.OP_NOT_NULL)
 

@@ -165,7 +165,8 @@ class File:
 
     def query(self, select: Iterable[Agg] | Agg = (), where: Condition | None = None, group_by: Iterable[str | Expr] = (), *,
               order_by: int | str | Order | list[int | str | Order] | None = None, descending: bool = False, limit: int | None = None,
-              join: Join | list[Join] | None = None, threads: int = 0, zonemap: bool = True, pushdown: bool = True, late: bool = True, dict_group: bool = True) -> pa.Table:
+              join: Join | list[Join] | None = None, threads: int = 0, zonemap: bool = True, pushdown: bool = True, late: bool = True,
+              dict_group: bool = True, fsst_search: bool = True) -> pa.Table:
         """Aggregates of the rows that satisfy `where`, for each group: first the keys, then `select`.
 
         group_by   names of columns, and values that are calculated, such as col("time").hour().alias("hour")
@@ -184,7 +185,8 @@ class File:
         group_by = [group_by] if isinstance(group_by, (str, Expr, Condition)) else list(group_by)
         q = _lib.Query(file=self._handle(), nthreads=threads, limit=-1 if limit is None else _limit(limit))
         q.flags = (not zonemap) * _lib.Q_NO_ZONEMAP | (not pushdown) * _lib.Q_NO_PUSHDOWN \
-            | (not late) * _lib.Q_NO_LATE | (not dict_group) * _lib.Q_NO_DICT_GROUP
+            | (not late) * _lib.Q_NO_LATE | (not dict_group) * _lib.Q_NO_DICT_GROUP \
+            | (not fsst_search) * _lib.Q_NO_FSST_SEARCH
         q.preds, q.npreds = self._preds(where)
         joins = _all_joins(join)
         q.njoins, q.joins = len(joins), (_lib.Join * len(joins))(*[self._join(j, up, joins) for j, up in joins])

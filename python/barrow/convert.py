@@ -113,8 +113,8 @@ def _pred(column: int, t: Type, name: str, op: int, constants: tuple) -> Pred:
         if t.kind in ("str", "bytes"):
             pred.str = (Bytes * len(constants))(*[_bytes(t, c) for c in constants])
             return pred
-        if op in (_lib.OP_PREFIX, _lib.OP_CONTAINS, _lib.OP_NOT_CONTAINS):
-            raise TypeError("only text can start with something or contain it")
+        if op in (_lib.OP_PREFIX, _lib.OP_CONTAINS, _lib.OP_NOT_CONTAINS, _lib.OP_LIKE, _lib.OP_NOT_LIKE):
+            raise TypeError("only text can start with something, contain it or match a pattern")
         if t.kind == "decimal":
             for c in constants:
                 _check_text(c)

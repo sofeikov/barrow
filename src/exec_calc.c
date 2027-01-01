@@ -69,7 +69,7 @@ static int read_column(planner *p, int i, int32_t table, int32_t col)
 static bool same_condition(const brw_file *f, const brw_pred *a, const brw_pred *b)
 {
     if (a->op != b->op) return false;
-    if (a->op >= BRW_OP_AND) return a->nvals == b->nvals;
+    if (a->op >= BRW_OP_AND && a->op <= BRW_OP_NOT) return a->nvals == b->nvals;
     if (a->col != b->col) return false;
     if (a->op == BRW_OP_IS_NULL || a->op == BRW_OP_NOT_NULL) return true;
     if (a->nvals != b->nvals) return false;

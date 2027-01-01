@@ -230,7 +230,7 @@ enum {
     BRW_P_CMP2 = 2,       /* F64, F32: x op1 c1 and x op2 c2, or not, when `invert` */
     BRW_P_SET = 3,        /* any: x is in the set, or not, when `invert` */
     BRW_P_STR = 4,        /* STR: x `op1` str[0], or not, when `invert`; BRW_OP_GT..NE, BETWEEN,
-                           * PREFIX, CONTAINS */
+                           * PREFIX, CONTAINS, LIKE */
     BRW_P_ALL = 5,        /* every value, or none, when `invert` */
 };
 /* A predicate on the values of a node, as file.c builds it from a brw_pred. NULLs are not its
@@ -238,6 +238,8 @@ enum {
 typedef struct {
     uint8_t dom, kind, invert;
     uint8_t op1, op2;             /* BRW_OP_* */
+    uint8_t is_utf8;              /* STR: true for Arrow "u", false for "z" */
+    uint8_t no_fsst_search;       /* STR: 1 bypasses direct FSST search kernels */
     int64_t lo, hi;               /* RANGE; lo <= hi */
     double c1, c2;                /* CMP, CMP2 */
     uint32_t nset;

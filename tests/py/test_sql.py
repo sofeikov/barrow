@@ -122,6 +122,7 @@ BARROW = [
     "SELECT k, name FROM trips WHERE y > 1",
     "SELECT * FROM trips WHERE x > 1 AND name LIKE '%a%' AND NOT (g = 'p' OR b)",
     "SELECT name, name, k AS n FROM trips WHERE name LIKE 'a%'",
+    "SELECT count(*) FROM trips WHERE name LIKE 'a_b'",
     "SELECT count(*) FROM trips WHERE year(ts) = 2020 AND ts::date = '2020-01-01' AND date_trunc('month', da) = '2020-01-01'",
     "SELECT count(*) FROM trips WHERE i BETWEEN 1.5 AND 7 OR s NOT BETWEEN 2 AND 3 OR 5 > k OR d = 1.105 OR i = 100000000000000000000.5",
     "SELECT count(*) FROM trips WHERE k + 1 > 5 AND da > DATE '2020-01-01' - INTERVAL 1 YEAR",
@@ -217,7 +218,6 @@ DUCKDB = {
     "SELECT count(*) FROM trips WHERE x > y": "> of two columns",
     "SELECT count(*) FROM trips WHERE k % 3 = 1": "= of an expression",
     "SELECT count(*) FROM trips WHERE i = 1e2": "= of an expression",        # not every int64 is a float64
-    "SELECT count(*) FROM trips WHERE name LIKE 'a_b'": "LIKE with a pattern inside the text",
     "SELECT count(*) FROM trips WHERE name ILIKE 'a%'": "ILIKE",
     "SELECT count(*) FROM trips WHERE name = 'A' COLLATE NOCASE": "collation|VARCHAR",
     "SELECT k + 1 FROM trips": "computed columns",
@@ -287,7 +287,7 @@ def test_condition_for_duckdb(both):
     assert tested("SELECT median(k) FROM trips WHERE name LIKE '%a%' AND k % 2 = 1") == ["trips"]
     assert tested("SELECT median(k) FROM trips WHERE name LIKE '%a%' OR k % 2 = 1") == []
     assert tested("SELECT median(k) FROM trips WHERE k = 1") == []            # DuckDB hands this over itself
-    assert tested("SELECT t.g, z.w FROM trips t JOIN zones z ON t.k = z.k WHERE t.name LIKE 'a%' AND z.name LIKE '%1'") == ["trips"]
+    assert tested("SELECT t.g, z.w FROM trips t JOIN zones z ON t.k = z.k WHERE t.name LIKE 'a%' AND z.name LIKE '%1'") == ["trips", "zones"]
     assert tested("SELECT t.g, z.w FROM trips t LEFT JOIN (FROM zones WHERE name LIKE 'n%') z ON t.k = z.k WHERE t.x > 1") == ["zones", "trips"]
     # The other reader of the same table needs all rows.
     for text in ("SELECT count(*) FROM (FROM trips WHERE name LIKE 'a%') a JOIN trips b ON a.k = b.k AND a.g = b.g", "SELECT g FROM trips WHERE name LIKE 'a%' UNION ALL SELECT g FROM trips",
