@@ -1,5 +1,6 @@
 /* Errors, buffers, arenas, narrow arrays, the checksum and the thread pool. */
 #include "internal.h"
+#include "kernels/_lut4.h"
 
 #include <pthread.h>
 #include <stdarg.h>
@@ -421,6 +422,7 @@ __attribute__((constructor)) static void at_load(void)
     bm_pack(&zero, &word, 1);
     dict_cmp_bitmask_u8(&zero, &zero, 1, &word, 1);
     bp256_have_simd();
+    lut4_have_simd();
 }
 
 static void work_on(job *j)
