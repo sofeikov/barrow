@@ -39,6 +39,9 @@ typedef struct {
     uint16_t *codes;
     uint64_t *ends, *run_val;     /* RLE */
     uint64_t *pos, *other_val;    /* SPARSE */
+    uint64_t *s0;                 /* FP_SPLIT: top 16 bits of brw_fp_key(v[i]) */
+    size_t s0_distinct, s0_top_count;
+    bool has_nan;
 } values;
 
 static inline unsigned bit_length(uint64_t x) { return x ? 64 - (unsigned)__builtin_clzll(x) : 0; }
@@ -392,14 +395,72 @@ static int put_scale(const values *s, brw_buf *out)
     return bad;
 }
 
-static int put_node(const values *s, int enc, brw_buf *out)
+#define FP_K_NEG_INF UINT64_C(0x000FFFFFFFFFFFFF)
+#define FP_K_POS_INF UINT64_C(0xFFF0000000000000)
+
+static int prepare_s0(values *s)
+{
+    if (s->s0) return 0;
+    size_t n = s->n;
+    uint64_t *s0 = malloc(n * 8);
+    if (!s0) return brw_fail("out of memory for %zu bytes", n * 8);
+    uint64_t seen[1024] = { 0 };
+    bool has_nan = false;
+    uint16_t cand = 0;
+    size_t votes = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t u = brw_fp_key(s->v[i]);
+        uint16_t h = (uint16_t)(u >> 48);
+        s0[i] = h;
+        has_nan |= u < FP_K_NEG_INF || u > FP_K_POS_INF;
+        seen[h >> 6] |= UINT64_C(1) << (h & 63);
+        if (votes == 0) { cand = h; votes = 1; }
+        else if (h == cand) votes++;
+        else votes--;
+    }
+    size_t distinct = 0, top_count = 0;
+    for (size_t i = 0; i < 1024; i++) distinct += (size_t)__builtin_popcountll(seen[i]);
+    for (size_t i = 0; i < n; i++) top_count += s0[i] == cand;
+    s->s0 = s0;
+    s->s0_distinct = distinct;
+    s->s0_top_count = top_count;
+    s->has_nan = has_nan;
+    return 0;
+}
+
+static int put_fp_split(values *s, brw_buf *out, uint16_t *flags)
+{
+    size_t n = s->n;
+    if (prepare_s0(s)) return -1;
+    *flags = s->has_nan ? BRW_FP_SPLIT_HAS_NAN : 0;
+    if (put_kid(s, BRW_CLS_I64, s->s0, n, s->depth > 0 ? s->depth - 1 : 0, BIT(BRW_ENC_SCALE), out)) return -1;
+    size_t s1_bytes = brw_align8(n * 2), s2_bytes = brw_align8(n * 4);
+    uint8_t *dst1 = brw_buf_grow(out, s1_bytes);
+    if (!dst1) return -1;
+    for (size_t i = 0; i < n; i++) {
+        uint16_t m = (uint16_t)(brw_fp_key(s->v[i]) >> 32);
+        memcpy(dst1 + i * 2, &m, 2);
+    }
+    if (s1_bytes > n * 2) memset(dst1 + n * 2, 0, s1_bytes - n * 2);
+    uint8_t *dst2 = brw_buf_grow(out, s2_bytes);
+    if (!dst2) return -1;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t l = (uint32_t)brw_fp_key(s->v[i]);
+        memcpy(dst2 + i * 4, &l, 4);
+    }
+    if (s2_bytes > n * 4) memset(dst2 + n * 4, 0, s2_bytes - n * 4);
+    return 0;
+}
+
+static int put_node(values *s, int enc, brw_buf *out)
 {
     uint16_t flags = 0;
     size_t at = brw_node_begin(out, enc, s->cls, 0, s->n);
     int bad = enc == BRW_ENC_CONST ? put_const(s, out) : enc == BRW_ENC_RAW ? put_raw(s, out)
             : enc == BRW_ENC_BITPACK ? put_bitpack(s, out, &flags) : enc == BRW_ENC_DECIMAL ? put_decimal(s, out)
             : enc == BRW_ENC_DICT ? put_dict(s, out) : enc == BRW_ENC_RLE ? put_rle(s, out)
-            : enc == BRW_ENC_SCALE ? put_scale(s, out) : put_sparse(s, out);
+            : enc == BRW_ENC_SCALE ? put_scale(s, out) : enc == BRW_ENC_FP_SPLIT ? put_fp_split(s, out, &flags)
+            : put_sparse(s, out);
     if (!out->oom) memcpy(out->p + at + offsetof(brw_node_hdr, flags), &flags, 2);
     brw_node_end(out, at);
     return bad || out->oom ? -1 : 0;
@@ -466,11 +527,33 @@ static size_t dict_bytes(const values *s, size_t count, size_t leaf)
 #define SCAN_WEIGHT 0.1
 #define COST_DELTA 3.5      /* BITPACK with DELTA blocks: decoded for a comparison */
 
+static size_t fp_split_bytes(const values *s)
+{
+    size_t n = s->n;
+    size_t base = 16 + brw_align8(n * 2) + brw_align8(n * 4);
+    uint64_t span = span_of(s->s0, n);
+    size_t s0_bytes = raw_bytes(BRW_CLS_I64, span, n);
+    if (n > TRY_ALL && !(s->disable & BIT(BRW_ENC_BITPACK))) {
+        size_t nb = brw_blocks(n);
+        size_t packed = 56 + nb * (1 + 2 * (size_t)((bit_length(span) + 7) / 8));
+        double bits = bp_probe_bits(s->s0, BP_INT64, n, BP_MODE_AUTO, SAMPLE_PACKED);
+        packed += bits > 0 ? (size_t)(bits * (double)n / 8) : 0;
+        s0_bytes = brw_min(s0_bytes, packed);
+    }
+    if (s->depth > 0 && !(s->disable & BIT(BRW_ENC_DICT)) && s->s0_distinct > 0 && s->s0_distinct <= brw_min(BRW_MAX_DICT, n / 2)) {
+        size_t bits = bit_length(s->s0_distinct - 1);
+        size_t dict = 120 + n * bits / 8 + brw_blocks(n) * 4 + s->s0_distinct * 2;
+        s0_bytes = brw_min(s0_bytes, dict);
+    }
+    return base + s0_bytes;
+}
+
 static double scan_cost(const values *s, int enc)
 {
     double n = (double)s->n, cost;
     switch (enc) {
     case BRW_ENC_RAW: return 1;
+    case BRW_ENC_FP_SPLIT: return 1.15;
     case BRW_ENC_BITPACK: return 1.7;
     case BRW_ENC_DECIMAL: case BRW_ENC_SCALE: return 2;
     case BRW_ENC_DICT: return 2.4;
@@ -534,6 +617,17 @@ static int estimate(values *s, uint32_t allowed, bool any, menu *m)
         leaf = brw_min(leaf, bytes);
     }
     size_t best = leaf;
+    if (allowed & BIT(BRW_ENC_FP_SPLIT)) {
+        if (prepare_s0(s)) return -1;
+        bool clustered = s->s0_distinct < 8 || s->s0_top_count * 2 > n;
+        if (any || !clustered) {
+            size_t bytes = fp_split_bytes(s);
+            if (any || bytes < m->o[0].bytes) {
+                offer(m, s, BRW_ENC_FP_SPLIT, bytes);
+                best = brw_min(best, bytes);
+            }
+        }
+    }
     if (allowed & BIT(BRW_ENC_RLE) && (any || s->runs <= n / 2)) {
         if (find_runs(s)) return -1;
         ends = 24 + leaf_bytes(s, BRW_CLS_I64, s->ends, s->runs, n, 1);
@@ -571,7 +665,7 @@ static int estimate(values *s, uint32_t allowed, bool any, menu *m)
 
 /* The only encoding a caller has left, or the first of those it has: its way to see one. RAW
  * takes the place of one that is larger, unless `force` says otherwise. */
-static int write_given(const values *s, const menu *m, bool force, brw_buf *out)
+static int write_given(values *s, const menu *m, bool force, brw_buf *out)
 {
     size_t start = out->len;
     int enc = BRW_ENC_COUNT;
@@ -585,7 +679,7 @@ static int write_given(const values *s, const menu *m, bool force, brw_buf *out)
 
 /* Write the most promising option, then others as long as one of them may still be better than
  * what has been written, and keep the best. RAW is among them with its exact size. */
-static int write_best(const values *s, menu *m, brw_buf *out)
+static int write_best(values *s, menu *m, brw_buf *out)
 {
     menu done = { .n = 0 };
     size_t start = out->len;
@@ -613,7 +707,8 @@ static int write_best(const values *s, menu *m, brw_buf *out)
 static int choose(values *s, brw_buf *out)
 {
     uint32_t scale = s->cls == BRW_CLS_I64 ? BIT(BRW_ENC_SCALE) : 0;
-    uint32_t allowed = (BIT(leaf_encoding(s->cls)) | scale | CASCADES) & ~s->disable;
+    uint32_t f64_extra = s->cls == BRW_CLS_F64 ? BIT(BRW_ENC_FP_SPLIT) : 0;
+    uint32_t allowed = (BIT(leaf_encoding(s->cls)) | scale | f64_extra | CASCADES) & ~s->disable;
     bool force = s->disable & BRW_FORCE, given = force || __builtin_popcount(allowed) == 1;
     if (s->depth <= 0) allowed &= ~CASCADES;
     scan(s);
@@ -637,5 +732,6 @@ int brw_enc_num(int cls, const uint64_t *v, size_t n, const brw_enc_opts *o, brw
     free(s.run_val);
     free(s.pos);
     free(s.other_val);
+    free(s.s0);
     return bad ? -1 : 0;
 }

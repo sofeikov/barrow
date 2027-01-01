@@ -115,6 +115,7 @@ def every_encoding(n: int = 20000) -> pa.Table:
         "decimal": np.round(rng.uniform(0, 1e6, n), 2), "dict": (rng.integers(0, 50, n) ** 9).astype(np.float64),
         "rle": np.repeat(rng.integers(0, 1 << 40, n // 100), 100), "sparse": rare,
         "scale": 1_500_000_000_000 + 1000 * rng.integers(0, 1 << 20, n),
+        "fp_split": rng.normal(0.0, 1.0, n),
         "text": [f"https://example.com/{'shop' if k % 3 else 'news'}/item?id={k}" for k in rng.integers(0, n, n)],
         "paths": [f"/usr/share/documentation/section-{k % 40}/page-{k}.html" for k in rng.integers(0, 2000, n)],
         "log": [f"{i}: {phrases[a]} {phrases[b]}" for i, (a, b) in enumerate(rng.integers(0, 400, (n, 2)))],
@@ -174,7 +175,7 @@ def column_bytes(path) -> dict[str, list[bytes]]:
 
 def test_text_of_columns(tmp_path):
     """With a dict, each column has the same bytes as in a file where all columns have its profile."""
-    table, path = every_encoding(), tmp_path / "t.brw"
+    table, path = every_encoding().drop_columns(["fp_split"]), tmp_path / "t.brw"
     whole = {}
     for text in ("fast", "auto", "small"):
         barrow.write_table(table, path, text=text, rg_rows=8192)

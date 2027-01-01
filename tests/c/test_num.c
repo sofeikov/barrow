@@ -407,7 +407,9 @@ static void check_bytes(const brw_buf *b, const uint64_t *v, bool floats)
 }
 
 #define ALL_BUT(enc) (0x7FFFFFFFu & ~(1u << (enc)))
-static const int ENC[] = { BRW_ENC_CONST, BRW_ENC_RAW, BRW_ENC_BITPACK, BRW_ENC_DECIMAL, BRW_ENC_DICT, BRW_ENC_RLE, BRW_ENC_SPARSE, BRW_ENC_SCALE };
+static const int ENC[] = {
+    BRW_ENC_CONST, BRW_ENC_RAW, BRW_ENC_BITPACK, BRW_ENC_DECIMAL, BRW_ENC_DICT, BRW_ENC_RLE, BRW_ENC_SPARSE, BRW_ENC_SCALE, BRW_ENC_FP_SPLIT,
+};
 #define NENC (sizeof ENC / sizeof *ENC)
 
 static void check_data(int cls, const uint64_t *v, size_t n, bool floats)
@@ -432,7 +434,7 @@ static void check_data(int cls, const uint64_t *v, size_t n, bool floats)
         b.len = 0;
         encode(cls, v, n, depth, 0, &b);
         CHECK(b.len <= raw.len, "larger than RAW: %zu, %zu", b.len, raw.len);
-        CHECK(depth > 0 || b.p[0] <= BRW_ENC_DECIMAL || b.p[0] == BRW_ENC_SCALE, "encoding %d at depth 0", b.p[0]);
+        CHECK(depth > 0 || b.p[0] <= BRW_ENC_DECIMAL || b.p[0] == BRW_ENC_SCALE || b.p[0] == BRW_ENC_FP_SPLIT, "encoding %d at depth 0", b.p[0]);
         check_bytes(&b, v, floats);
     }
     context[name] = 0;

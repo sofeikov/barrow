@@ -57,6 +57,9 @@ static inline size_t brw_block_len(size_t n, size_t b) { return brw_min(n - b * 
 static inline uint64_t brw_f64_bits(double v) { uint64_t b; memcpy(&b, &v, 8); return b; }
 static inline double brw_bits_f64(uint64_t b) { double v; memcpy(&v, &b, 8); return v; }
 static inline float brw_bits_f32(uint64_t b) { uint32_t s = (uint32_t)b; float v; memcpy(&v, &s, 4); return v; }
+/* Bijection between IEEE-754 binary64 bits and unsigned 64-bit order keys (docs/FP_SPLIT.md). */
+static inline uint64_t brw_fp_key(uint64_t b) { return b ^ (-(b >> 63) | (UINT64_C(1) << 63)); }
+static inline uint64_t brw_fp_unkey(uint64_t u) { return u ^ (~(-(u >> 63)) | (UINT64_C(1) << 63)); }
 static inline uint64_t brw_mix(uint64_t x)  /* a strong 64-bit hash of an integer */
 {
     x ^= x >> 32; x *= UINT64_C(0xd6e8feb86659fd93);
@@ -263,6 +266,8 @@ typedef struct brw_frames brw_frames;   /* compressed text, frames.c */
 
 /* Flag of a DICT node of strings: its entries leave out what they share with the one before. */
 #define BRW_DICT_FRONT 1
+/* Flag of an FP_SPLIT node: advisory bit set when any slot (including null fillers) is a NaN bit pattern. */
+#define BRW_FP_SPLIT_HAS_NAN 1
 
 /* An opened node: pointers into the file where its bytes can be used as they are, arena memory
  * where they had to be expanded. Any number of threads may use it: it is read-only once opened,
@@ -307,6 +312,10 @@ struct brw_node {
             uint64_t base, factor;                        /* value = base + factor * the kid's */
             bool small;                                   /* the factor and the kid's values fit uint32 */
         } scale;
+        struct {
+            const uint16_t *s1;                           /* middle 16 bits, n entries */
+            const uint32_t *s2;                           /* low 32 bits, n entries */
+        } fp_split;
     } u;
 };
 

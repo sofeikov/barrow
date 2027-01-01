@@ -23,11 +23,19 @@ uint32_t brw_node_version(const uint8_t *node)
 {
     brw_node_hdr h;
     memcpy(&h, node, sizeof h);
+    if (h.enc == BRW_ENC_FP_SPLIT) return 4;
     if (h.enc == BRW_ENC_ZSTD) return 2;
-    if (h.enc != BRW_ENC_DICT || h.cls != BRW_CLS_STR) return 1;
-    node += sizeof h + 8;                       /* over the number of entries */
-    memcpy(&h, node, sizeof h);
-    return brw_node_version(node + h.bytes);    /* and over the codes */
+    if (h.enc == BRW_ENC_DICT && h.cls == BRW_CLS_STR) {
+        node += sizeof h + 8;                   /* over the number of entries */
+        memcpy(&h, node, sizeof h);
+        return brw_node_version(node + h.bytes);/* and over the codes */
+    }
+    if (h.cls == BRW_CLS_F64 && (h.enc == BRW_ENC_DICT || h.enc == BRW_ENC_RLE || h.enc == BRW_ENC_SPARSE)) {
+        node += sizeof h + (h.enc == BRW_ENC_SPARSE ? 16 : 8);
+        memcpy(&h, node, sizeof h);
+        return brw_node_version(node + h.bytes);/* check values kid for FP_SPLIT */
+    }
+    return 1;
 }
 
 /* Kids nest at most this deep, so that corrupt bytes cannot exhaust the stack. */
@@ -74,7 +82,7 @@ brw_node *brw_kid_open(brw_in *in, brw_arena *a)
 int brw_node_describe(const brw_node *nd, char *out, size_t cap)
 {
     static const char *const NAME[BRW_ENC_COUNT] = {
-        "const", "raw", "bitpack", "decimal", "dict", "rle", "sparse", "str", "fsst", "scale", "front", "zstd",
+        "const", "raw", "bitpack", "decimal", "dict", "rle", "sparse", "str", "fsst", "scale", "front", "zstd", "fp_split",
     };
     size_t len = 0;
 #define ADD(...) do { \
