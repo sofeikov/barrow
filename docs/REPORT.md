@@ -408,11 +408,18 @@ TPC-H has 22 queries over eight tables. They are harder than those above: they c
 | 8 | 8 tables, `case` | 8.0 | 10.7 | 42.6 | 9.7 | 11.0 | 44.4 |
 | 9 | 6 tables, a join on two columns | 21.1 | 28.2 | 72.8 | 41.3 | 34.1 | 73.5 |
 | 10 | 4 tables, 7 keys | 12.4 | 21.1 | 67.0 | 17.2 | 26.5 | 71.7 |
+| 11 | groups that are larger than a share of the whole | 0 | 0 | 0 | 0 | 0 | 0 |
 | 12 | 2 tables, two comparisons of dates | 7.2 | 11.6 | 26.5 | 8.7 | 11.6 | 24.3 |
 | 14 | 2 tables, `case` with `like` | 5.3 | 9.7 | 33.5 | 6.7 | 10.4 | 34.2 |
+| 15 | a `with` that is used twice, for the largest group | 0 | 0 | 0 | 0 | 0 | 0 |
+| 17 | less than a fifth of the average for the same part | 0 | 0 | 0 | 0 | 0 | 0 |
+| 18 | `in` with the groups of a large table | 0 | 0 | 0 | 0 | 0 | 0 |
 | 19 | 2 tables, `or` over both | 5.8 | 19.1 | 37.4 | 6.6 | 19.6 | 36.6 |
-| sum of 12 | | 111 | 168 | 490 | 158 | 194 | 489 |
-| the other 10, by DuckDB | | 344 | 137 | 333 | 385 | 146 | 335 |
+| 20 | `in` inside of `in`, and more than half of a sum | 0 | 0 | 0 | 0 | 0 | 0 |
+| 21 | `exists` and `not exists` with `<>` | 0 | 0 | 0 | 0 | 0 | 0 |
+| 22 | customers without orders, above the average | 0 | 0 | 0 | 0 | 0 | 0 |
+| sum of 19 | | 111 | 168 | 490 | 158 | 194 | 489 |
+| the other 3, by DuckDB | | 344 | 137 | 333 | 385 | 146 | 335 |
 
 - **barrow is faster in 11 of the 12 on the M1 Pro, and in 9 on the x86-64 desktop.** The mean is 1.5x and 1.3x against DuckDB's own tables, and 4.7x and 3.4x against zstd Parquet.
 - **The other 10 queries are a loss.** DuckDB answers them, and reads the columns from barrow files. This takes about as long as from Parquet, and 2.5 times as long as from its own tables. So for all 22 queries together, DuckDB on its own tables needs 305 ms, and barrow 455.
@@ -531,7 +538,7 @@ One wrong result was found and fixed before the reviews. It appeared only with t
 ### Known limits
 
 - **Damage after the check is not noticed.** An open file checks each chunk once. When another program changes the file after that, a result can be wrong without an error.
-- **Queries:** no `having` or `offset`. Sorted rows need a limit: `f.top` keeps the first `n`, and sorts them on one thread. There are no full joins, and no joins with the groups of another query. A join on several columns with text among them must be an inner one.
+- **Queries:** no `having` or `offset`. Sorted rows need a limit: `f.top` keeps the first `n`, and sorts them on one thread. There are no full joins. To join with the groups of another query, make a table of them first, with `bw.in_memory`. `bw.sql` does this by itself. A join on several columns with text among them must be an inner one.
 - **Types:** list and struct columns are refused. A decimal must fit into 64 bits without its point, so it may have 18 digits.
 - **Different from DuckDB:** `x > 5` does not find NaN, and a sum of integers beyond 64 bits is an error.
 - **Parallel work:** all 42 queries together get 4.9x faster with 8 threads, with a new handle and with an open file. DuckDB gets 4.7x. One thread adds sums of floats in a row group, so that results do not depend on the threads. Queries with very many groups gain little.
