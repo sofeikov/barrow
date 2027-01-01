@@ -344,3 +344,78 @@ Metrics (1 and 8 threads; fastest of 7 warm rounds, fastest of 5 cold rounds wit
 - **Win (keep enabled by default):** warm selective/medium range filters and/or `TOP-K` improve by >= 1.5x (or cold `NO_VERIFY` >= 2x), with <= 5% size overhead and <= 1.25x full-scan/`SUM`/`AVG` regression on target non-decimal workloads, and no significant regression on `clustered` or `taxi_real`.
 - **Mixed / niche:** meaningful wins appear only with `BRW_OPEN_NO_VERIFY`, only at extreme selectivity, or only on cold data. Keep behind explicit opt-in or document tradeoffs honestly.
 - **Not worth keeping:** warm filter gains are < 1.2x, or size, write-time, or full-scan regressions outweigh the gains.
+
+## Measured results and verdict
+
+Measured on an Apple M1 Pro (10 cores), Python 3.13.12, pyarrow 27.0.0, DuckDB 2.0.1, using `bench/fp_split.py` (`bench/results/fp_split.json`). Synthetic workloads have 10M rows; `taxi_real` (`trip_distance` / `total_amount` from `taxi_2019_01.parquet`) has 7,667,255 rows. Warm timings are best-of-7; cold timings are best-of-5 after page-cache eviction (`left=0.00` on all cold runs).
+
+### File size, write throughput, and automatic encoding choice
+
+| Workload | `bf16` distinct | Top share | `FP_SPLIT` B/r | `RAW` B/r | zstd Parquet B/r | `FP_SPLIT` MB/s | `RAW` MB/s | Parquet MB/s | Auto encoding |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `sensor_10m` | 480 | 0.077 | 6.66 | 8.00 | 7.66 | 485 | 2336 | 351 | `fp_split(bitpack<for:4.0+patches>)` |
+| `telemetry` | 1278 | 0.005 | 7.51 | 8.13 | 8.04 | 490 | 2229 | 372 | `fp_split(dict[1278](...))` |
+| `geo_coords` | 1 | 1.000 | 6.00* | 8.00 | 14.51 | 761 | 1317 | 153 | `raw64` (guard fired) |
+| `embeddings` | 662 | 0.015 | 7.13 | 8.00 | 7.93 | 440 | 1192 | 334 | `fp_split(dict[396](...))` |
+| `ratios` | 304 | 0.025 | 7.03 | 8.00 | 7.82 | 425 | 1568 | 279 | `fp_split(bitpack<for:8.1+patches>)` |
+| `clustered` | 1 | 1.000 | 6.00* | 8.00 | 5.86 | 808 | 879 | 134 | `raw64` (guard fired) |
+| `taxi_real` | 290 | 0.050 | 6.89* | 8.00 | 2.70 | 519 | 755 | 216 | `dict[2217](bitpack, decimal)` (1.54 B/r) |
+
+`*` marks workloads where `FP_SPLIT` was forced (with `dict` disabled where needed) because the automatic encoder rejected it. On all four target non-decimal workloads, `FP_SPLIT` is **8%–17% smaller than `RAW`**, **smaller than zstd Parquet** (`6.66–7.51` vs `7.66–8.04` B/row), and **faster to write than zstd Parquet** (`425–490` vs `279–372` MB/s), though 2.7x–4.8x slower to write than `RAW`.
+
+### Warm speedups (`raw / fp_split`, `>1x` means `FP_SPLIT` is faster)
+
+Single thread (`t1`):
+
+| Workload | `gt_0.1%` | `gt_10%` | `gt_50%` | `btw_10%` | `tie_gt` | `minmax_10%` | `top_d10` | `top_d1000` | `top_a10` | `scan` | `sum_avg` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `sensor_10m` | 1.75x | 0.47x | 1.16x | 0.54x | 0.34x | 0.65x | 2.46x | 1.31x | 2.41x | 0.01x | 0.70x |
+| `telemetry` | 1.19x | 0.60x | 0.77x | 0.52x | 0.54x | 0.55x | 0.95x | 0.78x | 1.83x | 0.01x | 0.71x |
+| `embeddings` | 1.09x | 0.54x | 1.24x | 0.52x | 0.48x | 0.52x | 2.57x | 1.34x | 2.79x | 0.01x | 0.40x |
+| `ratios` | 2.02x | 0.74x | 0.79x | 0.45x | 0.63x | 0.69x | 3.83x | 1.47x | 3.08x | 0.01x | 0.73x |
+| `geo_coords`* | 0.17x | 0.19x | 0.17x | 0.20x | 0.14x | 0.35x | 0.15x | 0.21x | 0.17x | 0.01x | 0.75x |
+| `clustered`* | 0.18x | 0.13x | 0.14x | 0.21x | 0.13x | 0.35x | 0.16x | 0.21x | 0.20x | 0.01x | 0.78x |
+| `taxi_real`* | 1.67x | 0.72x | 0.41x | 0.32x | 0.34x | 0.65x | 3.74x | 1.37x | 2.51x | 0.01x | 0.70x |
+
+Eight threads (`t8`):
+
+| Workload | `gt_0.1%` | `gt_10%` | `gt_50%` | `btw_10%` | `tie_gt` | `minmax_10%` | `top_d10` | `top_d1000` | `top_a10` | `scan` | `sum_avg` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `sensor_10m` | 1.66x | 0.56x | 1.89x | 1.13x | 1.17x | 0.79x | 1.48x | 1.29x | 2.50x | 0.02x | 0.96x |
+| `telemetry` | 3.07x | 1.80x | 2.28x | 1.72x | 1.57x | 0.70x | 1.14x | 1.04x | 1.43x | 0.11x | 0.59x |
+| `embeddings` | 1.77x | 0.95x | 2.40x | 0.61x | 1.50x | 0.67x | 2.43x | 1.26x | 2.72x | 0.01x | 0.50x |
+| `ratios` | 1.98x | 1.14x | 1.45x | 0.49x | 0.62x | 1.14x | 3.65x | 1.46x | 4.16x | 0.01x | 1.50x |
+| `geo_coords`* | 0.38x | 0.52x | 0.34x | 0.48x | 0.32x | 0.47x | 0.44x | 0.45x | 0.26x | 0.05x | 0.85x |
+| `clustered`* | 0.40x | 0.34x | 0.45x | 0.49x | 0.41x | 0.49x | 0.29x | 0.47x | 0.34x | 0.11x | 0.90x |
+| `taxi_real`* | 3.65x | 2.02x | 1.21x | 0.82x | 0.89x | 0.81x | 1.75x | 1.14x | 1.41x | 0.13x | 1.00x |
+
+### Cold 8-thread reads (`raw / fp_split`, `left=0.00`)
+
+| Workload | `gt_0.1%` (verify) | `gt_0.1%` (no verify) | `gt_10%` (verify) | `gt_10%` (no verify) | `gt_50%` (verify) | `gt_50%` (no verify) |
+|---|---:|---:|---:|---:|---:|---:|
+| `sensor_10m` | 1.21x (5.49 / 6.64 ms) | 1.16x (5.39 / 6.27 ms) | 1.23x (7.14 / 8.79 ms) | 1.26x (6.94 / 8.77 ms) | 1.46x (9.74 / 14.24 ms) | 1.53x (9.54 / 14.59 ms) |
+| `telemetry` | 1.07x (14.50 / 15.51 ms) | 1.18x (12.94 / 15.21 ms) | 1.10x (16.44 / 18.14 ms) | 1.13x (12.85 / 14.58 ms) | 1.15x (13.75 / 15.81 ms) | 1.23x (12.73 / 15.66 ms) |
+| `embeddings` | 1.16x (12.43 / 14.38 ms) | 1.20x (12.14 / 14.59 ms) | 1.15x (12.45 / 14.29 ms) | 1.15x (12.30 / 14.09 ms) | 1.12x (12.57 / 14.08 ms) | 1.09x (12.10 / 13.23 ms) |
+| `ratios` | 1.51x (12.32 / 18.63 ms) | 1.57x (12.29 / 19.30 ms) | 1.12x (13.14 / 14.69 ms) | 1.06x (13.19 / 13.93 ms) | 1.11x (12.68 / 14.11 ms) | 0.99x (16.10 / 15.92 ms) |
+
+Cold `BRW_OPEN_NO_VERIFY` tracks verified cold reads closely across every workload. This confirms the design prediction: `open_chunk()` issues `madvise(MADV_WILLNEED)` for the entire chunk length `r->len`, so the OS still faults in Streams 1 and 2 on cold opens, and cold speedup tracks file-size reduction (~8%–17%) rather than 4x unread-stream I/O.
+
+### Honest verdict: Mixed / Niche
+
+`FP_SPLIT` does **not** meet our unconditional "win everywhere" bar, because of three measured regressions:
+1. **Full `scan` loses zero-copy mmap:** `RAW` exports a direct pointer into the memory map (`src/scan.c:135`), finishing in `0.05–0.24 ms` on `t8`. `FP_SPLIT` must decode and reassemble 80 MB (`2.19–9.38 ms` on `t8`, `0.01x–0.11x`), though it remains 100x–256x faster than DuckDB (`560–938 ms`).
+2. **Single-thread medium/boundary-tie filters regress:** `gt_10%`, `btw_10%`, and `tie_gt` run at `0.34x–0.74x` on `t1` because Stream-0 tie buckets still trigger per-row checks against Streams 1 and 2.
+3. **`SUM`/`AVG` and write speed:** `SUM`/`AVG` runs at `0.40x–0.73x` on `t1` (`0.50x–1.50x` on `t8`), and writes are 2.7x–4.8x slower than `RAW` (though still faster than zstd Parquet).
+
+Where `FP_SPLIT` genuinely wins:
+- **Space:** 8%–17% smaller than `RAW` and smaller than zstd Parquet on all four target non-decimal workloads.
+- **`TOP-K`:** `1.14x–3.65x` on `t8 top_d10` and `1.43x–4.16x` on `t8 top_a10` (and `0.95x–3.83x` / `1.83x–3.08x` on `t1`).
+- **8-thread range filters:** 1.7x–3.1x faster on `gt_0.1%` and 1.5x–2.4x faster on `gt_50%` (`8.0x–13.6x` faster than DuckDB in-memory on `gt_0.1%`).
+- **Guard accuracy:** `geo_coords` and `clustered` drop to `0.13x–0.52x` when forced, and the automatic encoder cleanly rejects both (`raw64`). `taxi_real` stays on `dict[2217](bitpack, decimal)` (1.54 B/row) with no regression.
+
+### Recommended follow-ups
+
+- **Cold unread-stream I/O:** skip or split `madvise(MADV_WILLNEED)` on `FP_SPLIT` chunks under `BRW_OPEN_NO_VERIFY` (or add per-stream checksums in a later format revision) so cold reads actually leave Streams 1 and 2 off disk.
+- **Masking `sel` before tie checks:** as noted in review, mask `t1`/`t2` with `bsel` before `bm_count`/`bm_any` and tie iteration so partially selected blocks do not read Streams 1 and 2 for unselected rows or trigger the linear fallback falsely.
+- **Tie-resolution speed:** optimize the busy-bucket tie path on `t1` to reduce the `0.34x–0.74x` regression on `gt_10%` and `btw_10%`.
+- **Default policy decision:** decide whether to keep `FP_SPLIT` enabled by default (for smaller files, faster `TOP-K`, and faster `t8` filters) or behind explicit opt-in (to preserve zero-copy `RAW` scans and `t1` medium-selectivity speed).

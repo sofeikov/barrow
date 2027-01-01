@@ -34,9 +34,10 @@ The version of a new file is the lowest one that has all it needs. It never gets
 
 | Version | The file has |
 |---|---|
+| 4 | an FP_SPLIT node |
 | 3 | a column of decimals or of the type null |
 | 2 | a ZSTD node |
-| 1 | neither |
+| 1 | none of the above |
 
 It is the same in the head and in the tail. Everything else is equal in all versions. So an old reader says that a file is too new for it, instead of that it is damaged. And a new file that needs nothing new stays readable for it.
 
@@ -237,3 +238,19 @@ The writer ends a frame with the first block of 1,024 strings that brings it abo
 Equal strings do not have equal compressed bytes here. For `=` and `IN`, a reader first compares the lengths, which the offsets give, and decompresses a frame only when a length in it matches.
 
 The encoding number 10 is not a node. It names the shared prefixes in the option that forbids encodings.
+
+### FP_SPLIT (12), class F64
+
+Each IEEE-754 float64 bit pattern `b` is mapped to an order-preserving 64-bit unsigned key `u = (b >> 63) ? ~b : (b ^ 2^63)` and split into three vertical streams. The inverse map is lossless for all `2^64` bit patterns, including `-0.0`, `+0.0`, subnormals, infinities, and all quiet and signaling NaN payloads.
+
+Header flags: bit 0 (`1`) is an advisory `HAS_NAN` flag indicating that a NaN bit pattern appears in the node. All other flag bits must be zero. Readers do not trust `HAS_NAN` to skip NaN bounds checks during filtering.
+
+Body:
+
+| Part | Content |
+|---|---|
+| kid 0 (Stream 0) | `I64` node of length `n` holding the top 16 bits `u >> 48` (each value in `0` to `65535`). Must not be a `SCALE` node. |
+| Stream 1 | `uint16_t[n]` holding the middle 16 bits `(u >> 32) & 0xFFFF`, padded |
+| Stream 2 | `uint32_t[n]` holding the low 32 bits `u & 0xFFFFFFFF`, padded |
+
+Example: `1.0` (`0x3ff0000000000000`) maps to `u = 0xbff0000000000000` (`s0 = 0xbff0`, `s1 = 0x0000`, `s2 = 0x00000000`). `-1.0` (`0xbff0000000000000`) maps to `u = 0x400fffffffffffff` (`s0 = 0x400f`, `s1 = 0xffff`, `s2 = 0xffffffff`). Unsigned comparison on `s0` orders `-1.0` before `1.0`.
