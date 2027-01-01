@@ -133,7 +133,7 @@ class QueryStats(C.Structure):      # brw_query_stats
 
 ENCODINGS = {
     "const": 0, "raw": 1, "bitpack": 2, "decimal": 3, "dict": 4, "rle": 5, "sparse": 6, "str_raw": 7, "fsst": 8,
-    "scale": 9, "front": 10, "zstd": 11,
+    "scale": 9, "front": 10, "zstd": 11, "fp_split": 12,
 }
 TEXT_FAST, TEXT_AUTO, TEXT_SMALL = range(3)
 OPEN_NO_VERIFY = 2

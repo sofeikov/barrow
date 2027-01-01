@@ -857,7 +857,7 @@ static void test_versions(void)
             if (text == BRW_TEXT_AUTO && i == 1) CHECK(zstd, "%s", is);
             /* Neither a version of the future nor two different ones. */
             for (uint32_t k = 0; k < 3; k++) {
-                uint32_t v[2] = { k == 0 ? 4 : k == 1 ? 3 - want : want, k == 0 ? 4 : k == 1 ? want : 0 };
+                uint32_t v[2] = { k == 0 ? VERSION + 1 : k == 1 ? 3 - want : want, k == 0 ? VERSION + 1 : k == 1 ? want : 0 };
                 memcpy(p + 4, &v[0], 4);
                 memcpy(p + size - 8, &v[1], 4);
                 store(p, size);

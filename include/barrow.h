@@ -76,7 +76,8 @@ enum {
     BRW_ENC_SCALE = 9,    /* i64: base + factor * the values of kid 0, which is RAW or BITPACK */
     BRW_ENC_FRONT = 10,   /* not a node: the shared prefixes in a DICT of strings, for `disable` */
     BRW_ENC_ZSTD = 11,    /* strings: frames of zstd, kid 0: n + 1 offsets into the text */
-    BRW_ENC_COUNT = 12
+    BRW_ENC_FP_SPLIT = 12,/* f64 only: bfloat16 order-key head (kid 0) + flat u16 mid + u32 low streams */
+    BRW_ENC_COUNT = 13
 };
 
 /* ---- writing ---- */

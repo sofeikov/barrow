@@ -7,6 +7,15 @@
 
 #include <float.h>
 #include <math.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+#define FP_K_NEG_INF  UINT64_C(0x000FFFFFFFFFFFFF)
+#define FP_K_NEG_ZERO UINT64_C(0x7FFFFFFFFFFFFFFF)
+#define FP_K_POS_ZERO UINT64_C(0x8000000000000000)
+#define FP_K_POS_INF  UINT64_C(0xFFF0000000000000)
+#define FP_LO48       UINT64_C(0x0000FFFFFFFFFFFF)
 
 /* Bytes of the file or of a buffer, read as numbers. */
 typedef uint16_t any16 __attribute__((may_alias));
@@ -308,10 +317,25 @@ static int open_scale(brw_node *nd, brw_in *in, brw_arena *a)
     return 0;
 }
 
+static int open_fp_split(brw_node *nd, brw_in *in, brw_arena *a)
+{
+    if (nd->cls != BRW_CLS_F64) return brw_fail("corrupt node: fp_split is for float64 only");
+    if (nd->flags & ~BRW_FP_SPLIT_HAS_NAN) return brw_fail("corrupt node: unknown flags %u for fp_split", nd->flags);
+    if (!(nd->kid[0] = open_kid(in, a, BRW_CLS_I64, nd->n)) || brw_codes_check(nd->kid[0], 65536)) return -1;
+    const uint8_t *s1 = brw_take_bytes(in, (size_t)nd->n * 2);
+    const uint8_t *s2 = s1 ? brw_take_bytes(in, (size_t)nd->n * 4) : NULL;
+    if (!s2) return -1;
+    if (in->p != in->end) return brw_fail("corrupt node: trailing bytes in fp_split");
+    nd->u.fp_split.s1 = (const uint16_t *)(const void *)s1;
+    nd->u.fp_split.s2 = (const uint32_t *)(const void *)s2;
+    return 0;
+}
+
 int brw_num_open(brw_node *nd, brw_in *in, brw_arena *a)
 {
     const uint8_t *p;
-    if (nd->flags && nd->enc != BRW_ENC_BITPACK) return brw_fail("corrupt node: flags %u for encoding %u", nd->flags, nd->enc);
+    if (nd->flags && nd->enc != BRW_ENC_BITPACK && nd->enc != BRW_ENC_FP_SPLIT)
+        return brw_fail("corrupt node: flags %u for encoding %u", nd->flags, nd->enc);
     switch (nd->enc) {
     case BRW_ENC_CONST:
         if (!(p = brw_take_bytes(in, 8))) return -1;
@@ -324,6 +348,7 @@ int brw_num_open(brw_node *nd, brw_in *in, brw_arena *a)
     case BRW_ENC_RLE: return open_rle(nd, in, a);
     case BRW_ENC_SPARSE: return open_sparse(nd, in, a);
     case BRW_ENC_SCALE: return open_scale(nd, in, a);
+    case BRW_ENC_FP_SPLIT: return open_fp_split(nd, in, a);
     default: return brw_fail("corrupt node: encoding %d does not hold numbers", nd->enc);
     }
 }
@@ -539,6 +564,43 @@ static void decode_scaled(const brw_node *nd, size_t b0, size_t nb, unsigned wid
     }
 }
 
+static void decode_fp_split(const brw_node *nd, size_t b0, size_t nb, uint64_t *out)
+{
+    const uint16_t *s1 = nd->u.fp_split.s1;
+    const uint32_t *s2 = nd->u.fp_split.s2;
+    for (size_t b = b0; b < b0 + nb; b++, out += BRW_BLOCK) {
+        size_t count = brw_block_len(nd->n, b), row0 = b * BRW_BLOCK, i = 0;
+        uint16_t s0[BRW_BLOCK] __attribute__((aligned(16)));
+        brw_num_decode_narrow(nd->kid[0], b, 1, 2, s0);
+        const uint16_t *m = s1 + row0;
+        const uint32_t *l = s2 + row0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        uint64x2_t sign_bit = vdupq_n_u64(UINT64_C(1) << 63);
+        for (; i + 8 <= count; i += 8) {
+            uint16x8_t a0 = vld1q_u16(s0 + i);
+            uint16x8_t a1 = vld1q_u16(m + i);
+            uint32x4_t a2_lo = vld1q_u32(l + i);
+            uint32x4_t a2_hi = vld1q_u32(l + i + 4);
+            uint32x4_t h_lo = vreinterpretq_u32_u16(vzip1q_u16(a1, a0));
+            uint32x4_t h_hi = vreinterpretq_u32_u16(vzip2q_u16(a1, a0));
+            uint64x2_t u0 = vreinterpretq_u64_u32(vzip1q_u32(a2_lo, h_lo));
+            uint64x2_t u1 = vreinterpretq_u64_u32(vzip2q_u32(a2_lo, h_lo));
+            uint64x2_t u2 = vreinterpretq_u64_u32(vzip1q_u32(a2_hi, h_hi));
+            uint64x2_t u3 = vreinterpretq_u64_u32(vzip2q_u32(a2_hi, h_hi));
+#define UNKEY_V(u) \
+            veorq_u64((u), vorrq_u64(vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64( \
+                vreinterpretq_u64_s64(vshrq_n_s64(vreinterpretq_s64_u64(u), 63))))), sign_bit))
+            vst1q_u64(out + i, UNKEY_V(u0));
+            vst1q_u64(out + i + 2, UNKEY_V(u1));
+            vst1q_u64(out + i + 4, UNKEY_V(u2));
+            vst1q_u64(out + i + 6, UNKEY_V(u3));
+#undef UNKEY_V
+        }
+#endif
+        for (; i < count; i++) out[i] = brw_fp_unkey(((uint64_t)s0[i] << 48) | ((uint64_t)m[i] << 32) | l[i]);
+    }
+}
+
 static void decode(const brw_node *nd, size_t b0, size_t nb, unsigned width, void *out)
 {
     size_t rows = rows_of(nd, b0, nb), row0 = b0 * BRW_BLOCK;
@@ -582,6 +644,9 @@ static void decode(const brw_node *nd, size_t b0, size_t nb, unsigned width, voi
         return;
     case BRW_ENC_SCALE:
         decode_scaled(nd, b0, nb, width, out);
+        return;
+    case BRW_ENC_FP_SPLIT:
+        decode_fp_split(nd, b0, nb, out);
         return;
     }
 }
@@ -758,6 +823,16 @@ void brw_num_gather(const brw_node *nd, const uint32_t *idx, size_t m, uint64_t 
         brw_num_gather(nd->kid[0], idx, m, out);
         for (size_t i = 0; i < m; i++) out[i] = nd->u.scale.base + nd->u.scale.factor * out[i];
         return;
+    case BRW_ENC_FP_SPLIT: {
+        const uint16_t *s1 = nd->u.fp_split.s1;
+        const uint32_t *s2 = nd->u.fp_split.s2;
+        brw_num_gather(nd->kid[0], idx, m, out);
+        for (size_t i = 0; i < m; i++) {
+            uint32_t r = idx[i];
+            out[i] = brw_fp_unkey((out[i] << 48) | ((uint64_t)s1[r] << 32) | s2[r]);
+        }
+        return;
+    }
     }
 }
 
@@ -1341,8 +1416,14 @@ static void scaled_ranges(const brw_node *nd, const tester *t, tester *out)
     }
 }
 
+static void mask_fp_split(const brw_node *nd, const tester *t, size_t b0, size_t nb, const uint64_t *sel, uint64_t *words);
+
 static void mask_node(const brw_node *nd, const tester *t, size_t b0, size_t nb, const uint64_t *sel, uint64_t *words)
 {
+    if (nd->enc == BRW_ENC_FP_SPLIT && t->kind != T_ALL) {
+        mask_fp_split(nd, t, b0, nb, sel, words);
+        return;
+    }
     if (nd->enc == BRW_ENC_DICT && t->kind != T_ALL && mask_dict(nd, t, b0, nb, sel, words)) return;
     if (nd->enc == BRW_ENC_SCALE && t->kind == T_RANGES) {
         tester quotients;
@@ -1361,6 +1442,320 @@ static void mask_node(const brw_node *nd, const tester *t, size_t b0, size_t nb,
         for (size_t i = b + 1; gap > 1 && i < end; i++)
             if (!wanted(sel, rows, i)) memset(words + i * BRW_BLOCK_WORDS, 0, BRW_BLOCK_WORDS * 8);
     }
+}
+
+/* ---- testing fp_split nodes ---- */
+
+static void fp_split_key_span(double c, uint64_t *lo, uint64_t *hi)
+{
+    if (c == 0.0) { *lo = FP_K_NEG_ZERO; *hi = FP_K_POS_ZERO; }
+    else { *lo = *hi = brw_fp_key(brw_f64_bits(c)); }
+}
+
+static void fp_split_interval(const brw_cpred *p, uint64_t *lo, uint64_t *hi, bool *inv)
+{
+    if (p->kind == BRW_P_CMP2) {
+        uint64_t a_lo, a_hi, b_lo, b_hi;
+        fp_split_key_span(p->c1, &a_lo, &a_hi);
+        fp_split_key_span(p->c2, &b_lo, &b_hi);
+        *lo = a_lo;
+        *hi = b_hi;
+        *inv = p->invert != 0;
+        return;
+    }
+    uint64_t c_lo, c_hi;
+    fp_split_key_span(p->c1, &c_lo, &c_hi);
+    *inv = (p->op1 == BRW_OP_NE) ^ (p->invert != 0);
+    switch (p->op1) {
+    case BRW_OP_GT: *lo = c_hi + 1; *hi = FP_K_POS_INF; break;
+    case BRW_OP_GE: *lo = c_lo; *hi = FP_K_POS_INF; break;
+    case BRW_OP_LT: *lo = FP_K_NEG_INF; *hi = c_lo - 1; break;
+    case BRW_OP_LE: *lo = FP_K_NEG_INF; *hi = c_hi; break;
+    default: *lo = c_lo; *hi = c_hi; break;
+    }
+}
+
+static void fp_split_linear_block(const brw_node *nd, size_t b, uint64_t lo, uint64_t hi, uint64_t *out)
+{
+    size_t count = brw_block_len(nd->n, b), row0 = b * BRW_BLOCK, nw = brw_words(count);
+    uint16_t s0[BRW_BLOCK];
+    const uint16_t *s1 = nd->u.fp_split.s1 + row0;
+    const uint32_t *s2 = nd->u.fp_split.s2 + row0;
+    uint64_t span = hi - lo;
+    brw_num_decode_narrow(nd->kid[0], b, 1, 2, s0);
+    for (size_t i = 0; i < nw; i++) {
+        uint64_t w = 0;
+        size_t k = brw_min(count - i * 64, 64);
+        for (size_t j = 0; j < k; j++) {
+            size_t r = i * 64 + j;
+            uint64_t u = ((uint64_t)s0[r] << 48) | ((uint64_t)s1[r] << 32) | s2[r];
+            w |= (uint64_t)(u - lo <= span) << j;
+        }
+        out[i] = w;
+    }
+}
+
+/* mode 0: same bucket (lo <= u <= hi), mode 1: lo bucket (u >= lo), mode 2: hi bucket (u <= hi). */
+static void fp_split_resolve_ties(const brw_node *nd, size_t b, const uint64_t *ties, int mode,
+                                  uint16_t lo_mid, uint32_t lo_low, uint16_t hi_mid, uint32_t hi_low, uint64_t *dst)
+{
+    size_t count = brw_block_len(nd->n, b), row0 = b * BRW_BLOCK, nw = brw_words(count);
+    const uint16_t *s1 = nd->u.fp_split.s1 + row0;
+    const uint32_t *s2 = nd->u.fp_split.s2 + row0;
+    for (size_t i = 0; i < nw; i++) {
+        uint64_t m = ties[i], hit = 0;
+        for (; m; m &= m - 1) {
+            size_t bit = (size_t)__builtin_ctzll(m), r = i * 64 + bit;
+            uint16_t mid = s1[r];
+            bool ok;
+            if (mode == 1) ok = mid > lo_mid || (mid == lo_mid && s2[r] >= lo_low);
+            else if (mode == 2) ok = mid < hi_mid || (mid == hi_mid && s2[r] <= hi_low);
+            else {
+                if (mid < lo_mid || mid > hi_mid) ok = false;
+                else if (mid > lo_mid && mid < hi_mid) ok = true;
+                else {
+                    uint32_t low = s2[r];
+                    ok = (mid > lo_mid || low >= lo_low) && (mid < hi_mid || low <= hi_low);
+                }
+            }
+            hit |= (uint64_t)ok << bit;
+        }
+        dst[i] |= hit;
+    }
+}
+
+static void fp_split_invert_batch(uint64_t *words, size_t nb, size_t total_rows, size_t b0, size_t n, const uint64_t *sel)
+{
+    for (size_t b = 0; b < nb; b++) {
+        if (sel && !wanted(sel, total_rows, b)) continue;
+        size_t count = brw_block_len(n, b0 + b), nw = brw_words(count);
+        uint64_t *w = words + b * BRW_BLOCK_WORDS;
+        for (size_t i = 0; i < nw; i++) w[i] = ~w[i];
+        clear_tail(w, count);
+    }
+}
+
+static void mask_fp_split_interval(const brw_node *nd, uint64_t lo, uint64_t hi, bool inv,
+                                   size_t b0, size_t nb, const uint64_t *sel, uint64_t *words)
+{
+    size_t rows = rows_of(nd, b0, nb);
+    if (lo > hi) {
+        for (size_t b = 0; b < nb; b++) {
+            uint64_t *dst = words + b * BRW_BLOCK_WORDS;
+            size_t count = brw_block_len(nd->n, b0 + b);
+            if (sel && !wanted(sel, rows, b)) { memset(dst, 0, brw_words(count) * 8); continue; }
+            set_all(dst, count, inv);
+        }
+        return;
+    }
+    uint32_t lo_hi = (uint32_t)(lo >> 48), hi_hi = (uint32_t)(hi >> 48);
+    uint16_t lo_mid = (uint16_t)(lo >> 32), hi_mid = (uint16_t)(hi >> 32);
+    uint32_t lo_low = (uint32_t)lo, hi_low = (uint32_t)hi;
+    int32_t pass_lo = (lo & FP_LO48) == 0 ? (int32_t)lo_hi : (int32_t)lo_hi + 1;
+    int32_t pass_hi = (hi & FP_LO48) == FP_LO48 ? (int32_t)hi_hi : (int32_t)hi_hi - 1;
+    bool has_pass = pass_lo <= pass_hi;
+    bool same_bucket = lo_hi == hi_hi;
+    bool need_lo = same_bucket ? !has_pass : (lo & FP_LO48) != 0;
+    bool need_hi = !same_bucket && (hi & FP_LO48) != FP_LO48;
+
+    brw_cpred pass_p = { .dom = BRW_DOM_I64, .kind = BRW_P_RANGE, .lo = pass_lo, .hi = pass_hi };
+    brw_cpred lo_p = { .dom = BRW_DOM_I64, .kind = BRW_P_RANGE, .lo = (int64_t)lo_hi, .hi = (int64_t)lo_hi };
+    brw_cpred hi_p = { .dom = BRW_DOM_I64, .kind = BRW_P_RANGE, .lo = (int64_t)hi_hi, .hi = (int64_t)hi_hi };
+
+    for (size_t off = 0; off < nb; off += BATCH) {
+        size_t k = brw_min(nb - off, BATCH), blk = b0 + off;
+        size_t batch_rows = rows_of(nd, blk, k);
+        const uint64_t *bsel = sel ? sel + off * BRW_BLOCK_WORDS : NULL;
+        uint64_t *bw = words + off * BRW_BLOCK_WORDS;
+        int64_t s0_min, s0_max;
+        brw_num_bounds(nd->kid[0], blk, k, &s0_min, &s0_max);
+        if (s0_max < (int64_t)lo_hi || s0_min > (int64_t)hi_hi) {
+            for (size_t b = 0; b < k; b++) {
+                uint64_t *dst = bw + b * BRW_BLOCK_WORDS;
+                size_t count = brw_block_len(nd->n, blk + b);
+                if (bsel && !wanted(bsel, batch_rows, b)) { memset(dst, 0, brw_words(count) * 8); continue; }
+                set_all(dst, count, inv);
+            }
+            continue;
+        }
+        if (has_pass && s0_min >= pass_lo && s0_max <= pass_hi) {
+            for (size_t b = 0; b < k; b++) {
+                uint64_t *dst = bw + b * BRW_BLOCK_WORDS;
+                size_t count = brw_block_len(nd->n, blk + b);
+                if (bsel && !wanted(bsel, batch_rows, b)) { memset(dst, 0, brw_words(count) * 8); continue; }
+                set_all(dst, count, !inv);
+            }
+            continue;
+        }
+
+        if (has_pass) brw_num_mask(nd->kid[0], &pass_p, blk, k, bsel, bw);
+        else memset(bw, 0, brw_words(batch_rows) * 8);
+
+        bool check_lo = need_lo && s0_min <= (int64_t)lo_hi && s0_max >= (int64_t)lo_hi;
+        bool check_hi = need_hi && s0_min <= (int64_t)hi_hi && s0_max >= (int64_t)hi_hi;
+        if (check_lo || check_hi) {
+            uint64_t ties[BATCH * BRW_BLOCK_WORDS], ties2[BATCH * BRW_BLOCK_WORDS];
+            if (check_lo) brw_num_mask(nd->kid[0], &lo_p, blk, k, bsel, ties);
+            if (check_hi) brw_num_mask(nd->kid[0], &hi_p, blk, k, bsel, ties2);
+            for (size_t b = 0; b < k; b++) {
+                if (bsel && !wanted(bsel, batch_rows, b)) continue;
+                size_t count = brw_block_len(nd->n, blk + b);
+                uint64_t *dst = bw + b * BRW_BLOCK_WORDS;
+                uint64_t *t1 = ties + b * BRW_BLOCK_WORDS, *t2 = ties2 + b * BRW_BLOCK_WORDS;
+                size_t n1 = check_lo ? bm_count(t1, count) : 0;
+                size_t n2 = check_hi ? bm_count(t2, count) : 0;
+                if (n1 == 0 && n2 == 0) continue;
+                if (n1 + n2 >= count / 4) {
+                    fp_split_linear_block(nd, blk + b, lo, hi, dst);
+                    continue;
+                }
+                if (n1) fp_split_resolve_ties(nd, blk + b, t1, same_bucket ? 0 : 1, lo_mid, lo_low, hi_mid, hi_low, dst);
+                if (n2) fp_split_resolve_ties(nd, blk + b, t2, 2, lo_mid, lo_low, hi_mid, hi_low, dst);
+            }
+        }
+        if (inv) fp_split_invert_batch(bw, k, batch_rows, blk, nd->n, bsel);
+    }
+}
+
+static int cmp_u64(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static bool u64_sorted_has(const uint64_t *keys, size_t n, uint64_t x)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (keys[mid] < x) lo = mid + 1;
+        else if (keys[mid] > x) hi = mid;
+        else return true;
+    }
+    return false;
+}
+
+static bool u64_sorted_has_top32(const uint64_t *keys, size_t n, uint32_t top32)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        uint32_t k = (uint32_t)(keys[mid] >> 32);
+        if (k < top32) lo = mid + 1;
+        else if (k > top32) hi = mid;
+        else return true;
+    }
+    return false;
+}
+
+static void mask_fp_split_set(const brw_node *nd, const tester *t, size_t b0, size_t nb, const uint64_t *sel, uint64_t *words)
+{
+    const brw_cpred *p = t->p;
+    size_t rows = rows_of(nd, b0, nb);
+    size_t cap = (size_t)p->nset * 2;
+    uint64_t kbuf[64], hbuf[64];
+    uint64_t *keys = cap <= 64 ? kbuf : malloc(cap * 8);
+    uint64_t *heads = cap <= 64 ? hbuf : malloc(cap * 8);
+    if (!keys || !heads) {
+        if (keys != kbuf) free(keys);
+        if (heads != hbuf) free(heads);
+        mask_decoded(nd, t, b0, nb, words);
+        return;
+    }
+    size_t nkeys = 0;
+    for (uint32_t i = 0; i < p->nset; i++) {
+        double c = brw_bits_f64(p->set[i]);
+        if (isnan(c)) continue;
+        if (c == 0.0) { keys[nkeys++] = FP_K_NEG_ZERO; keys[nkeys++] = FP_K_POS_ZERO; }
+        else keys[nkeys++] = brw_fp_key(p->set[i]);
+    }
+    if (nkeys == 0) {
+        if (keys != kbuf) free(keys);
+        if (heads != hbuf) free(heads);
+        for (size_t b = 0; b < nb; b++) {
+            uint64_t *dst = words + b * BRW_BLOCK_WORDS;
+            size_t count = brw_block_len(nd->n, b0 + b);
+            if (sel && !wanted(sel, rows, b)) { memset(dst, 0, brw_words(count) * 8); continue; }
+            set_all(dst, count, t->inv != 0);
+        }
+        return;
+    }
+    qsort(keys, nkeys, 8, cmp_u64);
+    size_t u = 1;
+    for (size_t i = 1; i < nkeys; i++) if (keys[i] != keys[u - 1]) keys[u++] = keys[i];
+    nkeys = u;
+
+    size_t nheads = 0;
+    for (size_t i = 0; i < nkeys; i++) {
+        uint64_t h = keys[i] >> 48;
+        if (nheads == 0 || h != heads[nheads - 1]) heads[nheads++] = h;
+    }
+    brw_cpred head_p = { .dom = BRW_DOM_I64 };
+    if (heads[nheads - 1] - heads[0] == nheads - 1) {
+        head_p.kind = BRW_P_RANGE;
+        head_p.lo = (int64_t)heads[0];
+        head_p.hi = (int64_t)heads[nheads - 1];
+    } else {
+        head_p.kind = BRW_P_SET;
+        head_p.nset = (uint32_t)nheads;
+        head_p.set = heads;
+    }
+    brw_num_mask(nd->kid[0], &head_p, b0, nb, sel, words);
+
+    const uint16_t *s1 = nd->u.fp_split.s1;
+    const uint32_t *s2 = nd->u.fp_split.s2;
+    for (size_t b = 0; b < nb; b++) {
+        if (sel && !wanted(sel, rows, b)) continue;
+        size_t blk = b0 + b, count = brw_block_len(nd->n, blk), nw = brw_words(count), row0 = blk * BRW_BLOCK;
+        uint64_t *dst = words + b * BRW_BLOCK_WORDS;
+        if (bm_any(dst, count)) {
+            uint16_t s0[BRW_BLOCK];
+            if (nheads > 1) brw_num_decode_narrow(nd->kid[0], blk, 1, 2, s0);
+            uint16_t only = (uint16_t)heads[0];
+            for (size_t i = 0; i < nw; i++) {
+                uint64_t m = dst[i], hit = 0;
+                for (; m; m &= m - 1) {
+                    size_t bit = (size_t)__builtin_ctzll(m), at = i * 64 + bit, r = row0 + at;
+                    uint32_t top32 = ((uint32_t)(nheads > 1 ? s0[at] : only) << 16) | s1[r];
+                    if (!u64_sorted_has_top32(keys, nkeys, top32)) continue;
+                    uint64_t key = ((uint64_t)top32 << 32) | s2[r];
+                    if (u64_sorted_has(keys, nkeys, key)) hit |= UINT64_C(1) << bit;
+                }
+                dst[i] = hit;
+            }
+        }
+        if (t->inv) {
+            for (size_t i = 0; i < nw; i++) dst[i] = ~dst[i];
+            clear_tail(dst, count);
+        }
+    }
+    if (keys != kbuf) free(keys);
+    if (heads != hbuf) free(heads);
+}
+
+static void mask_fp_split(const brw_node *nd, const tester *t, size_t b0, size_t nb, const uint64_t *sel, uint64_t *words)
+{
+    const brw_cpred *p = t->p;
+    if (p->kind == BRW_P_SET) {
+        mask_fp_split_set(nd, t, b0, nb, sel, words);
+        return;
+    }
+    if (p->kind == BRW_P_CMP && isnan(p->c1)) {
+        mask_fp_split_interval(nd, 1, 0, (p->op1 == BRW_OP_NE) ^ (p->invert != 0), b0, nb, sel, words);
+        return;
+    }
+    if (p->kind == BRW_P_CMP2 && (p->op1 != BRW_OP_GE || p->op2 != BRW_OP_LE || isnan(p->c1) || isnan(p->c2))) {
+        size_t rows = rows_of(nd, b0, nb);
+        if (!sel) { mask_decoded(nd, t, b0, nb, words); return; }
+        memset(words, 0, brw_words(rows) * 8);
+        for (size_t b = 0; b < nb; b++)
+            if (wanted(sel, rows, b)) mask_decoded(nd, t, b0 + b, 1, words + b * BRW_BLOCK_WORDS);
+        return;
+    }
+    uint64_t lo, hi;
+    bool inv;
+    fp_split_interval(p, &lo, &hi, &inv);
+    mask_fp_split_interval(nd, lo, hi, inv, b0, nb, sel, words);
 }
 
 /* ---- testing dictionaries ---- */
@@ -1696,6 +2091,21 @@ int brw_num_ends(const brw_node *nd, size_t b, uint64_t end[4])
     bounds r;
     int n = 0;
     if (nd->cls == BRW_CLS_F64 && nd->enc == BRW_ENC_RAW) return 0;
+    if (nd->enc == BRW_ENC_FP_SPLIT) {
+        int64_t s0_min, s0_max;
+        brw_num_bounds(nd->kid[0], b, 1, &s0_min, &s0_max);
+        uint64_t u_lo = (uint64_t)s0_min << 48;
+        uint64_t u_hi = ((uint64_t)s0_max << 48) | FP_LO48;
+        bool has_nan = u_lo < FP_K_NEG_INF || u_hi > FP_K_POS_INF;
+        if (u_lo < FP_K_NEG_INF) u_lo = FP_K_NEG_INF;
+        if (u_hi > FP_K_POS_INF) u_hi = FP_K_POS_INF;
+        if (u_lo <= u_hi) {
+            end[n++] = brw_fp_unkey(u_lo);
+            end[n++] = brw_fp_unkey(u_hi);
+        }
+        if (has_nan) end[n++] = UINT64_C(0x7FF8000000000000);
+        return n;
+    }
     if (nd->enc != BRW_ENC_DECIMAL) {
         r = bounds_in(nd, b, 1);
     } else if (nd->u.dec.modes[b] == DEC_MODE_RAW) {
