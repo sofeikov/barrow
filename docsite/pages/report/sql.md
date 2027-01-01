@@ -328,7 +328,7 @@ Not every plan ends in a call of `f.query`. There are three cases, and `bw.expla
 
 | Case | Example | How it runs |
 |---|---|---|
-| barrow answers the query | the one above, joins of several files, or `order by fare desc limit 10` | One call of `f.query`, `f.scan` or `f.top` |
+| barrow answers the query | the one above, joins of several files, or `order by fare desc limit 10` | One call of `f.query`, `f.scan` or `f.top`. A query with queries in it takes [several calls](#queries-inside-of-queries) |
 | barrow makes the groups | `... having count(*) > 5000`, or `sum(fare) / count(*)` | barrow makes a small table with one row for each group, and DuckDB does the last step on it |
 | DuckDB answers the query | `median(fare)`, a window | DuckDB reads the file as in the first half of this chapter |
 
@@ -359,6 +359,69 @@ barrow cannot turn a text into capital letters. But it does not have to. The sam
 This works for about 50 common functions that barrow does not have, up to regular expressions. All of them always give the same result for the same input. `random()` does not, so it could never be on this list. A function that is not on it goes to DuckDB with the whole query, and so does one like `round(x)` of a column of floats. It pays only when the values repeat. With a different address in every row, there would be as many groups as rows, and nothing would be won. So `bw.sql` looks at the encodings in the file first. The size of a dictionary, for example, tells how many different values there are ([decision 126](/decisions/#n126)).
 
 A join gives a second reason for the same trick. Join 15 million trips with 265 zones, and group by the length of the name of the borough. barrow knows how to calculate a length. But the names are in the small table, and there are only 6 of them. So it makes the groups by name, and DuckDB calculates 6 lengths. barrow does this when one table has more than ten times the rows of the other. Otherwise it calculates the lengths itself.
+
+### Queries inside of queries
+
+Which trips cost less than half of the average of their payment type?
+
+```sql
+select count(*) from trips t
+where fare < (select avg(fare) / 2 from trips a where a.payment = t.payment)
+```
+
+Read word by word, this asks for a new average for each trip. With 15 million trips, that would be 15 million queries. But there are only a few payment types, so there are only a few different averages. DuckDB's plan already has this idea in it: make the groups first, and join with them.
+
+barrow does this in two steps, and each of them is an ordinary query:
+
+```mermaid A query in two steps. What the first one finds is a small table for the second one.
+flowchart LR
+    T["trips"] --> A["step 1:<br>average fare<br>by payment"]
+    A --> M["table in memory,<br>one row for<br>each payment type"]
+    M --> J["step 2: join by payment,<br>compare, count"]
+    T --> J
+    class A hot
+    class M good
+    class J hot
+```
+
+You can do the same by hand. `bw.in_memory` makes a table that has no file, and that can be joined like any other:
+
+```python
+import barrow as bw
+import pyarrow as pa
+from barrow import col
+
+trips = pa.table({
+    "payment": ["card", "card", "card", "cash", "cash", "cash"],
+    "fare": [10.0, 30.0, 50.0, 4.0, 6.0, 20.0],
+})
+bw.write_table(trips, "trips.brw")
+
+with bw.open("trips.brw") as t:
+    step = bw.in_memory(t.query(bw.avg("fare"), group_by="payment"))
+    means = bw.Join(step, "payment")
+    print(t.query(bw.count(), col("fare") < means["avg_fare"] / 2, join=means).to_pylist())
+
+print(bw.explain("""
+    select count(*) from 'trips.brw' t
+    where fare < (select avg(fare) / 2 from 'trips.brw' a where a.payment = t.payment)"""))
+```
+
+```text
+[{'count': 2}]
+barrow answers it in 2 steps.
+```
+
+The averages are 30 and 10. One trip for 10 and one for 4 are below half of that.
+
+Many questions have this shape: the groups of groups, a `with` that is used twice, customers without an order, or the orders that are larger than the average. Four ideas make them fast:
+
+- **A single value becomes a constant.** After `where fare > (select avg(fare) from trips)`, the average is a number like any other. So whole blocks can be skipped with it, as in [chapter 6](/report/filters/).
+- **Only the groups that somebody needs.** One query of TPC-H wants the average quantity of about 200 parts out of 200,000. barrow looks first which parts these are, and then reads only their lines ([decision 166](/decisions/#n166)).
+- **Two numbers in place of a list.** "Does another supplier deliver something for this order, too?" seems to need a list of suppliers for each order. The smallest and the largest number are enough. If one of them is not mine, there is another one ([decision 167](/decisions/#n167)).
+- **A trial first.** Perhaps barrow cannot do the last step. It would be a pity to find this out after the others have run. So it goes through the query with empty tables first, reads nothing, and starts only if all steps are possible ([decision 164](/decisions/#n164)).
+
+[Chapter 12](/report/results/#joins-of-several-tables) has the times for the 22 queries of TPC-H. Nine of them have queries inside of queries.
 
 ### Making it look the same
 

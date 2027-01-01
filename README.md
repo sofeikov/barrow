@@ -73,10 +73,11 @@ The same in SQL, or any other `select`:
 
 ```python
 bw.sql("select city, count(*), sum(fare) from 'trips.brw' where distance > 10 group by city")
+bw.sql("select count(*) from t a where fare < (select avg(fare) from t b where b.city = a.city)", t=f)
 bw.sql("select city, median(fare) from t group by city having count(*) > 1", t=f)
 ```
 
-DuckDB reads the text and plans the query. If barrow's engine can do what the plan says, it answers, on the encoded data. That holds for the first query. If not, DuckDB answers over the file, as in the second one. The result is the same, and `bw.explain` tells who it is.
+DuckDB reads the text and plans the query. If barrow's engine can do what the plan says, it answers, on the encoded data. That holds for the first two queries. The second one takes two steps: the average of each city becomes a small table in memory, and the trips are joined with it. What barrow cannot do, DuckDB answers over the file, as in the last one. The result is the same, and `bw.explain` tells who it is.
 
 New data can go into one more file, or into an old one. Many files with the same columns are one table:
 
@@ -176,7 +177,7 @@ What the engine does not have: sorted rows without a limit, `having`, full joins
 | **Same results without the tricks** | Each query also runs with each idea switched off, and with 1 and 8 threads. |
 | **Damage is found** | Each chunk and the footer have a checksum. The tests change one byte in every region of a file, and each way to read it gives an error or the right result. |
 | **Memory-safe by test** | The C tests read damaged bytes under AddressSanitizer and UndefinedBehaviorSanitizer. |
-| **Decisions are written down** | [162 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
+| **Decisions are written down** | [171 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
 
 And why not to: AI agents wrote this code and these documents, and no person has reviewed all of it. Do not keep your only copy of any data in a `barrow` file.
 

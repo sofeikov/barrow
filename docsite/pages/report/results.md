@@ -88,7 +88,7 @@ Both engines get the same SQL here, so the times have the planning in them. barr
 
 barrow plans with the help of DuckDB. That takes about 2 ms for each query, which is more than 40% of its time for all 13. [Chapter 7](/report/engine/#more-than-two-tables) explains how it joins. The rows are made by [a program of this project](repo:bench/ssb.py) after the published description, and not by the official generator. So do not compare these times with those that others publish.
 
-**TPC-H** is the other well-known test. Its 22 queries are harder: they compare columns with one another, join on two columns, and nine of them have queries inside of queries. barrow answers [[ data.tpch.rows | selectattr("by", "equalto", "barrow") | list | length ]] of them alone. In [[ data.tpch.rows | selectattr("by", "equalto", "both") | list | length ]] more it makes the groups, and DuckDB does the last step. These are measured in the same way, with [data of our own](repo:bench/tpch.py) again:
+**TPC-H** is the other well-known test. Its 22 queries are harder: they compare columns with one another, join on two columns, and nine of them have queries inside of queries. barrow answers [[ data.tpch.rows | selectattr("by", "equalto", "barrow") | list | length ]] of them alone. In [[ data.tpch.rows | selectattr("by", "equalto", "both") | list | length ]] more it makes the groups, and DuckDB does the last step. Most of those with queries inside [run in several steps](/report/sql/#queries-inside-of-queries). These are measured in the same way, with [data of our own](repo:bench/tpch.py) again:
 
 | Query | barrow | DuckDB's tables | zstd Parquet |
 |---|---|---|---|
@@ -98,7 +98,7 @@ barrow plans with the help of DuckDB. That takes about 2 ms for each query, whic
 | sum of these | [[ data.tpch["all"].barrow.barrow | ms ]] | [[ data.tpch["all"].barrow.duckdb | ms ]] | [[ data.tpch["all"].barrow.parquet | ms ]] |
 | the other [[ data.tpch["all"].duckdb.queries ]] | [[ data.tpch["all"].duckdb.barrow | ms ]] | [[ data.tpch["all"].duckdb.duckdb | ms ]] | [[ data.tpch["all"].duckdb.parquet | ms ]] |
 
-The last line is what barrow cannot do yet, such as a join with the groups of another query. DuckDB answers these, and reads the columns from the barrow files. That is about as fast as from Parquet, and much slower than from tables of its own.
+The last line is what barrow cannot do yet: these queries have a `like` with text on both sides of a `%`, such as `'%special%requests%'`. DuckDB answers them, and reads the columns from the barrow files. That is slower than from tables of its own.
 
 ## From the disk
 

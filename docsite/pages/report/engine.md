@@ -397,6 +397,8 @@ flowchart LR
 
 This idea made the 13 queries of a well-known test for such tables 1.7 times as fast as before ([decision 141](/decisions/#n141)). [Chapter 12](/report/results/#joins-of-several-tables) has the times.
 
+**The groups of another query.** A joined table does not need a file. `bw.in_memory` makes one from the result of a query, so the next query can join with the groups of the last one. SQL does this [for queries inside of queries](/report/sql/#queries-inside-of-queries).
+
 **A condition inside of a sum.** How much of the fares comes from Queens? `sum(case when borough = 'Queens' then fare end)` gives the answer, and here the condition is about a zone and not about a trip. The answer is the same for all trips of one zone. So barrow tests each of the 265 zones once, when it reads them, and writes a 1 or a 0 beside it. For the 15 million trips, this number is one more column of the zones ([decision 149](/decisions/#n149)).
 
 ### A join on several columns
