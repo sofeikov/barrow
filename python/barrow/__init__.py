@@ -3,7 +3,7 @@
 from ._lib import BarrowError
 from .expr import Agg, Column, Condition, Expr, Join, avg, col, count, count_distinct, dim, max, min, sum, when
 from .file import File, Scan, Stats, open
-from .writer import append_table, write_table
+from .writer import append_table, in_memory, write_table
 
 
 def scan_polars(source, *, threads: int = 0):
@@ -60,5 +60,5 @@ def explain(text: str, tables: dict | None = None, **more) -> str:
 
 __all__ = [
     "Agg", "BarrowError", "Column", "Condition", "Expr", "File", "Join", "Scan", "Stats", "append_table", "avg", "col", "count", "count_distinct", "dataset", "dim",
-    "explain", "max", "min", "open", "scan_polars", "sql", "sum", "when", "write_table",
+    "explain", "in_memory", "max", "min", "open", "scan_polars", "sql", "sum", "when", "write_table",
 ]

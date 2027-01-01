@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 
 import pyarrow as pa
 
+from .file import File
 from ._lib import ENCODINGS, TEXT_AUTO, TEXT_FAST, TEXT_SMALL, ArrowArray, ArrowSchema, BarrowError, WriteOpts, c_text, lib, release
 
 _TEXT = {"fast": TEXT_FAST, "auto": TEXT_AUTO, "small": TEXT_SMALL}
@@ -43,6 +44,25 @@ def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disabl
         _with_schema(lib.brw_writer_open, schema, opts, named, writer, path)
         return groups
     _write_all(start)
+
+
+def in_memory(data, *, threads: int = 0) -> File:
+    """A table in memory with the rows of `data`, which can be what write_table takes. It is a File without a file: it can be scanned, queried
+    and joined. So the result of one query can be a table of the next one:
+
+        best = bw.in_memory(f.query(bw.max("fare"), group_by="city"))
+        f.query(bw.count(), col("fare") == best["max_fare"], join=(best := bw.Join(best, "city")))
+
+    The numbers are stored as they are, without compression. `threads` copy the columns; 0 takes all performance cores.
+    """
+    schema, groups = _row_groups(data, 131072)
+    table = C.c_void_p()
+
+    def start(writer):
+        _with_schema(lib.brw_writer_open, schema, WriteOpts(0, 0, ~0, threads), None, writer, None)
+        return groups
+    _write_all(start, lambda writer: lib.brw_writer_table(writer, C.byref(table)))
+    return File._of_table(table)
 
 
 def append_table(data, path, *, max_depth: int = 2, disable: Iterable[str] = (), threads: int = 0, text: str | Mapping[str, str] = "fast") -> None:
@@ -101,18 +121,18 @@ def _with_schema(function, schema: pa.Schema, opts: WriteOpts, named: dict[str, 
     exported = ArrowSchema()
     schema._export_to_c(C.addressof(exported))
     try:
-        function(C.byref(writer), c_text(os.fsencode(path)), C.byref(exported), C.byref(opts), *more)
+        function(C.byref(writer), None if path is None else c_text(os.fsencode(path)), C.byref(exported), C.byref(opts), *more)
     finally:
         release(exported)
 
 
-def _write_all(start: Callable[[C.c_void_p], Iterable[pa.RecordBatch]]) -> None:
+def _write_all(start: Callable[[C.c_void_p], Iterable[pa.RecordBatch]], close=lib.brw_writer_close) -> None:
     """`start` puts a writer into its argument and gives the row groups to write.
 
     Ctrl-C may come at any moment, also in a call of the library, and is raised right after it. What the call returns is lost then.
     A writer that is lost would keep its lock on the file, and everybody who adds rows to it would wait for ever. To look up a function
     for the first time runs Python code, where a second Ctrl-C could come before the call."""
-    writer, close, abort = C.c_void_p(), lib.brw_writer_close, lib.brw_writer_abort
+    writer, abort = C.c_void_p(), lib.brw_writer_abort
     try:
         for batch in start(writer):
             _write(writer, batch)

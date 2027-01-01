@@ -21,13 +21,14 @@ from bisect import bisect_right
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from itertools import accumulate
 from typing import Any, NamedTuple
 
 import duckdb
+import numpy as np
 import pyarrow as pa
 
 from . import _lib, expr
@@ -36,6 +37,7 @@ from .duckdb import Dataset
 from .duckdb import _shown as _shown_type
 from .expr import Column, Condition, Expr, Join, all_of, any_of, as_value, when
 from .file import File, _distinct, open
+from .writer import in_memory
 
 
 # File.top sorts its result on one thread. With more rows, DuckDB is faster on several.
@@ -46,6 +48,9 @@ _MOST_SORTED = 100_000
 _MOST_JOINED, _MOST_LARGER = 4_000_000, 1_000_000
 # When equal columns go round in a circle of tables, some of them are only compared for each match of the others. This many take about a second.
 _MOST_COMPARED = 1_000_000_000
+_ALWAYS_A_ROW = "a subquery that has a row also where there is no group, in something else than an expression"
+# DuckDB gives the rows of a join faster when there are more than this. barrow makes groups of equal rows, and counts them.
+_MOST_ROWS = 1_000_000
 # Values that a calculated one is compared with, as in length(x) IN (3, 5, 9). DuckDB has a hash table for more of them. And conditions of one
 # CASE on values that are calculated from text: barrow reads the text again for each.
 _MOST_COMPARISONS, _MOST_CASES = 10, 2
@@ -81,8 +86,9 @@ def explain(text: str, tables: dict | None = None, **more) -> str:
                 pass
             tests = f" But barrow tests the WHERE of {', '.join(query.hints())}." if query.hints() else ""
             return f"DuckDB answers it. barrow does not do this: {why}.{tests}"
-        rest = query.above() if isinstance(query.answer, Groups) else None
-        return f"barrow makes the groups, and DuckDB does the rest: {rest}" if rest else "barrow answers it."
+        rest = query.above(query.answer) if isinstance(query.answer, Groups) else None
+        steps = f" in {query.steps + 1} steps" if query.steps else ""
+        return f"barrow makes the groups{steps}, and DuckDB does the rest: {rest}" if rest else f"barrow answers it{steps}."
 
 
 class _Connections:
@@ -129,6 +135,8 @@ class _Query:
     def __init__(self, text: str, tables: dict | None, more: dict, threads: int):
         self.text, self.threads, self.opened = text, threads, []
         self.answer: Rows | Groups | None = None
+        self.files: dict[str | int, File] = {}      # the tables by name, and by number the results of earlier steps
+        self.steps = 0
         self.where: dict[str, Condition] = {}       # what is known about the rows that the query needs from each table
         self.plan: dict = {}
         try:
@@ -189,16 +197,16 @@ class _Query:
                 raise Unknown(f"{name} is not a barrow file")
             if list(x._index) != x.file.column_names:
                 raise Unknown(f"{name} has columns whose names DuckDB takes for the same")
+        self.files = {name: x.file for name, x in self.tables.items()}
         try:
             self._declare()
             self.plan = self._plan()
-            self.answer = _Translation(self).node(self.plan)
-            if isinstance(self.answer, Rows):
-                self._check_rows(self.answer)
-            else:
-                self._check_groups(self.answer)
-                self.answer.arguments = self._arguments(self.answer)
-                self.above()
+            first = _Translation(self, trial=True)
+            self.answer = first.answer(self.plan)
+            if first.steps or isinstance(self.answer, Groups) and (self.answer.unsure or self.answer.repeated):         # nothing runs for a query that DuckDB gets in the end
+                self.rehearse()
+                then = _Translation(self, trial=False)
+                self.answer, self.steps = then.answer(self.plan), then.steps
         except (LookupError, TypeError, ValueError, ArithmeticError, AttributeError, RecursionError, duckdb.Error) as why:      # a plan of a form that is not known here
             raise Unknown(f"{type(why).__name__}: {why}") from why
 
@@ -210,11 +218,27 @@ class _Query:
         if isinstance(self.answer, Groups) and (why := _refused(**self.answer.arguments)):
             raise Unknown(why)
 
+    def check(self, x: "Rows | Groups", trial: bool) -> None:
+        """Raise Unknown for what `run` cannot do."""
+        if isinstance(x, Rows):
+            self._check_rows(x)
+        else:
+            self._check_groups(x)
+            x.arguments = self._arguments(x, trial)
+            self.above(x)
+
+    def run(self, x: "Rows | Groups", trial: bool = False, step: bool = False) -> list[pa.ChunkedArray]:
+        """The columns of `x`. In a trial, no row satisfies the condition. After a step come others that use its result."""
+        try:
+            return self._run_rows(x, trial) if isinstance(x, Rows) else self._run_groups(x, trial, step)
+        except (BarrowError, TypeError, ValueError, OverflowError, pa.ArrowException, duckdb.Error) as why:     # such as a sum beyond 64 bits
+            raise Unknown(str(why)) from why
+
     def run_barrow(self) -> pa.Table:
         self.translate()
         try:
             shape = self._shape()
-            columns = self._run_rows(self.answer) if isinstance(self.answer, Rows) else self._run_groups(self.answer)
+            columns = self.run(self.answer)
             return pa.Table.from_arrays([c if c.type == t else _in_type(c, t) for c, t in zip(columns, shape.types, strict=True)], schema=shape)
         except (BarrowError, TypeError, ValueError, OverflowError, pa.ArrowException, duckdb.Error) as why:     # such as a sum beyond 64 bits
             raise Unknown(str(why)) from why
@@ -260,13 +284,15 @@ class _Query:
         if r.limit is None and (r.orders or r.offset):
             raise Unknown("sorted rows without a limit" if r.orders else "an offset without a limit")
         name, = r.tables.values()
-        if r.orders and min(r.limit + r.offset, self.tables[name].file.num_rows) > _MOST_SORTED:
+        if r.orders and min(r.limit + r.offset, self.files[name].num_rows) > _MOST_SORTED:
             raise Unknown(f"more than {_MOST_SORTED:,} sorted rows")
 
-    def _run_rows(self, r: "Rows") -> list[pa.ChunkedArray]:
-        name, = r.tables.values()
+    def _run_rows(self, r: "Rows", trial: bool) -> list[pa.ChunkedArray]:
+        (side, name), = r.tables.items()
         names = [c.name for c in r.cols]
-        file, where = self.tables[name].file, r.where.get(0)
+        file, where = self.files[name], r.where.get(side)
+        if trial:
+            where = _none_of(file, where)
         if r.limit is None or not r.orders and not r.offset and r.limit >= file.num_rows:
             found = file.scan(dict.fromkeys(names), where, threads=self.threads).to_arrow()
         else:
@@ -283,22 +309,22 @@ class _Query:
         if sum(map(_size, above)) > 5000:       # DuckDB would hand the condition to the scan of the groups, and that fails if it is very deep
             raise Unknown("very long expressions on the groups")
 
-    def _arguments(self, g: "Groups") -> dict:
+    def _arguments(self, g: "Groups", trial: bool) -> dict:
         """Those of File.query, and `file`."""
         r = g.rows
         if r.rest:
             raise Unknown(r.rest)
         if r.outer or any(e.kind == "mark" for e in r.edges):
             raise Unknown("IN (SELECT ...) or EXISTS inside of an expression")
-        if r.linked(0) != set(r.tables):
+        if r.linked(min(r.tables)) != set(r.tables):
             raise Unknown("a join without a column on each side that must be equal")
         keys, aggs = (g.keys, g.aggs) if g.distinct is None else ([g.distinct], [])
         if g.limit is not None and not (g.aggs or g.orders or g.having):
             raise Unknown("the first different values")         # DuckDB stops when it has them
         full = {x for e in r.edges if e.kind in ("inner", "semi") for a, b in e.pairs for x in ((a, b) if e.kind == "inner" else (a,)) if not r.may_miss(x.side)}      # never null
         aggs = [Call("count_star", a.type, []) if a.op == "count" and _column(a.args[0]) in full else a for a in aggs]
-        files = {side: self.tables[name].file for side, name in r.tables.items()}
-        fact = self._facts(r, files, [*keys, *aggs])
+        files = {side: self.files[name] for side, name in r.tables.items()}
+        fact = self._facts(r, files, [*keys, *aggs], trial)
         joins, places = _joins_of(r, files, fact)
         keys, aggs, checks = ([_placed(x, places) for x in some] for some in (keys, aggs, r.checks))
         where = [*([r.where[fact]] if fact in r.where else []), *map(_condition, checks)]
@@ -312,16 +338,28 @@ class _Query:
                 args["order_by"] = [expr.Order(names[e.name + len(keys) * (e.side == "a")], down, nulls.lower()) for e, down, nulls in g.orders]
             if g.limit is not None:
                 args["limit"] = g.limit + g.offset
+        rows = args["file"].num_rows
+        if g.repeated and not trial and self._count(args) > _MOST_ROWS:
+            raise Unknown(f"more than {_MOST_ROWS:,} rows of a join")
+        if g.unsure and (not args["where"] and not joins or not trial and self._count(args) > min(_MOST_SORTED, rows // 2)):
+            raise Unknown(g.unsure)
         return args
 
-    def _facts(self, r: "Rows", files: dict[int, File], used: list) -> int:
+    def _count(self, args: dict) -> int:
+        """How many rows satisfy the conditions of a query."""
+        try:
+            return args["file"].query(expr.count(), **{name: args[name] for name in ("where", "join", "threads") if name in args}).column(0)[0].as_py()
+        except (BarrowError, TypeError, ValueError, OverflowError) as why:
+            raise Unknown(str(why)) from why
+
+    def _facts(self, r: "Rows", files: dict[int, File], used: list, trial: bool) -> int:
         """The table whose rows are read one by one, while the others stay in memory: the largest one that can be it."""
         able = [side for side in files if not any(e.kind != "inner" and side in e.below for e in r.edges)]
         fact = max(able, key=lambda side: files[side].num_rows)
         _choose_keys(r, files, fact)
         rows = files[fact].num_rows
         largest = max((files[x.side].num_rows for e in [*used, *r.checks] for x in _refs(e) if x.side != fact), default=0)
-        if largest > max(_MOST_LARGER, 10 * rows) and (largest > _MOST_JOINED or not self._leaves_few(files[fact], r.where.get(fact))):
+        if largest > max(_MOST_LARGER, 10 * rows) and (largest > _MOST_JOINED or not trial and not self._leaves_few(files[fact], r.where.get(fact))):
             raise Unknown("columns of a table that is much larger than the one that must be read row by row")       # they would have to stay in memory
         return fact
 
@@ -333,12 +371,21 @@ class _Query:
         except (BarrowError, TypeError, ValueError, OverflowError) as why:
             raise Unknown(str(why)) from why
 
-    def _run_groups(self, g: "Groups") -> list[pa.ChunkedArray]:
+    def _run_groups(self, g: "Groups", trial: bool, step: bool) -> list[pa.ChunkedArray]:
         args = dict(g.arguments)
-        found = args.pop("file").query(**args)
+        file = args.pop("file")
+        if trial:
+            args["where"] = _none_of(file, args["where"])
+        found = file.query(**args)
+        if (g.repeated or step) and any(k.type in _FLOATS and (found.column(i).to_numpy() == 0).any() for i, k in enumerate(g.keys)):
+            raise Unknown("a float in the rows of a join or of a subquery, which may be 0 or -0")       # as a key they are the same
+        if g.repeated:
+            times = found.column(len(g.keys)).to_numpy()
+            if (times > 1).any():
+                found = found.take(np.repeat(np.arange(len(times)), times))
         if g.distinct:
             found = pa.table({"a0": [found.num_rows - found.column(0).null_count]})
-        rest = self.above()
+        rest = self.above(g)
         if rest is None:
             return [found.column(c.name + len(g.keys) * (c.side == "a")).slice(g.offset, g.limit) for c in g.cols]
         runs = self.on.runs(self.threads)
@@ -349,9 +396,8 @@ class _Query:
         finally:
             runs.unregister("groups")
 
-    def above(self) -> str | None:
+    def above(self, g: "Groups") -> str | None:
         """SQL for what comes after the groups, or None if there is nothing for DuckDB to do."""
-        g = self.answer
         native = _native_order(g)
         if native and all(isinstance(c, Ref) for c in g.cols):
             return None
@@ -375,7 +421,8 @@ class _Query:
 
     def hints(self) -> dict[str, Condition]:
         """Conditions that DuckDB would not hand over, such as LIKE, for the tables that it reads once."""
-        reads = Counter(x.get("function_data", {}).get("table") for x in _dicts(self.plan) if x.get("type") == "LOGICAL_GET") if self.where else {}
+        reads = Counter(x.get("function_data", {}).get("table") for x in _dicts(self.plan) if x.get("type") == "LOGICAL_GET")
+        reads.update(x["function_data"].get("table") for cte in _dicts(self.plan) if _is_shared(cte) for x in _dicts(cte["children"][0]) if x.get("type") == "LOGICAL_GET")
         safe = {name: [x for x in _parts(c) if _cannot_fail(x)] for name, c in self.where.items() if reads[name] == 1}
         found = {name: all_of(some) for name, some in safe.items() if some}
         return {name: c for name, c in found.items() if any(op in _KEPT for _, op, _ in c.steps) and _refused(self.tables[name].file, c) is None}
@@ -415,6 +462,7 @@ class Ref(NamedTuple):
 class Const(NamedTuple):
     value: Any          # as barrow takes it; None for NULL
     type: str
+    guess: bool = False         # in a trial, this stands for the result of a step that did not run
 
 
 class Call(NamedTuple):
@@ -426,6 +474,13 @@ class Call(NamedTuple):
 class Mark(NamedTuple):
     """Whether a row has a match in the subquery of IN or EXISTS."""
     edge: tuple         # the Edge, and what it is when a row stays without a match
+    type: str
+
+
+class Either(NamedTuple):
+    """A condition that is true or false and never null: `yes` is true for the same rows, and `no` is true for all others."""
+    yes: Any
+    no: Any
     type: str
 
 
@@ -577,6 +632,27 @@ def _null_with(e) -> bool:
     return isinstance(e, Ref)
 
 
+def _mapped(e, change):
+    """The expression with change(x) for each column x."""
+    return change(e) if isinstance(e, Ref) else e._replace(args=[_mapped(a, change) for a in e.args]) if isinstance(e, Call) else e
+
+
+def _outers(e) -> list[Outer]:
+    return [e] if isinstance(e, Outer) else [x for a in e.args for x in _outers(a)] if isinstance(e, Call) else []
+
+
+def _inner(e, equal: dict):
+    """The expression with the columns that equal those of the query around it, where there are such of the same type."""
+    if isinstance(e, Outer):
+        x = equal.get(e.column)
+        return x if x is not None and x.type == e.type else e
+    return e._replace(args=[_inner(a, equal) for a in e.args]) if isinstance(e, Call) else e
+
+
+def _guessed(e) -> bool:
+    return isinstance(e, Const) and e.guess or isinstance(e, Call) and any(map(_guessed, e.args))
+
+
 def _size(e) -> int:
     return 1 + sum(map(_size, e.args)) if isinstance(e, Call) else 1
 
@@ -689,6 +765,10 @@ def _condition(e) -> Condition:
         op, args = _TURNED[op], args[::-1]
     x = _column(args[0])
     if x is None or not all(isinstance(a, Const) for a in args[1:]):
+        if op in ("=", "<>", "COMPARE_IN") and (begin := _begin(args[0])) and all(isinstance(a, Const) and a.value is not None and len(a.value) <= begin[1] for a in args[1:]):
+            x, n = _named(begin[0]), begin[1]
+            found = any_of([x.startswith(a.value) if len(a.value) == n else x == a.value for a in args[1:]])
+            return ~found if op == "<>" else found
         return _comparison(op, args)
     c, values = _named(x), [a.value for a in args[1:]]
     if op == "OPERATOR_IS_NULL":
@@ -711,6 +791,13 @@ def _condition(e) -> Condition:
     if op in ("contains", "prefix", "starts_with") and x.type == "VARCHAR":
         return c.contains(value) if op == "contains" else c.startswith(value)
     raise Unknown(_shown(op))
+
+
+def _begin(e) -> tuple[Ref, int] | None:
+    """The column x and the number n when an expression is the first n characters of x."""
+    if isinstance(e, Call) and isinstance(e.args[0], Ref) and e.args[0].type == "VARCHAR" and all(isinstance(a, Const) and a.type in _INTS and a.value for a in e.args[1:]):
+        if e.op in ("substring", "substr") and len(e.args) == 3 and e.args[1].value == 1 or e.op == "left":
+            return (e.args[0], e.args[-1].value) if e.args[-1].value > 0 else None
 
 
 _WAYS = {"<": _lib.OP_LT, ">": _lib.OP_GT, "<=": _lib.OP_LE, ">=": _lib.OP_GE, "=": _lib.OP_EQ, "<>": _lib.OP_NE}
@@ -791,11 +878,16 @@ def _parts(c: Condition) -> list[Condition]:
     return [Condition(tuple(steps[i:k])) for i, k in zip(begins, [*begins[1:], len(steps)])]
 
 
+def _none_of(file: File, where: Condition | None) -> Condition:
+    """A condition that no row satisfies, and the engine still looks at all of `where`."""
+    never = Column(file.column_names[0]).isin([])
+    return never if where is None or _levels(where) == _lib.MAX_NESTED else where & never
+
+
 def _refused(file: File, where: Condition | None, select=expr.count(), **more) -> str | None:
     """Why the engine does not take a query, if so. No row is read."""
-    never = Column(file.column_names[0]).isin([])
     try:
-        file.query(select, where=never if where is None or _levels(where) == _lib.MAX_NESTED else where & never, **more)
+        file.query(select, where=_none_of(file, where), **more)
     except (BarrowError, TypeError, ValueError, OverflowError, RecursionError) as why:
         return str(why)
     return None
@@ -1075,6 +1167,9 @@ class Rows(_Sorted):
     rest: str | None = None                     # what a part of the WHERE is, if neither `where` nor `checks` has it
     # In a subquery that uses columns of the query around it: for each of them, the one of a table here that equals it
     outer: dict[Ref, Ref | None] = field(default_factory=dict)
+    other: dict[Ref, tuple[str, Ref]] = field(default_factory=dict)         # or how one of a table here compares with it, as in z.x <> t.x
+    guessed: set[int] = field(default_factory=set)      # the tables whose condition in `where` has a guess in it
+    filled: bool = False                        # see Groups
 
     def linked(self, side: int) -> set[int]:
         """The tables that edges connect with this one."""
@@ -1134,14 +1229,28 @@ class Groups(_Sorted):
     # DuckDB makes larger groups of these, by a key that barrow cannot calculate: the keys on `keys`, and the aggregates as SQL.
     # Then `cols` and the others are expressions on them.
     larger: tuple[list, list[str]] | None = None
+    unsure: str | None = None                   # why DuckDB is better, unless the conditions leave few rows
+    at_most_one: bool = False                   # an error if the second aggregate, which counts the rows, is more than 1
+    repeated: bool = False                      # the only aggregate tells how often each group is a row of the result
+    # In a subquery that uses columns of the query around it: for each of them, the column here that equals it, which is a key.
+    outer: dict[Ref, Ref] = field(default_factory=dict)
+    filled: bool = False                        # and `cols` have a value also where there is no group: then the aggregates are null
+
+    @property
+    def single(self) -> bool:
+        """Whether it always has one row."""
+        return not self.keys and not self.having and not self.cut
 
 
 class _Translation:
     """From the nodes of a plan to Rows or Groups. Each method is for the node of that name."""
 
-    def __init__(self, query: _Query):
-        self.query, self.count = query, 0           # of the tables that the plan reads
+    def __init__(self, query: _Query, trial: bool):
+        self.query, self.trial = query, trial
+        self.count, self.steps = 0, 0               # of the tables that the plan reads, and of the results that it needs before the last one
         self.around: dict[int, tuple[Rows, list]] = {}      # queries with a subquery that uses their columns
+        self.shared: dict[int, dict | Rows] = {}            # WITH: the plan, or the table in memory
+        self.needed: dict[Ref, Rows | None] = {}            # the different values of a column that subqueries use
 
     def node(self, n: dict) -> Rows | Groups:
         method = getattr(self, n["type"].lower(), None)
@@ -1157,6 +1266,8 @@ class _Translation:
             raise Unknown("a table that is not one of the files")
         side, data = self.count, self.query.tables[name]
         self.count += 1
+        if side > 200:                          # each WITH may use the one before it several times
+            raise Unknown("a query that reads more than 200 tables")
         cols, types = [], data.schema.types
         for c in n["column_indexes"]:
             _only(c, "index", what="a column")
@@ -1175,37 +1286,60 @@ class _Translation:
     def logical_comparison_join(self, n, left, right) -> Rows:
         _only(n, "join_type", "conditions", "mark_index", "mark_types", "right_projection_map")
         a, b, turned = self.node(left), self.node(right), n["join_type"] == "RIGHT"
-        kind = {"INNER": "inner", "LEFT": "left", "RIGHT": "left", "SEMI": "semi", "ANTI": "anti", "MARK": "mark"}.get(n["join_type"])
+        kind = {"INNER": "inner", "LEFT": "left", "RIGHT": "left", "SINGLE": "left", "SEMI": "semi", "ANTI": "anti", "MARK": "mark"}.get(n["join_type"])
         if kind is None:
             raise Unknown(f"a join of type {n['join_type']}")
-        if kind in ("semi", "anti", "mark") and isinstance(b, Groups):
-            b = self._different_rows(b)
-        r, conditions = self._joined(a, b), []
-        for c in n["conditions"]:
+        given = n.get("conditions", [])
+        for c in given:
             _only(c, "left", "right", "comparison", what="a join")
             if "left" not in c or "right" not in c:
                 raise Unknown("a condition in ON for the table whose rows all stay")
-            conditions.append((_COMPARE.get(c["comparison"], c["comparison"]), _bind(c["left"], a.cols), _bind(c["right"], b.cols)))
+        if not given and kind in ("inner", "left") and isinstance(b, Rows) and not b.tables and not b.outer:     # constants
+            a.cols = a.cols + self._select(b, n.get("right_projection_map")).cols
+            return a
+        if isinstance(a, Rows) and not a.tables and a.outer and isinstance(b, Groups) and b.outer:
+            return self._of_keys(n, kind, a, b)
+        a = self._table(a)
+        if n["join_type"] == "SINGLE":
+            b = self._for_each(a, b)
+        elif b.filled:
+            raise Unknown(_ALWAYS_A_ROW)
+        elif kind in ("semi", "anti", "mark"):
+            b = self._different_rows(b, [self._bind(c["right"], b.cols) for c in given])
+        else:
+            b = self._table(b, constant=kind == "inner")
+            if kind == "left" and b.checks:
+                b = self._step(b)
+        if kind == "mark" and isinstance(b, Rows) and b.other:
+            return self._by_ends(n, a, b)
+        filled, around = b.filled, b.outer
+        if n["join_type"] == "SINGLE":
+            b.outer, b.filled = {}, False
+        r, conditions = self._joined(a, b), []
+        for c in given:
+            conditions.append((_COMPARE.get(c["comparison"], c["comparison"]), self._bind(c["left"], a.cols), self._bind(c["right"], b.cols)))
         r.cols = a.cols + self._select(b, n.get("right_projection_map")).cols
         if kind == "inner":
             for op, x, y in conditions:
                 self._keep(r, Call(op, "BOOLEAN", [x, y]))
             return r
-        exists = kind == "mark" and bool(b.outer)
+        exists = kind == "mark" and bool(around) or n["join_type"] == "SINGLE"
         if exists:                      # each column of the query around it, next to itself
-            pairs = [(_column(x), b.outer.get(_column(x))) for _, x, y in conditions if _column(y, Outer) and _column(y, Outer).column == _column(x)]
-            exists = all(op == "COMPARE_NOT_DISTINCT_FROM" for op, _, _ in conditions) and {x for x, _ in pairs} == set(b.outer)
+            pairs = [(_column(x), around.get(_column(x))) for _, x, y in conditions if _column(y, Outer) and _column(y, Outer).column == _column(x)]
+            exists = all(op == "COMPARE_NOT_DISTINCT_FROM" for op, _, _ in conditions) and {x for x, _ in pairs} == set(around)
             r.outer = a.outer
         else:
             pairs = [(_column(x), _column(y)) for op, x, y in conditions if op == "="]
-        if len(pairs) < len(conditions) or any(x is None or y is None for x, y in pairs) or exists != bool(b.outer):
+        if len(pairs) < len(conditions) or any(x is None or y is None for x, y in pairs) or exists != bool(around):
             raise Unknown("a join that is not an inner one, on something other than equal columns")
         if turned:
             a, b, pairs = b, a, [(y, x) for x, y in pairs]
         if b.checks:
             raise Unknown("a condition on several tables below a join that is not an inner one")
         edge = self._link(r, kind, pairs, frozenset(b.tables))
-        if kind == "left":              # a constant, for example, must be null without a match, but it would not be here
+        if filled:
+            pass                        # `cols` say themselves what there is without a match
+        elif kind == "left":            # a constant, for example, must be null without a match, but it would not be here
             r.cols = [c if all(z.side in a.tables for z in _refs(c)) and _refs(c) or _null_with(c) else Hidden("a calculation below a LEFT JOIN") for c in r.cols]
         else:
             r.cols = a.cols + [Mark((edge, "anti" if exists else "not in"), "BOOLEAN")] * (kind == "mark")
@@ -1216,9 +1350,9 @@ class _Translation:
         _only(n, "join_type", "condition", "mark_index", "right_projection_map")
         if n["join_type"] != "INNER":
             raise Unknown("a condition in ON that is not between two columns, for a join that is not an inner one")
-        a, b = self.node(left), self.node(right)
+        a, b = self._table(self.node(left), constant=True), self._table(self.node(right), constant=True)
         r = self._joined(a, b)
-        self._keep(r, _bind(n["condition"], r.cols))
+        self._keep(r, self._bind(n["condition"], r.cols))
         r.cols = a.cols + self._select(b, n.get("right_projection_map")).cols
         return r
 
@@ -1241,71 +1375,338 @@ class _Translation:
 
         Here o.k is Outer, and `_keep` finds which column equals it. For rows with a null in t.k there is no match, as o.k is null too."""
         _only(n, "table_index", "ctename", "column_count")
-        if not n["ctename"].startswith("__duckdb_delim"):
-            raise Unknown("WITH ... for a query that is used twice, or that is MATERIALIZED")
-        r = self.node(first)
-        if not isinstance(r, Rows):
-            raise Unknown("a subquery that uses columns of groups")
+        if _is_shared(n):
+            self.shared[n.get("table_index", 0)] = first
+            return self.node(then)
+        r = self._table(self.node(first))
         _unsorted(r, "a subquery that uses columns of")
         self.around[n["table_index"]] = r, r.cols
         return self.node(then)
 
-    def logical_cte_ref(self, n) -> Rows:
+    def logical_cte_ref(self, n) -> Rows | Groups:
         _only(n, "table_index", "cte_index", "chunk_types", "bound_columns")
-        r, cols = self.around[n["cte_index"]]
+        i = n.get("cte_index", 0)
+        if i in self.shared:
+            return self._again(i)
+        r, cols = self.around[i]
         if r is None:
             raise Unknown("a query that is used twice")
-        self.around[n["cte_index"]] = None, cols
+        if not r.tables:                        # only columns of the query around it
+            return replace(r, outer=dict(r.outer))
+        self.around[i] = None, cols
         return r
+
+    def _again(self, i: int) -> Rows | Groups:
+        """A query of WITH that is used several times. Groups are made once. Rows are read for each use, as it may need only some of them."""
+        r = self.shared[i]
+        if isinstance(r, dict):
+            r = self.node(r)
+            if isinstance(r, Rows) and not r.cut:
+                return r
+            r = self.shared[i] = self._table(r, constant=True)
+        return self._renamed(r) if r.tables else replace(r)
+
+    def _renamed(self, r: Rows) -> Rows:
+        """The same table in memory once more, for another join."""
+        name, = r.tables.values()
+        side, self.count = self.count, self.count + 1
+        return Rows({side: name}, [_mapped(c, lambda x: x._replace(side=side)) for c in r.cols])
 
     def _outer(self, n, groups: list[dict]) -> Rows:
         """The different values of some columns of the query around this one."""
         _only(n, "table_index", "cte_index", "chunk_types", "bound_columns")
-        x = [_column(_bind(e, self.around[n["cte_index"]][1])) for e in groups]
+        x = [_column(self._bind(e, self.around[n["cte_index"]][1])) for e in groups]
         if None in x:
             raise Unknown("a subquery that uses a calculated value of the query around it")
         return Rows({}, [Outer(c, _type(e["return_type"])) for c, e in zip(x, groups)], outer=dict.fromkeys(x))
 
-    def _different_rows(self, g: Groups) -> Rows:
-        """The rows of groups, for a join that only asks whether there is a match."""
-        if g.having or g.larger or not g.keys:
-            raise Unknown("a join of groups")
-        _unsorted(g, "a join of")
-        g.rows.cols = [g.keys[c.name] if isinstance(c, Ref) and c.side == "k" else Hidden("a join on an aggregate") for c in g.cols]
-        return g.rows
+    # ---- queries of several steps ----
+
+    def _bind(self, e: dict, env: list):
+        """An expression of the plan. DuckDB has calculated what is constant in it, but not with the results of steps."""
+        x = _bind(e, env)
+        return self._folded(x) if self.steps else x
+
+    def _folded(self, e):
+        if not isinstance(e, Call):
+            return e
+        e = e._replace(args=[self._folded(a) for a in e.args])
+        if not e.args or not all(isinstance(a, Const) for a in e.args):
+            return e
+        if self.trial:
+            return _guess(e.type) if any(a.guess for a in e.args) else e
+        try:
+            return _result(self.query.on.plans.sql(f"SELECT {_text(e)} AS x").to_arrow_table().column(0)[0], e.type)
+        except (Unknown, duckdb.Error, ArithmeticError, ValueError):       # it is an error only if a row needs it
+            return e
+
+    def answer(self, plan: dict) -> Rows | Groups:
+        """The last step. Those before it have run, or not in a trial."""
+        x = self.node(plan)
+        if isinstance(x, Rows) and len(x.tables) > 1:
+            x = self._rows_of_join(x)
+        if isinstance(x, Groups) and x.at_most_one:
+            raise Unknown("the aggregate first")
+        self.query.check(x, self.trial)
+        return x
+
+    def _table(self, x: Rows | Groups, constant: bool = False) -> Rows:
+        """Something that other tables can be joined to. With `constant`, a query with one row becomes constants."""
+        if isinstance(x, Groups):
+            return self._one_row(x) if constant and x.single else self._step(x)
+        return self._step(x) if x.cut else x
+
+    def _step(self, x: Rows | Groups) -> Rows:
+        """The rows of `x` as a table in memory, which the next steps read like a file. In a trial it is empty. For example
+
+            FROM customers JOIN (SELECT customer, sum(price) AS total FROM orders GROUP BY customer) o ON id = customer WHERE total > 100
+
+        is a step for the groups, and then a join of two tables."""
+        side, self.count = self.count, self.count + 1
+        if isinstance(x, Rows) and len(x.tables) > 1:
+            x = self._rows_of_join(x)
+        if isinstance(x, Groups) and x.at_most_one:
+            raise Unknown("the aggregate first")
+        cols = self._with_table(x, side) if isinstance(x, Rows) or _native_order(x) else None
+        if cols is None:                        # DuckDB calculates something after the groups
+            if x.filled:
+                raise Unknown("a calculation in a subquery that uses columns of the query around it")
+            shown = [c for c in x.cols if isinstance(c, (Ref, Call))]
+            shown += [Ref("k", i, k.type) for i, k in enumerate(x.keys) if x.outer or not shown]
+            cols = [Ref(side, f"c{shown.index(c)}", c.type) if isinstance(c, (Ref, Call)) else c for c in x.cols]
+            outer = {c: Ref(side, f"c{shown.index(Ref('k', x.keys.index(k), k.type))}", k.type) for c, k in x.outer.items()}
+            x.cols, names = shown, [f"c{i}" for i in range(len(shown))]
+        elif isinstance(x, Rows):
+            names = list(dict.fromkeys(k.name for c in x.cols for k in _refs(c)))
+            if not names:                       # a step has at least one column, as it has rows
+                (at, name), = x.tables.items()
+                names, x.cols = self.query.files[name].column_names[:1], [Ref(at, self.query.files[name].column_names[0], "")]
+            else:
+                x.cols = [next(k for c in x.cols for k in _refs(c) if k.name == name) for name in names]
+            outer = {}
+        else:
+            x.cols = [Ref(a, i, e.type) for a, some in (("k", x.keys), ("a", x.aggs)) for i, e in enumerate(some)]
+            names = [f"{c.side}{c.name}" for c in x.cols]
+            outer = {c: Ref(side, f"k{x.keys.index(k)}", k.type) for c, k in x.outer.items()}
+        table = self._run(x, names)
+        try:
+            file = in_memory(table.slice(0, 0) if self.trial else table, threads=self.query.threads)
+        except (BarrowError, TypeError, ValueError, OverflowError) as why:      # such as a sum with more than 18 digits
+            raise Unknown(str(why)) from why
+        self.query.files[self.steps] = file
+        self.query.opened.append(file)
+        return Rows({side: self.steps}, cols, outer=outer, filled=isinstance(x, Groups) and x.filled)
+
+    def _with_table(self, x: Rows | Groups, side: int) -> list | None:
+        """The columns of `x` as expressions on a table that has the keys and the aggregates. None if barrow cannot calculate one of them."""
+        cols = [_mapped(c, lambda k: Ref(side, k.name if isinstance(x, Rows) else f"{k.side}{k.name}", k.type)) for c in x.cols]
+        try:
+            for c in cols:
+                if isinstance(c, Call):
+                    _calculated(c)
+        except Unknown:
+            return None if isinstance(x, Groups) else cols
+        return cols
+
+    def _run(self, x: Rows | Groups, names: list[str]) -> pa.Table:
+        self.query.check(x, self.trial)
+        self.steps += 1
+        columns = self.query.run(x, self.trial, step=True)
+        try:
+            return pa.table([c.cast(pa.int64()) if k.type == "HUGEINT" and c.type != pa.int64() else c for c, k in zip(columns, x.cols)], names)
+        except pa.ArrowException as why:
+            raise Unknown(str(why)) from why
+
+    def _one_row(self, g: Groups) -> Rows:
+        """The only row of `g` as constants. In WHERE x > (SELECT avg(x) FROM t), the average is known before the first x is tested."""
+        shown = [c for c in g.cols if isinstance(c, (Ref, Call))]
+        cols, g.cols = g.cols, [*shown, Ref("a", len(g.aggs) - 1, g.aggs[-1].type)]
+        found = self._run(g, [f"c{i}" for i in range(len(g.cols))])
+        if g.at_most_one and not self.trial and found.column(len(shown))[0].as_py() > 1:
+            raise Unknown("a subquery in an expression that has several rows")
+        values = [_guess(c.type) if self.trial else _result(x[0], c.type) for c, x in zip(shown, found.columns)]
+        return Rows({}, [values[shown.index(c)] if isinstance(c, (Ref, Call)) else c for c in cols])
+
+    def _of_keys(self, n, kind: str, a: Rows, b: Groups) -> Groups:
+        """The groups of a subquery for all values that the query around it has, where `a` has these values."""
+        pairs = [(self._bind(c["left"], a.cols), self._bind(c["right"], b.cols)) for c in n["conditions"] if c["comparison"] == "COMPARE_NOT_DISTINCT_FROM"]
+        if kind not in ("inner", "left") or len(pairs) < len(n["conditions"]) or any(x != y for x, y in pairs) or {x for x, _ in pairs} != set(a.cols) or b.cut:
+            raise Unknown("a join in a subquery that uses columns of the query around it")
+        b.cols, b.filled = a.cols + self._select(b, n.get("right_projection_map")).cols, kind == "left"
+        return b
+
+    def _for_each(self, a: Rows, b: Rows | Groups) -> Rows:
+        """A subquery that has one value for each row of `a`, as a table. For example, for
+
+            FROM t WHERE x < (SELECT avg(x) FROM z WHERE z.k = t.k)
+
+        this has the averages of z by k, for those k that `t` needs."""
+        one = isinstance(b, Rows)
+        if one:                                 # without an aggregate, there may be one row, or DuckDB has an error
+            links, cols = b.outer, b.cols
+            if not links or None in links.values():
+                raise Unknown("a subquery that compares columns of the query around it in another way than with =")
+            shown = [c for c in dict.fromkeys(x for c in cols for x in _refs(c))]
+            b = self._groups(b, [Outer(x, x.type) for x in links], [*(Call("min", c.type, [c]) for c in shown), Call("count_star", "BIGINT", [])])
+            b.cols = [_mapped(c, lambda x: Ref("a", shown.index(x), x.type)) for c in cols] + [Ref("a", len(shown), "BIGINT")]
+        if not b.outer or len(b.outer) < len(b.keys) or b.cut:
+            raise Unknown("a subquery in an expression that may have several rows")
+        self._only_needed(a, b)
+        r = self._step(b)
+        if one:
+            times = r.cols.pop()
+            most = self.query.files[self.steps].query(expr.max(times.name)).column(0)[0].as_py()
+            if most is not None and most > 1:
+                raise Unknown("a subquery in an expression that has several rows")
+        return r
+
+    def _by_ends(self, n, a: Rows, b: Rows) -> Rows:
+        """EXISTS with something else than =. The smallest and the largest value tell it. For example
+
+            EXISTS (SELECT 1 FROM z WHERE z.k = t.k AND z.x <> t.x)     is      min(z.x) <> t.x OR max(z.x) <> t.x, with the ends of z by k."""
+        (x, (op, y)), *more = b.other.items()
+        equal = {c: z for c, z in b.outer.items() if c != x}
+        if more or not equal or None in equal.values() or b.outer[x] is not None or _not_joined(x, y):
+            raise Unknown("EXISTS that compares several columns in another way than with =")
+        pairs = [(self._bind(c["left"], a.cols), self._bind(c["right"], b.cols)) for c in n["conditions"] if c["comparison"] == "COMPARE_NOT_DISTINCT_FROM"]
+        if len(pairs) < len(n["conditions"]) or {p for p, _ in pairs} != set(b.outer) or any(not isinstance(q, Outer) or q.column != p for p, q in pairs):
+            raise Unknown("a join in a subquery that uses columns of the query around it")
+        b.outer, b.other = equal, {}
+        g = self._groups(b, [Outer(c, c.type) for c in equal], [Call("min", y.type, [y]), Call("max", y.type, [y])])
+        self._only_needed(a, g)
+        s = self._step(g)
+        keys, (low, high) = s.outer, s.cols[-2:]
+        s.outer = {}
+        r = self._joined(a, s)
+        self._link(r, "left", list(keys.items()), frozenset(s.tables))
+        ends = [low, high] if op == "<>" else [low] if op in ("<", "<=") else [high]
+        against = {"<>": "=", "<": ">=", "<=": ">", ">": "<=", ">=": "<"}[op]
+        yes = Call("CONJUNCTION_OR", "BOOLEAN", [Call(op, "BOOLEAN", [e, x]) for e in ends])
+        no = Call("CONJUNCTION_OR", "BOOLEAN", [Call("OPERATOR_IS_NULL", "BOOLEAN", [e]) for e in (low, x)] + [Call("CONJUNCTION_AND", "BOOLEAN", [Call(against, "BOOLEAN", [e, x]) for e in ends])])
+        r.cols = [*a.cols, Either(yes, no, "BOOLEAN")]
+        return r
+
+    def _only_needed(self, a: Rows, g: Groups) -> None:
+        """Make only those groups of `g` whose keys `a` has. Two ways lead to them:
+
+        1. A key is equal to a column of a small table in `a`, and a condition leaves only some rows of it. Then these tell which groups to make.
+        2. If not, and `a` has few rows, its keys become a table first."""
+        most = max(self.query.files[name].num_rows for name in g.rows.tables.values())
+        found = False
+        for x, y in g.outer.items():
+            same, more = {x}, True
+            while more:
+                more = {q for e in a.edges if e.kind in ("inner", "semi") for pair in e.pairs for p, q in (pair, pair[::-1]) if p in same} - same
+                same |= more
+            for z in same:
+                if z.side in a.where and not _not_joined(y, z) and 10 * self.query.files[a.tables[z.side]].num_rows < most:
+                    side, self.count, found = self.count, self.count + 1, True
+                    g.rows.tables[side], g.rows.where[side] = a.tables[z.side], a.where[z.side]
+                    g.rows.edges.append(Edge("semi", [(y, z._replace(side=side))], frozenset({side})))
+        if found or not a.where or a.outer:
+            return
+        x, y = next(iter(g.outer.items()))
+        if x not in self.needed:                # the next subquery can use them again: until then `a` can only lose rows
+            rows = replace(a, tables=dict(a.tables), edges=[replace(e, pairs=[*e.pairs]) for e in a.edges], where=dict(a.where), checks=[*a.checks])
+            try:
+                self.needed[x] = self._step(self._grouped(rows, [x], [], set()))
+            except Unknown:                     # then all groups are made
+                self.needed[x] = None
+        if (s := self.needed[x]) and 10 * self.query.files[next(iter(s.tables.values()))].num_rows < most:
+            s = self._renamed(s)
+            g.rows.tables |= s.tables
+            g.rows.edges.append(Edge("semi", [(y, s.cols[0])], frozenset(s.tables)))
+
+    def _rows_of_join(self, r: Rows) -> Groups:
+        """The rows of a join as groups by all columns: each group comes as often as it has rows."""
+        if r.rest or r.outer:
+            raise Unknown(r.rest or "a subquery that uses columns of the query around it in another way than with =")
+        if r.cut and not r.orders:
+            raise Unknown("the first rows of a join")           # DuckDB stops when it has them
+        needed = [*r.cols, *(e for e, _, _ in r.orders)]
+        given = [c for c in needed if not isinstance(c, Const)]
+        if not given:
+            raise Unknown("the rows of a join without columns")
+        g = self._grouped(replace(r, orders=[], limit=None, offset=0), given, [Call("count_star", "BIGINT", [])], set())
+        if g.larger:
+            raise Unknown("computed columns of a join")
+        cols = [c if isinstance(c, Const) else g.cols[given.index(c)] for c in needed]
+        g.cols, g.repeated = cols[:len(r.cols)], True
+        g.orders, g.limit, g.offset = [(e, down, nulls) for e, (_, down, nulls) in zip(cols[len(r.cols):], r.orders)], r.limit, r.offset
+        return g
+
+    def _different_rows(self, b: Rows | Groups, needed: list) -> Rows:
+        """Rows with all values that the `needed` columns of `b` have, for a join that only asks whether there is a match."""
+        if isinstance(b, Groups) and not (b.having or b.larger or b.cut) and b.keys and all(isinstance(c, Outer) or _column(c) and _column(c).side == "k" for c in needed):
+            cols = [_mapped(c, lambda x: b.keys[x.name]) if all(x.side == "k" for x in _refs(c)) else Hidden("a join on an aggregate") for c in b.cols]
+            return replace(b.rows, cols=cols, outer=b.outer)
+        if isinstance(b, Rows) and b.checks and not b.outer and not b.cut:
+            g = self._groups(b, needed, [])
+            g.cols = [g.cols[needed.index(c)] if c in needed else Hidden("a column that a subquery does not show") for c in b.cols]
+            return self._step(g)
+        return self._table(b)
 
     def logical_cross_product(self, n, left, right) -> Rows:
         """FROM a, b. A filter above it may say which columns are equal."""
         _only(n)
-        return self._joined(self.node(left), self.node(right))
+        a, b = self.node(left), self.node(right)
+        if isinstance(a, Groups) and isinstance(b, Groups) and (a.single or b.single) and not (a.cut or a.orders or b.cut or b.orders):        # such as HAVING sum(x) > (SELECT ...)
+            g, one = (a, self._one_row(b)) if b.single else (b, self._one_row(a))
+            g.cols = g.cols + one.cols if g is a else one.cols + g.cols
+            return g
+        return self._joined(self._table(a, constant=True), self._table(b, constant=True))
 
-    def _joined(self, a: Rows | Groups, b: Rows | Groups) -> Rows:
-        if not (isinstance(a, Rows) and isinstance(b, Rows)):
-            raise Unknown("a join of groups")
+    def _joined(self, a: Rows, b: Rows) -> Rows:
         _unsorted(a, "a join of")
         _unsorted(b, "a join of")
+        if a.filled or b.filled:
+            raise Unknown(_ALWAYS_A_ROW)
         if a.outer and b.outer:
             raise Unknown("a subquery that uses columns of several queries around it")
-        return Rows(a.tables | b.tables, [*a.cols, *b.cols], [*a.edges, *b.edges], a.where | b.where, [*a.checks, *b.checks], a.rest or b.rest, a.outer or b.outer)
+        return Rows(a.tables | b.tables, [*a.cols, *b.cols], [*a.edges, *b.edges], a.where | b.where, [*a.checks, *b.checks], a.rest or b.rest, a.outer or b.outer,
+                    guessed=a.guessed | b.guessed)
 
     def logical_filter(self, n, child) -> Rows | Groups:
         _only(n, "expressions", "projection_map")
         r = self.node(child)
+        r = self._table(r) if r.cut else r
         _unsorted(r, "a condition on")
+        if r.filled:
+            raise Unknown(_ALWAYS_A_ROW)
         if isinstance(r, Groups):
-            r.having += [_bind(e, r.cols) for e in n["expressions"]]
+            r.having += [self._bind(e, r.cols) for e in n["expressions"]]
         else:
-            for e in n["expressions"]:
-                try:
-                    self._keep(r, _bind(e, r.cols))
-                except Unknown as why:
-                    r.rest = r.rest or str(why)
+            later = []
+            for turn in (n["expressions"], later):
+                for e in turn:
+                    try:
+                        x = self._bind(e, r.cols) if turn is not later else e
+                        if turn is not later and _outers(x) and not (x.op == "=" and any(_column(a, Outer) for a in x.args)):
+                            later.append(x)     # when the equal columns are known
+                        else:
+                            self._keep(r, x)
+                    except Unknown as why:
+                        r.rest = r.rest or str(why)
             for side, c in r.where.items():
-                self.query.where[r.tables[side]] = c
+                if side not in r.guessed:
+                    self.query.where[r.tables[side]] = c
         return self._select(r, n.get("projection_map"))
 
     def _keep(self, r: Rows, e) -> None:
         """Only the rows for which `e` is true."""
+        if isinstance(e, Either):
+            e = e.yes
+        elif isinstance(e, Call) and e.op == "OPERATOR_NOT" and isinstance(e.args[0], Either):
+            e = e.args[0].no
+        elif isinstance(e, Const):
+            if e.value is not True:             # no row at all
+                side = next((side for side in r.tables if not r.may_miss(side) and not any(x.kind != "inner" and side in x.below for x in r.edges)), None)
+                if side is None:
+                    raise Unknown("a constant condition")
+                r.where[side] = _none_of(self.query.files[r.tables[side]], r.where.get(side))
+                r.guessed |= {side}
+            return
+        e = _inner(e, r.outer)
         gone = {side for x in r.edges if x.kind == "anti" for side in x.below}
         if any(x.side in gone for x in _refs(e)):
             raise Unknown("a column that is always null")
@@ -1335,10 +1736,17 @@ class _Translation:
                     return
             outer = _column(e.args[0], Outer) or _column(e.args[1], Outer)
             if outer and (a or b) and r.outer.get(outer.column, outer) is None:
-                if why := _not_joined(a or b):
+                if why := "a column that is compared twice" if outer.column in r.other else _not_joined(a or b):
                     raise Unknown(why)
                 r.must_have((a or b).side)
                 r.outer[outer.column] = a or b
+                return
+        if isinstance(e, Call) and e.op in _WAYS:
+            a, b = map(_column, e.args)
+            outer, op = (_column(e.args[1], Outer), e.op) if a else (_column(e.args[0], Outer), _TURNED[e.op])
+            if outer and (y := a or b) and y.type not in _FLOATS and r.outer.get(outer.column, outer) is None and outer.column not in r.other:
+                r.must_have(y.side)
+                r.other[outer.column] = op, y
                 return
         c, sides = _condition(e), {x.side for x in _refs(e)}
         if not sides:
@@ -1349,16 +1757,20 @@ class _Translation:
         side = min(sides)
         if len(sides) == 1 and not r.may_miss(side):
             r.where[side] = r.where[side] & c if side in r.where else c
+            r.guessed |= {side} if _guessed(e) else set()
         elif not (e.op == "OPERATOR_IS_NULL" and (x := _column(e.args[0])) is not None and r.without_match(x)):
             r.checks.append(e)
 
     def logical_projection(self, n, child) -> Rows | Groups:
         _only(n, "table_index", "expressions")
         r = self.node(child)
+        if isinstance(r, Groups) and r.cols and r.cols[0] == Hidden("first()") and _one_or_error(n["expressions"]):
+            r.cols, r.at_most_one = [Ref("a", 0, r.aggs[0].type)], True
+            return r
         cols = []
         for e in n["expressions"]:
             try:
-                x = _bind(e, r.cols)
+                x = self._bind(e, r.cols)
                 if _size(x) > 1000:         # each step of a chain of subqueries may multiply it
                     raise Unknown("a very long expression")
                 cols.append(x)
@@ -1369,23 +1781,25 @@ class _Translation:
 
     def logical_distinct(self, n, child) -> Groups:
         _only(n, "distinct_type", "distinct_targets")
-        r = self.node(child)
-        if n["distinct_type"] != "DISTINCT" or [_bind(e, r.cols) for e in n["distinct_targets"]] != r.cols:
+        r = self._input(child)
+        if n["distinct_type"] != "DISTINCT" or [self._bind(e, r.cols) for e in n["distinct_targets"]] != r.cols:
             raise Unknown("DISTINCT ON")
         return self._groups(r, r.cols, [])
 
     def logical_aggregate_and_group_by(self, n, child) -> Groups:
         _only(n, "expressions", "group_index", "aggregate_index", "groupings_index", "groups", "grouping_sets")
         keys = n.get("groups", [])
-        if child["type"] == "LOGICAL_CTE_REF" and keys and not n.get("expressions") and not n.get("grouping_sets"):
+        if child["type"] == "LOGICAL_CTE_REF" and child.get("cte_index", 0) not in self.shared and keys and not n.get("expressions") and not n.get("grouping_sets"):
             return self._outer(child, keys)
-        r = self.node(child)
+        if child["type"] == "LOGICAL_EMPTY_RESULT" and not keys:
+            return Rows({}, [Const(0 if "count" in e["qname"]["path"][-1] else None, _type(e["return_type"])) for e in n["expressions"]])
+        r = self._input(child)
         if n.get("grouping_sets") and n["grouping_sets"] != [list(range(len(keys)))]:
             raise Unknown("GROUPING SETS")
         aggs, distinct = [], None
         for e in n.get("expressions", []):
             *schema, name = e["qname"]["path"]
-            if schema != ["system", "main"] or name not in ("count_star", "count", "sum", "avg", "min", "max"):
+            if schema != ["system", "main"] or name not in ("count_star", "count", "sum", "avg", "min", "max", "first"):
                 raise Unknown(f"the aggregate {name}")
             if e["type"] != "BOUND_AGGREGATE" or e.get("aggregate_type") not in ("NON_DISTINCT", "DISTINCT"):
                 raise Unknown(f"{e['type']} of type {e.get('aggregate_type')}")
@@ -1394,22 +1808,48 @@ class _Translation:
                 if name != "count":
                     raise Unknown(f"{name}(DISTINCT)")
                 name = "count_distinct"
-            args = [_bind(x, r.cols) for x in e["children"]]
+            args = [self._bind(x, r.cols) for x in e["children"]]
             if e.get("filter"):         # FILTER (WHERE c): the others are null
                 x = args[0] if args else Const(1, "INTEGER")
-                name, args = "count" if name == "count_star" else name, [Call("CASE_EXPR", x.type, [_bind(e["filter"], r.cols), x, Const(None, x.type)])]
+                name, args = "count" if name == "count_star" else name, [Call("CASE_EXPR", x.type, [self._bind(e["filter"], r.cols), x, Const(None, x.type)])]
             aggs.append(Call(name, _type(e["return_type"]), args))
+        if [a.op for a in aggs] == ["first", "count_star"] and not keys:
+            aggs[0] = aggs[0]._replace(op="min")
+            g = self._groups(r, [], aggs)
+            g.cols[0] = Hidden("first()")       # `logical_projection` knows when it is the only one
+            return g
+        if any(a.op == "first" for a in aggs):
+            raise Unknown("the aggregate first")
         if not keys and len(aggs) == 1 and aggs[0].op == "count_distinct":
             distinct = _column(aggs[0].args[0])
-        g = self._groups(r, [_bind(e, r.cols) for e in keys], aggs)
+        g = self._groups(r, [self._bind(e, r.cols) for e in keys], aggs)
         g.distinct = distinct
         return g
 
-    def _groups(self, r: Rows | Groups, given: list, aggs: list[Call]) -> Groups:
-        if isinstance(r, Groups):
-            raise Unknown("groups of groups")
+    def _input(self, child: dict) -> Rows:
+        """What groups are made of."""
+        r = self.node(child)
+        if r.filled:
+            raise Unknown(_ALWAYS_A_ROW)
+        r = self._table(r)
         _unsorted(r, "groups of")
-        sizes = {side: self.query.tables[name].file.num_rows for side, name in r.tables.items()}
+        return r
+
+    def _groups(self, r: Rows, given: list, aggs: list[Call]) -> Groups:
+        links, asked = r.outer, given
+        if links:
+            if None in links.values():
+                raise Unknown("a subquery that compares columns of the query around it in another way than with =")
+            given, r.outer = [links[k.column] if isinstance(k, Outer) else k for k in given], {}
+        g = self._grouped_best(r, given, aggs)
+        if links:
+            g.outer, g.cols = links, [k if isinstance(k, Outer) else c for k, c in zip([*asked, *aggs], g.cols)]
+            if g.larger or any(x not in g.keys for x in links.values()):
+                raise Unknown("groups by other columns than those of the query around a subquery")
+        return g
+
+    def _grouped_best(self, r: Rows, given: list, aggs: list[Call]) -> Groups:
+        sizes = {side: self.query.files[name].num_rows for side, name in r.tables.items()}
         small = {side for side, n in sizes.items() if n * 10 < max(sizes.values())}
         if any(x.side in small for k in given if isinstance(k, Call) for x in _refs(k)):
             try:
@@ -1450,18 +1890,18 @@ class _Translation:
 
         out = [later(k) for k in given]
         if reason:
-            self._check_repeated(r, keys, reason)
+            often = self._check_repeated(r, keys)
             if any(_sign_matters(k) for k in out):
                 raise Unknown(reason)
             smaller: list[Call] = []
             larger = out, [_of_smaller(a, keys, smaller, later) for a in aggs]
-            return Groups(r, keys, smaller, [Ref(x, i, e.type) for x, some in (("k", out), ("a", aggs)) for i, e in enumerate(some)], larger=larger)
+            return Groups(r, keys, smaller, [Ref(x, i, e.type) for x, some in (("k", out), ("a", aggs)) for i, e in enumerate(some)], larger=larger, unsure=None if often else reason)
         return Groups(r, keys, aggs, [*out, *(Ref("a", i, a.type) for i, a in enumerate(aggs))], computed=[k for k in out if isinstance(k, Call)])
 
-    def _check_repeated(self, r: Rows, keys: list, why: str) -> None:
-        """Raise Unknown unless there are far fewer groups by these keys than rows: then it is faster to calculate something for each of them than
+    def _check_repeated(self, r: Rows, keys: list) -> bool:
+        """Whether there are far fewer groups by these keys than rows: then it is faster to calculate something for each of them than
         for each row. The encodings in the file tell how many there can be in a row group."""
-        files = {side: self.query.tables[name].file for side, name in r.tables.items()}
+        files = {side: self.query.files[name] for side, name in r.tables.items()}
         main = max(files.values(), key=lambda f: f.num_rows)
         sample = _sample(main)
         whole = {x: _different(files[x.side], x.name) for k in keys for x in _refs(k)}
@@ -1470,17 +1910,17 @@ class _Translation:
             return min(whole[x], _in_row_group(main, x.name, rg)[0]) if files[x.side] is main else whole[x]
 
         parts = sum(min(rows, _most_groups(keys, lambda x: in_group(x, rg))) for rg, rows in sample) / max(1, sum(rows for _, rows in sample)) * main.num_rows
-        if min(parts, _most_groups(keys, whole.__getitem__)) > 0.5 * main.num_rows:
-            raise Unknown(why)
+        return min(parts, _most_groups(keys, whole.__getitem__)) <= 0.5 * main.num_rows
 
     def logical_order_by(self, n, child) -> Rows | Groups:
         _only(n, "orders", "projection_map")
         r = self.node(child)
+        r = self._table(r) if r.cut else r
         _unsorted(r, "another order for")
         for o in n["orders"]:
             _only(o, "type", "null_order", "expression", what="an order")
             down, nulls = {"ASCENDING": False, "DESCENDING": True}[o["type"]], {"NULLS FIRST": "FIRST", "NULLS LAST": "LAST"}[o["null_order"]]
-            e = _bind(o["expression"], r.cols)
+            e = self._bind(o["expression"], r.cols)
             if not isinstance(e, Const):        # and in SQL a number would be the place of a column
                 r.orders.append((e, down, nulls))
         return self._select(r, n.get("projection_map"))
@@ -1488,8 +1928,7 @@ class _Translation:
     def logical_limit(self, n, child) -> Rows | Groups:
         _only(n, "limit_val", "offset_val")
         r = self.node(child)
-        if r.cut:
-            raise Unknown("a limit of a limit")
+        r = self._table(r) if r.cut else r
         limit, offset = (self._constant(n.get(x)) for x in ("limit_val", "offset_val"))
         r.limit, r.offset = limit, offset or 0
         return r
@@ -1508,6 +1947,42 @@ class _Translation:
         if columns:
             r.cols = [r.cols[i] for i in columns]
         return r
+
+
+def _is_shared(n: dict) -> bool:
+    """Whether this is a WITH of the text. DuckDB has others of its own for subqueries that use columns of the query around them."""
+    return n.get("type") == "LOGICAL_MATERIALIZED_CTE" and not n["ctename"].startswith("__duckdb_delim")
+
+
+def _one_or_error(expressions: list[dict]) -> bool:
+    """Whether this is CASE WHEN count(*) > 1 THEN error(...) ELSE first(x) END, above these two aggregates: a subquery that stands for one value."""
+    if len(expressions) != 1 or expressions[0].get("type") != "CASE_EXPR":
+        return False
+    whole = expressions[0]
+    checks = whole.get("case_checks", [])
+    if len(checks) != 1:
+        return False
+    when, then, other = checks[0]["when_expr"], checks[0]["then_expr"], whole["else_expr"]
+    return when.get("type") == "COMPARE_GREATERTHAN" and [x.get("index", 0) if x["type"] == "BOUND_REF" else x["value"].get("value") for x in when["children"]] == [1, 1] and \
+        any(x.get("qname", {}).get("path") == ["system", "main", "error"] for x in _dicts(then)) and other.get("type") == "BOUND_REF" and not other.get("index", 0)
+
+
+def _guess(t: str) -> Const:
+    """In a trial, for a value that no step has made."""
+    if t.startswith("DECIMAL("):
+        return Const(Decimal(1).scaleb(-_decimal(t)[1]), t, True)
+    some = {"DOUBLE": 1.0, "FLOAT": 1.0, "BOOLEAN": True, "VARCHAR": "x", "DATE": _EPOCH.date(), "TIMESTAMP": _EPOCH, "TIMESTAMP WITH TIME ZONE": _EPOCH.replace(tzinfo=timezone.utc)}
+    if t not in _INTS and t not in some:
+        raise Unknown(f"a subquery that gives one {t}")
+    return Const(some.get(t, 1), t, True)
+
+
+def _result(x: pa.Scalar, t: str) -> Const:
+    """The result of a step as the plan would have it."""
+    v = x.as_py()
+    if isinstance(v, float) and not math.isfinite(v):
+        raise Unknown(f"a subquery that gives {v}")
+    return Const(int(v) if isinstance(v, Decimal) and t in _INTS else v, t)
 
 
 def _not_joined(*columns: Ref) -> str | None:

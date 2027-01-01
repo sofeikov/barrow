@@ -56,6 +56,17 @@ class File:
         self._stats = None
         names = [_lib.c_text(os.fsencode(p)) for p in self.paths]
         self._file = lib.brw_open_many((C.c_char_p * len(names))(*names), len(names), 0 if verify else _lib.OPEN_NO_VERIFY)
+        self._count()
+
+    @classmethod
+    def _of_table(cls, table) -> "File":
+        """Of a pointer to a table in memory."""
+        self = cls.__new__(cls)
+        self.path, self.paths, self._verify, self._folder, self._columns, self._stats, self._file = "a table in memory", [], True, "", {}, None, table
+        self._count()
+        return self
+
+    def _count(self) -> None:
         self.num_rows: int = lib.brw_num_rows(self._file)
         self.num_columns: int = lib.brw_num_cols(self._file)
         self.num_row_groups: int = lib.brw_num_rgs(self._file)
@@ -67,7 +78,12 @@ class File:
             lib.brw_close(file)
 
     def __del__(self): self.close()
-    def __reduce__(self): return _again, (type(self), self.path, [os.path.join(self._folder, p) for p in self.paths], self._verify)
+    def __reduce__(self):
+        if self.paths:
+            return _again, (type(self), self.path, [os.path.join(self._folder, p) for p in self.paths], self._verify)
+        from .writer import in_memory
+        return in_memory, (self.scan().to_arrow(),)
+
     def __enter__(self): return self
     def __exit__(self, *error): self.close()
 

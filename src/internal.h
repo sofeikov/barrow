@@ -76,6 +76,7 @@ void brw_copy_text(char *out, size_t cap, const char *text);
 /* The same for a path. Of a long one the end is shown. */
 #define BRW_PATH_SHOWN 204
 void brw_copy_path(char out[BRW_PATH_SHOWN], const char *path);
+#define BRW_IN_MEMORY "a table in memory"
 
 /* ---- util.c: growing buffer, for writing ---- */
 
@@ -477,6 +478,8 @@ static inline uint32_t brw_rg_of(const brw_rg_map *m, uint64_t row)
 /* Never NULL. A column whose record in the footer is corrupt has the format "", and then
  * brw_file_chunk and brw_pred_compile report the error. */
 const brw_col *brw_file_col(const brw_file *f, uint32_t col);
+/* A file whose bytes are not on the disk. It takes them over, also after an error, and frees them with itself. */
+brw_file *brw_open_memory(brw_buf *bytes);
 const brw_zone *brw_file_zone(const brw_file *f, uint32_t rg, uint32_t col);
 void brw_chunk_retain(const brw_chunk *c);
 void brw_chunk_release(const brw_chunk *c);
