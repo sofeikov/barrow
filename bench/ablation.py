@@ -19,7 +19,7 @@ from queries import QUERIES
 
 import barrow as bw
 
-SWITCHES = ["zonemap", "pushdown", "late", "dict_group"]
+SWITCHES = ["zonemap", "pushdown", "late", "dict_group", "dict_hist"]
 VARIANTS = {
     "default": {},
     **{f"max_depth {d}": {"max_depth": d} for d in (0, 1, 3)},          # 2 is the default

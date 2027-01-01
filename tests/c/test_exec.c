@@ -1700,7 +1700,7 @@ static void test_errors(void)
     FAILS((q.norder = 1, q.order = &BY[2]), "unknown flags 4");
     FAILS(q.norder = 1, "without the array");
     FAILS(q.limit = -2, "limit");
-    FAILS(q.flags = 16, "flags");
+    FAILS(q.flags = 32, "flags");
     FAILS((q.preds = &pred, q.npreds = 1, pred.col = 9), "column 9");
     pred.col = 0;
     FAILS((q.preds = &pred, q.npreds = 1, pred.op = BRW_OP_PREFIX, pred.nvals = 1), "PREFIX");
