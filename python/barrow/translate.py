@@ -54,14 +54,18 @@ _ALWAYS_A_ROW = "a subquery that has a row also where there is no group, in some
 _MOST_ROWS = 1_000_000
 # A step that leaves out rows of a table before the next one pays when it leaves a tenth of them, or less.
 _FEWER = 10
-# A WITH of rows from a join becomes a table in memory when it is read so often. Rows of one table may be read three times as often.
-_OFTEN = 3
+_MOST_TABLES = 200
+_TOO_MANY_TABLES = f"a query that reads more than {_MOST_TABLES} tables"
+# A WITH of rows from a join becomes a table in memory when it is read so often, and has at most so many rows for each time. Rows of one table
+# may be read three times as often.
+_OFTEN, _ROWS_FOR_USE = 3, 30_000
 # A step with more rows than this is for DuckDB, if nearly each of them is a group of its own.
 _MANY_GROUPS = 500_000
 # The same for a join where each row has more matches than this, and a comparison of calculated values leaves only few of them.
 _MANY_MATCHES = 20
-# For the first rows of a join: how many rows of the sorted table are joined, on top of 4 for each row of the result.
-_AT_FIRST = 1000
+# For the first rows of a join: how many rows of the sorted table are joined, on top of those that the conditions on the other tables ask for.
+# With more than `_MOST_AT_FIRST`, a join of the whole table is faster.
+_AT_FIRST, _MOST_AT_FIRST = 1000, 25_000
 # Values that a calculated one is compared with, as in length(x) IN (3, 5, 9). DuckDB has a hash table for more of them. And conditions of one
 # CASE on values that are calculated from text: barrow reads the text again for each.
 _MOST_COMPARISONS, _MOST_CASES = 10, 2
@@ -125,6 +129,7 @@ class _Connections:
 # A query takes the last one that another query gave back, or a new one. So threads that ask one after another share it, and a query
 # inside of another one, such as in a generator that is a table, has its own.
 _free: list[_Connections] = []
+_types: dict[str, pa.DataType] = {}
 _KEEP = 8
 
 
@@ -148,6 +153,7 @@ class _Query:
         self.answer: Rows | Groups | None = None
         self.files: dict[str | int, File] = {}      # the tables by name, and by number the results of earlier steps
         self.steps = 0
+        self.expected: dict[int, float] = {}        # in a trial, where the tables of steps are empty: about how many rows they will have, if known
         self.open = False                           # whether a trial did not find out everything
         self.where: dict[str, Condition] = {}       # what is known about the rows that the query needs from each table
         self.plan: dict = {}
@@ -215,12 +221,12 @@ class _Query:
             self.plan = self._plan()
             first = _Translation(self, trial=True)
             self.answer = first.answer(self.plan)
-            if kept := first.used_often():
+            if kept := first.used_often(self.answer):
                 first = _Translation(self, trial=True, kept=kept)
                 self.answer = first.answer(self.plan)
             if first.steps or self.open:        # nothing runs for a query that DuckDB gets in the end
                 self.rehearse()
-                then = _Translation(self, trial=False, kept=kept, later=first.uses_of_steps(self.answer))
+                then = _Translation(self, trial=False, kept=first.kept, later=first.uses_of_steps(self.answer))
                 self.answer, self.steps = then.answer(self.plan), then.steps
         except (LookupError, TypeError, ValueError, ArithmeticError, AttributeError, RecursionError, duckdb.Error) as why:      # a plan of a form that is not known here
             raise Unknown(f"{type(why).__name__}: {why}") from why
@@ -293,7 +299,8 @@ class _Query:
         if len(r.tables) > 1 or r.outer:
             raise Unknown("the rows of a join")
         if not r.tables and r.cols and not r.orders and not any(map(_refs, r.cols)) and not any(isinstance(c, Hidden) for c in r.cols):
-            return                              # one row, and steps found all values
+            self.above(r)                       # one row, and steps found all values
+            return
         if not r.tables or not r.cols or not all(isinstance(c, Ref) for c in r.cols):
             raise Unknown("computed columns")
         if any(_column(e) is None for e, _, _ in r.orders):
@@ -361,15 +368,24 @@ class _Query:
                 args["order_by"] = [expr.Order(names[e.name + len(keys) * (e.side == "a")], down, nulls.lower()) for e, down, nulls in g.orders]
             if g.limit is not None:
                 args["limit"] = g.limit + g.offset
-        rows = args["file"].num_rows
         self.open |= trial and bool(g.repeated or g.unsure)
         if g.repeated and not trial:
-            most = _MOST_ROWS if not g.orders or g.limit is not None and g.limit + g.offset <= _MOST_SORTED else _MOST_SORTED
-            if self._count(args) > most:
-                raise Unknown(f"more than {most:,} {'sorted ' * (most < _MOST_ROWS)}rows of a join")
-        if g.unsure and (args["where"] is None and not joins or not trial and self._count(args) > min(_MOST_SORTED, rows // 2)):
+            most, found = g.most or _MOST_ROWS, self._count(args)
+            if found > most:
+                raise Unknown(f"more than {most:,} rows of a join")
+            if g.orders and min(found, _limit(g)) > _MOST_SORTED:         # DuckDB does it with several threads
+                g.sorted_later = True
+                args = {name: x for name, x in args.items() if name not in ("order_by", "limit")}
+        if g.unsure and self._many_for_duckdb(r, args, bool(joins), trial):
             raise Unknown(g.unsure)
         return args
+
+    def _many_for_duckdb(self, r: "Rows", args: dict, joins: bool, trial: bool) -> bool:
+        """Whether DuckDB would have to calculate something for very many groups, as barrow does not find fewer of them than rows. Then it may
+        as well do everything. Only for the table of a step, this would make the step twice."""
+        if all(isinstance(name, int) for name in r.tables.values()):
+            return (max(self.expected.get(name, 0) for name in r.tables.values()) if trial else self._count(args)) > _MOST_SORTED
+        return args["where"] is None and not joins or not trial and self._count(args) > min(_MOST_SORTED, args["file"].num_rows // 2)
 
     def _count(self, args: dict) -> int:
         """How many rows satisfy the conditions of a query."""
@@ -385,10 +401,14 @@ class _Query:
         _choose_keys(r, files, fact)
         _check_matches(r, files, fact)
         rows = files[fact].num_rows
-        largest = max((files[x.side].num_rows for e in [*used, *r.checks] for x in _refs(e) if x.side != fact), default=0)
+
+        def size(side: int) -> float:
+            return max(files[side].num_rows, self.expected.get(r.tables[side], 0) if trial else 0)
+        largest = max((size(x.side) for e in [*used, *r.checks] for x in _refs(e) if x.side != fact), default=0)
         larger = largest > max(_MOST_LARGER, 10 * rows)
         self.open |= trial and larger
-        if larger and (largest > _MOST_JOINED or not trial and not self._leaves_few(files[fact], r.where.get(fact))):
+        known = not trial or not isinstance(r.tables[fact], int) and fact not in r.guessed
+        if larger and (largest > _MOST_JOINED or known and not self._leaves_few(files[fact], r.where.get(fact))):
             raise Unknown("columns of a table that is much larger than the one that must be read row by row")       # they would have to stay in memory
         return fact
 
@@ -403,6 +423,8 @@ class _Query:
     def _run_groups(self, g: "Groups", trial: bool, step: bool) -> list[pa.ChunkedArray]:
         args = dict(g.arguments)
         file = args.pop("file")
+        if trial and step and self.above(g) is not None:
+            return [pa.chunked_array([], self._arrow_type(c.type)) for c in g.cols]
         if trial:
             args["where"] = _none_of(file, args["where"])
         found = file.query(**args)
@@ -431,6 +453,12 @@ class _Query:
             return runs.sql(rest).to_arrow_table().columns
         finally:
             runs.unregister("groups")
+
+    def _arrow_type(self, t: str) -> pa.DataType:
+        """What DuckDB gives for a type of its plan."""
+        if t not in _types:
+            _types[t] = self.on.plans.sql(f"SELECT NULL::{t} AS x").to_arrow_table().schema.types[0]
+        return _types[t]
 
     def _has_two_zeros(self, r: "Rows", k) -> bool:
         """Whether a key may be -0.0. Few columns have it, and a File remembers which."""
@@ -837,7 +865,8 @@ def _condition(e) -> Condition:
         raise Unknown("a constant condition" if isinstance(e, Const) else "a subquery that uses columns of the query around it in a calculation")
     op, args = e.op, e.args
     if op in ("CONJUNCTION_AND", "CONJUNCTION_OR"):
-        return (all_of if op == "CONJUNCTION_AND" else any_of)([_condition(a) for a in args])
+        known = [a for a in args if not (isinstance(a, Const) and a.guess)]             # the trial goes on without a guess, if it can
+        return (all_of if op == "CONJUNCTION_AND" else any_of)([_condition(a) for a in known or args])
     if op == "OPERATOR_NOT":
         return ~_condition(args[0])
     if op in _TURNED and isinstance(args[0], Const):        # 5 < x
@@ -1206,6 +1235,7 @@ def _text(e) -> str:
         case "COMPARE_NOT_DISTINCT_FROM", [x, y]: text = f"{x} IS NOT DISTINCT FROM {y}"
         case "COMPARE_IN", [x, *some]: text = f"{x} IN ({', '.join(some)})"
         case "CASE_EXPR", _: text = f"CASE {' '.join(f'WHEN {a} THEN {b}' for a, b in zip(args[:-1:2], args[1:-1:2]))} ELSE {args[-1]} END"
+        case "constant_or_null", [x, *some]: text = f"CASE WHEN {' OR '.join(f'{a} IS NULL' for a in some)} THEN NULL ELSE {x} END"
         case "OPERATOR_COALESCE", _: text = f"coalesce({', '.join(args)})"
         case ("CONJUNCTION_AND" | "CONJUNCTION_OR"), _: text = f" {op[12:]} ".join(args)
         case ("+" | "-"), [x]: text = op + x
@@ -1329,6 +1359,8 @@ class Groups(_Sorted):
     repeated: bool = False                      # the only aggregate tells how often each group is a row of the result
     enough: int = 0                             # and if there are fewer rows than this, others are missing: then the table of number
     whole: tuple[int, str | int, Condition | None] | None = None        # whole[0] must be this one, with this condition
+    most: int | None = None                     # an error if there are more rows than this
+    sorted_later: bool = False                  # DuckDB sorts them
     # In a subquery that uses columns of the query around it: for each of them, the column here that equals it, which is a key.
     outer: dict[Ref, Ref] = field(default_factory=dict)
     filled: bool = False                        # and `cols` have a value also where there is no group: then the aggregates are null
@@ -1357,11 +1389,12 @@ class Later:
 class _Translation:
     """From the nodes of a plan to Rows or Groups. Each method is for the node of that name."""
 
-    def __init__(self, query: _Query, trial: bool, kept: frozenset[int] = frozenset(), later: dict[int, Later] | None = None):
-        self.query, self.trial, self.kept, self.later = query, trial, set(kept), later or {}
+    def __init__(self, query: _Query, trial: bool, kept: dict[int, int] | None = None, later: dict[int, Later] | None = None):
+        self.query, self.trial, self.kept, self.later = query, trial, dict(kept or {}), later or {}
         self.made: list[tuple[int, Rows | Groups, dict[str, Any] | None]] = []          # in a trial: each step, and what its columns are
-        self.reads: Counter[int] = Counter()                # how often a WITH of rows is read, by the id of its plan
-        self.heavy: set[int] = set()                        # and which of them have a join
+        self.plans: dict[int, int] = {}                     # for each WITH of rows in `shared`, the id of its plan
+        self.sizes: dict[int, int] = {}                     # by this id, how many tables it has
+        self.comes: dict[int, set[int]] = {}                # and for a table, all such WITHs that it is part of
         self.count, self.steps = 0, 0               # of the tables that the plan reads, and of the results that it needs before the last one
         self.around: dict[int, tuple[Rows, list]] = {}      # queries with a subquery that uses their columns
         self.shared: dict[int, dict | Rows] = {}            # WITH: the plan, or the table in memory
@@ -1381,8 +1414,8 @@ class _Translation:
             raise Unknown("a table that is not one of the files")
         side, data = self.count, self.query.tables[name]
         self.count += 1
-        if side > 200:                          # each WITH may use the one before it several times
-            raise Unknown("a query that reads more than 200 tables")
+        if side > _MOST_TABLES:                 # each WITH may use the one before it several times
+            raise Unknown(_TOO_MANY_TABLES)
         cols, types = [], data.schema.types
         for c in n["column_indexes"]:
             _only(c, "index", what="a column")
@@ -1410,6 +1443,7 @@ class _Translation:
             if "left" not in c or "right" not in c:
                 raise Unknown("a condition in ON for the table whose rows all stay")
         if not given and kind in ("inner", "left") and isinstance(b, Rows) and not b.tables and not b.outer:     # constants
+            b = self._table(b)
             a.cols = a.cols + self._select(b, n.get("right_projection_map")).cols
             return a
         if isinstance(a, Rows) and not a.tables and a.outer and isinstance(b, Groups) and b.outer:
@@ -1513,38 +1547,48 @@ class _Translation:
 
     def _again(self, i: int) -> Rows | Groups:
         """A query of WITH that is used several times. Groups are made once. Rows are read for each use, as it may need only some of them."""
-        plan = self.shared[i]
-        if isinstance(plan, Rows):
-            return self._renamed(plan) if plan.tables else replace(plan)
-        r = self.node(plan)
-        if isinstance(r, Rows) and not r.cut:
-            if id(plan) in self.kept:
-                try:
-                    if len(r.tables) == 1 and not self.trial and isinstance(name := next(iter(r.tables.values())), str) and not self._few(name, *r.where.values()):
-                        raise Unknown("most rows of a file")
-                    self.shared[i] = self._step(r, id(plan))
-                    return self._renamed(self.shared[i])
-                except Unknown:
-                    self.kept.remove(id(plan))
-                    r = self.node(plan)
-            self.reads[id(plan)] += 1
-            self.heavy |= {id(plan)} if len(r.tables) > 1 else set()
-            return r
-        self.shared[i] = self._table(r, constant=True)
-        return self._again(i)
+        r = self.shared[i]
+        if isinstance(r, dict):
+            plan, r = id(r), self.node(r)
+            if isinstance(r, Groups) or r.cut:
+                r = self._table(r, constant=True)
+            elif r.outer or r.other or any(e.kind == "mark" for e in r.edges):
+                return r                        # not yet decided what it is, so the next use starts again from the plan
+            elif r.tables:
+                if plan in self.kept:
+                    try:
+                        r = self._step(_copied(r), plan, _ROWS_FOR_USE * self.kept[plan])
+                    except Unknown:             # too many rows, or a kind that no table can have
+                        del self.kept[plan]
+                if plan not in self.kept:
+                    self.plans[i], self.sizes[plan] = plan, len(r.tables)
+            self.shared[i] = r
+        return self._renamed(r, self.plans.get(i)) if r.tables else replace(r)
 
-    def used_often(self) -> frozenset[int]:
-        """The queries of WITH whose rows should be a table in memory: to join or to filter so often takes longer."""
-        return frozenset(i for i, n in self.reads.items() if n >= (_OFTEN if i in self.heavy else 3 * _OFTEN))
+    def used_often(self, last: Rows | Groups) -> dict[int, int]:
+        """The queries of WITH whose rows should be a table in memory, if there are not too many, and how often they are read: to join or to
+        filter each time takes longer."""
+        run = [last, *(x for _, x, _ in self.made)]
+        found = Counter(plan for x in run for side in (x if isinstance(x, Rows) else x.rows).tables for plan in self.comes.get(side, ()))
+        uses = {plan: n // self.sizes[plan] for plan, n in found.items()}
+        return {plan: n for plan, n in uses.items() if n >= (_OFTEN if self.sizes[plan] > 1 else 3 * _OFTEN)}
 
     def _few(self, name: str | int, where: Condition | None = None) -> bool:
         return self.query._leaves_few(self.query.files[name], where)
 
-    def _renamed(self, r: Rows) -> Rows:
-        """The same table in memory once more, for another join."""
-        name, = r.tables.values()
-        side, self.count = self.count, self.count + 1
-        return Rows({side: name}, [_mapped(c, lambda x: x._replace(side=side)) for c in r.cols])
+    def _renamed(self, r: Rows, plan: int | None = None) -> Rows:
+        """The same tables once more, for another use."""
+        new = {side: self.count + i for i, side in enumerate(r.tables)}
+        self.count += len(new)
+        if len(new) > 1 and self.count > _MOST_TABLES:
+            raise Unknown(_TOO_MANY_TABLES)
+        for side, x in new.items():
+            self.comes[x] = self.comes.get(side, set()) | ({plan} if plan else set())
+
+        def moved(e):
+            return _mapped(e, lambda x: x._replace(side=new[x.side]))
+        return Rows({new[side]: name for side, name in r.tables.items()}, [*map(moved, r.cols)], [Edge(e.kind, [(moved(a), moved(b)) for a, b in e.pairs], frozenset(new[x] for x in e.below)) for e in r.edges],
+                    {new[side]: c for side, c in r.where.items()}, [*map(moved, r.checks)], r.rest, guessed={new[side]: [*some] for side, some in r.guessed.items()})
 
     def _outer(self, n, groups: list[dict]) -> Rows:
         """The different values of some columns of the query around this one."""
@@ -1569,10 +1613,13 @@ class _Translation:
             strong = e.op == "CONJUNCTION_OR"           # this value decides, and the other one does nothing
             if any(isinstance(a, Const) and a.value is strong and not a.guess for a in e.args):
                 return Const(strong, "BOOLEAN")
-            left = [a for a in e.args if not (isinstance(a, Const) and a.value is not None and a.value is not strong)]
+            # a guess stays: without it, nobody would see that the real value may be another one
+            left = [a for a in e.args if not (isinstance(a, Const) and not a.guess and a.value is not None and a.value is not strong)]
             e = left[0] if len(left) == 1 else e._replace(args=left) if left else Const(not strong, "BOOLEAN")
             if not isinstance(e, Call):
                 return e
+        if e.op in _TURNED and any(isinstance(a, Const) and a.value is None for a in e.args):
+            return Const(None, "BOOLEAN")
         if not e.args or not all(isinstance(a, Const) for a in e.args):
             return e
         if any(a.guess for a in e.args):
@@ -1598,18 +1645,26 @@ class _Translation:
         """Something that other tables can be joined to. With `constant`, a query with one row becomes constants."""
         if isinstance(x, Groups):
             return self._one_row(x) if constant and x.single else self._step(x)
+        if x.cut and not x.tables and not x.outer:
+            if x.offset or x.limit == 0:
+                raise Unknown("constants without a row")
+            return replace(x, limit=None, orders=[])
         return self._step(x) if x.cut else x
 
-    def _step(self, x: Rows | Groups, origin: int | None = None) -> Rows:
+    def _step(self, x: Rows | Groups, origin: int | None = None, most: int | None = None) -> Rows:
         """The rows of `x` as a table in memory, which the next steps read like a file. In a trial it is empty. For example
 
             FROM customers JOIN (SELECT customer, sum(price) AS total FROM orders GROUP BY customer) o ON id = customer WHERE total > 100
 
-        is a step for the groups, and then a join of two tables."""
+        is a step for the groups, and then a join of two tables. Raises Unknown if it has more than `most` rows."""
         side, self.count = self.count, self.count + 1
         if isinstance(x, Rows) and len(x.tables) > 1:
             x = self._rows_of_join(x)
-            x.origin = origin
+            x.origin, x.most = origin, most
+        elif most is not None and not self.trial:
+            (at, name), = x.tables.items()
+            if self.query._count({"file": self.query.files[name], "where": x.where.get(at), "threads": self.query.threads}) > most:
+                raise Unknown(f"more than {most:,} rows")
         if isinstance(x, Groups) and x.at_most_one:
             raise Unknown("the aggregate first")
         cols = self._with_table(x, side) if isinstance(x, Rows) or _native_order(x) else None
@@ -1618,6 +1673,7 @@ class _Translation:
                 raise Unknown("a calculation in a subquery that uses columns of the query around it")
             shown = [c for c in x.cols if isinstance(c, (Ref, Call))]
             shown += [Ref("k", i, k.type) for i, k in enumerate(x.keys) if x.outer or not shown]
+            shown = shown or [Ref("a", 0, x.aggs[0].type)]
             cols = [Ref(side, f"c{shown.index(c)}", c.type) if isinstance(c, (Ref, Call)) else c for c in x.cols]
             outer = {c: Ref(side, f"c{shown.index(Ref('k', x.keys.index(k), k.type))}", k.type) for c, k in x.outer.items()}
             x.cols, names = shown, [f"c{i}" for i in range(len(shown))]
@@ -1642,7 +1698,9 @@ class _Translation:
             raise Unknown(str(why)) from why
         self.query.files[self.steps] = file
         self.query.opened.append(file)
-        small = {name for name, c in zip(names, table.columns) if pa.types.is_decimal(c.type) and (self.trial or _is_small(c))}
+        if self.trial:
+            self.query.expected[self.steps] = self._expected(x)
+        small = {name for name, c in zip(names, table.columns) if pa.types.is_decimal(c.type) and (self.trial or _is_small(file, name))}
         cols = [_mapped(c, lambda k: k._replace(small=k.name in small) if isinstance(k, Ref) else k) for c in cols]
         return Rows({side: self.steps}, cols, outer=outer, filled=isinstance(x, Groups) and x.filled)
 
@@ -1691,11 +1749,12 @@ class _Translation:
                 if form == _form(x, shown):
                     some += uses.get(number, [])
                     out[x.origin] = self._all_uses(x, shown, form, some)
-                    x = self._narrowed(x, shown, self._all_uses(x, shown, form, uses.get(number, [])))[0]
+                    later = self._all_uses(x, shown, form, uses.get(number, []))
+                    x = self._narrowed(x, shown, later)[0]
+                    self._check_few_groups(x, later)
                 else:
                     out.pop(x.origin, None)
                     form.clear()                # it never looks like this again
-                self._check_few_groups(x)
             read(x)
         return out
 
@@ -1769,18 +1828,41 @@ class _Translation:
         return replace(g, rows=r, keys=[g.keys[i] for i in keys] if g.keys else [], aggs=[g.aggs[i] for i in aggs], cols=[*map(moved, cols)], having=[*map(moved, g.having)], computed=[],
                        orders=[(moved(e), *more) for e, *more in g.orders]), names
 
-    def _check_few_groups(self, g: Groups) -> None:
+    def _expected(self, x: Rows | Groups) -> float:
+        """About how many rows a step will have, rather too few than too many. 0 if it may leave out rows."""
+        r = x if isinstance(x, Rows) else x.rows
+        if isinstance(x, Rows) or x.repeated or x.having or x.larger or x.cut or r.where or any(e.kind not in ("inner", "left") for e in r.edges) or any(isinstance(name, int) for name in r.tables.values()):
+            return 0
+        files = {side: self.query.files[name] for side, name in r.tables.items()}
+        return min(_most_groups(x.keys, lambda k: _different(files[k.side], k.name, as_key=True)), max(f.num_rows for f in files.values()))
+
+    def _share(self, r: Rows, side: int) -> float:
+        """Which part of the rows of a file satisfies its condition. 1 if that is not known yet."""
+        name = r.tables[side]
+        if side not in r.where or side in r.guessed or isinstance(name, int):
+            return 1
+        file = self.query.files[name]
+        return self.query._count({"file": file, "where": r.where[side], "threads": self.query.threads}) / max(1, file.num_rows)
+
+    def _check_few_groups(self, g: Groups, later: Later) -> None:
         """A step that makes nearly each row a group of its own takes much memory, and DuckDB is faster. The encodings say how many different
         values there can be, and some rows that lie together say whether there are so many."""
         r = g.rows
-        if len(r.tables) > 1 or r.where or not g.keys or g.repeated or not all(isinstance(k, Ref) for k in g.keys):
+        if g.repeated or not g.keys or not all(isinstance(k, Ref) for k in g.keys) or any(isinstance(name, int) for name in r.tables.values()):
             return
-        file = self.query.files[next(iter(r.tables.values()))]
-        if file.num_rows < _MANY_GROUPS or self._check_repeated(r, g.keys):
+        fact = max(r.tables, key=lambda side: self.query.files[r.tables[side]].num_rows)
+        file, equal = self.query.files[r.tables[fact]], {}
+        if file.num_rows < _MANY_GROUPS:
             return
-        names = list(dict.fromkeys(k.name for k in g.keys))
+        for e in r.edges:
+            equal.update(pair if pair[1].side == fact else pair[::-1] for pair in e.pairs if fact in (e.a, e.b))
+        names = list(dict.fromkeys(k.name for k in (equal.get(k, k) for k in g.keys) if k.side == fact))
+        if not names or self._check_repeated(r, g.keys, as_key=True):
+            return
         some = file.take(np.concatenate([np.arange(512) + i * (file.num_rows - 512) // 3 for i in range(4)]), names)
-        if some.group_by(names).aggregate([]).num_rows > 0.9 * some.num_rows:
+        if some.group_by(names).aggregate([]).num_rows <= 0.9 * some.num_rows or any(self._few(name, c) for _, name, _, c in later.semi):
+            return
+        if file.num_rows * math.prod(self._share(r, side) for side in r.tables) > _MANY_GROUPS:
             raise Unknown("a step with nearly as many groups as rows")
 
     def _one_row(self, g: Groups) -> Rows:
@@ -1921,8 +2003,9 @@ class _Translation:
             return 0, None
         side, = sides
         enough = r.limit + r.offset
-        most = _AT_FIRST + 4 * enough
-        if r.may_miss(side) or any(e.kind != "inner" and side in e.below for e in r.edges) or self.query.files[r.tables[side]].num_rows < _FEWER * most:
+        share = math.prod(self._share(r, e.b if side not in e.below else e.a) for e in r.edges if e.kind in ("inner", "semi"))
+        most = int(_AT_FIRST + 1.5 * enough / share) if share > 0 else math.inf
+        if r.may_miss(side) or any(e.kind != "inner" and side in e.below for e in r.edges) or self.query.files[r.tables[side]].num_rows < _FEWER * most or most > _MOST_AT_FIRST:
             return 0, None
         used = [x for e in [*r.cols, *columns, *r.checks, *(x for e in r.edges for pair in e.pairs for x in pair)] for x in _refs(e) if x.side == side]
         first = Rows({side: r.tables[side]}, list(dict.fromkeys(used)), where={side: r.where[side]} if side in r.where else {}, orders=r.orders, limit=most)
@@ -1989,6 +2072,8 @@ class _Translation:
                             self._keep(r, x)
                     except Unknown as why:
                         r.rest = r.rest or str(why)
+            if not r.tables and r.rest:         # one row of constants, and nobody asks later whether it is still there
+                raise Unknown(r.rest)
             for side, c in r.where.items():
                 if side not in r.guessed:
                     self.query.where[r.tables[side]] = c
@@ -2005,6 +2090,10 @@ class _Translation:
             return False
         if [e.kind for e in rows.edges] != [e.kind for e in g.rows.edges]:          # `id IS NULL` made a LEFT JOIN an anti join, and then nobody can read the id
             return False
+        new = {id(c): c for side, c in rows.where.items() if c is not g.rows.where.get(side)}.values()
+        calculated = sum(isinstance(x, expr.Compared) for c in new for x, _, _ in c.steps) + len(rows.checks) - len(g.rows.checks)
+        if calculated > 1 and _most_groups(g.keys, lambda x: _different(self.query.files[rows.tables[x.side]], x.name)) < _MOST_SORTED:
+            return False                        # DuckDB is faster with a few groups than barrow with all rows
         g.rows, g.computed = rows, [k for k in g.computed if not _has(e, k)]
         return True
 
@@ -2231,13 +2320,15 @@ class _Translation:
             return Groups(r, keys, smaller, [Ref(x, i, e.type) for x, some in (("k", out), ("a", aggs)) for i, e in enumerate(some)], larger=larger, unsure=None if often else reason)
         return Groups(r, keys, aggs, [*out, *(Ref("a", i, a.type) for i, a in enumerate(aggs))], computed=[k for k in out if isinstance(k, Call)])
 
-    def _check_repeated(self, r: Rows, keys: list) -> bool:
+    def _check_repeated(self, r: Rows, keys: list, as_key: bool = False) -> bool:
         """Whether there are far fewer groups by these keys than rows: then it is faster to calculate something for each of them than
         for each row. The encodings in the file tell how many there can be in a row group."""
         files = {side: self.query.files[name] for side, name in r.tables.items()}
         main = max(files.values(), key=lambda f: f.num_rows)
+        if self.trial and all(isinstance(name, int) for name in r.tables.values()):
+            return False                        # nobody knows yet
         sample = _sample(main)
-        whole = {x: _different(files[x.side], x.name) for k in keys for x in _refs(k)}
+        whole = {x: _different(files[x.side], x.name, as_key) for k in keys for x in _refs(k)}
 
         def in_group(x: Ref, rg: int) -> float:
             return min(whole[x], _in_row_group(main, x.name, rg)[0]) if files[x.side] is main else whole[x]
@@ -2310,9 +2401,10 @@ def _guess(t: str) -> Const:
     return Const(some.get(t, 1), t, True)
 
 
-def _is_small(c: pa.ChunkedArray) -> bool:
-    ends = pc.min_max(c).as_py()
-    return all(v is None or abs(v.scaleb(c.type.scale)) < 1 << 53 for v in ends.values())
+def _is_small(file: File, name: str) -> bool:
+    """Whether a float has all digits of the decimals in this column."""
+    scale = file.schema.field(name).type.scale
+    return all(v is None or abs(v.scaleb(scale)) < 1 << 53 for v in file.query([expr.min(name).alias("low"), expr.max(name).alias("high")]).to_pylist()[0].values())
 
 
 def _result(x: pa.Scalar, t: str) -> Const:
@@ -2528,7 +2620,12 @@ def _unsorted(r: Rows | Groups, what: str) -> None:
 
 def _native_order(g: Groups) -> bool:
     """Whether File.query sorts and limits the groups. It can when nothing changes them before, and when the order has no expressions."""
-    return not g.having and not g.larger and all(isinstance(e, Ref) for e, *_ in g.orders)
+    return not g.having and not g.larger and not g.sorted_later and all(isinstance(e, Ref) for e, *_ in g.orders)
+
+
+def _limit(r: _Sorted) -> float:
+    """How many of the sorted rows somebody needs."""
+    return math.inf if r.limit is None else r.limit + r.offset
 
 
 def _folded(name: str) -> bytes:

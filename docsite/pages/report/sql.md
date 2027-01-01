@@ -414,12 +414,13 @@ barrow answers it in 2 steps.
 
 The averages are 30 and 10. One trip for 10 and one for 4 are below half of that.
 
-Many questions have this shape: the groups of groups, a `with` that is used twice, customers without an order, or the orders that are larger than the average. Four ideas make them fast:
+Many questions have this shape: the groups of groups, a `with` that is used twice, customers without an order, or the orders that are larger than the average. Five ideas make them fast:
 
 - **A single value becomes a constant.** After `where fare > (select avg(fare) from trips)`, the average is a number like any other. So whole blocks can be skipped with it, as in [chapter 6](/report/filters/).
 - **Only the groups that somebody needs.** One query of TPC-H wants the average quantity of about 200 parts out of 200,000. barrow looks first which parts these are, and then reads only their lines ([decision 166](/decisions/#n166)).
 - **Two numbers in place of a list.** "Does another supplier deliver something for this order, too?" seems to need a list of suppliers for each order. The smallest and the largest number are enough. If one of them is not mine, there is another one ([decision 167](/decisions/#n167)).
 - **A trial first.** Perhaps barrow cannot do the last step. It would be a pity to find this out after the others have run. So it goes through the query with empty tables first, reads nothing, and starts only if all steps are possible ([decision 164](/decisions/#n164)).
+- **What nobody needs is never made.** The trial also shows what the later steps read. Say a `with` has the sum, the count and the latest date for each of 1.5 million orders, and the report shows the sums of one day. Then the first step reads only the orders of this day, and makes only the sum. This took 30 ms, and takes 5 ([decision 172](/decisions/#n172)).
 
 [Chapter 12](/report/results/#joins-of-several-tables) has the times for the 22 queries of TPC-H. Nine of them have queries inside of queries.
 

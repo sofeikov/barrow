@@ -186,12 +186,36 @@ typedef struct {
 } brw_sv;
 _Static_assert(sizeof(brw_sv) == 16, "a view takes 16 bytes");
 
+/* Copy at most 12 bytes. A call of memcpy for each short string takes most of the time of the loop around it. */
+static inline void brw_copy_short(uint8_t *to, const uint8_t *p, size_t len)
+{
+    if (len >= 8) {
+        uint64_t head;
+        uint32_t tail;
+        memcpy(&head, p, 8);
+        memcpy(&tail, p + len - 4, 4);
+        memcpy(to, &head, 8);
+        memcpy(to + len - 4, &tail, 4);
+    } else if (len >= 4) {
+        uint32_t head, tail;
+        memcpy(&head, p, 4);
+        memcpy(&tail, p + len - 4, 4);
+        memcpy(to, &head, 4);
+        memcpy(to + len - 4, &tail, 4);
+    } else if (len) {
+        uint8_t first = p[0], middle = p[len / 2], last = p[len - 1];
+        to[0] = first;
+        to[len / 2] = middle;
+        to[len - 1] = last;
+    }
+}
+
 static inline brw_sv brw_sv_make(const uint8_t *p, size_t len)
 {
     brw_sv v;
     memset(&v, 0, sizeof v);
     v.len = (uint32_t)len;
-    if (len <= 12) { if (len) memcpy(v.prefix, p, len); }
+    if (len <= 12) brw_copy_short(v.prefix, p, len);
     else { memcpy(v.prefix, p, 4); v.ptr = p; }
     return v;
 }

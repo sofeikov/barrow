@@ -203,14 +203,19 @@ def test_rows_of_a_join(few):
 def test_first_rows_of_a_join(tmp_path):
     """They come from the first rows of the table that is sorted, if the join leaves enough of them. If not, the join reads the whole table."""
     n = 50_000
-    bw.write_table(pa.table({"k": np.arange(n) % 1000, "v": np.arange(n)[::-1]}), tmp_path / "t.brw")
+    bw.write_table(pa.table({"k": np.arange(n) % 1000, "v": np.arange(n)[::-1], "part": np.arange(n) // 50}), tmp_path / "t.brw")
     bw.write_table(pa.table({"k": range(1000), "s": [f"s{i % 7}" for i in range(1000)], "rare": [int(i == 500) for i in range(1000)]}), tmp_path / "z.brw")
     files = {x: bw.open(tmp_path / f"{x}.brw") for x in ("t", "z")}
     text = "SELECT v, s FROM t JOIN z ON t.k = z.k {} ORDER BY v DESC LIMIT 5{}"
-    for where, offset, steps in (("", "", 2), ("WHERE s = 's3'", " OFFSET 7", 2), ("WHERE v < 900", "", 2), ("WHERE rare = 1", "", 2), ("WHERE rare = 1 AND v < 900", "", 2), ("WHERE rare = 1 AND v < 40000", "", 2)):
+    for where, offset, steps in (("", "", 2), ("WHERE s = 's3'", " OFFSET 7", 2), ("WHERE v < 900", "", 2), ("WHERE rare = 1", "", 1), ("WHERE rare = 1 AND v < 900", "", 1)):
         said = bw.explain(text.format(where, offset), files)
-        assert f"in {steps} steps" in said, said
+        assert f"in {steps} steps" in said if steps > 1 else said == "barrow answers it.", said
         assert bw.sql(text.format(where, offset), files, engine="barrow").equals(bw.sql(text.format(where, offset), files, engine="duckdb")), where
+    # Half of `z` satisfies this, but no row that belongs to the first ones of `t`. barrow sees it after the join, and joins again.
+    for where in ("WHERE z.k >= 500", "WHERE z.k >= 500 AND v < 49000"):
+        last = f"SELECT v, s FROM t JOIN z ON t.part = z.k {where} ORDER BY v DESC LIMIT 5"
+        assert "in 2 steps" in bw.explain(last, files)
+        assert bw.sql(last, files, engine="barrow").column(0).to_pylist() == list(range(24999, 24994, -1)) == bw.sql(last, files, engine="duckdb").column(0).to_pylist()
 
 
 def test_too_many_rows(tmp_path, monkeypatch):
@@ -364,6 +369,45 @@ def test_with_of_one_row(few):
     assert rows(text + "SELECT (SELECT m FROM s), (SELECT count(*) FROM s), count(*) FROM c", few) == [(Decimal("20.00"), 1, 4)]
 
 
+def test_a_row_that_is_not_there(few):
+    """A condition on a query with one row: if it is false, there is no row, a count of 0, and a value is null."""
+    text = "WITH s AS (SELECT max(price) AS m FROM o) SELECT "
+    for rest, right in {"(SELECT count(*) FROM s WHERE m > 100), (SELECT m FROM s)": [(0, Decimal("20.00"))], "(SELECT m FROM s WHERE m > 100), (SELECT m FROM s)": [(None, Decimal("20.00"))],
+                        "count(*) FROM s a, s b WHERE a.m > 100": [(0,)], "count(*) FROM s a, s b WHERE a.m > 10": [(1,)], "name FROM c WHERE id < (SELECT m FROM s WHERE m > 100) AND id < (SELECT m FROM s)": [],
+                        "(SELECT m FROM (FROM s LIMIT 0)), (SELECT m FROM s)": [(None, Decimal("20.00"))], "(SELECT m FROM (FROM s LIMIT 1)), (SELECT m FROM s)": [(Decimal("20.00"), Decimal("20.00"))],
+                        "(SELECT m FROM (FROM s OFFSET 1)), (SELECT m FROM s)": [(None, Decimal("20.00"))], "name, m FROM c LEFT JOIN (FROM s LIMIT 0) ON true WHERE id = 1": [("Ann", None)]}.items():
+        for engine in ("auto", "duckdb"):
+            assert sorted(tuple(r.values()) for r in bw.sql(text + rest, few, engine=engine).to_pylist()) == right, rest
+    assert rows("SELECT name FROM c WHERE id < 2 AND EXISTS (SELECT 1 FROM (SELECT max(price) AS m FROM o) WHERE m > 5)", few) == [("Ann",)]
+    assert rows("SELECT name FROM c WHERE id < 2 AND EXISTS (SELECT 1 FROM (SELECT max(price) AS m FROM o) WHERE m > 50)", few) == []
+    assert rows("SELECT name FROM c WHERE id > (SELECT max(cust) FROM o WHERE price > 100)", few) == []           # null
+
+
+def test_guesses_stay_guesses(few):
+    """A trial guesses that the subquery is true. Without it, `(false AND x) = false` would become `x = false`, and a step would leave out rows."""
+    no = "(SELECT max(price) FROM o) > 100"
+    groups = "(SELECT cust, w > 0.9 AS large, count(*) AS n FROM o GROUP BY ALL)"
+    for where, names in {f"({no} AND large) = false": "AABD", f"({no} AND id <> 2) = false": "AABD", f"large <> ({no} AND {no.replace('max', 'min')})": "BD", f"({no} OR large) = true": "BD"}.items():
+        assert "".join(x[0] for x, in rows(f"SELECT name FROM c JOIN {groups} ON id = cust WHERE {where}", few)) == names, where
+    # these two are for DuckDB
+    left = f"SELECT cust, n, name FROM (SELECT cust, count(*) AS n FROM o WHERE cust > 1 GROUP BY cust) LEFT JOIN c ON id = cust AND id < 3 WHERE ({no} AND town = 'y') IS NOT NULL ORDER BY cust"
+    last = f"SELECT name FROM c JOIN {groups} ON id = cust WHERE ({no} AND large) IS NOT TRUE ORDER BY name"
+    for engine in ("auto", "duckdb"):
+        assert bw.sql(left, few, engine=engine).column(0).to_pylist() == [2, 4, 9] and bw.sql(last, few, engine=engine).column(0).to_pylist() == ["Ann", "Ann", "Bob", "Dee"]
+    # DuckDB answers this one. But barrow hands over the conditions that it has understood, and a guess must not be one of them.
+    for how in ("= false", "IS NOT TRUE"):
+        text = f"SELECT median(id) FROM c WHERE ({no} AND town = 'y') {how} AND name LIKE '%n%'"
+        assert bw.sql(text, few).column(0).to_pylist() == [1.0] == bw.sql(text, few, engine="duckdb").column(0).to_pylist()
+
+
+def test_with_of_with(few):
+    """Each WITH reads the one before it twice. It is translated once for all uses, or 20 of them would take a million times as long."""
+    values = "WITH a0 AS (SELECT max(shop) AS m FROM o)" + "".join(f", a{i + 1} AS (SELECT x.m + y.m * 0 AS m FROM a{i} x, a{i} y)" for i in range(20)) + " SELECT m FROM a20"
+    assert rows(values, few) == [(7,)]
+    many = "WITH s AS (SELECT avg(price) AS a, max(price) AS m FROM o), r AS (SELECT (SELECT a FROM s) * 0.5 AS low, (SELECT m FROM s) AS high) SELECT " + ", ".join(f"(SELECT count(*) FROM o, r WHERE price > low * {i})" for i in range(12))
+    assert rows(many, few) == [(8, 6, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0)]
+
+
 def test_only_values(few):
     """A query without a table of its own."""
     assert rows("SELECT (SELECT max(price) FROM o), (SELECT count(*) FROM c)", few, 2) == [(Decimal("20.00"), 4)]
@@ -395,15 +439,38 @@ def test_what_does_not_pay(few, tmp_path, monkeypatch):
 
     monkeypatch.setattr("barrow.translate._MANY_GROUPS", 1000)
     assert "nearly as many groups as rows" in bw.explain("SELECT count(*) FROM (SELECT DISTINCT shop, day FROM t)", files)
-    assert bw.explain("SELECT count(*) FROM (SELECT DISTINCT shop, v FROM t WHERE day < 50)", files).startswith("barrow")
+    assert bw.explain("SELECT count(*) FROM (SELECT DISTINCT shop, v FROM t WHERE day < 20)", files).startswith("barrow")
+    assert "nearly as many groups as rows" in bw.explain("SELECT count(*) FROM (SELECT DISTINCT shop, v FROM t WHERE day < 50)", files)
     assert bw.explain("SELECT max(s) FROM (SELECT day, sum(v) AS s FROM t GROUP BY day)", files).startswith("barrow")
 
+    # a few months, and a condition that needs two values for each row: then it is for the groups
+    before = "SELECT day % 20 AS d, day % 3 AS e, count(*) FROM t GROUP BY d, e HAVING (d = 1 AND e = 1) OR (d = 2 AND e = 0)"
+    assert "DuckDB does the rest" in bw.explain(before, files) and bw.explain(before.replace("(d = 1 AND e = 1) OR (d = 2 AND e = 0)", "d = 1"), files) == "barrow answers it."
+
+
+def test_rows_that_duckdb_sorts(tmp_path, monkeypatch):
+    """barrow sorts on one thread. So DuckDB sorts many rows of a join, after barrow has made them."""
     monkeypatch.setattr("barrow.translate._MOST_SORTED", 100)
-    text = "SELECT a.v, b.day FROM t a JOIN t b ON a.shop = b.shop AND a.day = b.day WHERE a.v < 300{}"
-    with pytest.raises(bw.BarrowError, match="more than 100 sorted rows"):
-        bw.sql(text.format(" ORDER BY a.v"), files, engine="barrow")
-    assert bw.sql(text.format(" ORDER BY a.v, b.day LIMIT 50"), files, engine="barrow").num_rows == 50
-    assert bw.sql(text.format(""), files, engine="barrow").num_rows == 900
+    n = 3000
+    bw.write_table(pa.table({"shop": np.arange(n) % 30, "day": np.arange(n) // 30, "v": np.arange(n) * 7 % 1000}), tmp_path / "t.brw")
+    files = {"t": bw.open(tmp_path / "t.brw")}
+    text = "SELECT a.v, b.day, b.shop % 2 AS x FROM t a JOIN t b ON a.shop = b.shop AND a.day = b.day WHERE a.v < 300"
+    for more, left in {" ORDER BY a.v DESC, b.day": 900, " ORDER BY a.v, b.day DESC LIMIT 50": 50, " ORDER BY a.v, b.day LIMIT 500 OFFSET 30": 500, " ORDER BY a.v, b.day OFFSET 880": 20, " ORDER BY x DESC, b.day, a.v LIMIT 200": 200}.items():
+        got = bw.sql(text + more, files, engine="barrow")
+        assert got.num_rows == left and got.equals(bw.sql(text + more, files, engine="duckdb")), more
+    assert bw.sql(text, files, engine="barrow").num_rows == 900
+
+
+def test_a_refusal_before_the_first_step(tmp_path, monkeypatch, made):
+    """DuckDB has to calculate the key of the last step. That is fine for a few groups of the first one, and not for many."""
+    monkeypatch.setattr("barrow.translate._MOST_SORTED", 1000)
+    n = 20_000
+    bw.write_table(pa.table({"k": np.arange(n) // 3, "few": np.arange(n) % 50, "v": np.arange(n) * 7 % 1000}), tmp_path / "t.brw")
+    files = {"t": bw.open(tmp_path / "t.brw")}
+    text = "SELECT floor(s / 1000) AS f, count(*) FROM (SELECT {}, sum(v) AS s FROM t GROUP BY 1) GROUP BY f"
+    assert "the function floor" in bw.explain(text.format("k"), files) and not made
+    assert "DuckDB does the rest" in bw.explain(text.format("few"), files)
+    assert sorted(bw.sql(text.format("few"), files, engine="barrow").to_pylist(), key=str) == sorted(bw.sql(text.format("few"), files, engine="duckdb").to_pylist(), key=str)
 
 
 def test_threads(some_tables):
