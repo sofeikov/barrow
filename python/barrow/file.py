@@ -53,7 +53,7 @@ class File:
         self.path, self.paths, self._verify = path, paths, verify
         self._folder = "" if all(p.startswith("/") for p in paths) else _folder()
         self._columns: dict[str, tuple[int, Type]] = {}
-        self._stats = None
+        self._stats, self._zeros = None, {}
         names = [_lib.c_text(os.fsencode(p)) for p in self.paths]
         self._file = lib.brw_open_many((C.c_char_p * len(names))(*names), len(names), 0 if verify else _lib.OPEN_NO_VERIFY)
         self._count()
@@ -62,7 +62,7 @@ class File:
     def _of_table(cls, table) -> "File":
         """Of a pointer to a table in memory."""
         self = cls.__new__(cls)
-        self.path, self.paths, self._verify, self._folder, self._columns, self._stats, self._file = "a table in memory", [], True, "", {}, None, table
+        self.path, self.paths, self._verify, self._folder, self._columns, self._stats, self._zeros, self._file = "a table in memory", [], True, "", {}, None, {}, table
         self._count()
         return self
 

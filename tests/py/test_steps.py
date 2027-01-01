@@ -62,7 +62,12 @@ class Both:
             with pytest.raises(type(why)):
                 bw.sql(text, self.files, **options)
             return pa.table({})
-        got = bw.sql(text, self.files, **options)
+        try:
+            got = bw.sql(text, self.files, **options)
+        except duckdb.InvalidInputException:    # DuckDB sees that a subquery has several rows only if it gets that far, and with files it may
+            with pytest.raises(duckdb.InvalidInputException, match="More than one row"):
+                bw.sql(text, self.files, engine="duckdb")
+            return want
         assert got.schema == want.schema, text
         rows, right = (sorted(zip(*(c.to_pylist() for c in t.columns)), key=place) for t in (got, want))
         assert len(rows) == len(right) and all(map(equal, rows, right)), \
@@ -126,6 +131,8 @@ class Writer:
         name = self.one("min", "max", "count") if kind in ("text", "date") else self.one("sum", "min", "max", "avg", "count", "sum", "avg")
         if kind in ("int", "float") and self.often(0.2):
             c = f"{c} {self.one('+', '*', '-')} {self.one('1', '2')}"
+        if self.often(0.1):
+            return f"{name}({c}) FILTER (WHERE {self.test(scope)})", {"count": "int", "avg": "float"}.get(name, kind)
         out = {"count": "int", "avg": "float"}.get(name, kind)
         text = f"{name}({'DISTINCT ' if name == 'count' and self.often(0.2) else ''}{c})"
         if kind in ("int", "float", "dec") and name != "count" and self.often(0.15):
@@ -171,11 +178,18 @@ class Writer:
 
     def scalar(self, kind: str, depth: int, around: dict | None = None) -> str:
         """A subquery with one value of a kind. With `around`, it uses columns of that."""
+        if self.often(0.2):                     # one row without an aggregate, or an error of DuckDB
+            alias, name = self.name(), self.one("u", "u", "u", "u", "z")
+            scope = {alias: {c: KINDS[c] for c in TABLES[name]}}
+            if c := self.column(scope, kind):
+                key = self.column(around, "int") if around else None
+                return f"(SELECT {c[0]} FROM {name} {alias} WHERE {alias}.k = {key[0] if key else self.constant('int')}{f' AND {self.test(scope)}' if self.often(0.4) else ''})"
         for _ in range(20):
             text, scope = self.tables(depth, short=around is not None)
             a, found = self.aggregate(scope)
             if (found in ("int", "float", "dec")) == (kind in ("int", "float", "dec")) and (kind == found or kind in ("int", "float", "dec")):
-                return f"(SELECT {a} FROM {text}{self.where(scope, depth - 1, around)})"
+                having = f" HAVING {self.having(scope, 0)}" if self.often(0.08) else ""
+                return f"(SELECT {a} FROM {text}{self.where(scope, depth - 1, around)}{having})"
         return self.constant(kind)
 
     def tables(self, depth: int, short: bool = False) -> tuple[str, dict]:
@@ -189,7 +203,10 @@ class Writer:
             on = f"{pair[0][0]} = {pair[1][0]}"
             if self.often(0.2) and (a := self.column(scope, "text")) and (b := self.column(new, "text")):
                 on += f" AND {a[0]} = {b[0]}"
-            text += f" {self.one('JOIN', 'JOIN', 'LEFT JOIN')} {more} ON {on}"
+            how = self.one("JOIN", "JOIN", "LEFT JOIN")
+            if how == "JOIN" and self.often(0.15):
+                on += f" AND {self.one('', 'NOT ')}({self.test(scope | new)} OR {self.test(new)})"
+            text += f" {how} {more} ON {on}"
             scope |= new
         return text, scope
 
@@ -202,7 +219,8 @@ class Writer:
                 if a and b:
                     parts.append(f"{a[0]} = {b[0]}" if self.often(0.5) else f"{b[0]} = {a[0]}")
             if self.often(0.25) and (b := self.column(around)) and (a := self.column(scope, b[1])):
-                parts.append(f"{a[0]} {self.one('<>', '<>', '<', '<=', '>', '>=')} {b[0]}")
+                more = self.one("", "", " + 1", " * 2") if b[1] in ("int", "dec") else " + 1" if b[1] == "date" and self.often(0.3) else ""
+                parts.append(f"{a[0]} {self.one('<>', '<>', '<', '<=', '>', '>=')} {b[0]}{more}")
         parts += [self.test(scope) for _ in range(self.one(0, 0, 1, 1, 2))]
         if depth > 0 and self.often(0.45):
             parts.append(self.hard(scope, depth))
@@ -248,6 +266,10 @@ class Writer:
             body = f"SELECT {', '.join(keys + [self.aggregate(scope)[0] for _ in range(self.r.randint(1, 2))])} FROM {text}{where} GROUP BY {', '.join(keys)}{having}"
             if self.often(0.3):
                 body += f" ORDER BY ALL LIMIT {self.r.randint(1, 20)}"
+        elif p < 0.75:                          # the first rows by columns of one table
+            alias = self.one(*scope)
+            out = [self.column({alias: scope[alias]})[0] for _ in range(self.r.randint(1, 3))]
+            body = f"SELECT {', '.join(out)} FROM {text}{where} ORDER BY ALL{self.one('', ' DESC')} LIMIT {self.r.randint(0, 9)}{self.one('', ' OFFSET 3')}"
         else:
             out = [self.column(scope)[0] for _ in range(self.r.randint(1, 3))]
             if self.often(0.4):
@@ -258,13 +280,20 @@ class Writer:
         return (f"WITH {', '.join(begin)} " if begin else "") + body
 
 
+@pytest.fixture
+def eager(monkeypatch):
+    """Steps that pay for large tables only, for these small ones too."""
+    monkeypatch.setattr("barrow.translate._FEWER", 1)
+    monkeypatch.setattr("barrow.translate._AT_FIRST", 5)
+
+
 @pytest.fixture(scope="module")
 def some_tables(tmp_path_factory):
     return [Both(tmp_path_factory.mktemp("steps"), seed, rows) for seed, rows in ((0, 1200), (1, 1200), (2, 300))]
 
 
 @pytest.mark.parametrize("part", range(8))
-def test_random(some_tables, part):
+def test_random(some_tables, eager, part):
     rounds = int(os.environ.get("BARROW_ROUNDS", 40))
     for i in range(part * rounds, (part + 1) * rounds):
         some_tables[i % 3].agree(Writer(i).query(), threads=1 + i % 3)

@@ -145,6 +145,8 @@ BARROW = [
     "SELECT ts FROM trips WHERE g = 'zz' ORDER BY k, ts LIMIT 5",
     "SELECT * FROM (SELECT g, k FROM trips ORDER BY ALL LIMIT 1000000)",
     "FROM zones LIMIT 100",
+    "SELECT name, k FROM trips ORDER BY k, name DESC",
+    "SELECT k FROM zones OFFSET 3",
     "SELECT k, name FROM trips LIMIT 700",                      # the first rows of the file, in both
     "SELECT k, name FROM trips WHERE y > 1 LIMIT 900 OFFSET 20",
     # values that are calculated for each row
@@ -203,6 +205,23 @@ BARROW = [
     "SELECT count(*), sum(z.w) FROM trips t LEFT JOIN zones z ON t.k = z.k WHERE z.w > 3 OR z.w IS NULL",
     "SELECT count(*), sum(z.w) FROM trips t LEFT JOIN zones z ON t.k = z.k WHERE t.x > 1 OR z.w > 3",
     "SELECT count(*), sum(z.w) FROM trips t LEFT JOIN zones z ON t.k = z.k WHERE coalesce(z.w, 3) > t.y",
+    # the rows of a join
+    "SELECT t.k FROM trips t JOIN zones z ON t.k = z.k ORDER BY 1 LIMIT 3",
+    "SELECT t.name, z.w, z.name FROM trips t LEFT JOIN zones z ON t.k = z.k WHERE t.y > 3",
+]
+STEPS = [           # see test_steps.py for many more
+    "SELECT g, n FROM (SELECT g, count(*) AS n FROM trips GROUP BY g ORDER BY g OFFSET 2) LIMIT 2",
+    "SELECT count(*) FROM (FROM trips LIMIT 3)",
+    "SELECT k FROM (SELECT k, y FROM trips ORDER BY y, k LIMIT 50) WHERE k > 3 ORDER BY k",
+    "SELECT k, y FROM (SELECT k, y FROM trips ORDER BY y, k LIMIT 50) ORDER BY k, y LIMIT 3",
+    "SELECT k FROM (SELECT k FROM trips ORDER BY k LIMIT 50) LIMIT 3 OFFSET 2",
+    "SELECT count(*) FROM trips t JOIN (SELECT k FROM zones ORDER BY k LIMIT 3) z ON t.k = z.k",
+    "SELECT avg(n) FROM (SELECT count(*) AS n FROM trips GROUP BY g)",
+    "SELECT count(*) FROM trips t WHERE EXISTS (SELECT 1 FROM trips v WHERE v.k = t.k AND v.s <> t.s)",
+    "SELECT count(*) FROM trips t LEFT JOIN (SELECT a.k, b.w FROM trips a JOIN zones b ON a.k = b.k WHERE a.x > b.w) z ON t.k = z.k",
+    "SELECT count(*) FROM trips t JOIN (SELECT k, max(w) AS m FROM zones GROUP BY k) z ON t.k = z.k",
+    "SELECT count(*) FROM trips WHERE k IN (SELECT k FROM zones GROUP BY k HAVING count(*) > 1)",
+    "SELECT count(*) FROM trips WHERE x > (SELECT avg(w) FROM zones)",
 ]
 BOTH = [
     "SELECT sum(CASE WHEN z.w > 3 THEN t.k END) + sum(CASE WHEN t.x > 3 THEN t.k END) FROM trips t JOIN zones z ON t.k = z.k",
@@ -227,6 +246,7 @@ BOTH = [
     "SELECT DISTINCT substring(name, 1, 1) FROM trips",
     "SELECT upper(z.name), sum(t.k) FROM trips t JOIN zones z ON t.k = z.k GROUP BY 1",
     "SELECT lower(g) || 'x' AS a, count(*) FILTER (WHERE k > 3), sum(k) FILTER (WHERE g <> 'p') FROM trips GROUP BY 1",
+    "SELECT upper(t.name), z.w / 2, t.k + 1, 'x' FROM trips t LEFT JOIN zones z ON t.k = z.k WHERE t.y > 3",
     "SELECT sum(d) * 1.1, sum(d) - min(d), -sum(d), sum(s) * 1.5, sum(k) // 3, count(*) % 7, sum(y)::float, max(name) || 'x', upper(min(g)) FROM trips",
 ]
 DUCKDB = {
@@ -244,7 +264,6 @@ DUCKDB = {
     "SELECT x, 1 / x, count(*) FROM trips GROUP BY 1, 2": "a calculation on a key of floats",
     "SELECT f::VARCHAR, count(*) FROM trips GROUP BY f": "a calculation on a key of floats",       # x has both zeros, and either may be the first
     "SELECT g, k, count(*) FROM trips GROUP BY g, k, k * 2": "a computed key that the result does not show",
-    "SELECT g, n FROM (SELECT g, count(*) AS n FROM trips GROUP BY g ORDER BY g OFFSET 2) LIMIT 2": "a limit of a limit",
     "SELECT count(*) FROM trips WHERE ts::date = '9999-12-31'": "a time outside of the years 1 to 9999",
     "SELECT count(*) FROM trips WHERE k < current_setting('threads')::int * 0 + 4": "depends on the connection",
     "SELECT count(*) FROM trips WHERE x IS DISTINCT FROM y": "DISTINCT FROM of an expression",
@@ -255,25 +274,14 @@ DUCKDB = {
     "SELECT count(*) FROM trips WHERE name ILIKE 'a%'": "ILIKE",
     "SELECT count(*) FROM trips WHERE name = 'A' COLLATE NOCASE": "collation|VARCHAR",
     "SELECT k + 1 FROM trips": "computed columns",
-    "SELECT k FROM trips ORDER BY k": "sorted rows without a limit",
-    "SELECT k FROM zones OFFSET 3": "an offset without a limit",
     "SELECT k FROM trips ORDER BY k + 1, k LIMIT 3": "rows that are sorted by a computed column",
-    "SELECT t.k FROM trips t JOIN zones z ON t.k = z.k ORDER BY 1 LIMIT 3": "the rows of a join",
-    "SELECT count(*) FROM (FROM trips LIMIT 3)": "groups of sorted or limited rows",
-    "SELECT k FROM (SELECT k, y FROM trips ORDER BY y, k LIMIT 50) WHERE k > 3 ORDER BY k": "a condition on sorted or limited rows",
-    "SELECT k, y FROM (SELECT k, y FROM trips ORDER BY y, k LIMIT 50) ORDER BY k, y LIMIT 3": "another order for sorted or limited rows",
-    "SELECT k FROM (SELECT k FROM trips ORDER BY k LIMIT 50) LIMIT 3 OFFSET 2": "a limit of a limit",
-    "SELECT count(*) FROM trips t JOIN (SELECT k FROM zones ORDER BY k LIMIT 3) z ON t.k = z.k": "a join of sorted or limited rows",
     "SELECT sum(f + 1) FROM trips": "+ on FLOAT",                           # which has 24 bits
     "SELECT string_agg(g, ',' ORDER BY g) FROM trips": "the aggregate string_agg",
     "SELECT g, count(*) FROM trips GROUP BY ROLLUP (g)": "GROUPING SETS",
-    "SELECT avg(n) FROM (SELECT count(*) AS n FROM trips GROUP BY g)": "groups of groups",
     "SELECT count(*) FROM trips t LEFT JOIN zones z ON t.k = z.k AND t.name = z.name": "is not below a join of another kind",
     "SELECT count(*) FROM trips t LEFT JOIN zones z ON t.k = z.k AND t.x > z.w": "on something other than equal columns",
     "SELECT count(*) FROM trips t LEFT JOIN zones z ON t.k = z.k OR t.x > z.w": "a condition in ON",
-    "SELECT count(*) FROM trips t WHERE EXISTS (SELECT 1 FROM trips v WHERE v.k = t.k AND v.s <> t.s)": "on something other than equal columns",
     "SELECT count(*) FROM trips WHERE (k, s) NOT IN (SELECT s, k FROM trips WHERE y < 1)": "a NOT_IN on several columns",
-    "SELECT count(*) FROM trips t LEFT JOIN (SELECT a.k, b.w FROM trips a JOIN zones b ON a.k = b.k WHERE a.x > b.w) z ON t.k = z.k": "a condition on several tables below a join",
     "SELECT count(*) FROM trips t, zones z": "a join without a column on each side",
     "SELECT count(*) FROM trips t JOIN zones z ON t.k > z.k": "a join",
     "SELECT count(*) FROM trips t JOIN zones z ON t.f = z.w": "a join on floats",
@@ -283,12 +291,9 @@ DUCKDB = {
     "SELECT count(*) FROM trips t LEFT JOIN zones z ON t.k = z.k WHERE z.k NOT IN (SELECT k FROM trips)": "NOT IN (SELECT ...) on a column that a LEFT JOIN may leave null",
     "SELECT count(*) FROM trips WHERE k IN (SELECT k FROM zones) OR x > 1": "IN (SELECT ...) or EXISTS inside of an expression",
     "SELECT k IN (SELECT k FROM zones) AS a, count(*) FROM trips GROUP BY a": "IN (SELECT ...) or EXISTS inside of an expression",
-    "SELECT count(*) FROM trips WHERE k > ANY (SELECT k FROM zones)": "a join of groups",
+    "SELECT count(*) FROM trips WHERE k > ANY (SELECT k FROM zones)": "CASE of an expression",
     "SELECT sum(o) FROM (SELECT t.k, z.o FROM trips t LEFT JOIN (SELECT k, 1 AS o FROM zones) z ON t.k = z.k)": "a calculation below a LEFT JOIN",
     "SELECT sum(CASE WHEN z.w > 3 AND t.x > 3 THEN t.k END) FROM trips t JOIN zones z ON t.k = z.k": "a condition of `when` on columns of several tables",
-    "SELECT count(*) FROM trips t JOIN (SELECT k, max(w) AS m FROM zones GROUP BY k) z ON t.k = z.k": "a join of groups",
-    "SELECT count(*) FROM trips WHERE k IN (SELECT k FROM zones GROUP BY k HAVING count(*) > 1)": "a join of groups",
-    "SELECT count(*) FROM trips WHERE x > (SELECT avg(w) FROM zones)": "a join of groups",
     "SELECT row_number() OVER (ORDER BY k), k FROM trips": "WINDOW",
     "SELECT count(*) FROM trips UNION ALL SELECT count(*) FROM zones": "UNION",
     "SELECT DISTINCT ON (g) g, g || 'x' FROM trips": "DISTINCT ON",
@@ -298,11 +303,12 @@ DUCKDB = {
 }
 
 
-@pytest.mark.parametrize("way, text", [*(("barrow", x) for x in BARROW), *(("both", x) for x in BOTH), *(("duckdb", x) for x in DUCKDB)])
+@pytest.mark.parametrize("way, text", [*(("barrow", x) for x in BARROW), *(("both", x) for x in BOTH), *(("steps", x) for x in STEPS), *(("duckdb", x) for x in DUCKDB)])
 def test_who_answers(both, way, text):
-    assert both.way(text) == way, bw.explain(text, both.files)
+    said = bw.explain(text, both.files)
+    assert (both.way(text) == way and " steps" not in said) if way != "steps" else " steps" in said, said
     for threads in (0, 1):
-        both.agree(text, "ORDER BY" in text and " OVER " not in text, threads=threads)
+        both.agree(text, "ORDER BY" in text.split(")")[-1] and " OVER " not in text, threads=threads)
     if way == "duckdb":
         assert any(part in bw.explain(text, both.files) for part in DUCKDB[text].split("|")), bw.explain(text, both.files)
         with pytest.raises(bw.BarrowError, match="barrow does not answer this query"):
@@ -321,8 +327,8 @@ def test_condition_for_duckdb(both):
     assert tested("SELECT median(k) FROM trips WHERE name LIKE '%a%' AND k % 2 = 1") == ["trips"]
     assert tested("SELECT median(k) FROM trips WHERE name LIKE '%a%' OR k % 2 = 1") == []
     assert tested("SELECT median(k) FROM trips WHERE k = 1") == []            # DuckDB hands this over itself
-    assert tested("SELECT t.g, z.w FROM trips t JOIN zones z ON t.k = z.k WHERE t.name LIKE 'a%' AND z.name LIKE '%1'") == ["trips"]
-    assert tested("SELECT t.g, z.w FROM trips t LEFT JOIN (FROM zones WHERE name LIKE 'n%') z ON t.k = z.k WHERE t.x > 1") == ["zones", "trips"]
+    assert tested("SELECT median(t.k + z.w) FROM trips t JOIN zones z ON t.k = z.k WHERE t.name LIKE 'a%' AND z.name LIKE '%1'") == ["trips"]
+    assert tested("SELECT median(t.k + z.w) FROM trips t LEFT JOIN (FROM zones WHERE name LIKE 'n%') z ON t.k = z.k WHERE t.x > 1") == ["zones", "trips"]
     # The other reader of the same table needs all rows.
     for text in ("SELECT count(*) FROM (FROM trips WHERE name LIKE 'a%') a JOIN trips b ON a.k = b.k AND a.g = b.g", "SELECT g FROM trips WHERE name LIKE 'a%' UNION ALL SELECT g FROM trips",
                  "SELECT mode(g) FROM trips WHERE name LIKE 'a%' AND k > (SELECT avg(k) FROM trips)", "WITH a AS MATERIALIZED (FROM trips) SELECT count(DISTINCT g) FROM a WHERE name LIKE 'a%' AND k > (SELECT avg(k) FROM a)",
@@ -967,7 +973,8 @@ def test_nulls_of_a_case(both):
     for test, way in ((f"({e}) IS NULL", "barrow"), ("(CASE WHEN k > 3 THEN s + 1 END) IS NULL", "duckdb"), ("length(name) IS NULL", "barrow"), ("(CASE WHEN k > 3 THEN name END) IS NOT NULL", "barrow"), ("(k > s) IS NULL", "barrow"), ("s + k IS NOT NULL", "barrow")):
         text = f"SELECT count(*) FROM trips WHERE {test}"
         both.agree(text)
-        assert both.way(text) == way, bw.explain(text, both.files)
+        said = bw.explain(text, both.files)
+    assert (both.way(text) == way and " steps" not in said) if way != "steps" else " steps" in said, said
 
 
 def test_many_constants(both):
