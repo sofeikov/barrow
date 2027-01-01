@@ -1,5 +1,6 @@
 /* Aggregates: their state for one group or many, and what the row groups add to it. */
 #include "exec.h"
+#include "kernels/_lut4.h"
 
 /* An addition waits for the one before when both are for the same group, which costs up to 3 ns a
  * row. With few groups, eight banks take turns, at 0.5 ns. With up to MOST_BANKED groups they do so
@@ -422,11 +423,458 @@ static int add_rows(x_worker *w)
     return give_state(w);
 }
 
+/* ---- 1D histogram-deferred dictionary aggregation ---- */
+
+#define HIST_MAX_DICT 8192
+
+typedef struct {
+    int input;
+    int col;
+    int src_col;
+    uint32_t D;
+    bool lifted;
+    bool is_f32;
+    bool has_err;
+    bool str_fades;
+    bool exact_sum_only;
+    const uint64_t *val;
+    const brw_sv *sv;
+    const uint8_t *flag;
+    const brw_node *codes;
+    const uint64_t *valid;
+} dict_src;
+
+static bool dict_src_for(const x_worker *w, int input, dict_src *out)
+{
+    const x_query *x = w->x;
+    const x_input *in = &x->input[input];
+    const x_col *xc = &x->col[in->col];
+    if (xc->joined) return false;
+    bool lifted = xc->calc != NULL;
+    int src_col = in->col;
+    const x_lifted *lf = NULL;
+    if (lifted) {
+        lf = &w->lifted[in->col];
+        if (lf->rg_tag != w->rg + 1 || lf->size == 0) return false;
+        src_col = lf->src_col;
+    }
+    const brw_chunk *sc = w->chunk[src_col];
+    if (!sc || !sc->root || sc->root->enc != BRW_ENC_DICT) return false;
+    const brw_node *nd = sc->root;
+    bool exact_sum_only = in->form == X_I64 && !(lifted && lf->flag != NULL) && !(lifted && lf->has_err);
+    for (int s = in->slot; exact_sum_only && s < in->slot + in->slots; s++) {
+        if (w->done[s]) continue;
+        uint8_t op = x->slot[s].op;
+        if (op != S_SUM64 && op != S_SUM128 && op != S_COUNT) exact_sum_only = false;
+    }
+    *out = (dict_src){
+        .input = input,
+        .col = in->col,
+        .src_col = src_col,
+        .D = lifted ? lf->size : nd->u.dict.size,
+        .lifted = lifted,
+        .is_f32 = !lifted && xc->type->xform == BRW_XF_F32,
+        .has_err = lifted && lf->has_err,
+        .str_fades = brw_x_str_fades(w, src_col),
+        .exact_sum_only = exact_sum_only,
+        .val = lifted ? lf->val : nd->u.dict.val,
+        .sv = lifted ? lf->str : nd->u.dict.sv,
+        .flag = lifted ? lf->flag : NULL,
+        .codes = nd->kid[0],
+        .valid = sc->valid,
+    };
+    return true;
+}
+
+static int hist_prepare(x_worker *w, size_t nbuf, const size_t *lens)
+{
+    if (nbuf > w->hist_n) {
+        uint32_t **buf = realloc(w->hist_buf, nbuf * sizeof *buf);
+        if (!buf) return brw_fail("out of memory for dictionary histograms");
+        w->hist_buf = buf;
+        size_t *cap = realloc(w->hist_cap, nbuf * sizeof *cap);
+        if (!cap) return brw_fail("out of memory for dictionary histogram sizes");
+        w->hist_cap = cap;
+        for (size_t i = w->hist_n; i < nbuf; i++) { w->hist_buf[i] = NULL; w->hist_cap[i] = 0; }
+        w->hist_n = nbuf;
+    }
+    for (size_t i = 0; i < nbuf; i++) {
+        if (w->hist_cap[i] < lens[i]) {
+            size_t cap = brw_max(lens[i], w->hist_cap[i] * 2);
+            uint32_t *p = realloc(w->hist_buf[i], cap * sizeof *p);
+            if (!p) return brw_fail("out of memory for dictionary histogram");
+            w->hist_buf[i] = p;
+            w->hist_cap[i] = cap;
+        }
+        memset(w->hist_buf[i], 0, lens[i] * sizeof(uint32_t));
+    }
+    return 0;
+}
+
+static uint32_t popcount_words(const uint64_t *mask, size_t nw)
+{
+    uint32_t sum = 0;
+    for (size_t k = 0; k < nw; k++) sum += (uint32_t)__builtin_popcountll(mask[k]);
+    return sum;
+}
+
+static uint32_t popcount_range(const uint64_t *mask, size_t lo, size_t hi)
+{
+    if (lo >= hi) return 0;
+    size_t w0 = lo / 64, w1 = (hi - 1) / 64;
+    uint64_t m0 = ~UINT64_C(0) << (lo % 64);
+    uint64_t m1 = hi % 64 ? (UINT64_C(1) << (hi % 64)) - 1 : ~UINT64_C(0);
+    if (w0 == w1) return (uint32_t)__builtin_popcountll(mask[w0] & m0 & m1);
+    uint32_t sum = (uint32_t)__builtin_popcountll(mask[w0] & m0);
+    for (size_t k = w0 + 1; k < w1; k++) sum += (uint32_t)__builtin_popcountll(mask[k]);
+    return sum + (uint32_t)__builtin_popcountll(mask[w1] & m1);
+}
+
+static void tally_block(const dict_src *ds, size_t b, uint32_t rows, bool all, const uint64_t *mask, uint32_t *hist, brw_i128 *direct_sum,
+                        uint64_t *direct_cnt)
+{
+    const brw_node *codes = ds->codes;
+    const uint64_t *valid = ds->valid ? ds->valid + b * BRW_BLOCK_WORDS : NULL;
+    if (all && !valid) {
+        if (ds->exact_sum_only && codes->enc == BRW_ENC_BITPACK) {
+            const bp_col *bp = &codes->u.bp;
+            if (bp->modes[b] == BP_MODE_FOR && bp->patch_ends[b + 1] == bp->patch_ends[b] && bp->widths[b] >= 1 && bp->widths[b] <= 4) {
+                uint64_t base = (uint64_t)bp->bases[b];
+                unsigned wbits = bp->widths[b];
+                size_t span = base < ds->D ? brw_min((size_t)1 << wbits, (size_t)ds->D - (size_t)base) : 0;
+                if (span > 0) {
+                    int64_t mn = (int64_t)ds->val[base], mx = mn;
+                    for (size_t r = 1; r < span; r++) {
+                        int64_t v = (int64_t)ds->val[base + r];
+                        if (v < mn) mn = v;
+                        if (v > mx) mx = v;
+                    }
+                    if ((uint64_t)mx - (uint64_t)mn <= 255) {
+                        uint8_t lut[16] = { 0 };
+                        for (size_t r = 0; r < span; r++) lut[r] = (uint8_t)(ds->val[base + r] - (uint64_t)mn);
+                        uint64_t off_sum = lut4_bp256_sum_u8_masked(bp->payload + bp->offsets[b], wbits, bp256_groups(rows), lut, NULL, rows);
+                        *direct_sum += (brw_i128)mn * (brw_i128)rows + (brw_i128)off_sum;
+                        *direct_cnt += rows;
+                        return;
+                    }
+                }
+            }
+        }
+        if (codes->enc == BRW_ENC_CONST) {
+            hist[codes->u.cst.bits] += rows;
+        } else if (codes->enc == BRW_ENC_RLE) {
+            size_t bstart = b * BRW_BLOCK, bend = bstart + rows, pos = bstart;
+            for (uint32_t r = codes->u.rle.first[b]; pos < bend; r++) {
+                size_t re = brw_min(codes->u.rle.end[r], bend);
+                hist[codes->u.rle.val[r]] += (uint32_t)(re - pos);
+                pos = re;
+            }
+        } else if (codes->enc == BRW_ENC_SPARSE) {
+            uint32_t e0 = codes->u.sparse.first[b], e1 = codes->u.sparse.first[b + 1];
+            for (uint32_t e = e0; e < e1; e++) hist[codes->u.sparse.val[e]]++;
+            hist[codes->u.sparse.fill] += rows - (e1 - e0);
+        } else if (ds->D <= 256) {
+            uint8_t c8[VEC];
+            brw_num_decode_narrow(codes, b, 1, 1, c8);
+            dict_hist_u8(c8, rows, hist, ds->D);
+        } else {
+            uint16_t c16[VEC];
+            brw_num_decode_narrow(codes, b, 1, 2, c16);
+            dict_hist_u16(c16, rows, hist, ds->D);
+        }
+        return;
+    }
+    size_t nw = brw_words(rows);
+    const uint64_t *sel = all ? NULL : mask + b * BRW_BLOCK_WORDS;
+    if (sel && brw_block_empty(sel)) return;
+    uint64_t keep[BRW_BLOCK_WORDS];
+    if (valid) {
+        uint64_t nulls = 0;
+        for (size_t k = 0; k < nw; k++) {
+            uint64_t s = sel ? sel[k] : (k + 1 == nw ? bm_tail_mask(rows) : ~UINT64_C(0));
+            uint64_t v = valid[k];
+            keep[k] = s & v;
+            nulls += (uint64_t)__builtin_popcountll(s & ~v);
+        }
+        for (size_t k = nw; k < BRW_BLOCK_WORDS; k++) keep[k] = 0;
+        hist[ds->D] += (uint32_t)nulls;
+        if (brw_block_empty(keep)) return;
+    } else if (sel) {
+        memcpy(keep, sel, nw * 8);
+        for (size_t k = nw; k < BRW_BLOCK_WORDS; k++) keep[k] = 0;
+    } else {
+        for (size_t k = 0; k < nw; k++) keep[k] = k + 1 == nw ? bm_tail_mask(rows) : ~UINT64_C(0);
+        for (size_t k = nw; k < BRW_BLOCK_WORDS; k++) keep[k] = 0;
+    }
+    if (ds->exact_sum_only && codes->enc == BRW_ENC_BITPACK) {
+        const bp_col *bp = &codes->u.bp;
+        if (bp->modes[b] == BP_MODE_FOR && bp->patch_ends[b + 1] == bp->patch_ends[b] && bp->widths[b] >= 1 && bp->widths[b] <= 4) {
+            uint64_t base = (uint64_t)bp->bases[b];
+            unsigned wbits = bp->widths[b];
+            size_t span = base < ds->D ? brw_min((size_t)1 << wbits, (size_t)ds->D - (size_t)base) : 0;
+            if (span > 0) {
+                int64_t mn = (int64_t)ds->val[base], mx = mn;
+                for (size_t r = 1; r < span; r++) {
+                    int64_t v = (int64_t)ds->val[base + r];
+                    if (v < mn) mn = v;
+                    if (v > mx) mx = v;
+                }
+                if ((uint64_t)mx - (uint64_t)mn <= 255) {
+                    uint8_t lut[16] = { 0 };
+                    for (size_t r = 0; r < span; r++) lut[r] = (uint8_t)(ds->val[base + r] - (uint64_t)mn);
+                    uint64_t kept = popcount_words(keep, nw);
+                    uint64_t off_sum = lut4_bp256_sum_u8_masked(bp->payload + bp->offsets[b], wbits, bp256_groups(rows), lut, keep, rows);
+                    *direct_sum += (brw_i128)mn * (brw_i128)kept + (brw_i128)off_sum;
+                    *direct_cnt += kept;
+                    return;
+                }
+            }
+        }
+    }
+    if (codes->enc == BRW_ENC_CONST) {
+        hist[codes->u.cst.bits] += popcount_words(keep, nw);
+    } else if (codes->enc == BRW_ENC_RLE) {
+        size_t bstart = b * BRW_BLOCK, bend = bstart + rows, pos = bstart;
+        for (uint32_t r = codes->u.rle.first[b]; pos < bend; r++) {
+            size_t re = brw_min(codes->u.rle.end[r], bend);
+            hist[codes->u.rle.val[r]] += popcount_range(keep, pos - bstart, re - bstart);
+            pos = re;
+        }
+    } else if (codes->enc == BRW_ENC_SPARSE) {
+        size_t bstart = b * BRW_BLOCK;
+        uint32_t e0 = codes->u.sparse.first[b], e1 = codes->u.sparse.first[b + 1], exc = 0;
+        uint32_t kept = popcount_words(keep, nw);
+        for (uint32_t e = e0; e < e1; e++) {
+            size_t rel = codes->u.sparse.pos[e] - bstart;
+            if ((keep[rel / 64] >> (rel % 64)) & 1) { hist[codes->u.sparse.val[e]]++; exc++; }
+        }
+        hist[codes->u.sparse.fill] += kept - exc;
+    } else if (ds->D <= 256) {
+        uint8_t c8[VEC];
+        brw_num_decode_narrow(codes, b, 1, 1, c8);
+        dict_hist_u8_masked(c8, keep, rows, hist, ds->D);
+    } else {
+        uint16_t c16[VEC];
+        brw_num_decode_narrow(codes, b, 1, 2, c16);
+        dict_hist_u16_masked(c16, keep, rows, hist, ds->D);
+    }
+}
+
+typedef struct {
+    const x_worker *owner;
+    const dict_src *ds;
+    const size_t *lens;
+    size_t nact, step;
+    uint8_t *used;
+    brw_i128 *direct_sum;
+    uint64_t *direct_cnt;
+} hist_job;
+
+static void hist_piece(void *ctx, size_t piece, int worker)
+{
+    const hist_job *j = ctx;
+    x_query *x = j->owner->x;
+    if (atomic_load_explicit(&x->failed, memory_order_relaxed)) return;
+    x_worker *h = brw_x_helper(j->owner, worker, NULL);
+    if (!h) { brw_x_fail(x); return; }
+    if (h->hist_task != j->owner->task + 1) {
+        if (hist_prepare(h, j->nact, j->lens)) { brw_x_fail(x); return; }
+        h->hist_task = j->owner->task + 1;
+    }
+    if (!j->used[worker]) j->used[worker] = 1;
+    size_t b0 = piece * j->step, b1 = brw_min(b0 + j->step, h->blocks);
+    size_t base = (size_t)worker * j->nact;
+    for (size_t a = 0; a < j->nact; a++) {
+        const dict_src *ds = &j->ds[a];
+        uint32_t *hist = h->hist_buf[a];
+        brw_i128 dsum = 0;
+        uint64_t dcnt = 0;
+        for (size_t b = b0; b < b1; b++) tally_block(ds, b, (uint32_t)brw_block_len(h->rows, b), h->all, h->mask, hist, &dsum, &dcnt);
+        if (dsum) j->direct_sum[base + a] += dsum;
+        if (dcnt) j->direct_cnt[base + a] += dcnt;
+    }
+}
+
+static int reduce_dict_entry(x_worker *w, const dict_src *ds, uint32_t c, uint64_t cnt, brw_i128 *s64, int *best_c)
+{
+    const x_query *x = w->x;
+    const x_input *in = &x->input[ds->input];
+    if (ds->has_err && ds->flag[c] && !(ds->flag[c] & NULL_ROW)) return brw_x_report_flag(x->col[ds->col].calc, ds->flag[c]);
+    if (ds->flag && (ds->flag[c] & NULL_ROW)) return 0;
+    bool count_only = w->need[ds->input] == NEED_COUNT;
+    for (int s = in->slot; s < in->slot + in->slots; s++) {
+        if (w->done[s]) continue;
+        uint8_t op = x->slot[s].op;
+        void *state = w->g.state[s];
+        if (op == S_COUNT) { *(uint64_t *)state += cnt; continue; }
+        if (count_only) continue;
+        switch (op) {
+        case S_SUM64: *s64 += (brw_i128)(int64_t)ds->val[c] * (brw_i128)cnt; break;
+        case S_SUM128: *(brw_i128 *)state += (brw_i128)(int64_t)ds->val[c] * (brw_i128)cnt; break;
+        case S_SUMF: {
+            double d = ds->is_f32 ? (double)brw_bits_f32(ds->val[c]) : brw_bits_f64(ds->val[c]);
+            *(double *)state += (double)cnt * d;
+            break;
+        }
+        case S_MIN: {
+            int64_t v = in->form == X_F64 || ds->is_f32
+                ? (int64_t)brw_x_order(ds->is_f32 ? brw_f64_bits((double)brw_bits_f32(ds->val[c])) : ds->val[c])
+                : (int64_t)ds->val[c];
+            if (v < *(int64_t *)state) *(int64_t *)state = v;
+            break;
+        }
+        case S_MAX: {
+            int64_t v = in->form == X_F64 || ds->is_f32
+                ? (int64_t)brw_x_order(ds->is_f32 ? brw_f64_bits((double)brw_bits_f32(ds->val[c])) : ds->val[c])
+                : (int64_t)ds->val[c];
+            if (v > *(int64_t *)state) *(int64_t *)state = v;
+            break;
+        }
+        case S_MINS: case S_MAXS: {
+            brw_sv *t = (brw_sv *)state;
+            if (better(op, &ds->sv[c], t)) { *t = ds->sv[c]; best_c[s - in->slot] = (int)c; }
+            break;
+        }
+        default: break;
+        }
+    }
+    return 0;
+}
+
+static int reduce_dict_hist(x_worker *w, const dict_src *ds, const uint32_t *hist, brw_i128 direct_sum, uint64_t direct_cnt)
+{
+    const x_query *x = w->x;
+    const x_input *in = &x->input[ds->input];
+    brw_i128 s64 = direct_sum;
+    int best_c[8];
+    int nslots = in->slots;
+    int *best = nslots <= 8 ? best_c : malloc((size_t)nslots * sizeof *best);
+    if (!best) return brw_fail("out of memory");
+    for (int k = 0; k < nslots; k++) best[k] = -1;
+    int rc = 0;
+    for (uint32_t c = 0; c < ds->D; c++) {
+        if (hist[c] == 0) continue;
+        if ((rc = reduce_dict_entry(w, ds, c, hist[c], &s64, best))) break;
+    }
+    if (!rc && ds->lifted && hist[ds->D] > 0) rc = reduce_dict_entry(w, ds, ds->D, hist[ds->D], &s64, best);
+    if (!rc) {
+        for (int s = in->slot; s < in->slot + in->slots; s++) {
+            if (w->done[s]) continue;
+            uint8_t op = x->slot[s].op;
+            void *state = w->g.state[s];
+            if (op == S_COUNT) *(uint64_t *)state += direct_cnt;
+            else if (op == S_SUM64) *(uint64_t *)state += (uint64_t)s64;
+            else if (op == S_SUM128) *(brw_i128 *)state += direct_sum;
+            else if ((op == S_MINS || op == S_MAXS) && best[s - in->slot] >= 0 && ds->str_fades) {
+                brw_sv *t = (brw_sv *)state;
+                if (t->len > 12 && !brw_x_is_null(t)) {
+                    if (brw_views_keep(t, 1, &w->best)) { rc = -1; break; }
+                    w->best_bytes += t->len;
+                }
+            }
+        }
+    }
+    if (best != best_c) free(best);
+    return rc;
+}
+
+static int hist_scalar(x_worker *w, const dict_src *ds, const size_t *lens, size_t nact)
+{
+    x_query *x = w->x;
+    size_t nw = (size_t)x->nworkers;
+    uint8_t used_stk[64];
+    brw_i128 dsum_stk[64];
+    uint64_t dcnt_stk[64];
+    uint8_t *used = nw <= 64 ? used_stk : calloc(nw, 1);
+    brw_i128 *dsum = nw * nact <= 64 ? dsum_stk : calloc(nw * nact, sizeof *dsum);
+    uint64_t *dcnt = nw * nact <= 64 ? dcnt_stk : calloc(nw * nact, sizeof *dcnt);
+    if (!used || !dsum || !dcnt) {
+        if (used != used_stk) free(used);
+        if (dsum != dsum_stk) free(dsum);
+        if (dcnt != dcnt_stk) free(dcnt);
+        return brw_fail("out of memory");
+    }
+    memset(used, 0, nw);
+    memset(dsum, 0, nw * nact * sizeof *dsum);
+    memset(dcnt, 0, nw * nact * sizeof *dcnt);
+    hist_job job = { .owner = w, .ds = ds, .lens = lens, .nact = nact, .step = brw_piece, .used = used, .direct_sum = dsum, .direct_cnt = dcnt };
+    size_t npieces = ((size_t)w->blocks + job.step - 1) / job.step;
+    if (npieces == 1 || w->left < 8 * VEC) {
+        job.step = w->blocks;
+        hist_piece(&job, 0, w->number);
+    } else {
+        brw_share_late(npieces, false, hist_piece, &job);
+    }
+    int rc = atomic_load(&x->failed) ? -1 : 0;
+    if (!rc && !used[w->number]) rc = hist_prepare(w, nact, lens);
+    if (!rc) {
+        for (size_t k = 0; k < nw; k++) {
+            if (!used[k] || k == (size_t)w->number) continue;
+            const x_worker *h = x->worker[k];
+            for (size_t a = 0; a < nact; a++) {
+                uint32_t *dst = w->hist_buf[a];
+                const uint32_t *src = h->hist_buf[a];
+                for (size_t c = 0; c < lens[a]; c++) dst[c] += src[c];
+            }
+        }
+        for (size_t a = 0; a < nact; a++) {
+            brw_i128 total_dsum = 0;
+            uint64_t total_dcnt = 0;
+            for (size_t k = 0; k < nw; k++) {
+                if (!used[k]) continue;
+                total_dsum += dsum[k * nact + a];
+                total_dcnt += dcnt[k * nact + a];
+            }
+            if ((rc = reduce_dict_hist(w, &ds[a], w->hist_buf[a], total_dsum, total_dcnt))) break;
+        }
+    }
+    if (used != used_stk) free(used);
+    if (dsum != dsum_stk) free(dsum);
+    if (dcnt != dcnt_stk) free(dcnt);
+    return rc ? -1 : give_state(w);
+}
+
+static bool plan_hist_scalar(const x_worker *w, dict_src *ds, size_t *lens, size_t *nact)
+{
+    const x_query *x = w->x;
+    if (x->nkeys != 0 || x->ndistinct != 0 || brw_x_is_staged(x) || w->is_full || (x->q->flags & BRW_Q_NO_DICT_HIST)) return false;
+    size_t n = 0;
+    for (int i = 0; i < x->ninputs; i++) {
+        if (w->need[i] == NEED_NOTHING) continue;
+        dict_src d;
+        if (!dict_src_for(w, i, &d)) return false;
+        bool small = d.D <= HIST_MAX_DICT && w->left >= 2 * (uint64_t)d.D;
+        bool run_enc = false;
+        if (d.codes->enc == BRW_ENC_RLE)
+            run_enc = d.D <= HIST_MAX_DICT && (uint64_t)d.codes->u.rle.runs * 8 <= w->rows;
+        else if (d.codes->enc == BRW_ENC_SPARSE)
+            run_enc = d.D <= HIST_MAX_DICT && (uint64_t)d.codes->u.sparse.count * 8 <= w->rows;
+        if (!small && !run_enc) return false;
+        ds[n] = d;
+        lens[n++] = (size_t)d.D + 1;
+    }
+    *nact = n;
+    return n > 0;
+}
+
 int brw_x_scalar(x_worker *w)
 {
     bool any, join = brw_x_is_staged(w->x);
     memset(w->done, 0, (size_t)w->x->nslots);
     if (begin_scalar(w) || (!join && shortcuts(w)) || brw_x_agg_open(w, &any)) return -1;
     if (give_state(w)) return -1;       /* what is settled without a walk */
+    if (any && w->left > 0 && !join && w->x->ndistinct == 0) {
+        size_t ninputs = (size_t)w->x->ninputs, nact = 0;
+        dict_src ds_stk[16];
+        size_t len_stk[16];
+        dict_src *ds = ninputs <= 16 ? ds_stk : malloc(ninputs * sizeof *ds);
+        size_t *lens = ninputs <= 16 ? len_stk : malloc(ninputs * sizeof *lens);
+        bool ok = ds && lens && plan_hist_scalar(w, ds, lens, &nact);
+        int rc = 0;
+        if (ok) rc = hist_scalar(w, ds, lens, nact);
+        if (ds != ds_stk) free(ds);
+        if (lens != len_stk) free(lens);
+        if (ok) return rc;
+    }
     return any || join || w->x->ndistinct ? brw_x_walk(w, begin_scalar, add_rows) : 0;
 }

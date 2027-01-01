@@ -1036,13 +1036,6 @@ static int merge_scalars(x_query *x, result *r)
 
 static void free_worker(x_worker *w)
 {
-    if (w->lifted_room) {
-        for (int c = 0; c < w->x->ncols; c++) {
-            free(w->lifted_room[c].val);
-            free(w->lifted_room[c].str);
-            free(w->lifted_room[c].flag);
-        }
-    }
     if (w->hist_buf) {
         for (size_t i = 0; i < w->hist_n; i++) free(w->hist_buf[i]);
         free(w->hist_buf);
