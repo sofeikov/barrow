@@ -399,30 +399,30 @@ TPC-H has 22 queries over eight tables. They are harder than those above: they c
 
 | ms, 8 threads | What is in it | barrow | DuckDB's tables | zstd Parquet | x86-64: barrow | DuckDB's tables | zstd Parquet |
 |---|---|---|---|---|---|---|---|
-| 1 | one table, 8 aggregates | 17.2 | 30.2 | 61.7 | 14.1 | 27.3 | 42.8 |
-| 3 | 3 tables, the ten largest groups | 8.4 | 12.7 | 46.1 | 11.7 | 13.5 | 41.7 |
-| 4 | `exists`, and `commit < receipt` in it | 11.4 | 9.9 | 24.0 | 15.3 | 10.9 | 24.0 |
-| 5 | 6 tables, a circle of conditions | 10.9 | 13.7 | 52.5 | 14.6 | 13.6 | 43.1 |
-| 6 | one table, one sum | 2.5 | 4.7 | 27.2 | 3.7 | 6.1 | 25.4 |
-| 7 | 6 tables, `or` over two of them | 8.8 | 12.8 | 46.6 | 12.0 | 15.5 | 47.2 |
-| 8 | 8 tables, `case` | 8.9 | 11.9 | 48.3 | 10.8 | 13.6 | 48.9 |
-| 9 | 6 tables, a join on two columns | 22.9 | 30.4 | 81.7 | 43.2 | 36.4 | 77.2 |
-| 10 | 4 tables, 7 keys | 13.3 | 23.3 | 72.8 | 19.2 | 26.9 | 70.7 |
-| 12 | 2 tables, two comparisons of dates | 7.6 | 11.8 | 27.7 | 8.8 | 12.0 | 23.4 |
-| 14 | 2 tables, `case` with `like` | 5.7 | 10.0 | 37.3 | 7.8 | 11.0 | 33.3 |
-| 19 | 2 tables, `or` over both | 5.9 | 19.6 | 39.6 | 6.4 | 18.8 | 38.0 |
-| sum of 12 | | 124 | 191 | 566 | 168 | 206 | 516 |
-| the other 10, by DuckDB | | 365 | 143 | 352 | 417 | 156 | 346 |
+| 1 | one table, 8 aggregates | 12.4 | 21.3 | 46.6 | 13.1 | 26.0 | 41.3 |
+| 3 | 3 tables, the ten largest groups | 7.1 | 10.6 | 37.7 | 11.2 | 13.1 | 38.2 |
+| 4 | `exists`, and `commit < receipt` in it | 10.7 | 9.2 | 22.2 | 13.8 | 10.5 | 20.6 |
+| 5 | 6 tables, a circle of conditions | 10.5 | 10.9 | 39.6 | 13.7 | 12.0 | 38.7 |
+| 6 | one table, one sum | 2.4 | 4.4 | 24.5 | 3.3 | 5.3 | 22.8 |
+| 7 | 6 tables, `or` over two of them | 8.1 | 11.5 | 40.0 | 12.5 | 13.9 | 42.3 |
+| 8 | 8 tables, `case` | 8.0 | 10.7 | 42.6 | 9.7 | 11.0 | 44.4 |
+| 9 | 6 tables, a join on two columns | 21.1 | 28.2 | 72.8 | 41.3 | 34.1 | 73.5 |
+| 10 | 4 tables, 7 keys | 12.4 | 21.1 | 67.0 | 17.2 | 26.5 | 71.7 |
+| 12 | 2 tables, two comparisons of dates | 7.2 | 11.6 | 26.5 | 8.7 | 11.6 | 24.3 |
+| 14 | 2 tables, `case` with `like` | 5.3 | 9.7 | 33.5 | 6.7 | 10.4 | 34.2 |
+| 19 | 2 tables, `or` over both | 5.8 | 19.1 | 37.4 | 6.6 | 19.6 | 36.6 |
+| sum of 12 | | 111 | 168 | 490 | 158 | 194 | 489 |
+| the other 10, by DuckDB | | 344 | 137 | 333 | 385 | 146 | 335 |
 
-- **barrow is faster in 11 of the 12 on the M1 Pro, and in 9 on the x86-64 desktop.** The mean is 1.6x and 1.3x against DuckDB's own tables, and 4.9x and 3.4x against zstd Parquet.
-- **The other 10 queries are a loss.** DuckDB answers them, and reads the columns from barrow files. This takes about as long as from Parquet, and 2.6 times as long as from its own tables. So for all 22 queries together, DuckDB on its own tables needs 334 ms, and barrow 489.
+- **barrow is faster in 11 of the 12 on the M1 Pro, and in 9 on the x86-64 desktop.** The mean is 1.5x and 1.3x against DuckDB's own tables, and 4.7x and 3.4x against zstd Parquet.
+- **The other 10 queries are a loss.** DuckDB answers them, and reads the columns from barrow files. This takes about as long as from Parquet, and 2.5 times as long as from its own tables. So for all 22 queries together, DuckDB on its own tables needs 305 ms, and barrow 455.
 - **Six of the 12 went to DuckDB before.** These are 4, 5, 7, 9, 12 and 19. They compare two columns, have a condition over two tables, or join on two columns. In a run of its own they took 279 ms in sum when DuckDB read the barrow files, and 69 now. The gain is 1.9x for query 12, and 7.3x for query 5.
 - **What is missing for the others:** a query that is used twice (2, 15, 17, 20), a join with the groups of another query (11, 18, 22), groups of groups (13), a pattern with text on both sides, such as `like '%a%b%'` (16), and an `exists` that compares with `<>` (21).
 - **Query 4 is slower** than in DuckDB, because it must compare two dates for each of the 6 million order lines. Such a comparison unpacks both columns, and no block can be skipped.
 
 ## On x86-64
 
-All tables above are from the Apple M1 Pro. The same scripts ran on an x86-64 desktop with AVX2 and Linux, with the same versions of all programs. Other programs used little of it. The runs in this section are older than two changes: the default for long text was `text="auto"` (203 MB for ClickBench), and barrow did not compare checksums. They were not repeated. Only `bench/many.py` and `bench/ssb.py` are newer. So do not compare these numbers directly with the tables above. With checksums, the means of all 33 were 1.8x and 1.5x: see "What checksums cost". New file handle, against DuckDB's own file:
+All tables above are from the Apple M1 Pro. The same scripts ran on an x86-64 desktop with AVX2 and Linux, with the same versions of all programs. Other programs used little of it. The runs in this section are older than two changes: the default for long text was `text="auto"` (203 MB for ClickBench), and barrow did not compare checksums. They were not repeated. Only `bench/many.py`, `bench/ssb.py` and `bench/tpch.py` are newer. So do not compare these numbers directly with the tables above. With checksums, the means of all 33 were 1.8x and 1.5x: see "What checksums cost". New file handle, against DuckDB's own file:
 
 | Data | 1 thread | 8 threads |
 |---|---|---|
