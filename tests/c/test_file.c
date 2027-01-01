@@ -774,6 +774,7 @@ static void test_append_errors(void)
     CHECK(unfinished() == 0, "%zu files", unfinished());
     unlink(PATH);
     CHECK(brw_writer_append(&w, PATH, &s.root, NULL, &tail, &tail_schema) == -1 && !w && error_has("No such file"), "%s", brw_last_error());
+    CHECK(brw_writer_append(&w, NULL, &s.root, NULL, &tail, &tail_schema) == -1 && !w && error_has("no path"), "%s", brw_last_error());
     schema_free(&s);
     free(old);
     for (int i = 0; i < 3; i++) column_free(&c[i]);

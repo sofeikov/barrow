@@ -201,18 +201,16 @@ def test_rows_of_a_join(few):
 
 
 def test_first_rows_of_a_join(tmp_path):
-    """They come from the first rows of the table that is sorted, if the join leaves enough of them."""
+    """They come from the first rows of the table that is sorted, if the join leaves enough of them. If not, the join reads the whole table."""
     n = 50_000
     bw.write_table(pa.table({"k": np.arange(n) % 1000, "v": np.arange(n)[::-1]}), tmp_path / "t.brw")
     bw.write_table(pa.table({"k": range(1000), "s": [f"s{i % 7}" for i in range(1000)], "rare": [int(i == 500) for i in range(1000)]}), tmp_path / "z.brw")
     files = {x: bw.open(tmp_path / f"{x}.brw") for x in ("t", "z")}
     text = "SELECT v, s FROM t JOIN z ON t.k = z.k {} ORDER BY v DESC LIMIT 5{}"
-    for where, offset, steps in (("", "", 2), ("WHERE s = 's3'", " OFFSET 7", 2), ("WHERE v < 900", "", 2), ("WHERE rare = 1", "", 0), ("WHERE rare = 1 AND v < 900", "", 2)):
+    for where, offset, steps in (("", "", 2), ("WHERE s = 's3'", " OFFSET 7", 2), ("WHERE v < 900", "", 2), ("WHERE rare = 1", "", 2), ("WHERE rare = 1 AND v < 900", "", 2), ("WHERE rare = 1 AND v < 40000", "", 2)):
         said = bw.explain(text.format(where, offset), files)
-        assert f"in {steps} steps" in said if steps else "DuckDB answers it" in said or " steps" in said, said
-        assert bw.sql(text.format(where, offset), files).equals(bw.sql(text.format(where, offset), files, engine="duckdb")), where
-    with pytest.raises(bw.BarrowError, match="leaves out most rows"):
-        bw.sql(text.format("WHERE rare = 1", ""), files, engine="barrow")
+        assert f"in {steps} steps" in said, said
+        assert bw.sql(text.format(where, offset), files, engine="barrow").equals(bw.sql(text.format(where, offset), files, engine="duckdb")), where
 
 
 def test_too_many_rows(tmp_path, monkeypatch):
@@ -267,6 +265,145 @@ def test_no_step_for_duckdb(few, monkeypatch):
     assert "the aggregate median" in bw.explain("SELECT median(price) FROM o WHERE price > (SELECT avg(price) FROM o)", few)
     assert "the function upper" in bw.explain("SELECT count(*) FROM c JOIN (SELECT cust, count(*) AS n FROM o GROUP BY cust) ON id = cust WHERE upper(name) = 'ANN'", few)
     assert ran and all(ran)
+
+
+@pytest.fixture
+def made(monkeypatch):
+    """All steps that run, without those of a trial."""
+    steps = []
+    run = barrow.translate._Query.run
+
+    def spy(self, x, trial=False, step=False):
+        if not trial:
+            steps.append(x)
+        return run(self, x, trial, step)
+    monkeypatch.setattr(barrow.translate._Query, "run", spy)
+    return steps
+
+
+def first_step(text: str, files: dict, made: list):
+    made.clear()
+    got = sorted((tuple(r.values()) for r in bw.sql(text, files, engine="barrow").to_pylist()), key=place)
+    assert got == sorted((tuple(r.values()) for r in bw.sql(text, files, engine="duckdb").to_pylist()), key=place), text
+    return made[0]
+
+
+def test_only_what_is_used(few, made):
+    """A step leaves out the columns that nobody reads, also through a second WITH."""
+    text = "WITH s AS (SELECT cust, shop, sum(price) AS s, count(*) AS n, max(price) AS m, min(w) AS w FROM o GROUP BY cust, shop) "
+    assert len(first_step(text + "SELECT cust, s FROM s JOIN c ON id = cust", few, made).aggs) == 1
+    assert len(first_step(text + "SELECT max(m), min(n) FROM s", few, made).aggs) == 2
+    assert len(first_step(text + "SELECT cust FROM s JOIN c ON id = cust WHERE n > 1", few, made).aggs) == 1
+    assert len(first_step(text + ", r AS (SELECT cust, max(s) AS a, max(w) AS b FROM s GROUP BY cust) SELECT name, a FROM r JOIN c ON id = cust", few, made).aggs) == 1
+    both = first_step(text + "SELECT (SELECT max(s) FROM s), (SELECT max(n) FROM s), count(*) FROM c", few, made)
+    assert len(both.aggs) == 2 and len(both.keys) == 2
+    assert first_step(text + "SELECT count(*) FROM s JOIN s z ON s.cust = z.cust", few, made).aggs == []
+
+
+def test_conditions_before_the_groups(few, made):
+    """A condition on a key leaves out the rows before the groups are made. It must hold for everybody who reads the step."""
+    text = "WITH s AS (SELECT cust, shop, count(*) AS n FROM o GROUP BY cust, shop) "
+
+    def read(rest: str) -> bool:
+        """Whether the first step reads only a part of the rows."""
+        return bool(first_step(text + rest, few, made).rows.where)
+    assert read("SELECT n FROM s JOIN c ON id = cust WHERE cust = 2")
+    assert read("SELECT n, name FROM s JOIN c ON id = cust WHERE id = 2")             # the same value
+    assert read("SELECT name, n FROM c LEFT JOIN s ON id = cust WHERE id < 3")         # only these can have a match
+    assert read("SELECT name FROM c WHERE id < 3 AND id IN (SELECT cust FROM s WHERE n > 1)")
+    assert read("SELECT name FROM c WHERE id > 1 AND NOT EXISTS (FROM s WHERE cust = id)")
+    assert read("SELECT a.n FROM s a JOIN s b ON a.cust = b.shop WHERE a.cust < 3 AND b.cust = 1")          # one or the other
+    assert not read("SELECT name, n FROM s LEFT JOIN c ON id = cust AND id < 3")         # all groups stay
+    assert read("SELECT a.n FROM s a JOIN s b ON a.cust = b.shop WHERE a.cust < 3")
+    assert not read("SELECT a.n FROM s a JOIN s b ON a.n = b.n WHERE a.cust < 3")         # b needs all rows
+    # A table that may have no match: its nulls come from the join, and not from the file.
+    missing = "SELECT * FROM (SELECT shop, c.id, count(*) AS n FROM o LEFT JOIN c ON cust = c.id GROUP BY shop, c.id) WHERE id IS NULL"
+    assert rows(missing, few) == [(7, None, 2)]
+    assert rows("SELECT shop, c.id, count(*) FROM o LEFT JOIN c ON cust = c.id GROUP BY shop, c.id HAVING c.id IS NULL", few) == [(7, None, 2)]
+    missing = "WITH m AS (SELECT shop, c.id, count(*) AS n, min(cust) AS a FROM o LEFT JOIN c ON cust = c.id WHERE shop < 7 GROUP BY shop, c.id) SELECT m.n FROM m JOIN c ON c.id = m.shop WHERE m.id IS NULL"
+    assert rows(missing, few) == [] == rows(missing.replace("m.id IS NULL", "(m.id < 1 OR m.id IS NULL)"), few)
+    # A null in the groups, so nothing is known to be not in them.
+    assert rows(text + "SELECT name FROM c WHERE id > 2 AND id NOT IN (SELECT cust FROM s WHERE n = 1)", few) == []
+    # A WITH that makes its groups again for each use, and the uses have different conditions.
+    twice = "WITH j AS MATERIALIZED (SELECT id, n FROM c JOIN (SELECT cust, count(*) AS n FROM o GROUP BY cust) ON id = cust) SELECT (SELECT sum(n) FROM j WHERE id = 1), (SELECT sum(n) FROM j WHERE id = 2)"
+    assert rows(twice, few) == [(3, 2)]
+    assert not read("SELECT max(n) FROM s WHERE n > 1")
+    assert not read("SELECT n FROM s JOIN c ON id = cust WHERE cust > shop")
+    # With a limit, the condition comes after it.
+    last = "WITH s AS (SELECT cust, count(*) AS n FROM o GROUP BY cust ORDER BY cust LIMIT 2) SELECT n, name FROM s JOIN c ON id = cust WHERE cust > 1"
+    assert not first_step(last, few, made).rows.where
+    # A trial only guesses the value of a subquery. The guess must not get into another step.
+    assert rows(text + "SELECT name, n FROM s JOIN c ON id = cust WHERE id > (SELECT min(id) FROM c)", few) == [("Bob", 2), ("Dee", 1)]
+    assert rows(text + "SELECT name, n FROM s JOIN c ON id = cust WHERE cust < (SELECT max(id) FROM c)", few) == [("Ann", 1), ("Ann", 2), ("Bob", 2)]
+    assert rows("SELECT cust, count(*) FROM o GROUP BY cust HAVING cust < 3 AND count(*) > 1", few, 1) == [(1, 3), (2, 2)]
+    assert rows("SELECT cust, count(*) AS n FROM o GROUP BY cust HAVING count(*) > 2 OR cust = 4", few, 1) == [(1, 3), (4, 1)]
+    assert rows("SELECT cust, count(*) AS n FROM o GROUP BY cust HAVING cust > count(*)", few, 1) == [(4, 1), (9, 1)]
+
+
+def test_only_rows_that_match(few, made, monkeypatch):
+    """One that is joined with few rows of a file reads only the rows with these values."""
+    text = "SELECT name, n FROM c JOIN (SELECT cust, count(*) AS n FROM o GROUP BY cust) ON id = cust WHERE {}"
+    assert [e.kind for e in first_step(text.format("name = 'Bob'"), few, made).rows.edges] == ["semi"]
+    assert first_step(text.format("n > 1"), few, made).rows.edges == []
+    assert first_step(text.format("name <> 'Bob'"), few, made).rows.edges == []           # most rows of c
+    both = "WITH s AS (SELECT cust, count(*) AS n FROM o GROUP BY cust) SELECT name, a.n, (SELECT max(n) FROM s) AS m FROM c JOIN s a ON id = cust WHERE name = 'Bob'"
+    assert first_step(both, few, made).rows.edges == [] and rows(both, few) == [("Bob", 2, 3)]
+
+
+def test_with_that_is_read_often(few, made):
+    """The rows of a join become a table when they are read three times."""
+    text = "WITH j AS (SELECT cust, price, name FROM o JOIN c ON id = cust) SELECT (SELECT max(price) FROM j), (SELECT count(*) FROM j)"
+    assert len(first_step(text + ", count(*) FROM c", few, made).rows.tables) == 2 and [len(x.rows.tables) for x in made] == [2, 2, 1]
+    assert first_step(text + ", (SELECT sum(price) FROM j), count(*) FROM c", few, made).repeated and [len(x.rows.tables) for x in made] == [2, 1, 1, 1, 1]
+
+
+def test_with_of_one_row(few):
+    """Each subquery gets its value from the same step."""
+    text = "WITH s AS (SELECT avg(price) AS a, max(price) AS m FROM o) "
+    assert rows(text + "SELECT count(*) FROM o WHERE price > (SELECT a FROM s) AND price < (SELECT m FROM s)", few) == [(0,)]
+    assert rows(text + "SELECT (SELECT m FROM s), (SELECT count(*) FROM s), count(*) FROM c", few) == [(Decimal("20.00"), 1, 4)]
+
+
+def test_only_values(few):
+    """A query without a table of its own."""
+    assert rows("SELECT (SELECT max(price) FROM o), (SELECT count(*) FROM c)", few, 2) == [(Decimal("20.00"), 4)]
+    assert rows("SELECT (SELECT max(price) FROM o) - (SELECT min(price) FROM o), 'x'", few, 2) == [(Decimal("19.00"), "x")]
+    assert rows("SELECT (SELECT max(price) FROM o WHERE price > 100), (SELECT max(name) FROM c)", few) == [(None, "Dee")]
+    assert rows("WITH s AS (SELECT avg(w) AS a, max(w) AS m FROM o) SELECT (SELECT m FROM s), (SELECT m FROM s) > (SELECT a FROM s)", few) == [(4.0, True)]
+    for more in ("LIMIT 0", "OFFSET 1"):
+        assert rows(f"SELECT (SELECT max(price) FROM o), (SELECT max(name) FROM c) {more}", few) == []
+    assert "a query without a table" in bw.explain("SELECT 1", few)
+
+
+def test_a_table_that_is_no_file(few):
+    """DuckDB answers what reads a function."""
+    for text in ("WITH r AS (SELECT range AS i FROM range(5)) SELECT count(*) FROM r a JOIN r b ON a.i = b.i", "SELECT count(*) FROM c JOIN range(3) r ON id = r.range"):
+        assert bw.explain(text, few).startswith("DuckDB")
+        assert bw.sql(text, few).equals(bw.sql(text, few, engine="duckdb"))
+
+
+def test_what_does_not_pay(few, tmp_path, monkeypatch):
+    """DuckDB gets what it does much faster."""
+    monkeypatch.setattr("barrow.translate._MOST_COMPARED", 1000)
+    n = 3000
+    bw.write_table(pa.table({"shop": np.arange(n) % 30, "day": np.arange(n) // 30, "v": np.arange(n) * 7 % 1000}), tmp_path / "t.brw")
+    files = {"t": bw.open(tmp_path / "t.brw")}
+    before = "SELECT count(*), sum(a.v - b.v) FROM t a JOIN t b ON a.shop = b.shop AND a.day = b.day + 1"
+    assert "a join on a calculated value" in bw.explain(before, files)          # each row has 100 matches for the shop
+    assert bw.explain(before + " AND a.v = b.v", files).startswith("barrow")
+    assert bw.sql(before, files).equals(bw.sql(before, files, engine="duckdb"))
+
+    monkeypatch.setattr("barrow.translate._MANY_GROUPS", 1000)
+    assert "nearly as many groups as rows" in bw.explain("SELECT count(*) FROM (SELECT DISTINCT shop, day FROM t)", files)
+    assert bw.explain("SELECT count(*) FROM (SELECT DISTINCT shop, v FROM t WHERE day < 50)", files).startswith("barrow")
+    assert bw.explain("SELECT max(s) FROM (SELECT day, sum(v) AS s FROM t GROUP BY day)", files).startswith("barrow")
+
+    monkeypatch.setattr("barrow.translate._MOST_SORTED", 100)
+    text = "SELECT a.v, b.day FROM t a JOIN t b ON a.shop = b.shop AND a.day = b.day WHERE a.v < 300{}"
+    with pytest.raises(bw.BarrowError, match="more than 100 sorted rows"):
+        bw.sql(text.format(" ORDER BY a.v"), files, engine="barrow")
+    assert bw.sql(text.format(" ORDER BY a.v, b.day LIMIT 50"), files, engine="barrow").num_rows == 50
+    assert bw.sql(text.format(""), files, engine="barrow").num_rows == 900
 
 
 def test_threads(some_tables):
@@ -441,7 +578,78 @@ class Writer:
                 return f"{c} {self.one('', '', 'NOT ')}IN (SELECT {self.r.choice(fit)} FROM ({text}) {self.name()})"
         return self.test(scope)
 
+    def key_test(self, scope: dict, alias: str) -> str:
+        """A condition on the columns of one table, mostly on those that are joined."""
+        columns = scope[alias]
+        keys = [c for c in ("c0", "c0", "c1", "k", "k", "n") if c in columns]
+        c = self.one(*keys) if keys and self.often(0.8) else self.one(*columns)
+        name, kind, p = f"{alias}.{c}", columns[c], self.r.random()
+        if p < 0.1:
+            return f"{name} IS {self.one('', 'NOT ')}NULL"
+        if kind == "int" and p < 0.3:
+            low = self.r.randint(0, 40)
+            return self.one(f"{name} BETWEEN {low} AND {low + self.r.randint(0, 9)}", f"{name} IN ({low}, {low + 1}, {low + 7})", f"({name} < {low} OR {name} > {low + 5})", f"{name} + 1 > {low}")
+        if kind == "int" and p < 0.4:
+            return f"{name} {self.one('<', '>')} {self.scalar('int', 0)}"
+        if p < 0.5 and (other := self.column({alias: columns}, kind)):
+            return f"({name} {self.one('<', '>=', '=')} {other[0]}{self.one('', f' OR {self.test({alias: columns})}')})"
+        return f"{name} {self.one('<', '<=', '>', '>=', '=', '<>')} {self.constant(kind)}"
+
+    def reuse(self) -> str:
+        """A WITH that is read several times, and has more columns than anybody reads. Its conditions may leave out rows before its groups are made."""
+        begin = []
+        for i in range(self.one(1, 1, 2)):
+            text, scope = self.tables(i)
+            if not self.column(scope, "int"):
+                text, scope = self.tables(0)
+            where = self.where(scope, 0)
+            cols = [self.column(scope, "int"), self.column(scope)][:self.one(1, 2, 2)]
+            out = {f"c{j}": kind for j, (_, kind) in enumerate(cols)}
+            listed = ", ".join(f"{c} AS c{j}" for j, (c, _) in enumerate(cols))
+            if self.often(0.75):
+                aggs = [self.aggregate(scope) for _ in range(self.r.randint(1, 4))]
+                out |= {f"v{j}": kind for j, (_, kind) in enumerate(aggs)}
+                text = f"SELECT {listed}, {', '.join(f'{a} AS v{j}' for j, (a, _) in enumerate(aggs))} FROM {text}{where} GROUP BY {', '.join(c for c, _ in cols)}"
+                text += f" HAVING {self.having(scope, 0)}" if self.often(0.2) else ""
+                text += f" ORDER BY ALL{self.one('', ' DESC')} LIMIT {self.r.randint(1, 30)}" if self.often(0.15) else ""
+            else:
+                text = f"SELECT {self.one('', '', 'DISTINCT ')}{listed} FROM {text}{where}"
+            self.withs[f"w{i}"] = out
+            begin.append(f"w{i} AS {self.one('', '', 'MATERIALIZED ')}({text})")
+
+        def read() -> tuple[str, dict]:
+            alias, name = self.name(), self.one(*self.withs, *self.withs, "t", "z", "u")
+            return f"{name} {alias}", {alias: self.withs.get(name) or {c: KINDS[c] for c in TABLES[name]}}
+
+        def key(alias: str, columns: dict) -> str:
+            return f"{alias}.{self.one(*(c for c, kind in columns.items() if kind == 'int' and c in ('c0', 'c1', 'k', 'n')))}"
+        text, scope = read()
+        for _ in range(self.one(0, 1, 1, 1, 2)):
+            more, new = read()
+            (a, x), (b, y) = self.one(*scope.items()), *new.items()
+            on = f"{key(a, x)} = {key(b, y)}"
+            text += f" {self.one('JOIN', 'JOIN', 'LEFT JOIN', 'SEMI JOIN', 'ANTI JOIN')} {more} ON {on}"
+            scope |= {} if text.rsplit(" JOIN ", 1)[0].endswith(("SEMI", "ANTI")) else new
+        where = [self.key_test(scope, self.one(*scope)) for _ in range(self.one(0, 1, 1, 2, 2))]
+        for _ in range(self.one(0, 0, 1, 1, 2)):
+            (a, x), (inner, new) = self.one(*scope.items()), read()
+            (b, y), = new.items()
+            test = f"{self.key_test(new, b)} AND " if self.often(0.7) else ""
+            where.append(self.one(f"{key(a, x)} {self.one('', 'NOT ')}IN (SELECT {key(b, y)} FROM {inner} WHERE {test}{key(b, y)} IS NOT NULL)", f"{key(a, x)} NOT IN (SELECT {key(b, y)} FROM {inner} WHERE {test}true)",
+                                  f"{self.one('', 'NOT ')}EXISTS (FROM {inner} WHERE {test}{key(b, y)} = {key(a, x)})"))
+        out = [self.column(scope)[0] for _ in range(self.r.randint(1, 3))]
+        groups = self.often(0.5)
+        if groups:
+            out = [*out[:self.one(0, 1)], *(self.aggregate(scope)[0] for _ in range(2))]
+        if self.often(0.3):
+            inner, new = read()
+            out.append(f"(SELECT {self.aggregate(new)[0]} FROM {inner} WHERE {self.key_test(new, *new)})")
+        body = f"SELECT {', '.join(out)} FROM {text}{' WHERE ' * bool(where)}{' AND '.join(where)}"
+        return f"WITH {', '.join(begin)} {body}{' GROUP BY ALL' * groups}"
+
     def query(self) -> str:
+        if self.often(0.35):
+            return self.reuse()
         begin = []
         for _ in range(self.one(0, 0, 0, 1, 2)):
             text, columns = self.subquery(1)
@@ -451,7 +659,9 @@ class Writer:
         depth = self.one(1, 2, 2)
         text, scope = self.tables(depth)
         where, p = self.where(scope, depth), self.r.random()
-        if p < 0.35:
+        if p < 0.05:
+            body = f"SELECT {', '.join(self.scalar(self.one('int', 'float', 'dec'), 1) for _ in range(self.r.randint(1, 3)))}{self.one('', '', '', ' LIMIT 1', ' OFFSET 1')}"
+        elif p < 0.35:
             out = [self.aggregate(scope)[0] for _ in range(self.r.randint(1, 3))]
             body = f"SELECT {', '.join(out)} FROM {text}{where}"
         elif p < 0.65:

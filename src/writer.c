@@ -414,8 +414,9 @@ static int start_old(brw_writer *w, const char *path, const brw_write_opts *o, s
 int brw_writer_append(brw_writer **out, const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts,
                       struct ArrowArray *tail, struct ArrowSchema *tail_schema)
 {
-    brw_writer *w = writer_new();
     *out = NULL;
+    if (!path) return brw_fail("no path: a table in memory does not take more rows");
+    brw_writer *w = writer_new();
     if (!w) return -1;
     if (writer_init(w, schema, opts) || start_old(w, path, opts, tail, tail_schema)) return writer_failed(w);
     *out = w;

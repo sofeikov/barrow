@@ -108,6 +108,7 @@ def both(tmp_path_factory):
 # ---- who answers ----
 
 BARROW = [
+    "SELECT g FROM trips GROUP BY g HAVING g IN ('p', 'q') OR g IS NULL",
     "SELECT count(*) FROM trips",
     "SELECT g, b, count(*), sum(k), avg(y), min(name), max(ts) FROM trips GROUP BY g, b",
     "SELECT sum(k), g FROM trips GROUP BY g ORDER BY 1 DESC, g LIMIT 3",
@@ -234,7 +235,6 @@ BOTH = [
     "SELECT k, k - 1, 'x', count(*) FROM trips GROUP BY 1, 2, 3 ORDER BY 1",
     "SELECT 7, k, count(*) + 1 FROM trips GROUP BY 1, 2 ORDER BY 1, 2",
     "SELECT max(ts) - min(ts) IS NULL, max(k) - min(k), sum(y) > 1 AND min(b) IS NOT NULL FROM trips",
-    "SELECT g FROM trips GROUP BY g HAVING g IN ('p', 'q') OR g IS NULL",
     "SELECT x, f, count(*) FROM trips GROUP BY x, f HAVING x > 0 AND f < 2.5 OR f IN (0, 1) OR x IS NULL",
     "SELECT count(DISTINCT x) + 1, count(DISTINCT x) > 5 FROM trips WHERE k > 1 HAVING count(DISTINCT x) > 2",
     "SELECT g, count(*) / count(DISTINCT name) FROM trips GROUP BY g HAVING count(DISTINCT k) > 2 ORDER BY 2, 1",
@@ -297,7 +297,7 @@ DUCKDB = {
     "SELECT row_number() OVER (ORDER BY k), k FROM trips": "WINDOW",
     "SELECT count(*) FROM trips UNION ALL SELECT count(*) FROM zones": "UNION",
     "SELECT DISTINCT ON (g) g, g || 'x' FROM trips": "DISTINCT ON",
-    "SELECT 1": "DUMMY SCAN",
+    "SELECT 1": "a query without a table",
     "SELECT count(*) FROM trips WHERE x = 'nan'": "a constant that JSON does not have",
     "SELECT count(*) FROM trips TABLESAMPLE 100%": "SAMPLE",
 }

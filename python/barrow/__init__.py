@@ -50,10 +50,12 @@ def sql(text: str, tables: dict | None = None, *, threads: int = 0, engine: str 
 
 
 def explain(text: str, tables: dict | None = None, **more) -> str:
-    """Who answers a query of `sql`, and what keeps barrow from it. The query itself does not run. For a small table that
-    is left joined to a much larger one, barrow may count the rows of the small one that pass the condition. Four things can still change the
-    answer: a sum of integers that needs more than 64 bits, a calculated value that does in some row, more than 2 GB of text in one part of
-    a column, and joined tables that match each other so often that their rows would need more than 256 MB."""
+    """Who answers a query of `sql`, and what keeps barrow from it. The last step of the query does not run. If there are others, they do run,
+    because the last one depends on their results. And for a small table that is left joined to a much larger one, barrow may count the rows
+    of the small one that pass the condition.
+
+    Some things show only in the last step, and then DuckDB answers after all: a sum of integers or a calculated value that needs more than
+    64 bits, more than 2 GB of text in one part of a column, and the rows of a join if they are too many or have both 0.0 and -0.0."""
     from .translate import explain
     return explain(text, tables, **more)
 

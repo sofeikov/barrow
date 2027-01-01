@@ -6,7 +6,7 @@ import operator
 import os
 import re
 from array import array
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import cached_property
 from typing import NamedTuple
 
@@ -14,7 +14,7 @@ import numpy as np
 import pyarrow as pa
 
 from . import _lib
-from ._lib import ArrowArray, ArrowArrayStream, ArrowSchema, BarrowError, lib
+from ._lib import ArrowArray, ArrowArrayStream, ArrowSchema, BarrowError, lib, release
 from .calculate import as_array, make_preds, steps
 from .convert import Type, parse_type
 from .expr import HOW, Agg, Column, Condition, Expr, Join, Joined, Order, _Named, as_value, columns_of
@@ -60,9 +60,10 @@ class File:
 
     @classmethod
     def _of_table(cls, table) -> "File":
-        """Of a pointer to a table in memory."""
+        """Takes the table in memory that `table` points to, and sets this to None: from then on the File has to free it."""
         self = cls.__new__(cls)
-        self.path, self.paths, self._verify, self._folder, self._columns, self._stats, self._zeros, self._file = "a table in memory", [], True, "", {}, None, {}, table
+        self.path, self.paths, self._verify, self._folder, self._columns, self._stats, self._zeros = "a table in memory", [], True, "", {}, None, {}
+        self._file, table.value = table.value, None
         self._count()
         return self
 
@@ -168,17 +169,14 @@ class File:
         numbers = np.empty(min(_limit(n) + offset, self.num_rows), np.int64)
         found = lib.brw_top(file, *preds, (_lib.Order * len(orders))(*orders), len(orders), len(numbers), threads, _row_numbers(numbers)[0])
         rows, count = _row_numbers(numbers[offset:found])
-        out, schema = ArrowArray(), ArrowSchema()
-        lib.brw_take(file, *cols, rows, count, mode, threads, out, schema)
-        return pa.Table.from_batches([_import(out, schema)])
+        return pa.Table.from_batches([_result(lambda *out: lib.brw_take(file, *cols, rows, count, mode, threads, *out))])
 
     def take(self, rows, columns: Iterable[str] | None = None, *, strings: str = "utf8", threads: int = 0) -> pa.Table:
         """The rows with the given numbers, from 0, in that order. Numbers may repeat."""
         numbers, n = _row_numbers(rows)
         cols, ncols = self._indexes(columns)
-        out, schema = ArrowArray(), ArrowSchema()
-        lib.brw_take(self._handle(), cols, ncols, numbers, n, _mode(strings), threads, out, schema)
-        return pa.Table.from_batches([_import(out, schema)])
+        file, mode = self._handle(), _mode(strings)
+        return pa.Table.from_batches([_result(lambda *out: lib.brw_take(file, cols, ncols, numbers, n, mode, threads, *out))])
 
     def query(self, select: Iterable[Agg] | Agg = (), where: Condition | None = None, group_by: Iterable[str | Expr] = (), *,
               order_by: int | str | Order | list[int | str | Order] | None = None, descending: bool = False, limit: int | None = None,
@@ -224,10 +222,10 @@ class File:
         names = _distinct([k if isinstance(k, str) else getattr(k, "name", None) or "expr" for k in group_by] + [a.name for a in select])
         orders = [] if order_by is None else order_by if isinstance(order_by, (list, tuple)) else [order_by]
         q.norder, q.order = len(orders), (_lib.Order * len(orders))(*[_order(o, descending, names, group_by, find) for o in orders])
-        out, schema, stats = ArrowArray(), ArrowSchema(), _lib.QueryStats()
-        lib.brw_query_run(q, out, schema, stats)
+        stats = _lib.QueryStats()
+        found = _result(lambda *out: lib.brw_query_run(q, *out, stats))
         self._stats = stats
-        return pa.Table.from_arrays(_import(out, schema).columns, names=names)
+        return pa.Table.from_arrays(found.columns, names=names)
 
     @property
     def last_stats(self) -> Stats | None:
@@ -429,6 +427,17 @@ def _type_at(file: int, index: int) -> Type:
 
 def _import(array: ArrowArray, schema: ArrowSchema) -> pa.RecordBatch:
     return pa.RecordBatch._import_from_c(C.addressof(array), C.addressof(schema))
+
+
+def _result(call: Callable[[ArrowArray, ArrowSchema], object]) -> pa.RecordBatch:
+    """What a call of the library puts into these two. Ctrl-C is raised right after the call, and then nobody else would free them."""
+    out, schema = ArrowArray(), ArrowSchema()
+    try:
+        call(out, schema)
+        return _import(out, schema)
+    finally:                    # after the import they are empty
+        release(out)
+        release(schema)
 
 
 def _row_numbers(rows):

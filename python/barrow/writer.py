@@ -37,11 +37,11 @@ def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disabl
     """
     if rg_rows <= 0:
         raise ValueError(f"rg_rows is {rg_rows}; it must be positive")
-    opts, named = _options(rg_rows, max_depth, disable, threads, text)
+    opts, named, name = *_options(rg_rows, max_depth, disable, threads, text), c_text(os.fsencode(path))
     schema, groups = _row_groups(data, rg_rows)
 
     def start(writer):
-        _with_schema(lib.brw_writer_open, schema, opts, named, writer, path)
+        _with_schema(lib.brw_writer_open, schema, opts, named, writer, name)
         return groups
     _write_all(start)
 
@@ -61,8 +61,12 @@ def in_memory(data, *, threads: int = 0) -> File:
     def start(writer):
         _with_schema(lib.brw_writer_open, schema, WriteOpts(0, 0, ~0, threads), None, writer, None)
         return groups
-    _write_all(start, lambda writer: lib.brw_writer_table(writer, C.byref(table)))
-    return File._of_table(table)
+    try:
+        _write_all(start, lambda writer: lib.brw_writer_table(writer, C.byref(table)))
+        return File._of_table(table)
+    finally:
+        if table.value:             # Ctrl-C came before the File had it
+            lib.brw_close(table)
 
 
 def append_table(data, path, *, max_depth: int = 2, disable: Iterable[str] = (), threads: int = 0, text: str | Mapping[str, str] = "fast") -> None:
@@ -82,14 +86,14 @@ def append_table(data, path, *, max_depth: int = 2, disable: Iterable[str] = (),
     131,072. For rows that come in many small portions, collect some first, or write each portion into a file of its own
     and open them as one table: bw.open("logs/*.brw").
     """
-    opts, named = _options(0, max_depth, disable, threads, text)
+    opts, named, name = *_options(0, max_depth, disable, threads, text), c_text(os.fsencode(path))
     schema, batches = _batches(data)
     tail, tail_schema = ArrowArray(), ArrowSchema()
 
     def start(writer):
         while True:
             try:
-                _with_schema(lib.brw_writer_append, schema, opts, named, writer, path, C.byref(tail), C.byref(tail_schema))
+                _with_schema(lib.brw_writer_append, schema, opts, named, writer, name, C.byref(tail), C.byref(tail_schema))
                 break
             except BarrowError as error:        # a signal came while it waited for another writer: Python handles it here, and it waits again
                 if not str(error).endswith(f"it cannot be locked: {os.strerror(errno.EINTR)}"):
@@ -113,7 +117,7 @@ def _options(rg_rows: int, max_depth: int, disable: Iterable[str], threads: int,
     return opts, None
 
 
-def _with_schema(function, schema: pa.Schema, opts: WriteOpts, named: dict[str, int] | None, writer: C.c_void_p, path, *more) -> None:
+def _with_schema(function, schema: pa.Schema, opts: WriteOpts, named: dict[str, int] | None, writer: C.c_void_p, path: bytes | None, *more) -> None:
     if named is not None:
         opts.col_text = (C.c_int32 * len(schema))(*_of_columns(named, schema))
     for name in schema.names:
@@ -121,7 +125,7 @@ def _with_schema(function, schema: pa.Schema, opts: WriteOpts, named: dict[str, 
     exported = ArrowSchema()
     schema._export_to_c(C.addressof(exported))
     try:
-        function(C.byref(writer), None if path is None else c_text(os.fsencode(path)), C.byref(exported), C.byref(opts), *more)
+        function(C.byref(writer), path, C.byref(exported), C.byref(opts), *more)
     finally:
         release(exported)
 

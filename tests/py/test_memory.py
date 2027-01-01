@@ -11,6 +11,7 @@ from barrow import col
 from test_writer import mixed
 
 import barrow as bw
+import barrow.file
 
 
 @pytest.mark.parametrize("n", [1, 1023, 1024, 5000, 140_000])
@@ -77,6 +78,47 @@ def test_copies_and_errors():
             bw.in_memory(wrong)
     with pytest.raises((bw.BarrowError, TypeError)):
         bw.in_memory(pa.table({"k": [[1, 2]]}))
+
+
+def test_no_path(tmp_path):
+    """In the library, a table without a path is one in memory. But these two are about files, and they say so before they read any data."""
+    def never():
+        raise AssertionError("somebody read the data")
+        yield
+    bw.write_table(pa.table({"k": [1]}), tmp_path / "t.brw")
+    for function in (bw.write_table, bw.append_table):
+        with pytest.raises(TypeError):
+            function(pa.RecordBatchReader.from_batches(pa.schema({"k": pa.int64()}), never()), None)
+
+
+def test_ctrl_c_after_a_call(tmp_path, monkeypatch):
+    """Python raises KeyboardInterrupt when the library is done. What it gave must be free again."""
+    lib, freed, closed = barrow.file.lib, [], []
+
+    def stopped(name):
+        call = getattr(lib, name)
+
+        def run(*args):
+            call(*args)
+            raise KeyboardInterrupt
+        monkeypatch.setattr(lib, name, run)
+    bw.write_table(pa.table({"k": [3, 1, 2]}), tmp_path / "t.brw")
+    table, release, close = bw.open(tmp_path / "t.brw"), barrow.file.release, lib.brw_close
+    monkeypatch.setattr(barrow.file, "release", lambda x: freed.append(bool(x.release)) or release(x))
+    monkeypatch.setattr(lib, "brw_close", lambda x: closed.append(x) or close(x))
+    for name, run in {"brw_query_run": lambda: table.query(bw.count()), "brw_take": lambda: table.take([1])}.items():
+        freed.clear()
+        run()
+        assert freed == [False, False]          # pyarrow has them
+        stopped(name)
+        freed.clear()
+        with pytest.raises(KeyboardInterrupt):
+            run()
+        assert freed == [True, True], name
+    stopped("brw_writer_table")
+    with pytest.raises(KeyboardInterrupt):
+        bw.in_memory(pa.table({"k": [1]}))
+    assert len(closed) == 1
 
 
 def test_memory_is_free_again():
