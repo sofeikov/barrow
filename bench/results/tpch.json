@@ -1,0 +1,255 @@
+{
+ "machine": {
+  "cpu": "Apple M1 Pro",
+  "cores": 10,
+  "versions": {
+   "python": "3.13.12",
+   "numpy": "2.5.5",
+   "pyarrow": "27.0.0",
+   "duckdb": "2.0.1",
+   "polars": "2.2.0",
+   "vortex": "0.99.0",
+   "lance": "15.0.0"
+  }
+ },
+ "rows": [
+  {
+   "table": "region",
+   "rows": 5,
+   "mb_brw": 0.0,
+   "mb_parquet": 0.0
+  },
+  {
+   "table": "nation",
+   "rows": 25,
+   "mb_brw": 0.0,
+   "mb_parquet": 0.0
+  },
+  {
+   "table": "supplier",
+   "rows": 10000,
+   "mb_brw": 0.34,
+   "mb_parquet": 0.47
+  },
+  {
+   "table": "customer",
+   "rows": 150000,
+   "mb_brw": 4.56,
+   "mb_parquet": 6.9
+  },
+  {
+   "table": "part",
+   "rows": 200000,
+   "mb_brw": 3.12,
+   "mb_parquet": 4.87
+  },
+  {
+   "table": "partsupp",
+   "rows": 800000,
+   "mb_brw": 11.28,
+   "mb_parquet": 26.97
+  },
+  {
+   "table": "orders",
+   "rows": 1500000,
+   "mb_brw": 21.04,
+   "mb_parquet": 42.28
+  },
+  {
+   "table": "lineitem",
+   "rows": 6000558,
+   "mb_brw": 108.14,
+   "mb_parquet": 158.05
+  },
+  {
+   "query": 1,
+   "by": "barrow",
+   "rows": 4,
+   "barrow": 17.162,
+   "duckdb": 30.176,
+   "parquet": 61.727
+  },
+  {
+   "query": 2,
+   "by": "duckdb",
+   "rows": 100,
+   "barrow": 29.865,
+   "duckdb": 5.921,
+   "parquet": 17.443
+  },
+  {
+   "query": 3,
+   "by": "barrow",
+   "rows": 10,
+   "barrow": 8.44,
+   "duckdb": 12.74,
+   "parquet": 46.094
+  },
+  {
+   "query": 4,
+   "by": "barrow",
+   "rows": 5,
+   "barrow": 11.438,
+   "duckdb": 9.924,
+   "parquet": 23.992
+  },
+  {
+   "query": 5,
+   "by": "barrow",
+   "rows": 5,
+   "barrow": 10.893,
+   "duckdb": 13.685,
+   "parquet": 52.482
+  },
+  {
+   "query": 6,
+   "by": "barrow",
+   "rows": 1,
+   "barrow": 2.469,
+   "duckdb": 4.717,
+   "parquet": 27.232
+  },
+  {
+   "query": 7,
+   "by": "barrow",
+   "rows": 4,
+   "barrow": 8.846,
+   "duckdb": 12.803,
+   "parquet": 46.619
+  },
+  {
+   "query": 8,
+   "by": "both",
+   "rows": 2,
+   "barrow": 8.852,
+   "duckdb": 11.873,
+   "parquet": 48.287
+  },
+  {
+   "query": 9,
+   "by": "barrow",
+   "rows": 175,
+   "barrow": 22.916,
+   "duckdb": 30.45,
+   "parquet": 81.667
+  },
+  {
+   "query": 10,
+   "by": "barrow",
+   "rows": 20,
+   "barrow": 13.275,
+   "duckdb": 23.335,
+   "parquet": 72.761
+  },
+  {
+   "query": 11,
+   "by": "duckdb",
+   "rows": 867,
+   "barrow": 10.952,
+   "duckdb": 4.003,
+   "parquet": 11.982
+  },
+  {
+   "query": 12,
+   "by": "barrow",
+   "rows": 2,
+   "barrow": 7.634,
+   "duckdb": 11.785,
+   "parquet": 27.703
+  },
+  {
+   "query": 13,
+   "by": "duckdb",
+   "rows": 35,
+   "barrow": 51.353,
+   "duckdb": 34.234,
+   "parquet": 58.361
+  },
+  {
+   "query": 14,
+   "by": "both",
+   "rows": 1,
+   "barrow": 5.693,
+   "duckdb": 9.984,
+   "parquet": 37.317
+  },
+  {
+   "query": 15,
+   "by": "duckdb",
+   "rows": 1,
+   "barrow": 9.781,
+   "duckdb": 6.587,
+   "parquet": 30.69
+  },
+  {
+   "query": 16,
+   "by": "duckdb",
+   "rows": 18270,
+   "barrow": 28.777,
+   "duckdb": 12.372,
+   "parquet": 16.696
+  },
+  {
+   "query": 17,
+   "by": "duckdb",
+   "rows": 1,
+   "barrow": 22.652,
+   "duckdb": 10.039,
+   "parquet": 41.172
+  },
+  {
+   "query": 18,
+   "by": "duckdb",
+   "rows": 64,
+   "barrow": 82.807,
+   "duckdb": 24.352,
+   "parquet": 46.304
+  },
+  {
+   "query": 19,
+   "by": "barrow",
+   "rows": 1,
+   "barrow": 5.925,
+   "duckdb": 19.599,
+   "parquet": 39.644
+  },
+  {
+   "query": 20,
+   "by": "duckdb",
+   "rows": 201,
+   "barrow": 16.551,
+   "duckdb": 10.801,
+   "parquet": 34.556
+  },
+  {
+   "query": 21,
+   "by": "duckdb",
+   "rows": 100,
+   "barrow": 88.323,
+   "duckdb": 21.105,
+   "parquet": 64.916
+  },
+  {
+   "query": 22,
+   "by": "duckdb",
+   "rows": 7,
+   "barrow": 24.115,
+   "duckdb": 13.162,
+   "parquet": 29.419
+  },
+  {
+   "all_by": "barrow",
+   "queries": 12,
+   "barrow": 123.5,
+   "duckdb": 191.1,
+   "parquet": 565.5
+  },
+  {
+   "all_by": "duckdb",
+   "queries": 10,
+   "barrow": 365.2,
+   "duckdb": 142.6,
+   "parquet": 351.5
+  }
+ ]
+}

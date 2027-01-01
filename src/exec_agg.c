@@ -411,18 +411,20 @@ static int begin_scalar(x_worker *w)
 static int add_rows(x_worker *w)
 {
     x_vec v, part;
-    bool join = w->x->nwalks > 0;
+    bool join = brw_x_is_staged(w->x);
+    int more;
     while (brw_x_next(w, &v)) {
         if (!join) { if (brw_x_update(w, &v, NULL)) return -1; continue; }
         brw_x_join_start(w, &v);
-        while (brw_x_join_next(w, &part)) if (brw_x_update(w, &part, NULL)) return -1;
+        while ((more = brw_x_join_next(w, &part)) > 0) if (brw_x_update(w, &part, NULL)) return -1;
+        if (more < 0) return -1;
     }
     return give_state(w);
 }
 
 int brw_x_scalar(x_worker *w)
 {
-    bool any, join = w->x->nwalks > 0;
+    bool any, join = brw_x_is_staged(w->x);
     memset(w->done, 0, (size_t)w->x->nslots);
     if (begin_scalar(w) || (!join && shortcuts(w)) || brw_x_agg_open(w, &any)) return -1;
     if (give_state(w)) return -1;       /* what is settled without a walk */

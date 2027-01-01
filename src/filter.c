@@ -68,6 +68,27 @@ static int read_part(parser *p, int above, bool not, int depth)
     return 0;
 }
 
+/* Which columns each test reads. */
+static int list_columns(brw_filter *f, brw_arena *a)
+{
+    if (!(f->at = brw_alloc_raw(a, ((size_t)f->ntests + 1) * sizeof *f->at))) return -1;
+    for (int t = 0; t < f->ntests; t++) {
+        int n = 1;
+        if (f->test[t].calc) brw_ctest_cols(f->test[t].calc, &n);
+        f->at[t] = f->ncols;
+        f->ncols += n;
+    }
+    f->at[f->ntests] = f->ncols;
+    if (!(f->col = brw_alloc_raw(a, brw_max((size_t)f->ncols, 1) * sizeof *f->col))) return -1;
+    for (int t = 0; t < f->ntests; t++) {
+        int n;
+        const brw_ctest *calc = f->test[t].calc;
+        if (calc) memcpy(f->col + f->at[t], brw_ctest_cols(calc, &n), (size_t)(f->at[t + 1] - f->at[t]) * sizeof *f->col);
+        else f->col[f->at[t]] = (uint32_t)f->test[t].col;
+    }
+    return 0;
+}
+
 int brw_filter_compile(brw_filter *f, const brw_file *file, const brw_pred *in, int32_t n, brw_arena *a)
 {
     parser p = { .in = in, .at = n, .f = f, .a = a };
@@ -79,7 +100,7 @@ int brw_filter_compile(brw_filter *f, const brw_file *file, const brw_pred *in, 
     f->ntests = p.tests;
     add_node(f, -1, BRW_OP_AND);
     while (p.at > 0) if (read_part(&p, 0, false, 1)) return -1;
-    return 0;
+    return list_columns(f, a);
 }
 
 int brw_filter_work(const brw_filter *f, brw_fwork *w, brw_arena *a)
@@ -94,16 +115,20 @@ int brw_filter_work(const brw_filter *f, brw_fwork *w, brw_arena *a)
     return w->zone && w->first && w->next && w->rank && w->masks ? 0 : -1;
 }
 
-static bool nulls_satisfy(const brw_filter *f, int i)
+static int nulls_satisfy(const brw_filter *f, int i)
 {
     const brw_fnode *nd = &f->node[i];
-    if (nd->kind == TEST) return f->test[nd->test].op == BRW_OP_IS_NULL;
-    bool any = nd->kind == BRW_OP_OR;
-    for (int k = nd->first; k >= 0; k = f->node[k].next) if (nulls_satisfy(f, k) == any) return any;
-    return !any;
+    if (nd->kind == TEST) return f->test[nd->test].calc ? brw_ctest_nulls(f->test[nd->test].calc) : f->test[nd->test].op == BRW_OP_IS_NULL;
+    int settled = nd->kind == BRW_OP_OR, r = !settled;      /* one part that gives this settles it */
+    for (int k = nd->first; k >= 0; k = f->node[k].next) {
+        int s = nulls_satisfy(f, k);
+        if (s == settled) return s;
+        if (s < 0) r = s;
+    }
+    return r;
 }
 
-bool brw_filter_nulls(const brw_filter *f) { return nulls_satisfy(f, 0); }
+int brw_filter_nulls(const brw_filter *f) { return nulls_satisfy(f, 0); }
 
 /* ---- zone maps ---- */
 
@@ -180,6 +205,7 @@ static guess plan(const brw_filter *f, brw_fwork *w, uint32_t rg, int i)
     const brw_fnode *nd = &f->node[i];
     if (nd->kind == TEST) {
         const brw_fpred *p = &f->test[nd->test];
+        if (p->calc) return (guess){ 0.5, brw_ctest_cost(p->calc) };
         return guess_test(brw_file_zone(f->file, rg, (uint32_t)p->col), brw_rg_rows(f->file, rg), p);
     }
     bool any = nd->kind == BRW_OP_OR;
@@ -203,6 +229,28 @@ static guess plan(const brw_filter *f, brw_fwork *w, uint32_t rg, int i)
 }
 
 /* ---- the rows ---- */
+
+int brw_test_mask(const brw_filter *f, int test, uint32_t rg, const brw_chunk *const *c, const uint64_t *sel, uint64_t *words)
+{
+    const brw_fpred *p = &f->test[test];
+    if (p->calc) return brw_ctest_mask(p->calc, rg, c, p->p.invert, sel, words);
+    brw_chunk_mask(*c, p, 0, brw_blocks(brw_rg_rows(f->file, rg)), sel, words);
+    return 0;
+}
+
+int brw_test_file(const brw_filter *f, int test, brw_file *file, uint32_t rg, const uint64_t *sel, uint64_t *words)
+{
+    const brw_chunk *c[BRW_TEST_COLS];
+    const uint32_t *col = f->col + f->at[test];
+    int n = f->at[test + 1] - f->at[test], open = 0;
+    while (open < n && (c[open] = brw_file_chunk(file, rg, col[open]))) open++;
+    int bad = open < n || brw_test_mask(f, test, rg, c, sel, words) ? -1 : 0;
+    for (int i = 0; i < open; i++) {
+        bad = bad || brw_chunk_check(file, rg, col[i], c[i]) ? -1 : 0;
+        brw_chunk_done(c[i]);
+    }
+    return bad;
+}
 
 typedef struct {
     const brw_filter *f;

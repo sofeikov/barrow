@@ -80,18 +80,21 @@ class Bytes(C.Structure):           # brw_bytes
     _fields_ = [("p", C.c_char_p), ("len", C.c_uint64)]
 
 
+class Expr(C.Structure):            # brw_expr
+    pass
+
+
 class Pred(C.Structure):            # brw_pred
     _fields_ = [
-        ("col", C.c_int32), ("op", C.c_int32), ("nvals", C.c_int32), ("pad", C.c_int32),
-        ("i64", C.POINTER(C.c_int64)), ("f64", C.POINTER(C.c_double)), ("str", C.POINTER(Bytes)),
+        ("col", C.c_int32), ("op", C.c_int32), ("nvals", C.c_int32), ("nexpr", C.c_int32),
+        ("i64", C.POINTER(C.c_int64)), ("f64", C.POINTER(C.c_double)), ("str", C.POINTER(Bytes)), ("expr", C.POINTER(Expr)),
     ]
 
 
-class Expr(C.Structure):            # brw_expr
-    _fields_ = [
-        ("op", C.c_int32), ("col", C.c_int32), ("value", C.c_double), ("i64", C.c_int64), ("str", Bytes),
-        ("type", C.c_char_p), ("preds", C.POINTER(Pred)), ("npreds", C.c_int32), ("table", C.c_int32),
-    ]
+Expr._fields_ = [
+    ("op", C.c_int32), ("col", C.c_int32), ("value", C.c_double), ("i64", C.c_int64), ("str", Bytes),
+    ("type", C.c_char_p), ("preds", C.POINTER(Pred)), ("npreds", C.c_int32), ("table", C.c_int32),
+]
 
 
 class Agg(C.Structure):             # brw_agg
@@ -105,7 +108,7 @@ class Key(C.Structure):             # brw_key
 class Join(C.Structure):            # brw_join
     _fields_ = [
         ("file", C.c_void_p), ("preds", C.POINTER(Pred)), ("npreds", C.c_int32), ("kind", C.c_int32),
-        ("table", C.c_int32), ("col", C.c_int32), ("key", C.c_int32), ("pad", C.c_int32),
+        ("table", C.c_int32), ("col", C.c_int32), ("key", C.c_int32), ("nmore", C.c_int32), ("more", C.POINTER(C.c_int32)),
     ]
 
 
@@ -118,7 +121,7 @@ class Query(C.Structure):           # brw_query
         ("file", C.c_void_p), ("preds", C.POINTER(Pred)), ("npreds", C.c_int32), ("nkeys", C.c_int32),
         ("keys", C.POINTER(Key)), ("aggs", C.POINTER(Agg)), ("naggs", C.c_int32), ("norder", C.c_int32),
         ("order", C.POINTER(Order)), ("limit", C.c_int64), ("joins", C.POINTER(Join)), ("njoins", C.c_int32), ("nthreads", C.c_int32),
-        ("flags", C.c_uint32),
+        ("flags", C.c_uint32), ("nwhere", C.c_int32), ("where", C.POINTER(Expr)),
     ]
 
 
@@ -138,12 +141,13 @@ ENCODINGS = {
 TEXT_FAST, TEXT_AUTO, TEXT_SMALL = range(3)
 OPEN_NO_VERIFY = 2
 OP_GT, OP_GE, OP_LT, OP_LE, OP_EQ, OP_NE, OP_BETWEEN, OP_IN, OP_PREFIX, OP_CONTAINS, OP_NOT_CONTAINS, OP_IS_NULL, OP_NOT_NULL = range(13)
-OP_AND, OP_OR, OP_NOT = range(13, 16)
+OP_AND, OP_OR, OP_NOT, OP_TRUE = range(13, 17)
 MAX_NESTED = 100
 STR_VIEW, STR_UTF8, STR_DICT, STR_AUTO = range(4)
 AGG_COUNT_STAR, AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX, AGG_AVG, AGG_COUNT_DISTINCT = range(7)
 JOIN_INNER, JOIN_LEFT, JOIN_SEMI, JOIN_ANTI, JOIN_NOT_IN = range(5)
-X_COL, X_CONST, X_ADD, X_SUB, X_MUL, X_DIV, X_DEC, X_NULL, X_IDIV, X_MOD, X_MONTHS, X_MONTH_START, X_BYTES, X_CHARS, X_IF, X_STR, X_TYPE = range(17)
+X_COL, X_CONST, X_ADD, X_SUB, X_MUL, X_DIV, X_DEC, X_NULL, X_IDIV, X_MOD, X_MONTHS, X_MONTH_START, X_BYTES, X_CHARS, X_IF, X_STR, X_TYPE, \
+    X_CMP, X_AND, X_OR = range(20)
 ORDER_DESC, ORDER_NULLS_FIRST = 1, 2
 Q_NO_ZONEMAP, Q_NO_PUSHDOWN, Q_NO_LATE, Q_NO_DICT_GROUP = 1, 2, 4, 8
 

@@ -402,13 +402,7 @@ static int test_rows(void *ctx, int test, const uint64_t *sel, uint64_t *out)
 {
     const top *t = ((void **)ctx)[0];
     const worker *w = ((void **)ctx)[1];
-    const brw_fpred *p = &t->filter.test[test];
-    const brw_chunk *c = brw_file_chunk(t->f, w->rg, (uint32_t)p->col);
-    if (!c) return -1;
-    brw_chunk_mask(c, p, 0, brw_blocks(brw_rg_rows(t->f, w->rg)), sel, out);
-    int bad = brw_chunk_check(t->f, w->rg, (uint32_t)p->col, c);
-    brw_chunk_done(c);
-    return bad;
+    return brw_test_file(&t->filter, test, t->f, w->rg, sel, out);
 }
 
 /* Take the bound of all threads. Its text is copied, since the others go on. */
@@ -510,8 +504,8 @@ static void choose_blocks(const top *t, worker *w, size_t nb, size_t some)
 static int slow_filter(const top *t, const worker *w)
 {
     int slow = 0;
-    for (int i = 0; i < t->filter.ntests && !slow; i++) {
-        uint32_t col = (uint32_t)t->filter.test[i].col;
+    for (int i = 0; i < t->filter.ncols && !slow; i++) {
+        uint32_t col = t->filter.col[i];
         if (brw_file_col(t->f, col)->cls != BRW_CLS_STR) continue;
         const brw_chunk *c = brw_file_chunk(t->f, w->rg, col);
         if (!c) return -1;

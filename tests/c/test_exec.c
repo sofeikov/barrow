@@ -355,7 +355,8 @@ typedef struct {
     int a[MOST_STEPS], b[MOST_STEPS], scale[MOST_STEPS];
     bool flt[MOST_STEPS], dec[MOST_STEPS], none[MOST_STEPS], text[MOST_STEPS];
     const char *fmt[MOST_STEPS];
-    bool refused;              /* too many digits */
+    bool no[MOST_STEPS];       /* too many digits */
+    bool refused;
 } plan;
 
 typedef struct {
@@ -369,6 +370,8 @@ typedef struct {
     val *cell;                 /* row by row */
     double *size;              /* what a float sum may be off by, in units of 1e-9 */
     bool overflow;
+    bool open;                 /* a condition has a number that does not fit. Whether it is calculated depends on the other conditions */
+    bool refusable;            /* a join that the engine may not take */
     size_t passed;
 } answer;
 
@@ -427,7 +430,7 @@ static plan plan_of(const table *const *t, const brw_expr *e, int n, int32_t tab
     NEED(p.n <= MOST_STEPS, "an expression of %d steps", n);
     for (int i = 0; i < p.n; i++) {
         const brw_expr *x = &e[i];
-        bool math = x->op >= BRW_X_ADD && x->op <= BRW_X_DIV, two = math || x->op == BRW_X_IF;
+        bool math = x->op >= BRW_X_ADD && x->op <= BRW_X_DIV, test = x->op >= BRW_X_CMP, two = math || test || x->op == BRW_X_IF;
         int b = two ? stack[--top] : 0, a = two || (x->op > BRW_X_NULL && x->op != BRW_X_STR) ? stack[--top] : 0;
         p.a[i] = a;
         p.b[i] = b;
@@ -446,7 +449,13 @@ static plan plan_of(const table *const *t, const brw_expr *e, int n, int32_t tab
         if (x->op == BRW_X_STR) p.text[i] = true;
         if (x->op == BRW_X_DEC) { p.scale[i] = x->col; p.dec[i] = x->col > 0; }
         if (x->op == BRW_X_TYPE) { p.fmt[i] = x->type; p.flt[i] = strcmp(x->type, "g") == 0; }
-        if (!two) continue;
+        if (!two) { p.no[i] = x->op != BRW_X_COL && x->op != BRW_X_CONST && x->op != BRW_X_DEC && x->op != BRW_X_NULL && x->op != BRW_X_STR && p.no[a]; continue; }
+        p.no[i] = p.no[a] || p.no[b];
+        if (test) {
+            bool flt = p.flt[a] || p.flt[b];
+            if (x->op == BRW_X_CMP) p.no[i] = !flt && (p.no[i] || (!p.none[a] && !p.none[b] && abs(p.scale[a] - p.scale[b]) > 18));
+            continue;
+        }
         p.flt[i] = p.flt[a] || p.flt[b] || x->op == BRW_X_DIV;
         p.dec[i] = p.dec[a] || p.dec[b];
         int more = p.scale[a] > p.scale[b] ? p.scale[a] : p.scale[b], less = p.scale[a] + p.scale[b] - more;
@@ -456,9 +465,9 @@ static plan plan_of(const table *const *t, const brw_expr *e, int n, int32_t tab
             p.fmt[i] = p.none[a] ? p.fmt[b] : p.none[b] || same_format(p.fmt[a], p.fmt[b]) ? p.fmt[a] : p.text[a] ? p.fmt[p.fmt[a] ? a : b] : NULL;
         }
         p.scale[i] = x->op == BRW_X_MUL ? p.scale[a] + p.scale[b] : more;
-        p.refused |= x->op == BRW_X_MUL ? p.scale[i] > 38 : !p.none[a] && !p.none[b] && more - less > 18;
+        p.no[i] |= x->op == BRW_X_MUL ? p.scale[i] > 38 : !p.none[a] && !p.none[b] && more - less > 18;
     }
-    p.refused &= p.n > 0 && !p.flt[p.n - 1];        /* only the whole of an expression can have decimals and no floats */
+    p.refused = p.n > 0 && p.no[p.n - 1] && !p.flt[p.n - 1];        /* only the whole of an expression can have decimals and no floats */
     return p;
 }
 
@@ -513,9 +522,52 @@ static val joined_value(const table *const *t, const joined_row *row, int table,
     return row->of[table] < 0 ? (val){ .kind = V_NULL } : value_at(&t[table]->col[col], (size_t)row->of[table]);
 }
 
+static part part_of(const plan *p, const table *const *t, int i, const joined_row *row, bool want);
+
+/* One side of a comparison. A column of large unsigned numbers is not an error here. */
+static part side_of(const plan *p, const table *const *t, int i, const joined_row *row, bool f)
+{
+    part v = part_of(p, t, i, row, f);
+    if (p->e[i].op != BRW_X_COL || v.null || f || p->text[i]) return v;
+    v.i = joined_value(t, row, p->e[i].table, p->e[i].col).i;
+    v.bad = false;
+    return v;
+}
+
+/* A comparison, or two conditions: null when that is open. */
+static part test_of(const plan *p, const table *const *t, int i, const joined_row *row)
+{
+    const brw_expr *x = &p->e[i];
+    int ka = p->a[i], kb = p->b[i], s;
+    bool f = x->op == BRW_X_CMP && (p->flt[ka] || p->flt[kb]), nan = false;
+    part a = side_of(p, t, ka, row, f), b = side_of(p, t, kb, row, f), v = { .bad = a.bad || b.bad };
+    if (x->op != BRW_X_CMP) {
+        int64_t strong = x->op == BRW_X_OR;
+        bool sure = (!a.null && a.i == strong) || (!b.null && b.i == strong);
+        v.null = !sure && (a.null || b.null);
+        v.i = sure ? strong : !v.null && !strong;
+        return v;
+    }
+    v.null = a.null || b.null;
+    if (v.null) return v;
+    if (p->text[ka]) s = brw_sv_cmp(&a.s, &b.s);
+    else if (f) {
+        nan = (isnan(a.f) || isnan(b.f)) && !x->i64;
+        s = isnan(a.f) || isnan(b.f) ? !!isnan(a.f) - !!isnan(b.f) : (a.f > b.f) - (a.f < b.f);
+    } else {
+        for (; a.scale < b.scale; a.scale++) a.i *= 10;
+        for (; b.scale < a.scale; b.scale++) b.i *= 10;
+        s = (a.i > b.i) - (a.i < b.i);
+    }
+    const bool so[] = { s > 0, s >= 0, s < 0, s <= 0, s == 0, s != 0 };
+    v.i = nan ? x->col == BRW_OP_NE : so[x->col];
+    return v;
+}
+
 /* The value of step i. `want`: as a double. */
 static part part_of(const plan *p, const table *const *t, int i, const joined_row *row, bool want)
 {
+    if (p->e[i].op >= BRW_X_CMP) return test_of(p, t, i, row);
     const brw_expr *x = &p->e[i];
     bool f = p->flt[i] || (want && (x->op <= BRW_X_NULL || x->op == BRW_X_IF));
     part v = { 0 }, b = { 0 };
@@ -674,10 +726,26 @@ static void sort_rows(const brw_query *q, val *cell, size_t n, int by)
 }
 
 /* Whether a row satisfies all conditions. Row -1 has only nulls. */
+/* For the conditions of a query: whether one has a number that does not fit, or too many digits. */
+static bool open_condition, refused_condition;
+
+/* The value of a condition that is calculated: 0, 1 when it is open, or 2. */
+static int calculated(const table *const *t, const joined_row *row, const brw_expr *e, int n)
+{
+    plan p = plan_of(t, e, n, 0, -1);
+    refused_condition |= p.no[p.n - 1];
+    if (p.no[p.n - 1]) return 0;
+    part v = part_of(&p, t, p.n - 1, row, false);
+    open_condition |= v.bad;
+    for (int i = 0; i < n; i++) if (e[i].op == BRW_X_IF) passes(t[e[i].table], row->of[e[i].table], e[i].preds, e[i].npreds);       /* see look_at_ifs */
+    return v.null ? 1 : 2 * (int)v.i;
+}
+
 static bool passes(const table *t, int64_t row, const brw_pred *p, int n)
 {
     int value[MOST_PREDS], depth = 0, all = 2;
     for (int i = 0; i < n; i++) {
+        if (p[i].op == BRW_OP_TRUE) { value[depth++] = calculated(&t, &(joined_row){ { (int32_t)row } }, p[i].expr, p[i].nexpr); continue; }
         if (p[i].op >= BRW_OP_AND) { depth = join_values(&p[i], value, depth); continue; }
         const column *c = &t->col[p[i].col];
         bool about_null = p[i].op == BRW_OP_IS_NULL || p[i].op == BRW_OP_NOT_NULL;
@@ -697,6 +765,16 @@ static void put_row(joined_rows *to, joined_row row)
         NEED(to->row, "memory");
     }
     to->row[to->n++] = row;
+}
+
+/* Whether the pairs of columns after the first are equal. */
+static bool more_match(const table *const *t, const brw_join *join, int j, const joined_row *a, const joined_row *b)
+{
+    for (int i = 0; i < join->nmore; i++) {
+        val x = joined_value(t, a, join->table, join->more[2 * i]), y = joined_value(t, b, j, join->more[2 * i + 1]);
+        if (x.kind == V_NULL || y.kind == V_NULL || compare(&x, &y) != 0) return false;
+    }
+    return true;
 }
 
 /* The rows of a table that satisfy its conditions, joined to all that is joined to it. */
@@ -723,7 +801,7 @@ static joined_rows rows_of_table(const brw_query *q, const table *const *t, int 
             val k = joined_value(t, &rows.row[a], table, join->col);
             bool found = false;
             for (size_t b = 0; b < other.n && k.kind != V_NULL; b++) {
-                if (key[b].kind == V_NULL || compare(&k, &key[b]) != 0) continue;
+                if (key[b].kind == V_NULL || compare(&k, &key[b]) != 0 || !more_match(t, join, j, &rows.row[a], &other.row[b])) continue;
                 found = true;
                 if (join->kind > BRW_JOIN_LEFT) break;
                 joined_row both = rows.row[a];
@@ -741,11 +819,32 @@ static joined_rows rows_of_table(const brw_query *q, const table *const *t, int 
     return rows;
 }
 
+/* The conditions of an IF are tested before the joins, for all rows that satisfy the conditions on their own table. So they may have a
+ * number that does not fit although the row is not in the result, or another IF does not choose this one. */
+static void look_at_ifs(const brw_query *q, const table *const *t, const brw_expr *e, int n)
+{
+    for (int i = 0; e && i < n; i++) {
+        if (e[i].op != BRW_X_IF) continue;
+        int k = e[i].table;
+        for (size_t row = 0; row < t[k]->n; row++)
+            if (passes(t[k], (int64_t)row, k ? q->joins[k - 1].preds : q->preds, k ? q->joins[k - 1].npreds : q->npreds)) passes(t[k], (int64_t)row, e[i].preds, e[i].npreds);
+    }
+}
+
 /* The rows have one cell more: the magnitude of what was added up, as a tolerance. */
 static answer solve(const brw_query *q, const table *const *t)
 {
     answer r = { .ncols = q->nkeys + q->naggs };
+    open_condition = refused_condition = false;
     joined_rows rows = rows_of_table(q, t, 0, &r.passed);
+    size_t all = rows.n;
+    for (size_t i = rows.n = 0; i < all && q->nwhere; i++) if (calculated(t, &rows.row[i], q->where, q->nwhere) == 2) rows.row[rows.n++] = rows.row[i];
+    if (!q->nwhere) rows.n = all;
+    for (int i = 0; i < q->njoins; i++) {
+        bool inner = true;
+        for (int k = i + 1; k > 0; k = q->joins[k - 1].table) inner &= q->joins[k - 1].kind == BRW_JOIN_INNER;
+        r.refusable |= q->joins[i].nmore && !inner;
+    }
     evaluator e = { .q = q, .t = t, .cap = rows.n + 1, .slots = 2 * rows.n + 3 };
     e.g = mem(e.cap * sizeof *e.g);
     e.slot = mem(e.slots * sizeof *e.slot);
@@ -755,6 +854,10 @@ static answer solve(const brw_query *q, const table *const *t)
     for (size_t i = 0; i < rows.n; i++) add_row(&e, &rows.row[i]);
     free(rows.row);
     r.overflow = e.overflow;
+    look_at_ifs(q, t, q->where, q->nwhere);
+    for (int k = 0; k < q->nkeys; k++) look_at_ifs(q, t, q->keys[k].expr, q->keys[k].nexpr);
+    for (int i = 0; i < q->naggs; i++) look_at_ifs(q, t, q->aggs[i].expr, q->aggs[i].nexpr);
+    r.open = open_condition || refused_condition;
     for (int i = 0; i < 8; i++) r.overflow |= e.key[i].refused || e.agg[i].refused;
     r.cell = mem(e.n * (size_t)(r.ncols + 1) * sizeof *r.cell);
     for (size_t g = 0; g < e.n; g++) {
@@ -823,13 +926,14 @@ static const brw_file *file_of(const brw_query *q, int table) { return table ? q
 
 static void describe_expr(const brw_query *q, const char *kind, int i, const brw_expr *x, int n)
 {
-    static const char *const NAME[] = { "col", "const", "+", "-", "*", "/", "dec", "null", "div", "mod", "months", "month_start", "bytes", "chars", "if", "str", "type" };
+    static const char *const NAME[] = { "col", "const", "+", "-", "*", "/", "dec", "null", "div", "mod", "months", "month_start", "bytes", "chars", "if", "str", "type", "cmp", "and", "or" };
     if (x) printf(" %s %d:", kind, i);
     for (const brw_expr *e = x; x && e < x + n; e++) {
         printf(" %s", NAME[e->op]);
         if (e->op == BRW_X_COL) printf("(table %d, %d %s)", e->table, e->col, brw_col_format(file_of(q, e->table), (uint32_t)e->col));
         if (e->op == BRW_X_CONST) printf("(%.17g)", e->value);
         if (e->op == BRW_X_DEC || e->op == BRW_X_IDIV || e->op == BRW_X_MOD) printf("(%lld, %d)", (long long)e->i64, e->col);
+        if (e->op == BRW_X_CMP) printf("(op %d%s)", e->col, e->i64 ? ", NaN is the largest" : "");
         if (e->op == BRW_X_TYPE) printf("(%s)", e->type);
         if (e->op == BRW_X_STR) printf("(%d bytes)", (int)e->str.len);
         if (e->op == BRW_X_IF) printf("(%d conditions on table %d%s)", e->npreds, e->table, e->col ? ", the second" : "");
@@ -847,12 +951,22 @@ static void describe(const brw_query *q)
     for (int i = 0; i < q->naggs; i++) describe_expr(q, "agg", i, q->aggs[i].expr, q->aggs[i].nexpr);
     for (int i = 0; i < q->njoins; i++) {
         const brw_join *j = &q->joins[i];
-        printf(" join(%s table %d, %d %s = %d, %d rows, %d preds)", (const char *[]){ "inner", "left", "semi", "anti", "not in" }[j->kind], j->table, j->col, brw_col_format(j->file, (uint32_t)j->key), j->key,
+        printf(" join(%s table %d, %d %s = %d, %d pairs more, %d rows, %d preds)", (const char *[]){ "inner", "left", "semi", "anti", "not in" }[j->kind], j->table, j->col, brw_col_format(j->file, (uint32_t)j->key), j->key, j->nmore,
                (int)brw_num_rows(j->file), j->npreds);
     }
+    for (int i = 0; i < q->npreds; i++) if (q->preds[i].op == BRW_OP_TRUE) describe_expr(q, "pred", i, q->preds[i].expr, q->preds[i].nexpr);
+    for (int i = 0; i < q->njoins; i++)
+        for (int k = 0; k < q->joins[i].npreds; k++) {
+            const brw_pred *p = &q->joins[i].preds[k];
+            const brw_query own = { .file = q->joins[i].file };
+            if (p->op == BRW_OP_TRUE) { printf(" on join %d", i); describe_expr(&own, "pred", k, p->expr, p->nexpr); }
+            else if (p->op < BRW_OP_AND) printf(" on join %d pred %d: %s op %d", i, k, brw_col_format(q->joins[i].file, (uint32_t)p->col), p->op);
+        }
+    if (q->nwhere) describe_expr(q, "where", 0, q->where, q->nwhere);
     printf("\n");
 }
 
+static size_t done, refused, open_ones;         /* queries that gave a result, and that did not */
 static brw_query_stats st;          /* of the last query */
 
 /* Run q and compare. Returns the cells in order, for a comparison between runs. */
@@ -861,7 +975,10 @@ static val *run_and_check(const brw_query *q, const answer *want, struct ArrowAr
     struct ArrowSchema schema;
     int before = failures, nc = want->ncols;
     int bad = brw_query_run(q, out, &schema, &st);
-    CHECK((bad != 0) == want->overflow, "%s", bad ? brw_last_error() : "no error");
+    if (bad && want->refusable && strstr(brw_last_error(), "is not below a join of another kind")) { refused++; return NULL; }
+    CHECK(bad ? want->overflow || want->open : !want->overflow, "%s", bad ? brw_last_error() : "no error");
+    done += !bad;
+    open_ones += bad && !want->overflow;
     if (bad) {
         CHECK((strstr(brw_last_error(), "fit into") || strstr(brw_last_error(), "digits") || strstr(brw_last_error(), "calendar")) && !out->release && !schema.release, "%s", brw_last_error());
         if (failures != before) describe(q);
@@ -993,13 +1110,20 @@ static void random_pred(const table *t, int32_t col, brw_pred *p, constants *k)
     if (op == BRW_OP_BETWEEN && k->f[0] > k->f[1] && below(4)) { double x = k->f[0]; k->f[0] = k->f[1]; k->f[1] = x; }
 }
 
+typedef struct expression expression;
+static expression *random_test(const table *t);
+static bool plain_tests;        /* an IF inside of a comparison is not possible in the conditions of an IF on a joined table */
+static brw_expr *steps_of(const expression *x, int *n);
+
 /* Conditions on up to `tests` columns, half the time joined. Returns their number. */
 static int random_preds(const table *t, brw_pred *p, constants *k, int tests)
 {
     int n = 0, depth = 0;
     bool joined = below(2);
     for (int i = 0; i < tests; i++) {
-        random_pred(t, (int32_t)below(t->ncols), &p[n++], &k[i]);
+        expression *x = below(4) ? NULL : random_test(t);
+        if (x) { p[n] = (brw_pred){ .op = BRW_OP_TRUE }; p[n].expr = steps_of(x, &p[n].nexpr); n++; }
+        else random_pred(t, (int32_t)below(t->ncols), &p[n++], &k[i]);
         depth++;
         while (joined && below(2) && n < MOST_PREDS - tests) {
             p[n] = random_join(depth);
@@ -1011,13 +1135,14 @@ static int random_preds(const table *t, brw_pred *p, constants *k, int tests)
 
 /* ---- random expressions ---- */
 
-typedef struct {
+struct expression {
     brw_expr e[MOST_STEPS];
     int n, nconds;
     bool binary;                /* an IF cannot mix text and binary data */
     brw_pred preds[2][MOST_PREDS];
     constants consts[2][3];
-} expression;
+};
+static brw_expr *steps_of(const expression *x, int *n) { *n = x->n; return (brw_expr *)x->e; }
 
 enum { WANT_INT, WANT_NUMBER, WANT_TEXT, WANT_TIME };
 static const table *const *leaf_table;         /* the tables whose columns an expression may have, and their numbers */
@@ -1049,7 +1174,10 @@ static void random_if(const table *t, expression *x, int want, int depth)
     random_part(t, x, want, depth);
     if (want != WANT_TIME && below(3)) random_part(t, x, want, depth);
     else put_step(x, (brw_expr){ .op = BRW_X_NULL });
+    bool plain = plain_tests;
+    plain_tests |= on != 0;
     int n = random_preds(on ? leaf_table[on] : t, x->preds[k], x->consts[k], (int)below(4));
+    plain_tests = plain;
     put_step(x, (brw_expr){ .op = BRW_X_IF, .col = (int32_t)below(2), .preds = n ? x->preds[k] : ALWAYS, .npreds = n, .table = on });
 }
 
@@ -1071,7 +1199,7 @@ static void random_part(const table *t, expression *x, int want, int depth)
     static const char *const INTS[] = { "c", "C", "s", "S", "i", "I", "l", "b" };
     static const int64_t BY[] = { 1, 2, 3, 7, 10, 60, 64, 1000, 86400, INT64_C(1) << 31, INT64_C(3600000000), INT64_C(1) << 62, INT64_MAX };
     if (depth == 0) { random_leaf(t, x, want); return; }
-    if (below(5) == 0 && x->nconds < 2) { random_if(t, x, want, depth - 1); return; }
+    if (below(5) == 0 && x->nconds < 2 && !(plain_tests && nleaves == 0)) { random_if(t, x, want, depth - 1); return; }
     if (want == WANT_TEXT || want == WANT_TIME) { random_leaf(t, x, want); return; }
     if (want == WANT_NUMBER && below(4) == 0) want = WANT_INT;
     int op = (int)below(want == WANT_INT ? 9 : 5);
@@ -1093,6 +1221,83 @@ static void random_part(const table *t, expression *x, int want, int depth)
     } else put_step(x, (brw_expr){ .op = BRW_X_IDIV + (int)below(2), .col = (int32_t)below(2), .i64 = BY[below(13)] });
 }
 
+/* Two values of one kind, and how they are compared. */
+static void random_comparison(const table *t, expression *x, int depth)
+{
+    static const int WANT[] = { WANT_INT, WANT_INT, WANT_NUMBER, WANT_NUMBER, WANT_TEXT, WANT_TIME };
+    int want = WANT[below(6)], op = (int)below(6);
+    if (want == WANT_TIME) {            /* the same type on both sides */
+        int from = nleaves ? leaf_of[below(nleaves)] : 0;
+        const table *on = nleaves ? leaf_table[from] : t;
+        int32_t a = column_of(on, want, false), b = a;
+        for (int32_t c = 0; a >= 0 && c < (int32_t)on->ncols; c++) if (c != a && !strcmp(on->col[c].format, on->col[a].format)) b = c;
+        if (a < 0) want = WANT_INT;
+        else { put_step(x, (brw_expr){ .op = BRW_X_COL, .col = a, .table = from }); put_step(x, (brw_expr){ .op = BRW_X_COL, .col = b, .table = from }); }
+    }
+    if (want != WANT_TIME) {
+        x->binary = below(3) == 0;
+        random_part(t, x, want, (int)below((size_t)depth));
+        random_part(t, x, below(4) || want > WANT_NUMBER ? want : WANT_INT + WANT_NUMBER - want, (int)below((size_t)depth));
+    }
+    put_step(x, (brw_expr){ .op = BRW_X_CMP, .col = op, .i64 = (int64_t)below(2) });
+}
+
+static bool has_column(const expression *x)
+{
+    for (int i = 0; i < x->n; i++) if (x->e[i].op == BRW_X_COL) return true;
+    return false;
+}
+
+/* The conditions of a query that are calculated. */
+static expression pool[40];
+static size_t pooled, tests_made, wheres_made;
+
+/* A comparison of values of one table. */
+static expression *random_test(const table *t)
+{
+    static int inside;
+    if (inside == 2 || pooled == sizeof pool / sizeof *pool) return NULL;
+    expression *x = &pool[pooled++];
+    size_t leaves = nleaves;
+    nleaves = 0;
+    inside++;
+    do {
+        x->n = x->nconds = 0;
+        random_comparison(t, x, 3);
+    } while (!has_column(x));
+    inside--;
+    nleaves = leaves;
+    tests_made++;
+    return x;
+}
+
+/* A condition on the joined rows: comparisons, or an IF that is 1 or 0, with AND and OR. */
+static expression *random_where(const table *t)
+{
+    expression *x = &pool[pooled++];
+    int depth = 0;
+    x->n = x->nconds = 0;
+    for (int more = 1 + (int)below(3); more > 0 || depth > 1;) {
+        if (more && (depth < 2 || below(2))) {
+            int from = leaf_of[below(nleaves)];
+            if (x->nconds < 2 && below(4) == 0) {
+                plain_tests = from != 0;
+                int k = x->nconds++, n = random_preds(leaf_table[from], x->preds[k], x->consts[k], 1 + (int)below(3));
+                plain_tests = false;
+                for (int i = 0; i < 2; i++) put_step(x, (brw_expr){ .op = BRW_X_DEC, .i64 = 1 - i });
+                put_step(x, (brw_expr){ .op = BRW_X_IF, .col = (int32_t)below(2), .preds = x->preds[k], .npreds = n, .table = from });
+            } else random_comparison(t, x, 2);
+            more--;
+            depth++;
+        } else {
+            put_step(x, (brw_expr){ .op = BRW_X_AND + (int)below(2) });
+            depth--;
+        }
+    }
+    wheres_made++;
+    return x;
+}
+
 /* `sum`: it must be a number. Sets whether sums of it are exact. */
 static int random_expr(const table *t, expression *x, bool sum, bool *exact)
 {
@@ -1112,8 +1317,16 @@ static int random_expr(const table *t, expression *x, bool sum, bool *exact)
     return x->n;
 }
 
+/* Whether two columns can be a pair of a join. */
+static bool go_together(const column *x, const column *y)
+{
+    if (x->type.cls != y->type.cls || is_f64(x) || is_f32(x) || is_f32(y) || x->type.is_bool != y->type.is_bool) return false;
+    if (x->type.scale != y->type.scale || x->type.is_null || y->type.is_null) return false;
+    return (x->format[0] != 't' && y->format[0] != 't') || !strcmp(x->format, y->format);
+}
+
 /* Up to four joins, each to the facts or to another joined table, with columns that go together. */
-static int random_joins(const table **t, const table *dims, brw_file *const *files, brw_join *joins, brw_pred (*preds)[MOST_PREDS], constants (*consts)[4])
+static int random_joins(const table **t, const table *dims, brw_file *const *files, brw_join *joins, brw_pred (*preds)[MOST_PREDS], constants (*consts)[4], int32_t (*pairs)[6])
 {
     int n = 0;
     size_t rows = t[0]->n + 1;
@@ -1123,14 +1336,19 @@ static int random_joins(const table **t, const table *dims, brw_file *const *fil
         for (int tries = 0; tries < 50; tries++) {
             size_t a = below(t[up]->ncols), b = below(dim->ncols);
             const column *x = &t[up]->col[a], *y = &dim->col[b];
-            if (x->type.cls != y->type.cls || is_f64(x) || is_f32(x) || is_f32(y) || x->type.is_bool != y->type.is_bool) continue;
-            if (x->type.scale != y->type.scale || x->type.is_null || y->type.is_null) continue;
-            if ((x->format[0] == 't' || y->format[0] == 't') && strcmp(x->format, y->format)) continue;
+            if (!go_together(x, y)) continue;
             int kind = below(2) ? BRW_JOIN_INNER : (int)below(5);
             if (kind <= BRW_JOIN_LEFT && rows * (dim->n + 1) > 200000) kind += BRW_JOIN_SEMI;      /* all of them may match */
             if (kind <= BRW_JOIN_LEFT) rows *= dim->n + 1;
             joins[n] = (brw_join){ .file = files[which], .kind = kind, .table = up, .col = (int32_t)a, .key = (int32_t)b, .preds = preds[n] };
             joins[n].npreds = random_preds(dim, preds[n], consts[n], (int)below(4));
+            joins[n].more = pairs[n];
+            for (int k = 0; k < 20 && joins[n].nmore < 3 && kind != BRW_JOIN_NOT_IN && below(6); k++) {
+                int32_t c = (int32_t)below(t[up]->ncols), e = (int32_t)below(dim->ncols);
+                if (!go_together(&t[up]->col[c], &dim->col[e]) || !(t[up]->col[c].exact || below(4) == 0)) continue;
+                pairs[n][2 * joins[n].nmore] = c;
+                pairs[n][2 * joins[n].nmore++ + 1] = e;
+            }
             t[++n] = dim;
             break;
         }
@@ -1150,10 +1368,12 @@ static void random_query(const table *facts, const table *dims, brw_file *f, brw
     const table *t[MOST_TABLES] = { facts };
     int seen[MOST_TABLES] = { 0 };                      /* the tables whose columns can be used */
     brw_query q = { .file = f, .preds = preds, .keys = keys, .aggs = aggs, .joins = joins, .limit = -1 };
+    int32_t pairs[4][6];
     memset(consts, 0, sizeof consts);
     memset(join_consts, 0, sizeof join_consts);
+    pooled = nleaves = 0;
     q.npreds = random_preds(facts, preds, consts, (int)below(5));
-    if (dims && below(3)) q.njoins = random_joins(t, dims, files, joins, join_preds, join_consts);
+    if (dims && below(3)) q.njoins = random_joins(t, dims, files, joins, join_preds, join_consts, pairs);
     leaf_table = t;
     leaf_of = seen;
     nleaves = 1;
@@ -1162,6 +1382,7 @@ static void random_query(const table *facts, const table *dims, brw_file *f, brw
         for (size_t k = 0; k < nleaves; k++) open |= seen[k] == joins[i - 1].table;
         if (open && joins[i - 1].kind <= BRW_JOIN_LEFT) seen[nleaves++] = i;
     }
+    if (pooled < 30 && below(3) == 0) q.where = steps_of(random_where(facts), &q.nwhere);
     q.nkeys = (int)below(4);
     for (int i = 0; i < q.nkeys; i++) {
         keys[i] = (brw_key){ .table = seen[below(nleaves)] };
@@ -1318,18 +1539,35 @@ static void test_failures(void)
     const brw_key calculated = { .col = -1, .expr = part, .nexpr = 4 };
     const brw_agg over[] = { { .kind = BRW_AGG_AVG, .col = -1, .expr = half, .nexpr = 3 }, { .kind = BRW_AGG_COUNT_DISTINCT, .col = -1, .expr = length, .nexpr = 2 },
                              { .kind = BRW_AGG_MAX, .col = -1, .expr = word, .nexpr = 3 } };
-    for (int way = 0; way < 5; way++) {             /* one aggregate; three that count values, with and without keys, and by few groups; calculated values */
+    /* A condition on two columns, a join on two pairs of numbers and one of text, and a condition on both tables. */
+    table d = { mem(3 * sizeof(column)), 3, 600 };
+    for (int c = 0; c < 3; c++) {
+        d.col[c] = t.col[c];            /* its first rows */
+        snprintf(d.col[c].name, sizeof d.col[c].name, "d%d", c);
+    }
+    write_table(&d, DIM, 1024);
+    brw_file *g = brw_open(DIM, 0);
+    NEED(g, "%s", brw_last_error());
+    static const int32_t PAIRS[] = { 1, 1, 2, 2 };
+    const brw_join join = { .file = g, .more = PAIRS, .nmore = 2 };
+    const brw_expr larger[] = { { .op = BRW_X_COL }, { .op = BRW_X_COL, .col = 1 }, { .op = BRW_X_CMP, .col = BRW_OP_GE } },
+                   after[] = { { .op = BRW_X_COL, .col = 1, .table = 1 }, { .op = BRW_X_COL, .col = 2 }, { .op = BRW_X_CHARS }, { .op = BRW_X_CMP, .col = BRW_OP_LT } };
+    const brw_pred test = { .op = BRW_OP_TRUE, .expr = larger, .nexpr = 3 };
+    for (int way = 0; way < 6; way++) {             /* one aggregate; three that count values, with and without keys, and by few groups; calculated values; conditions and a join */
         const brw_key other = { .col = 1 };
         q.aggs = way == 4 ? over : way ? some : &count;
         q.naggs = way ? 3 : 1;
         q.nkeys = way != 2;
         q.keys = way == 4 ? &calculated : way == 3 ? &other : &key;
+        if (way == 5) { q.preds = &test; q.npreds = 1; q.joins = &join; q.njoins = 1; q.where = after; q.nwhere = 4; q.aggs = &count; q.naggs = 1; }
         for (int k = 1; k <= (way ? 300 : 200); k++) {
             atomic_store(&until_none, k);
             bool failed = fails(&q, "out of memory"), none = atomic_exchange(&until_none, 0) <= 0;
             CHECK(failed == none, "way %d, call %d without memory: %s", way, k, failed ? "an error without cause" : "no error, or another one");
         }
     }
+    brw_close(g);
+    free(d.col);
     /* The first rows, by numbers and without an order. When a thread has no memory, one thread tries again. Text is not
      * part of this, because the functions that read it end the process without memory. */
     brw_close(f);
@@ -1505,6 +1743,14 @@ static void test_errors(void)
     JOIN_FAILS(1, q.joins = NULL, "without the array");
     JOIN_FAILS(-1, (void)0, "negative");
     JOIN_FAILS(1, joins[0].npreds = 1, "wrong number of conditions");
+    static const int32_t MORE[] = { 1, 1, 0, 9, 2, 2, 0, 1 };
+    JOIN_FAILS(1, joins[0].nmore = 1, "wrong number of pairs");
+    JOIN_FAILS(1, (joins[0].nmore = -1, joins[0].more = MORE), "wrong number of pairs");
+    JOIN_FAILS(1, (joins[0].nmore = 2, joins[0].more = MORE), "column 9");
+    JOIN_FAILS(1, (joins[0].nmore = 1, joins[0].more = MORE + 6), "do not go together");
+    JOIN_FAILS(1, (joins[0].nmore = 1, joins[0].more = MORE, joins[0].kind = BRW_JOIN_NOT_IN), "a NOT_IN on several columns");
+    JOIN_FAILS(1, (joins[0].nmore = 1, joins[0].more = MORE, joins[0].kind = BRW_JOIN_LEFT), "is not below a join of another kind");
+    JOIN_FAILS(2, (joins[0].kind = BRW_JOIN_SEMI, joins[1].table = 1, joins[1].nmore = 1, joins[1].more = MORE), "is not below a join of another kind");
     bad_key = (brw_key){ .table = 1 };
     JOIN_FAILS(1, (joins[0].kind = BRW_JOIN_SEMI, q.keys = &bad_key), "only tells which rows stay");
     JOIN_FAILS(2, (joins[0].kind = BRW_JOIN_ANTI, joins[1].table = 1, bad_key.table = 2, q.keys = &bad_key), "only tells which rows stay");
@@ -1515,7 +1761,7 @@ static void test_errors(void)
     };
     for (size_t i = 0; i < sizeof AGG / sizeof *AGG; i++) FAILS(q.aggs = &AGG[i].a, AGG[i].why);
     static const brw_expr LONELY[] = { { .op = BRW_X_COL }, { .op = BRW_X_ADD } }, TWO[] = { { .op = BRW_X_COL }, { .op = BRW_X_COL, .col = 3 } },
-                          TEXT[] = { { .op = BRW_X_COL, .col = 1 } }, ODD[] = { { .op = 17 } }, FINE[] = { { .op = BRW_X_DEC, .col = 39 } },
+                          TEXT[] = { { .op = BRW_X_COL, .col = 1 } }, ODD[] = { { .op = 20 } }, FINE[] = { { .op = BRW_X_DEC, .col = 39 } },
                           BELOW[] = { { .op = BRW_X_DEC, .col = -1 } };
     static const struct { const brw_expr *e; int n; const char *why; } EXPR[] = {
         { LONELY, 2, "too few operands" }, { TWO, 2, "leaves 2 values" }, { TEXT, 1, "not a number" }, { ODD, 1, "unknown operation" }, { ODD, 0, "without steps" },
@@ -1543,9 +1789,27 @@ static void test_errors(void)
         { { C(0), { .op = BRW_X_TYPE, .type = "i" } }, 2, "does not fit into the type 'i'" }, { { C(0), { .op = BRW_X_TYPE, .type = "tsu:" } }, 2, "does not fit into the type 'tsu:'" },
         { { { .op = BRW_X_STR, .str = { NULL, 4 } } }, 1, "without bytes" }, { { { .op = BRW_X_STR, .str = { WORD, UINT32_MAX } } }, 1, "4 GB" },
         { { { .op = BRW_X_STR, .str = { WORD, 4 } }, C(0), { .op = BRW_X_ADD } }, 3, "not a number" }, { { C(0), { .op = -1 } }, 2, "unknown operation" },
-        { { C(0), C(0), { .op = BRW_X_ADD } }, 3, "needs more than int64" },
+        { { C(0), C(0), { .op = BRW_X_ADD } }, 3, "needs more than int64" }, { { C(0), C(0), { .op = BRW_X_CMP, .col = 6 } }, 3, "unknown" }, { { C(0), { .op = BRW_X_CMP } }, 2, "too few operands" },
+        { { C(0), C(1), { .op = BRW_X_CMP } }, 3, "between a string and a number" }, { { C(0), C(2), { .op = BRW_X_CMP } }, 3, "a comparison between a value of type 'l' and one of type 'tdD'" },
+        { { C(0), C(1), { .op = BRW_X_AND } }, 3, "" },
+    };
+    static const struct { brw_expr e[4]; int n; const char *why, *after; } TESTS[] = {      /* the error of a condition on one table, and of one after the joins */
+        { { C(0), C(0), { .op = BRW_X_CMP }, { .op = BRW_X_TYPE, .type = "l" } }, 4, "does not end with a comparison", "does not end with a comparison" },
+        { { { .op = BRW_X_CMP } }, 1, "too few operands", "too few operands" }, { { C(0), { .op = BRW_X_CMP } }, 2, "too few operands", "too few operands" }, { { { .op = BRW_X_AND } }, 1, "does not end with", "too few operands" },
+        { { C(0), C(0), C(0), { .op = BRW_X_CMP } }, 4, "leaves 2 values", "leaves 2 values" }, { { C(0), C(9), { .op = BRW_X_CMP } }, 3, "column 9", "column 9" },
+        { { C(0), { .op = BRW_X_COL, .table = 1 }, { .op = BRW_X_CMP } }, 3, "on one table that reads a column of table 1", "a column of table 1" },
+        { { C(0), C(1), { .op = BRW_X_CMP, .col = BRW_OP_EQ } }, 3, "a condition: a comparison between a string and a number", "where: a comparison between a string and a number" },
+        { { C(0), C(0), { .op = BRW_X_IF } }, 3, "does not end with a comparison", "not 1 and 0" }, { { C(1), C(1), { .op = BRW_X_IF } }, 3, "does not end with a comparison", "not 1 and 0" },
+        { { C(0) }, 0, "without the steps", NULL }, { { C(0) }, -1, "without the steps", "negative" },
     };
 #undef C
+    agg = (brw_agg){ .kind = BRW_AGG_COUNT_STAR, .col = -1 };
+    for (size_t i = 0; i < sizeof TESTS / sizeof *TESTS; i++) {
+        const brw_pred test = { .op = BRW_OP_TRUE, .expr = TESTS[i].e, .nexpr = TESTS[i].n };
+        FAILS((q.preds = &test, q.npreds = 1), TESTS[i].why);
+        if (TESTS[i].after) FAILS((q.where = TESTS[i].e, q.nwhere = TESTS[i].n), TESTS[i].after);
+    }
+    FAILS(q.nwhere = 3, "without the array");
     for (size_t i = 0; i < sizeof CALC / sizeof *CALC; i++) {
         agg = (brw_agg){ .kind = BRW_AGG_MAX, .col = -1, .expr = CALC[i].e, .nexpr = CALC[i].n };
         FAILS((void)0, CALC[i].why);
@@ -1967,6 +2231,7 @@ int main(int argc, char **argv)
     unlink(DIM);
     unlink(DIM2);
     if (argc == 1) CHECK(exact_exprs > 200 && float_exprs > 100 && text_exprs > 50 && time_exprs > 50, "too few expressions: %zu exact, %zu with floats, %zu of text, %zu of times", exact_exprs, float_exprs, text_exprs, time_exprs);
+    if (argc == 1) CHECK(tests_made > 200 && wheres_made > 50 && done > 10 * (refused + open_ones), "%zu comparisons, %zu conditions after joins, %zu results, %zu joins refused, %zu numbers that did not fit", tests_made, wheres_made, done, refused, open_ones);
     if (argc == 1) CHECK(zstd_chunks > 5, "only %zu ZSTD chunks in the random tables", zstd_chunks);
     printf("%d failures\n", failures);
     return failures != 0;

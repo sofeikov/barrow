@@ -895,6 +895,10 @@ static int compile_str(brw_cpred *p, const brw_pred *in, brw_arena *a)
 
 int brw_pred_compile(const brw_file *f, const brw_pred *in, brw_fpred *out, brw_arena *a)
 {
+    if (in->op == BRW_OP_TRUE) {
+        *out = (brw_fpred){ .col = -1, .op = in->op, .calc = brw_ctest_compile(f, in->expr, in->nexpr, a) };
+        return out->calc ? 0 : -1;
+    }
     if (in->col < 0 || (uint32_t)in->col >= f->ncols)
         return brw_fail("a predicate on column %d; the file has %u columns", in->col, f->ncols);
     const brw_col *c = brw_file_col(f, (uint32_t)in->col);
@@ -1022,6 +1026,7 @@ static int zone_str(const brw_cpred *p, uint64_t mn, uint64_t mx)
 
 int brw_zone_test(const brw_file *f, uint32_t rg, const brw_fpred *fp)
 {
+    if (fp->calc) return 1;
     const brw_zone *z = brw_file_zone(f, rg, (uint32_t)fp->col);
     const brw_cpred *p = &fp->p;
     uint32_t n = brw_rg_rows(f, rg);

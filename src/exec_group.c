@@ -673,7 +673,7 @@ static int find_segments(x_worker *w, runs *r)
     const x_query *x = w->x;
     size_t limit = brw_min(w->left, w->rows) / 2, total = 0, count;
     w->segs = 0;
-    if (x->nwalks > 0 || w->is_full || (x->q->flags & BRW_Q_NO_DICT_GROUP)) return 0;
+    if (brw_x_is_staged(x) || w->is_full || (x->q->flags & BRW_Q_NO_DICT_GROUP)) return 0;
     if (!w->rank_at && segments_init(w)) return -1;
     for (int k = 0; k < x->nkeys; k++) {
         if (!runs_of(w, k, limit, &r[k], &count)) return 0;
@@ -792,11 +792,13 @@ static int begin_groups(x_worker *w)
 static int group_rows(x_worker *w)
 {
     x_vec v, part;
-    bool join = w->x->nwalks > 0;
+    bool join = brw_x_is_staged(w->x);
+    int more;
     while (brw_x_next(w, &v)) {
         if (!join) { if (group_vector(w, &v)) return -1; continue; }
         brw_x_join_start(w, &v);
-        while (brw_x_join_next(w, &part)) if (group_vector(w, &part)) return -1;
+        while ((more = brw_x_join_next(w, &part)) > 0) if (group_vector(w, &part)) return -1;
+        if (more < 0) return -1;
     }
     return 0;
 }

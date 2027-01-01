@@ -203,7 +203,8 @@ enum {
     /* These join conditions, and use only `op` and `nvals`. */
     BRW_OP_AND = 13,         /* the `nvals` conditions before it all hold */
     BRW_OP_OR = 14,          /* one or more of them hold */
-    BRW_OP_NOT = 15          /* the one before it does not hold; `nvals` is 1 */
+    BRW_OP_NOT = 15,         /* the one before it does not hold; `nvals` is 1 */
+    BRW_OP_TRUE = 16         /* a comparison of values that are calculated for each row: see `expr` */
 };
 
 typedef struct {
@@ -223,15 +224,21 @@ typedef struct {
  * NE, and so it satisfies the opposite of all others: "not (x > 5)" is true for a NaN.
  *
  * The constants are in the array of the column's class: i64 for integers, bool, date and time (uint64 as
- * its bit pattern) and decimals (times 10^scale), f64 for float and double, str for strings. */
+ * its bit pattern) and decimals (times 10^scale), f64 for float and double, str for strings.
+ *
+ * TRUE compares two columns, or values that are calculated from columns of this table. It uses only `expr`, an expression whose
+ * last step is a BRW_X_CMP. Example: shipped > promised + 7 is COL shipped, TYPE l, COL promised, TYPE l, DEC 7, ADD, CMP GT. No
+ * step of it may name another table, or be AND or OR. When one of the two values is null, neither the condition nor its opposite
+ * holds. */
 typedef struct {
     int32_t col;
     int32_t op;
     int32_t nvals;
-    int32_t pad;
+    int32_t nexpr;
     const int64_t *i64;
     const double *f64;
     const brw_bytes *str;
+    const struct brw_expr *expr;
 } brw_pred;
 
 /* ---- results as Arrow data ---- */
@@ -308,20 +315,29 @@ enum {
     BRW_X_BYTES = 12, BRW_X_CHARS = 13,         /* the length of the string before it, in bytes or code points */
     /* Of the two values before it, the first where the conditions hold, or else the second. With col = 1 it is the other way round.
      * So a long CASE needs no more than two values at once: the last value, the one before it, IF, the one before that, IF.
-     * When one of the two values is an IF again, that one goes first, for the same reason. */
+     * When one of the two values is an IF again, that one goes first, for the same reason.
+     * The conditions are tested for all rows that satisfy those on their own table. So a number in them that does not fit is an error
+     * also when a join or `where` leaves the row out. */
     BRW_X_IF = 14,
     BRW_X_STR = 15,       /* the string constant `str` */
     /* The value before it as one of the type `type`, an Arrow format string. An integer can become any type that
      * is stored as one, but not a uint64. It is an error when it does not fit. A date or a time becomes the
      * integer that is stored, or the other way around. INT64_MAX and -INT64_MAX, or the same of int32 for a
      * date, are "infinity" to some databases, and an error here. "g" makes a number a float64. */
-    BRW_X_TYPE = 16
+    BRW_X_TYPE = 16,
+    /* Compare the two values before it, in the way that `col` names: BRW_OP_GT to BRW_OP_NE. The result is 1 or 0. Both are numbers,
+     * strings, or values of the same type. Floats compare as IEEE 754 does, or if `i64` is 1, as in most databases: NaN is larger than all
+     * other numbers and equal to itself. */
+    BRW_X_CMP = 17,
+    /* Whether both of the two values before it are other than 0, or one or more of them. A null counts as 0 here, so that the result
+     * is never null. */
+    BRW_X_AND = 18, BRW_X_OR = 19
 };
-typedef struct {
+typedef struct brw_expr {
     int32_t op;
-    int32_t col;              /* of COL; the scale of DEC, 0 to 38; how IDIV and MOD round; which value IF takes */
+    int32_t col;              /* of COL; the scale of DEC, 0 to 38; how IDIV and MOD round; which value IF takes; how CMP compares */
     double value;             /* of CONST */
-    int64_t i64;              /* of DEC, IDIV and MOD */
+    int64_t i64;              /* of DEC, IDIV and MOD; 1 for a CMP where NaN is the largest number */
     brw_bytes str;            /* of STR */
     const char *type;         /* of TYPE */
     const brw_pred *preds;    /* of IF: as in brw_query, on columns of one table */
@@ -350,6 +366,10 @@ typedef struct {
  * Two rows match when `col` of that table equals `key` of this one. These are integers, booleans, decimals of the same scale, times
  * of the same kind and unit, both with a time zone or both without, or strings. A null matches nothing.
  *
+ * With `nmore`, more pairs of columns must be equal: more[2 * i] is a column of that table, and more[2 * i + 1] one of this table. Then
+ * an INNER join takes the same columns as above. The other kinds take no strings there, and the numbers must be near enough to
+ * each other to be packed into 62 bits together. NOT_IN takes only one pair.
+ *
  * A table that is joined to a joined one is merged into it. The query fails when this repeats its rows so often
  * that they would need more than 256 MB.
  *
@@ -371,7 +391,8 @@ typedef struct {
     int32_t table;            /* 0 for the fact table, or i for joins[i - 1], which must come before this one */
     int32_t col;              /* a column of that table */
     int32_t key;              /* a column of `file` */
-    int32_t pad;
+    int32_t nmore;
+    const int32_t *more;
 } brw_join;
 
 /* Switches that turn off one idea each, to measure what it is worth. */
@@ -380,10 +401,15 @@ typedef struct {
 #define BRW_Q_NO_LATE 4       /* decode every needed column for all rows before filtering */
 #define BRW_Q_NO_DICT_GROUP 8 /* hash decoded values instead of using dictionary codes as groups */
 
-/* SELECT keys, aggs FROM file [JOIN ...] WHERE preds GROUP BY keys ORDER BY order LIMIT limit.
+/* SELECT keys, aggs FROM file [JOIN ...] WHERE preds AND where GROUP BY keys ORDER BY order LIMIT limit.
  *
  * The rows of `file` are read one after the other, and what is needed of the joined tables stays in memory. So `file` is best the
- * largest one. */
+ * largest one.
+ *
+ * `where` is for conditions that need several tables: an expression whose last step is a CMP, an AND, an OR, or an IF between integers. It
+ * is tested for the rows that the joins leave, and those stay for which it is neither 0 nor null. Example: (a.x = 1 and b.y = 2) or a.z < b.w is IF with the conditions a.x = 1
+ * between DEC 1 and DEC 0, the same with b.y = 2, AND, COL a.z, COL b.w, CMP LT, OR. What needs only one table is better in `preds`, or
+ * in those of its join: there it leaves out rows before they are read. */
 typedef struct {
     brw_file *file;
     const brw_pred *preds;
@@ -399,6 +425,8 @@ typedef struct {
     int32_t njoins;
     int32_t nthreads;     /* 0 = all cores */
     uint32_t flags;       /* BRW_Q_* */
+    int32_t nwhere;
+    const brw_expr *where;
 } brw_query;
 
 /* What a query touched. */

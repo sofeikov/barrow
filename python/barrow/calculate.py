@@ -1,4 +1,4 @@
-"""From an expression to the steps of the library, which depend on the types of the columns.
+"""From expressions and conditions to the steps of the library, which depend on the types of the columns.
 
 The library divides integers and knows months. All parts of a date come from that: the hour of a
 timestamp in microseconds is its int64 // 3_600_000_000 % 24.
@@ -11,14 +11,17 @@ from fractions import Fraction
 import pyarrow as pa
 
 from . import _lib
-from ._lib import Bytes
+from ._lib import Bytes, Pred
 from ._lib import Expr as Step
-from .convert import DAY, Nanoseconds, Type, around, as_decimal, as_double, make_preds, parse_type, type_of
+from .convert import DAY, Nanoseconds, Type, around, as_decimal, as_double, make_pred, parse_type, type_of
+from .expr import Compared, Expr, columns_of
 
 _LEAVES = {_lib.X_COL, _lib.X_CONST, _lib.X_NULL}
 _ARITHMETIC = {_lib.X_ADD, _lib.X_SUB, _lib.X_MUL, _lib.X_DIV}
+_TAKE_TWO = {*_ARITHMETIC, _lib.X_IF, _lib.X_CMP}
 _NUMBERS = ("int", "decimal", "float")          # each one can hold what stands before it
 _TIMES = ("date", "timestamp", "time")
+_CLOCKS = (*_TIMES, "duration")
 _HOUR, _MINUTE, _SECOND = 3600 * 10**9, 60 * 10**9, 10**9
 _CLOCK = {"hour": (_HOUR, 24), "minute": (_MINUTE, 60), "second": (_SECOND, 60)}
 _MOST_STEPS = 100_000
@@ -62,6 +65,30 @@ class _Node:
         return self.x if op == "cast" else types[0] if op == "trunc" else _INT
 
 
+def make_preds(where, find: Callable[..., tuple[int, Type]]) -> tuple:
+    """A condition on one table, or None, as the library takes it: an array and its length. `find` gives first the number and the type of
+    a column."""
+    if where is None:
+        return None, 0
+
+    def here(name): return *find(name)[:2], 0
+
+    preds = []
+    for name, op, x in where.steps:
+        if name is None:
+            preds.append(Pred(-1, op, x))
+        elif isinstance(name, Compared):
+            expr, n = as_array(steps(Expr(name.steps), here))
+            preds.append(Pred(-1, op, 0, n, expr=expr))
+        else:
+            preds.append(make_pred(*here(name)[:2], name, op, x))
+    return (Pred * len(preds))(*preds), len(preds)
+
+
+def as_array(found: list[Step]) -> tuple:
+    return (Step * len(found))(*found), len(found)
+
+
 def _larger(types: list[Type]) -> Type:
     kinds = {t.kind for t in types}
     return _FLOAT if "float" in kinds else next(t for t in types if t.kind == "decimal") if "decimal" in kinds else _INT
@@ -77,7 +104,7 @@ def steps(expr, find: Callable[..., tuple[int, Type, int]]) -> list[Step]:
     """An expression as the library takes it. `find` gives the number and the type of a column, and the number of its table."""
     nodes, stack = [], []
     for op, x in expr.steps:
-        n = 0 if op in _LEAVES else 2 if op in _ARITHMETIC or op == _lib.X_IF else 1
+        n = 0 if op in _LEAVES else 2 if op in _TAKE_TWO else 1
         args = stack[len(stack) - n:]
         del stack[len(stack) - n:]
         nodes.append(_Node(op, x, args, find))
@@ -87,6 +114,10 @@ def steps(expr, find: Callable[..., tuple[int, Type, int]]) -> list[Step]:
             for a in node.args:
                 a.inexact = node.inexact or node.type.kind == "float"
                 a.wanted = node.wanted or node.type
+        elif node.op == _lib.X_CMP:
+            a, b = node.args
+            a.inexact = b.inexact = "float" in (a.type.kind, b.type.kind)
+            a.wanted, b.wanted = b.type, a.type
     out: list[Step] = []
     for node in nodes:
         node.first = node.args[0].first if node.args else len(out)
@@ -106,11 +137,19 @@ def _add(out: list[Step], node: _Node, find) -> None:
         out += _constant(node)
     elif op == _lib.X_IF:
         condition, first = x
-        tables = {find(name)[2] for name, _, _ in condition.steps if name is not None}
+        tables = {find(name)[2] for name in columns_of(condition.steps)}
         if len(tables) > 1:
             raise ValueError("a condition of `when` on columns of several tables: use one `when` in another, with a table for each")
         preds, n = make_preds(condition, find)
         out.append(Step(op, not first, preds=preds, npreds=n, table=max(tables)))
+    elif op == _lib.X_CMP:
+        a, b = node.args
+        t, u = a.type, b.type
+        if t.kind in _CLOCKS and u.kind in _CLOCKS and t.step != u.step and not a.free and not b.free:       # compared in the smaller unit
+            to = min(t, u, key=lambda t: t.step)
+            out[b.first:] = _cast(out[b.first:], b, to)
+            out[a.first:b.first] = _cast(out[a.first:b.first], a, to)
+        out.append(Step(op, x[0], 0, x[1]))
     elif op in (_lib.X_IDIV, _lib.X_MOD):
         divisor, to_zero = x
         out.append(Step(op, to_zero, 0, divisor))

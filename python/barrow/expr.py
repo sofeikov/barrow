@@ -109,11 +109,21 @@ class Expr:
             raise TypeError(f"cast takes a type of pyarrow or its name, such as 'int32', not {type!r}")
         return self._then("cast", type_of(to))
 
-    def _refuse(self, other):
-        raise TypeError("a condition compares a column with constants, not an expression")
-
-    __lt__ = __le__ = __gt__ = __ge__ = __eq__ = __ne__ = _refuse
+    def __gt__(self, other): return compared(_lib.OP_GT, self, other)
+    def __ge__(self, other): return compared(_lib.OP_GE, self, other)
+    def __lt__(self, other): return compared(_lib.OP_LT, self, other)
+    def __le__(self, other): return compared(_lib.OP_LE, self, other)
+    def __eq__(self, other): return compared(_lib.OP_EQ, self, other)
+    def __ne__(self, other): return compared(_lib.OP_NE, self, other)
     __hash__ = None
+
+    def between(self, low, high) -> "Condition":
+        """low <= x <= high"""
+        return (self >= low) & (self <= high)
+
+    def isin(self, values) -> "Condition":
+        """Whether x is one of them."""
+        return any_of([self == x for x in _some(values)])
 
 
 def _divisor(n) -> int:
@@ -137,15 +147,54 @@ def _binary(op: int, a, b) -> Expr:
     return Expr((*steps, (op, None)))
 
 
+class Compared(NamedTuple):
+    """The comparison of two calculated values, which stands in a test where others have their column."""
+    steps: tuple                            # of an expression that gives 1 or 0
+
+    def __str__(self): return "a calculated value"
+
+
+def compared(op: int, a: Expr, b, nan_is_largest: bool = False) -> "Condition":
+    if b is None:
+        raise TypeError("nothing equals None")
+    return Condition(((Compared((*_steps(a), *_steps(_choice(b)), (_lib.X_CMP, (op, nan_is_largest)))), _lib.OP_TRUE, ()),))
+
+
+def _some(values) -> list:
+    if isinstance(values, (str, bytes)):
+        raise TypeError(f"isin takes a list of values, not {values!r}")
+    if not (values := list(values)):
+        raise ValueError("isin of a calculated value takes one value or more")
+    return values
+
+
+def columns_of(steps) -> set:
+    """The names of all columns that the steps of an expression or of a condition read."""
+    found = set()
+    for step in steps:
+        if len(step) == 2:                  # of an expression
+            op, x = step
+            if op == _lib.X_COL:
+                found.add(x)
+            elif op == _lib.X_IF:
+                found |= columns_of(x[0].steps)
+        elif isinstance(step[0], Compared):
+            found |= columns_of(step[0].steps)
+        elif step[0] is not None:
+            found.add(step[0])
+    return found
+
+
 class Condition:
-    """What must hold for a row: a test of one column, or conditions joined with & (and), | (or) and ~ (not).
+    """What must hold for a row: a test of a column, a comparison of two values, or conditions joined with & (and), | (or) and ~ (not).
 
     As in SQL, a null satisfies neither a test nor its opposite. Only is_null() and not_null() say something about it."""
 
     __slots__ = ("steps",)
 
     def __init__(self, steps: tuple):
-        # In postfix order. A test is (column, operation, constants), and what joins the `n` conditions before it (None, operation, n).
+        # In postfix order. A test is (column, operation, constants), a comparison of calculated values (Compared, OP_TRUE, ()),
+        # and what joins the `n` conditions before it (None, operation, n).
         self.steps = steps
 
     def __and__(self, other): return all_of([self, other]) if isinstance(other, Condition) else NotImplemented
@@ -272,7 +321,7 @@ def as_value(condition: Condition) -> Expr:
 
 
 class _Named(Expr):
-    """A column by its name. It can be compared with constants."""
+    """A column by its name. Only a column has all of the tests below. They compare it with constants in the form in which it is stored."""
 
     __slots__ = ()
 
@@ -284,27 +333,33 @@ class _Named(Expr):
     def _test(self, op: int, *constants) -> Condition:
         for c in constants:
             if isinstance(c, Expr):
-                raise TypeError(f"column '{self.name}' can be compared with constants only")
+                raise TypeError(f"column '{self.name}': this test takes constants, not {c!r}")
             if c is None:
                 raise TypeError(f"column '{self.name}': nothing equals None; use .is_null() or .not_null()")
         return Condition(((self._place, op, constants),))
 
-    def __gt__(self, value): return self._test(_lib.OP_GT, value)
-    def __ge__(self, value): return self._test(_lib.OP_GE, value)
-    def __lt__(self, value): return self._test(_lib.OP_LT, value)
-    def __le__(self, value): return self._test(_lib.OP_LE, value)
-    def __eq__(self, value): return self._test(_lib.OP_EQ, value)
-    def __ne__(self, value): return self._test(_lib.OP_NE, value)
+    def _compare(self, op: int, value) -> Condition:
+        return compared(op, self, value) if isinstance(value, Expr) else self._test(op, value)
+
+    def __gt__(self, value): return self._compare(_lib.OP_GT, value)
+    def __ge__(self, value): return self._compare(_lib.OP_GE, value)
+    def __lt__(self, value): return self._compare(_lib.OP_LT, value)
+    def __le__(self, value): return self._compare(_lib.OP_LE, value)
+    def __eq__(self, value): return self._compare(_lib.OP_EQ, value)
+    def __ne__(self, value): return self._compare(_lib.OP_NE, value)
     __hash__ = None
 
     def between(self, low, high) -> Condition:
         """low <= x <= high"""
+        if isinstance(low, Expr) or isinstance(high, Expr):
+            return super().between(low, high)
         return self._test(_lib.OP_BETWEEN, low, high)
 
     def isin(self, values) -> Condition:
         if isinstance(values, (str, bytes)):
             raise TypeError(f"column '{self.name}': isin takes a list of values, not {values!r}")
-        return self._test(_lib.OP_IN, *values)
+        values = list(values)
+        return super().isin(values) if any(isinstance(x, Expr) for x in values) else self._test(_lib.OP_IN, *values)
 
     def startswith(self, prefix) -> Condition: return self._test(_lib.OP_PREFIX, prefix)
     def contains(self, part) -> Condition: return self._test(_lib.OP_CONTAINS, part)
@@ -359,8 +414,7 @@ class Joined(NamedTuple):
 
 
 class Dim(_Named):
-    """A column of a joined table, for `group_by`, aggregates, calculated values and the conditions of `when`. In `where` of the Join
-    it is a col."""
+    """A column of a joined table, for everything in a query. In `where` of the Join itself it is a col."""
 
     __slots__ = ("join",)
 
@@ -401,7 +455,8 @@ class Join:
         orders.query(bw.sum("price"), group_by=[nation["name"], customer["city"]], join=customer)
 
     file     an open file, best a small one. Its rows that are needed stay in memory
-    on       rows match where the column on[0] of the other table equals on[1] of `file`. It may be one name that both have
+    on       rows match where the column on[0] of the other table equals on[1] of `file`. It may be one name that both have.
+             For several columns that must all be equal, a list of such names and pairs: ["day", ("part", "id")]
     where    a condition on `file`
     how      "inner": rows without a match go. "left": they stay, and the columns of this table are null for them.
              "semi": rows with a match stay, each of them once, and "anti": those without one. "not in" is "anti" as SQL
@@ -411,11 +466,12 @@ class Join:
              When several matches for each row make `file` longer, its rows may need 256 MB. If they need more, query `file` and join the
              others to it
 
-    The two columns of `on` are integers, decimals with the same digits behind the point, dates, times, booleans or text.
+    The two columns of `on` are integers, decimals with the same digits behind the point, dates, times, booleans or text. With several
+    pairs, text and numbers that are very far apart are possible only for "inner", and "not in" takes one pair.
 
-    join["name"] is a column of `file` for `group_by`, aggregates, calculated values and the conditions of `when`."""
+    join["name"] is a column of `file` for everything in the query: `where`, `group_by`, aggregates and calculated values."""
     file: Any
-    on: str | tuple[str, str]
+    on: str | tuple[str, str] | list[str | tuple[str, str]]
     where: Condition | None = None
     how: str = "inner"
     join: Any = None
@@ -423,8 +479,13 @@ class Join:
     def __post_init__(self):
         if self.how not in HOW:
             raise ValueError(f"how is {self.how!r}; it can be {', '.join(HOW)}")
-        if not isinstance(self.on, str) and not (isinstance(self.on, (tuple, list)) and len(self.on) == 2 and all(isinstance(x, str) for x in self.on)):
-            raise TypeError(f"on is {self.on!r}; it takes the name of a column that both tables have, or two names: of the other table and of `file`")
+        if not self.pairs or not all(isinstance(p, (tuple, list)) and len(p) == 2 and all(isinstance(name, str) for name in p) for p in self.pairs):
+            raise TypeError(f"on is {self.on!r}; it takes the name of a column that both tables have, or a tuple of two names: of the other table and of `file`, or a list of these")
+
+    @property
+    def pairs(self) -> list[tuple[str, str]]:
+        """The columns that must be equal: of the other table, and of this one."""
+        return [(x, x) if isinstance(x, str) else x for x in (self.on if isinstance(self.on, list) else [self.on])]
 
     def __getitem__(self, name: str) -> Dim:
         return Dim(name, self)

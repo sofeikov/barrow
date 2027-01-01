@@ -1249,7 +1249,11 @@ static void test_compile(void)
     REFUSED("'i'", .col = 0, .op = BRW_OP_EQ, .nvals = 0, .i64 = i);
     REFUSED("'i'", .col = 0, .op = BRW_OP_BETWEEN, .nvals = 1, .i64 = i);
     REFUSED("'i'", .col = 0, .op = BRW_OP_IN, .nvals = -1, .i64 = i);
-    REFUSED("unknown", .col = 0, .op = 16, .nvals = 1, .i64 = i);
+    REFUSED("unknown", .col = 0, .op = 17, .nvals = 1, .i64 = i);
+    REFUSED("without the steps", .col = 0, .op = BRW_OP_TRUE, .nvals = 1, .i64 = i);
+    const brw_expr less[] = { { .op = BRW_X_COL }, { .op = BRW_X_COL, .col = 2 }, { .op = BRW_X_CMP, .col = BRW_OP_LT } };
+    CHECK(GOOD(.op = BRW_OP_TRUE, .expr = less, .nexpr = 3) && fp.calc, "a comparison of two columns");
+    REFUSED("does not end with a comparison", .op = BRW_OP_TRUE, .expr = less, .nexpr = 2);
     REFUSED("bytes", .col = 4, .op = BRW_OP_EQ, .nvals = 1, .str = &broken);
     brw_arena_free(&a);
     brw_close(f);

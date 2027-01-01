@@ -86,8 +86,8 @@ const brw_col *brw_x_decimal(x_query *x, int scale)
 static int check_shape(const brw_query *q)
 {
     if (!q->file) return brw_fail("a query without a file");
-    if (q->npreds < 0 || q->nkeys < 0 || q->naggs < 0 || q->njoins < 0 || q->norder < 0) return brw_fail("a query with a negative count");
-    if ((q->npreds && !q->preds) || (q->nkeys && !q->keys) || (q->naggs && !q->aggs) || (q->njoins && !q->joins) || (q->norder && !q->order))
+    if (q->npreds < 0 || q->nkeys < 0 || q->naggs < 0 || q->njoins < 0 || q->norder < 0 || q->nwhere < 0) return brw_fail("a query with a negative count");
+    if ((q->npreds && !q->preds) || (q->nkeys && !q->keys) || (q->naggs && !q->aggs) || (q->njoins && !q->joins) || (q->norder && !q->order) || (q->nwhere && !q->where))
         return brw_fail("a query with a count, but without the array for it");
     if (q->nkeys + q->naggs == 0) return brw_fail("a query without output: it has no keys and no aggregates");
     for (int i = 0; i < q->norder; i++) {
@@ -104,7 +104,11 @@ static int check_shape(const brw_query *q)
         if (j->kind < BRW_JOIN_INNER || j->kind > BRW_JOIN_NOT_IN) return brw_fail("join %d: unknown kind %d", i, j->kind);
         if (j->table < 0 || j->table > i) return brw_fail("join %d is joined to table %d, which must be 0 or one of the joins before it, counted from 1", i, j->table);
         if (j->npreds < 0 || (j->npreds && !j->preds)) return brw_fail("join %d: a wrong number of conditions", i);
-        if (check_column(j->table ? q->joins[j->table - 1].file : q->file, j->col, "a join on") || check_column(j->file, j->key, "a join on")) return -1;
+        if (j->nmore < 0 || (j->nmore && !j->more)) return brw_fail("join %d: a wrong number of pairs of columns", i);
+        for (int k = -1; k < j->nmore; k++) {
+            int32_t col = k < 0 ? j->col : j->more[2 * k], key = k < 0 ? j->key : j->more[2 * k + 1];
+            if (check_column(j->table ? q->joins[j->table - 1].file : q->file, col, "a join on") || check_column(j->file, key, "a join on")) return -1;
+        }
     }
     return 0;
 }
@@ -144,6 +148,7 @@ static int add_conditions_on(x_query *x, int32_t table, const brw_pred *in, int 
     x_joined *c = &x->joined[x->njoined];
     *c = (x_joined){ .table = table - 1, .col = NONE, .type = brw_x_type(x, "b"), .in = in, .nin = n };
     if (!c->type || brw_filter_compile(&c->cond, x->q->joins[table - 1].file, in, n, &x->arena)) return -1;
+    if (brw_filter_nulls(&c->cond) < 0) return brw_fail("conditions on table %d: an IF in a comparison is not possible on a joined table", table);
     x->njoined += brw_x_find_conditions(x, table, in, n) < 0;
     return 0;
 }
@@ -157,14 +162,70 @@ static int add_joined_of(x_query *x, const brw_expr *e, int n)
     return 0;
 }
 
+/* The part of an expression that ends at step `last` begins there. Its steps were not checked yet: -1 when they are wrong. */
+static int first_step(const brw_expr *e, int last)
+{
+    int open = 1, i = last + 1;             /* values that are still to come */
+    while (open > 0 && --i >= 0) {
+        int op = e[i].op;
+        bool two = (op >= BRW_X_ADD && op <= BRW_X_DIV) || op == BRW_X_IF || op >= BRW_X_CMP, none = op <= BRW_X_CONST || op == BRW_X_DEC || op == BRW_X_NULL || op == BRW_X_STR;
+        open += two ? 1 : none ? -1 : 0;
+    }
+    return i;
+}
+
+/* The parts of an AND are tested one after the other: each leaves fewer rows for the next. */
+static int split_where(x_query *x, const brw_expr *e, int n)
+{
+    while (e[n - 1].op == BRW_X_AND) {
+        int b = first_step(e, n - 2);
+        if (b <= 0) return brw_fail("where: an expression with too few operands");
+        x->where[x->nchecks].expr = e + b;
+        x->where[x->nchecks++].n = n - 1 - b;
+        n = b;
+        if (first_step(e, n - 1) != 0) return brw_fail("where: an expression that leaves more than one value");
+    }
+    x->where[x->nchecks].expr = e;
+    x->where[x->nchecks++].n = n;
+    return 0;
+}
+
+/* What is left to test after the joins. */
+static int add_checks(x_query *x)
+{
+    x->check = brw_alloc(&x->arena, (size_t)x->nchecks * sizeof *x->check);
+    if (!x->check) return -1;
+    for (int i = 0; i < x->nchecks; i++) {
+        int op = x->where[i].expr[x->where[i].n - 1].op;
+        x_value v;
+        if (op != BRW_X_CMP && op != BRW_X_AND && op != BRW_X_OR && op != BRW_X_IF) return brw_fail("where: an expression that does not end with a comparison, an AND, an OR or an IF");
+        if (brw_x_calc(x, x->where[i].expr, x->where[i].n, "where", &v)) return -1;
+        const x_calc *c = x->col[v.col].calc;
+        if (!c || x->col[v.col].type->cls != BRW_CLS_I64 || c->min < 0 || c->max > 1) return brw_fail("where: an IF between values that are not 1 and 0");
+        x->check[i] = v.col;
+        brw_x_use_values(x, v.col);
+    }
+    return 0;
+}
+
 /* The tables that are joined are read before keys and aggregates are planned, so this tells which of their columns these need. */
 static int add_joins(x_query *x, size_t most)
 {
     const brw_query *q = x->q;
+    size_t checks = (size_t)q->nwhere;
     x->ndims = q->njoins;
+    for (int i = 0; i < x->ndims; i++) checks += (size_t)q->joins[i].nmore;
     x->dim = brw_alloc(&x->arena, (size_t)x->ndims * sizeof *x->dim);
     x->joined = brw_alloc(&x->arena, most * sizeof *x->joined);
-    if (!x->dim || !x->joined) return -1;
+    x->where = brw_alloc(&x->arena, checks * sizeof *x->where);
+    if (!x->dim || !x->joined || !x->where) return -1;
+    for (int i = 0; i < x->ndims; i++) {
+        x->dim[i].join = &q->joins[i];
+        x->dim[i].up = q->joins[i].table - 1;
+        if (brw_x_join_plan(x, i)) return -1;
+    }
+    if (q->nwhere && split_where(x, q->where, q->nwhere)) return -1;
+    for (int i = 0; i < x->nchecks; i++) if (add_joined_of(x, x->where[i].expr, x->where[i].n)) return -1;
     for (int i = 0; i < q->nkeys; i++) {
         const brw_key *k = &q->keys[i];
         if (k->expr ? add_joined_of(x, k->expr, k->nexpr) : add_joined(x, k->table, k->col, "a key on")) return -1;
@@ -173,14 +234,6 @@ static int add_joins(x_query *x, size_t most)
         const brw_agg *a = &q->aggs[i];
         if (a->kind == BRW_AGG_COUNT_STAR) continue;
         if (a->expr ? add_joined_of(x, a->expr, a->nexpr) : add_joined(x, a->table, a->col, "an aggregate on")) return -1;
-    }
-    for (int i = 0; i < x->ndims; i++) {
-        x_dim *d = &x->dim[i];
-        d->join = &q->joins[i];
-        d->up = d->join->table - 1;
-        if (d->up >= 0) continue;
-        if ((d->col = brw_x_use_column(x, 0, d->join->col, "a join on")) < 0) return -1;
-        x->col[d->col].codes = true;
     }
     return x->ndims ? brw_x_join_load(x) : 0;
 }
@@ -204,9 +257,9 @@ static int add_preds(x_query *x)
 {
     const brw_query *q = x->q;
     if (brw_filter_compile(&x->filter, x->f, q->preds, q->npreds, &x->arena) || choose_rgs(x)) return -1;
-    x->test_col = brw_alloc(&x->arena, (size_t)x->filter.ntests * sizeof *x->test_col);
+    x->test_col = brw_alloc(&x->arena, (size_t)x->filter.ncols * sizeof *x->test_col);
     if (!x->test_col) return -1;
-    for (int i = 0; i < x->filter.ntests; i++) if ((x->test_col[i] = brw_x_use_column(x, 0, x->filter.test[i].col, "a predicate on")) < 0) return -1;
+    for (int i = 0; i < x->filter.ncols; i++) if ((x->test_col[i] = brw_x_use_column(x, 0, (int32_t)x->filter.col[i], "a predicate on")) < 0) return -1;
     return 0;
 }
 
@@ -415,12 +468,23 @@ static int add_keys(x_query *x)
     return 0;
 }
 
-/* Make room for the columns that n steps read, and for one that they become. */
-static void count_steps(const brw_expr *e, int n, size_t *cols, int *conds)
+/* The columns that conditions read, at most. */
+static size_t count_preds(const brw_pred *p, int n)
+{
+    size_t cols = 0;
+    int conds = 0;                  /* they are tested elsewhere */
+    for (int i = 0; p && i < n; i++) {
+        cols++;
+        if (p[i].op == BRW_OP_TRUE) brw_x_count_steps(p[i].expr, p[i].nexpr, &cols, &conds);
+    }
+    return cols;
+}
+
+void brw_x_count_steps(const brw_expr *e, int n, size_t *cols, int *conds)
 {
     for (int i = 0; e && i < n; i++) {
         bool choice = e[i].op == BRW_X_IF;
-        *cols += 1 + (choice && e[i].npreds > 0 ? (size_t)e[i].npreds : 0);
+        *cols += 1 + (choice ? count_preds(e[i].preds, e[i].npreds) : 0);
         *conds += choice;
     }
 }
@@ -428,16 +492,18 @@ static void count_steps(const brw_expr *e, int n, size_t *cols, int *conds)
 static int compile(x_query *x)
 {
     const brw_query *q = x->q;
-    size_t most = (size_t)q->npreds + (size_t)q->nkeys + (size_t)q->naggs + (size_t)q->njoins + 1;
+    size_t most = count_preds(q->preds, q->npreds) + (size_t)q->nkeys + (size_t)q->naggs + 1;
     x->nkeys = q->nkeys;
     int conds = 0;
-    for (int i = 0; i < q->naggs; i++) count_steps(q->aggs[i].expr, q->aggs[i].nexpr, &most, &conds);
-    for (int i = 0; i < q->nkeys; i++) count_steps(q->keys[i].expr, q->keys[i].nexpr, &most, &conds);
+    for (int i = 0; i < q->naggs; i++) brw_x_count_steps(q->aggs[i].expr, q->aggs[i].nexpr, &most, &conds);
+    for (int i = 0; i < q->nkeys; i++) brw_x_count_steps(q->keys[i].expr, q->keys[i].nexpr, &most, &conds);
+    brw_x_count_steps(q->where, q->nwhere, &most, &conds);
+    for (int i = 0; i < q->njoins; i++) most += 1 + 4 * (size_t)q->joins[i].nmore;
     x->col = brw_alloc(&x->arena, most * sizeof *x->col);
     x->cond = brw_alloc(&x->arena, (size_t)conds * sizeof *x->cond);
     x->key = brw_alloc(&x->arena, ((size_t)q->nkeys + (size_t)q->naggs) * sizeof *x->key);
     if (!x->col || !x->cond || !x->key) return -1;
-    return add_preds(x) || add_joins(x, most) || add_aggs(x) || add_keys(x) ? -1 : 0;
+    return add_preds(x) || add_joins(x, most) || add_checks(x) || add_aggs(x) || add_keys(x) ? -1 : 0;
 }
 
 /* ---- values of the result ---- */

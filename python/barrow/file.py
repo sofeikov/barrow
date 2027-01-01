@@ -15,9 +15,10 @@ import pyarrow as pa
 
 from . import _lib
 from ._lib import ArrowArray, ArrowArrayStream, ArrowSchema, BarrowError, lib
-from .calculate import steps
-from .convert import Type, make_preds, parse_type
-from .expr import HOW, Agg, Column, Condition, Expr, Join, Joined, Order, _Named, as_value
+from .calculate import as_array, make_preds, steps
+from .convert import Type, parse_type
+from .expr import HOW, Agg, Column, Condition, Expr, Join, Joined, Order, _Named, as_value, columns_of
+from .where import split, steps_of
 
 _STRINGS = {"view": _lib.STR_VIEW, "utf8": _lib.STR_UTF8, "dict": _lib.STR_DICT, "auto": _lib.STR_AUTO}
 
@@ -185,9 +186,7 @@ class File:
         q = _lib.Query(file=self._handle(), nthreads=threads, limit=-1 if limit is None else _limit(limit))
         q.flags = (not zonemap) * _lib.Q_NO_ZONEMAP | (not pushdown) * _lib.Q_NO_PUSHDOWN \
             | (not late) * _lib.Q_NO_LATE | (not dict_group) * _lib.Q_NO_DICT_GROUP
-        q.preds, q.npreds = self._preds(where)
         joins = _all_joins(join)
-        q.njoins, q.joins = len(joins), (_lib.Join * len(joins))(*[self._join(j, up, joins) for j, up in joins])
 
         def find(name: str | Joined) -> tuple[int, Type, int]:
             if isinstance(name, str):
@@ -195,6 +194,13 @@ class File:
             table = _table_of(name, joins)
             return *joins[table - 1][0].file._column(name.name), table
 
+        own, rest = {0: where}, []
+        if isinstance(where, Condition) and any(isinstance(x, Joined) for x in columns_of(where.steps)):
+            own, rest = split(where, lambda name: 0 if isinstance(name, str) else _table_of(name, joins), {0, *_always_there(joins)})
+        q.preds, q.npreds = self._preds(own.get(0))
+        q.njoins, q.joins = len(joins), (_lib.Join * len(joins))(*[self._join(j, up, joins, own.get(i)) for i, (j, up) in enumerate(joins, 1)])
+        if rest:
+            q.where, q.nwhere = as_array(steps_of(rest, find))
         q.nkeys, q.naggs = len(group_by), len(select)
         q.keys = (_lib.Key * len(group_by))(*[_key(k, find) for k in group_by])
         q.aggs = (_lib.Agg * len(select))(*[_agg(a, find) for a in select])
@@ -221,7 +227,7 @@ class File:
 
     def _column(self, name: str | Joined) -> tuple[int, Type]:
         if isinstance(name, Joined):
-            raise TypeError(f"{name!r} is a column of a joined table, and only those of the queried file can be used here. A condition on it goes to `where` of its Join, where it is col({name.name!r})")
+            raise TypeError(f"{name!r} is a column of a joined table, and only those of one file can be used here. In `where` of its Join it is col({name.name!r})")
         found = self._columns.get(name)
         if found is None:
             file, index = self._handle(), lib.brw_col_index(self._handle(), _lib.c_text(name))
@@ -243,10 +249,14 @@ class File:
             raise TypeError(f"a condition is made with col, such as col('x') > 5, not {where!r}")
         return make_preds(where, self._column)
 
-    def _join(self, join: Join, up: int, joins: list[tuple[Join, int]]) -> _lib.Join:
-        other = joins[up - 1][0].file if up else self
-        left, right = (join.on, join.on) if isinstance(join.on, str) else join.on
-        return _lib.Join(join.file._handle(), *join.file._preds(join.where), HOW[join.how], up, other._column(left)[0], join.file._column(right)[0])
+    def _join(self, join: Join, up: int, joins: list[tuple[Join, int]], more: Condition | None) -> _lib.Join:
+        """`more`: what else the query asks of the rows of this table."""
+        other, file = joins[up - 1][0].file if up else self, join.file
+        columns = [x for a, b in join.pairs for x in (other._column(a)[0], file._column(b)[0])]
+        preds = file._preds(join.where)
+        if more is not None:
+            preds = make_preds(more if join.where is None else join.where & more, lambda name: file._column(name.name if isinstance(name, Joined) else name))
+        return _lib.Join(file._handle(), *preds, HOW[join.how], up, *columns[:2], len(columns) // 2 - 1, (C.c_int32 * (len(columns) - 2))(*columns[2:]))
 
 
 # ---- from expressions and joins to the structs of the library ----
@@ -263,6 +273,15 @@ def _all_joins(join: Join | list[Join] | None, up: int = 0, out: list | None = N
         out.append((j, up))
         _all_joins(j.join, len(out), out)
     return out
+
+
+def _always_there(joins: list[tuple[Join, int]]) -> set[int]:
+    """The tables that have a row for every row of the result, for they and those above them are joined as "inner"."""
+    found = {0}
+    for i, (j, up) in enumerate(joins, 1):
+        if j.how == "inner" and up in found:
+            found.add(i)
+    return found
 
 
 def _table_of(column: Joined, joins: list[tuple[Join, int]]) -> int:
@@ -307,8 +326,7 @@ def _value(x: str | Expr | Condition, find) -> tuple:
     if isinstance(x, str) or len(x.steps) == 1 and x.steps[0][0] == _lib.X_COL:
         column, _, table = find(x if isinstance(x, str) else x.steps[0][1])
         return table, column, None, 0
-    found = steps(x, find)
-    return 0, -1, (_lib.Expr * len(found))(*found), len(found)
+    return 0, -1, *as_array(steps(x, find))
 
 
 class Scan:

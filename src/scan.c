@@ -614,14 +614,7 @@ typedef struct { const scan *s; uint32_t rg; } group_rows;
 static int test_rows(void *ctx, int test, const uint64_t *sel, uint64_t *out)
 {
     const group_rows *g = ctx;
-    brw_file *f = g->s->f;
-    const brw_fpred *p = &g->s->filter.test[test];
-    const brw_chunk *ch = brw_file_chunk(f, g->rg, (uint32_t)p->col);
-    if (!ch) return -1;
-    brw_chunk_mask(ch, p, 0, brw_blocks(brw_rg_rows(f, g->rg)), sel, out);
-    int bad = brw_chunk_check(f, g->rg, (uint32_t)p->col, ch);
-    brw_chunk_done(ch);
-    return bad;
+    return brw_test_file(&g->s->filter, test, g->s->f, g->rg, sel, out);
 }
 
 /* Find the rows that satisfy the predicates. */

@@ -508,13 +508,17 @@ int brw_file_full(int fd, const char *path, brw_full *out);
 /* 0, or an error that says how the first column, of a file or of new rows, differs from the second one in `where2`. */
 int brw_same_column(uint32_t col, const char *name, const char *format, const char *name2, const char *format2, const char *where2);
 
+/* A comparison of calculated values, ready for a file: see exec_test.c. */
+typedef struct brw_ctest brw_ctest;
+
 /* A brw_pred made ready for a file: validated, with its constants copied into `a`, and in the
  * simplest form: an IN list without gaps is a RANGE, one of a single string is EQ, a NaN constant
  * or an empty range is ALL, and NOT_CONTAINS is CONTAINS with `invert`. */
 typedef struct {
-    int32_t col;
+    int32_t col;                 /* -1 with `calc` */
     int32_t op;                  /* BRW_OP_IS_NULL and NOT_NULL use no node */
-    brw_cpred p;
+    brw_cpred p;                 /* with `calc`, only `invert` counts */
+    const brw_ctest *calc;       /* of BRW_OP_TRUE, or NULL */
 } brw_fpred;
 int brw_pred_compile(const brw_file *f, const brw_pred *in, brw_fpred *out, brw_arena *a);
 /* What the zone map says about a row group: 0 no row can satisfy it, 1 unknown, 2 every row does. */
@@ -537,6 +541,8 @@ typedef struct {
     brw_fnode *node;
     int ntests, nnodes;
     int levels;                  /* of AND and OR */
+    uint32_t *col;               /* the columns that test t reads: col[at[t] .. at[t + 1]), in all `ncols` */
+    int *at, ncols;
 } brw_filter;
 /* What a thread needs to run it. */
 typedef struct {
@@ -551,16 +557,33 @@ int brw_filter_compile(brw_filter *f, const brw_file *file, const brw_pred *in, 
 int brw_filter_work(const brw_filter *f, brw_fwork *w, brw_arena *a);
 /* Whether every row satisfies it, because there are no conditions. */
 static inline bool brw_filter_none(const brw_filter *f) { return f->node[0].first < 0; }
-/* Whether a row that has only nulls satisfies it. */
-bool brw_filter_nulls(const brw_filter *f);
+/* Whether a row that has only nulls satisfies it, or -1 when that is not known. */
+int brw_filter_nulls(const brw_filter *f);
 /* As brw_zone_test. */
 int brw_filter_zone(const brw_filter *f, brw_fwork *w, uint32_t rg);
 /* The rows that satisfy test number `test`, for whole row groups, with `sel` as in brw_num_mask. Returns 0, or -1 on error. */
 typedef int brw_test_rows(void *ctx, int test, const uint64_t *sel, uint64_t *words);
+/* The core of such a function. `c` has the opened chunks of the columns of the test. */
+int brw_test_mask(const brw_filter *f, int test, uint32_t rg, const brw_chunk *const *c, const uint64_t *sel, uint64_t *words);
+/* All of it, with chunks that it opens, checks and gives back. `file` is that of the filter. */
+int brw_test_file(const brw_filter *f, int test, brw_file *file, uint32_t rg, const uint64_t *sel, uint64_t *words);
 /* How many rows of a row group satisfy the filter, and which, in whole blocks. `sel`: only these rows count, or all when it is NULL.
  * When all rows of the row group or none are left, `mask` may be left as it was. `zones`: whether to use the zone maps. */
 int brw_filter_rows(const brw_filter *f, brw_fwork *w, uint32_t rg, bool zones, brw_test_rows *test, void *ctx, const uint64_t *sel, uint64_t *mask,
                     uint32_t *left);
+
+/* ---- exec_test.c: comparisons of calculated values ---- */
+
+#define BRW_TEST_COLS 64         /* columns that one of them may read */
+/* NULL on error. What it needs later is in `a`. */
+const brw_ctest *brw_ctest_compile(const brw_file *f, const brw_expr *e, int32_t n, brw_arena *a);
+const uint32_t *brw_ctest_cols(const brw_ctest *t, int *n);
+/* About how long it takes for a row, in the unit of `guess` in filter.c. */
+double brw_ctest_cost(const brw_ctest *t);
+/* For a row that has only nulls: 0 when a side of the comparison is null, as it mostly is, and otherwise -1, for not known. */
+int brw_ctest_nulls(const brw_ctest *t);
+/* As brw_test_mask. `invert`: the rows that satisfy the opposite. */
+int brw_ctest_mask(const brw_ctest *t, uint32_t rg, const brw_chunk *const *c, bool invert, const uint64_t *sel, uint64_t *words);
 
 /* ---- node_num.c / util.c: bit helpers ---- */
 
