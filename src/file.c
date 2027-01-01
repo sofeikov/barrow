@@ -97,6 +97,7 @@ struct brw_file {
     int flags;
     char path[BRW_PATH_SHOWN]; /* for messages */
     const uint8_t *map;
+    bool in_memory;            /* `map` comes from malloc */
     size_t size;
     uint64_t rows, footer_at, strings_len;
     uint32_t ncols, nrgs;
@@ -213,7 +214,8 @@ static void file_free(brw_file *f)
     free_list(atomic_load_explicit(&f->list, memory_order_acquire));
     free_list(f->dropped);
     for (uint32_t i = 0; i < f->nparts; i++) if (f->part[i]) file_free(f->part[i]);
-    if (f->map) munmap((void *)f->map, f->size);
+    if (f->in_memory) free((void *)f->map);
+    else if (f->map) munmap((void *)f->map, f->size);
     free(f->slots);
     free(f->checked);
     free(f->parsed);
@@ -237,8 +239,7 @@ static int map_file(brw_file *f, int fd)
     return bad;
 }
 
-/* `path` is for messages. */
-static brw_file *open_from(int fd, const char *path, int flags)
+static brw_file *file_new(const char *path, int flags)
 {
     brw_file *f = calloc(1, sizeof *f);
     if (!f) { brw_fail("out of memory"); return NULL; }
@@ -246,14 +247,40 @@ static brw_file *open_from(int fd, const char *path, int flags)
     f->flags = flags;
     f->most_text = KEEP_TEXT;
     brw_copy_path(f->path, path);
-    if (fd < 0) brw_fail("%s: %s", f->path, strerror(errno));
-    if (fd < 0 || map_file(f, fd) || check_file(f)) { file_free(f); return NULL; }
+    return f;
+}
+
+/* The file, when its bytes are at `map`. It frees `f` after an error. */
+static brw_file *file_ready(brw_file *f)
+{
+    if (check_file(f)) { file_free(f); return NULL; }
     /* calloc takes large arrays as fresh pages, which cost nothing until they are used. */
     f->slots = calloc(brw_max((size_t)f->nrgs * f->ncols, 1), sizeof *f->slots);
     f->checked = calloc(brw_max((size_t)f->nrgs * f->ncols, 1), sizeof *f->checked);
     f->parsed = calloc(brw_max(f->ncols, 1), sizeof *f->parsed);
     if (!f->slots || !f->checked || !f->parsed) { brw_fail("out of memory"); file_free(f); return NULL; }
     return f;
+}
+
+/* `path` is for messages. */
+static brw_file *open_from(int fd, const char *path, int flags)
+{
+    brw_file *f = file_new(path, flags);
+    if (!f) return NULL;
+    if (fd < 0) brw_fail("%s: %s", f->path, strerror(errno));
+    if (fd < 0 || map_file(f, fd)) { file_free(f); return NULL; }
+    return file_ready(f);
+}
+
+brw_file *brw_open_memory(brw_buf *bytes)
+{
+    brw_file *f = file_new(BRW_IN_MEMORY, BRW_OPEN_NO_VERIFY);
+    if (!f) return NULL;
+    f->in_memory = true;
+    f->map = bytes->p;
+    f->size = bytes->len;
+    *bytes = (brw_buf){ 0 };
+    return file_ready(f);
 }
 
 brw_file *brw_open(const char *path, int flags)
@@ -571,7 +598,7 @@ static int open_validity(brw_chunk *c, brw_in *in)
 #define READ_AHEAD_LEAST 65536
 static void read_ahead(const brw_file *f, const uint8_t *p, size_t len)
 {
-    if (len < READ_AHEAD_LEAST) return;
+    if (len < READ_AHEAD_LEAST || f->in_memory) return;
     size_t page = (size_t)sysconf(_SC_PAGESIZE), before = (size_t)(p - f->map) % page;
     madvise((void *)(p - before), len + before, MADV_WILLNEED);         /* only a hint: errors do not matter */
 }

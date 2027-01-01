@@ -76,6 +76,7 @@ void brw_copy_text(char *out, size_t cap, const char *text);
 /* The same for a path. Of a long one the end is shown. */
 #define BRW_PATH_SHOWN 204
 void brw_copy_path(char out[BRW_PATH_SHOWN], const char *path);
+#define BRW_IN_MEMORY "a table in memory"
 
 /* ---- util.c: growing buffer, for writing ---- */
 
@@ -185,12 +186,36 @@ typedef struct {
 } brw_sv;
 _Static_assert(sizeof(brw_sv) == 16, "a view takes 16 bytes");
 
+/* Copy at most 12 bytes. A call of memcpy for each short string takes most of the time of the loop around it. */
+static inline void brw_copy_short(uint8_t *to, const uint8_t *p, size_t len)
+{
+    if (len >= 8) {
+        uint64_t head;
+        uint32_t tail;
+        memcpy(&head, p, 8);
+        memcpy(&tail, p + len - 4, 4);
+        memcpy(to, &head, 8);
+        memcpy(to + len - 4, &tail, 4);
+    } else if (len >= 4) {
+        uint32_t head, tail;
+        memcpy(&head, p, 4);
+        memcpy(&tail, p + len - 4, 4);
+        memcpy(to, &head, 4);
+        memcpy(to + len - 4, &tail, 4);
+    } else if (len) {
+        uint8_t first = p[0], middle = p[len / 2], last = p[len - 1];
+        to[0] = first;
+        to[len / 2] = middle;
+        to[len - 1] = last;
+    }
+}
+
 static inline brw_sv brw_sv_make(const uint8_t *p, size_t len)
 {
     brw_sv v;
     memset(&v, 0, sizeof v);
     v.len = (uint32_t)len;
-    if (len <= 12) { if (len) memcpy(v.prefix, p, len); }
+    if (len <= 12) brw_copy_short((uint8_t *)&v + offsetof(brw_sv, prefix), p, len);      /* it goes on behind `prefix` */
     else { memcpy(v.prefix, p, 4); v.ptr = p; }
     return v;
 }
@@ -477,6 +502,8 @@ static inline uint32_t brw_rg_of(const brw_rg_map *m, uint64_t row)
 /* Never NULL. A column whose record in the footer is corrupt has the format "", and then
  * brw_file_chunk and brw_pred_compile report the error. */
 const brw_col *brw_file_col(const brw_file *f, uint32_t col);
+/* A file whose bytes are not on the disk. It takes them over, also after an error, and frees them with itself. */
+brw_file *brw_open_memory(brw_buf *bytes);
 const brw_zone *brw_file_zone(const brw_file *f, uint32_t rg, uint32_t col);
 void brw_chunk_retain(const brw_chunk *c);
 void brw_chunk_release(const brw_chunk *c);

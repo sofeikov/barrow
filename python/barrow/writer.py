@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 
 import pyarrow as pa
 
+from .file import File
 from ._lib import ENCODINGS, TEXT_AUTO, TEXT_FAST, TEXT_SMALL, ArrowArray, ArrowSchema, BarrowError, WriteOpts, c_text, lib, release
 
 _TEXT = {"fast": TEXT_FAST, "auto": TEXT_AUTO, "small": TEXT_SMALL}
@@ -36,13 +37,36 @@ def write_table(data, path, *, rg_rows: int = 131072, max_depth: int = 2, disabl
     """
     if rg_rows <= 0:
         raise ValueError(f"rg_rows is {rg_rows}; it must be positive")
-    opts, named = _options(rg_rows, max_depth, disable, threads, text)
+    opts, named, name = *_options(rg_rows, max_depth, disable, threads, text), c_text(os.fsencode(path))
     schema, groups = _row_groups(data, rg_rows)
 
     def start(writer):
-        _with_schema(lib.brw_writer_open, schema, opts, named, writer, path)
+        _with_schema(lib.brw_writer_open, schema, opts, named, writer, name)
         return groups
     _write_all(start)
+
+
+def in_memory(data, *, threads: int = 0) -> File:
+    """A table in memory with the rows of `data`, which can be what write_table takes. It is a File without a file: it can be scanned, queried
+    and joined. So the result of one query can be a table of the next one. How many trips of each city had its highest fare?
+
+        best = bw.Join(bw.in_memory(f.query(bw.max("fare"), group_by="city")), "city")
+        f.query(bw.count(), col("fare") == best["max_fare"], group_by="city", join=best)
+
+    The values are stored as they are, without compression. `threads` copy the columns; 0 takes all performance cores.
+    """
+    schema, groups = _row_groups(data, 131072)
+    table = C.c_void_p()
+
+    def start(writer):
+        _with_schema(lib.brw_writer_open, schema, WriteOpts(0, 0, ~0, threads), None, writer, None)
+        return groups
+    try:
+        _write_all(start, lambda writer: lib.brw_writer_table(writer, C.byref(table)))
+        return File._of_table(table)
+    finally:
+        if table.value:             # Ctrl-C came before the File had it
+            lib.brw_close(table)
 
 
 def append_table(data, path, *, max_depth: int = 2, disable: Iterable[str] = (), threads: int = 0, text: str | Mapping[str, str] = "fast") -> None:
@@ -62,14 +86,14 @@ def append_table(data, path, *, max_depth: int = 2, disable: Iterable[str] = (),
     131,072. For rows that come in many small portions, collect some first, or write each portion into a file of its own
     and open them as one table: bw.open("logs/*.brw").
     """
-    opts, named = _options(0, max_depth, disable, threads, text)
+    opts, named, name = *_options(0, max_depth, disable, threads, text), c_text(os.fsencode(path))
     schema, batches = _batches(data)
     tail, tail_schema = ArrowArray(), ArrowSchema()
 
     def start(writer):
         while True:
             try:
-                _with_schema(lib.brw_writer_append, schema, opts, named, writer, path, C.byref(tail), C.byref(tail_schema))
+                _with_schema(lib.brw_writer_append, schema, opts, named, writer, name, C.byref(tail), C.byref(tail_schema))
                 break
             except BarrowError as error:        # a signal came while it waited for another writer: Python handles it here, and it waits again
                 if not str(error).endswith(f"it cannot be locked: {os.strerror(errno.EINTR)}"):
@@ -93,7 +117,7 @@ def _options(rg_rows: int, max_depth: int, disable: Iterable[str], threads: int,
     return opts, None
 
 
-def _with_schema(function, schema: pa.Schema, opts: WriteOpts, named: dict[str, int] | None, writer: C.c_void_p, path, *more) -> None:
+def _with_schema(function, schema: pa.Schema, opts: WriteOpts, named: dict[str, int] | None, writer: C.c_void_p, path: bytes | None, *more) -> None:
     if named is not None:
         opts.col_text = (C.c_int32 * len(schema))(*_of_columns(named, schema))
     for name in schema.names:
@@ -101,18 +125,18 @@ def _with_schema(function, schema: pa.Schema, opts: WriteOpts, named: dict[str, 
     exported = ArrowSchema()
     schema._export_to_c(C.addressof(exported))
     try:
-        function(C.byref(writer), c_text(os.fsencode(path)), C.byref(exported), C.byref(opts), *more)
+        function(C.byref(writer), path, C.byref(exported), C.byref(opts), *more)
     finally:
         release(exported)
 
 
-def _write_all(start: Callable[[C.c_void_p], Iterable[pa.RecordBatch]]) -> None:
+def _write_all(start: Callable[[C.c_void_p], Iterable[pa.RecordBatch]], close=lib.brw_writer_close) -> None:
     """`start` puts a writer into its argument and gives the row groups to write.
 
     Ctrl-C may come at any moment, also in a call of the library, and is raised right after it. What the call returns is lost then.
     A writer that is lost would keep its lock on the file, and everybody who adds rows to it would wait for ever. To look up a function
     for the first time runs Python code, where a second Ctrl-C could come before the call."""
-    writer, close, abort = C.c_void_p(), lib.brw_writer_close, lib.brw_writer_abort
+    writer, abort = C.c_void_p(), lib.brw_writer_abort
     try:
         for batch in start(writer):
             _write(writer, batch)

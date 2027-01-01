@@ -1,5 +1,6 @@
 """Decimals and columns of nulls: what goes in comes out, and arithmetic is that of Python's fractions."""
 
+import contextlib
 import datetime as dt
 import itertools
 import math
@@ -167,6 +168,10 @@ def check(tmp_path_factory, case):
         for threads in (1, 4):
             def run(aggs=aggs, f=f, threads=threads):
                 return f.query(aggs, where=None if above is None else col("i") > above, threads=threads)
+            if want is None and any(x == "n" for _, x in e.steps):       # always null, which may be known before anything is too large
+                with contextlib.suppress(bw.BarrowError):
+                    assert [run().to_pylist()[0][x] for x in ("sum", "min", "max", "avg", "count")] == [None] * 4 + [0]
+                continue
             if want is None:
                 with pytest.raises(bw.BarrowError, match="digits"):
                     run()

@@ -73,10 +73,11 @@ The same in SQL, or any other `select`:
 
 ```python
 bw.sql("select city, count(*), sum(fare) from 'trips.brw' where distance > 10 group by city")
+bw.sql("select count(*) from t a where fare < (select avg(fare) from t b where b.city = a.city)", t=f)
 bw.sql("select city, median(fare) from t group by city having count(*) > 1", t=f)
 ```
 
-DuckDB reads the text and plans the query. If barrow's engine can do what the plan says, it answers, on the encoded data. That holds for the first query. If not, DuckDB answers over the file, as in the second one. The result is the same, and `bw.explain` tells who it is.
+DuckDB reads the text and plans the query. If barrow's engine can do what the plan says, it answers, on the encoded data. That holds for the first two queries. The second one takes two steps: the average of each city becomes a small table in memory, and the trips are joined with it. What barrow cannot do, DuckDB answers over the file, as in the last one. The result is the same, and `bw.explain` tells who it is.
 
 New data can go into one more file, or into an old one. Many files with the same columns are one table:
 
@@ -118,7 +119,7 @@ What you should know about these numbers:
 
 - They come from an Apple M1 Pro, with the files in memory, a new file handle for each query, and checksums compared. DuckDB's times include the planning of its SQL. Without that, the means would be about 0.2x and 0.4x lower.
 - **As SQL, with `bw.sql`, all 43 ClickBench queries run.** barrow answers 39 of them alone, and makes the groups for the other 4. The means are 1.36x on one thread and 1.16x on eight against DuckDB's own file, and 3.05x and 2.51x against zstd Parquet. `barrow`'s own functions cannot express some of these queries, because they have no `having` and no regular expressions.
-- **With joins:** on the 13 queries of the Star Schema Benchmark, which join up to five tables, `bw.sql` takes 56 ms in sum, and DuckDB 90 on its own tables. Of the 22 queries of TPC-H, barrow answers 12, in 111 ms against 168. The other 10 go to DuckDB. Reading them from `barrow` files, it takes 2.5 times as long as from its own tables. [Both tables](https://sofeikov.github.io/barrow/report/results/#joins-of-several-tables) have all queries.
+- **With joins:** on the 13 queries of the Star Schema Benchmark, which join up to five tables, `bw.sql` takes 56 ms in sum, and DuckDB 90 on its own tables. Of the 22 queries of TPC-H, barrow answers 19, in 219 ms against 263. The other 3 go to DuckDB. Reading them from `barrow` files, it takes twice as long as from its own tables. So all 22 take about as long as in DuckDB: 328 ms and 316. [Both tables](https://sofeikov.github.io/barrow/report/results/#joins-of-several-tables) have all queries.
 - Q29 is a loss from before `barrow` could calculate less. Now it needs one sum as well, and takes 2.5 ms and not 43.8.
 - On 9 more queries that were written to hurt it, `barrow` loses 3 on one thread and 1 on eight.
 - On an x86-64 desktop the means are 1.8x and 1.5x, and `barrow` loses most of the 9 hard queries. That was measured with an older version.
@@ -176,7 +177,7 @@ What the engine does not have: sorted rows without a limit, `having`, full joins
 | **Same results without the tricks** | Each query also runs with each idea switched off, and with 1 and 8 threads. |
 | **Damage is found** | Each chunk and the footer have a checksum. The tests change one byte in every region of a file, and each way to read it gives an error or the right result. |
 | **Memory-safe by test** | The C tests read damaged bytes under AddressSanitizer and UndefinedBehaviorSanitizer. |
-| **Decisions are written down** | [162 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
+| **Decisions are written down** | [174 entries](https://sofeikov.github.io/barrow/decisions/) with the reasons, and the measurement where there is one, also those that turned out wrong. |
 
 And why not to: AI agents wrote this code and these documents, and no person has reviewed all of it. Do not keep your only copy of any data in a `barrow` file.
 

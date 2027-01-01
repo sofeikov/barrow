@@ -44,7 +44,8 @@ typedef struct {
 
 struct brw_writer {
     FILE *out;
-    char *path;
+    brw_buf memory;            /* without a path, all goes here */
+    char *path;                /* or NULL */
     char name[BRW_PATH_SHOWN]; /* the path for messages */
     char *tmp;                 /* the file that is written, or NULL as long as there is none */
     char *folder;              /* that it is in, when an old file is continued */
@@ -122,12 +123,16 @@ static void writer_free(brw_writer *w)
     free(w->tmp);
     free(w->folder);
     brw_buf_free(&w->chunks);
+    brw_buf_free(&w->memory);
     free(w);
 }
 
 static int put(brw_writer *w, const void *p, size_t n)
 {
-    if (n && fwrite(p, 1, n, w->out) != n) return brw_fail("%s: %s", w->name, strerror(errno));
+    if (!w->path) {
+        brw_buf_put(&w->memory, p, n);
+        if (w->memory.oom) return brw_fail("out of memory");
+    } else if (n && fwrite(p, 1, n, w->out) != n) return brw_fail("%s: %s", w->name, strerror(errno));
     w->at += n;
     return 0;
 }
@@ -192,7 +197,8 @@ static int writer_init(brw_writer *w, const struct ArrowSchema *schema, const br
 
 static int start_new(brw_writer *w, const char *path)
 {
-    if (set_path(w, strdup(path), path) || create_tmp(w)) return -1;
+    if (!path) brw_copy_path(w->name, BRW_IN_MEMORY);
+    else if (set_path(w, strdup(path), path) || create_tmp(w)) return -1;
     uint32_t head[FILE_HEAD / 4] = { MAGIC, w->version };       /* `finish` corrects the version */
     w->head_version = w->version;
     return put(w, head, sizeof head);
@@ -408,8 +414,9 @@ static int start_old(brw_writer *w, const char *path, const brw_write_opts *o, s
 int brw_writer_append(brw_writer **out, const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts,
                       struct ArrowArray *tail, struct ArrowSchema *tail_schema)
 {
-    brw_writer *w = writer_new();
     *out = NULL;
+    if (!path) return brw_fail("no path: a table in memory does not take more rows");
+    brw_writer *w = writer_new();
     if (!w) return -1;
     if (writer_init(w, schema, opts) || start_old(w, path, opts, tail, tail_schema)) return writer_failed(w);
     *out = w;
@@ -849,7 +856,8 @@ static int build_footer(const brw_writer *w, brw_buf *out, brw_buf *strings)
     return out->oom || strings->oom ? -1 : 0;
 }
 
-static int finish(brw_writer *w)
+/* The footer, and what comes after it. */
+static int put_end(brw_writer *w)
 {
     if (w->failed) return brw_fail("%s was not written: %s", w->name, w->error);
     if (w->rows < w->old_rows)
@@ -860,13 +868,20 @@ static int finish(brw_writer *w)
     if (!bad) {
         rec_tail t = { w->at, footer.len, brw_xxh64(footer.p, footer.len, 0), w->version, MAGIC };
         bad = put(w, footer.p, footer.len) || put(w, &t, sizeof t) ? -1 : 0;
-        if (!bad && w->version != w->head_version) {
+        if (!bad && !w->path) memcpy(w->memory.p + 4, &w->version, 4);
+        else if (!bad && w->version != w->head_version) {
             bad = fseek(w->out, 4, SEEK_SET) ? brw_fail("%s: %s", w->name, strerror(errno)) : put(w, &w->version, 4);
         }
     }
     brw_buf_free(&footer);
     brw_buf_free(&strings);
-    if (bad) return -1;
+    return bad;
+}
+
+static int finish(brw_writer *w)
+{
+    if (!w->path) return brw_fail("a table in memory has no file to close");
+    if (put_end(w)) return -1;
     /* Not before: until then the file is in its folder, and somebody may take rights from the old one meanwhile. */
     if (w->old >= 0 && (fflush(w->out) || same_rights(w->old, fileno(w->out)))) return brw_fail("%s: %s", w->name, strerror(errno));
     int closed = fclose(w->out);
@@ -885,6 +900,19 @@ int brw_writer_close(brw_writer *w)
     int bad = finish(w);
     if (bad) drop_tmp(w);
     writer_free(w);
+    return bad;
+}
+
+int brw_writer_table(brw_writer *w, brw_file **f)
+{
+    *f = NULL;
+    int bad = !w ? brw_fail("no writer") : w->path ? brw_fail("%s: this writer makes a file", w->name) : put_end(w);
+    if (!bad) {
+        uint8_t *fit = realloc(w->memory.p, w->memory.len);        /* it had room to grow */
+        if (fit) w->memory.p = fit;
+        bad = (*f = brw_open_memory(&w->memory)) ? 0 : -1;
+    }
+    if (w) brw_writer_abort(w);
     return bad;
 }
 

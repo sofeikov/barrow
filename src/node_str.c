@@ -1225,6 +1225,17 @@ static int put_offsets(const uint64_t *off, size_t n, const brw_enc_opts *o, brw
     return brw_enc_num(BRW_CLS_I64, off, n + 1, &leaf, out);
 }
 
+/* All strings, one behind the other. String i goes to off[i], and the buffer ends at off[s.n]. */
+static void put_bytes(uint8_t *to, brw_strs s, const uint64_t *off)
+{
+    for (size_t i = 0; i < s.n; i++) {
+        const brw_sv *v = &s.v[i];
+        if (v->len > 12) memcpy(to + off[i], v->ptr, v->len);
+        else if (off[i] + 12 <= off[s.n]) memcpy(to + off[i], v->prefix, 12);       /* the next strings overwrite the rest */
+        else brw_copy_short(to + off[i], v->prefix, v->len);
+    }
+}
+
 static int put_raw(brw_strs s, const brw_enc_opts *o, brw_buf *out, brw_arena *a)
 {
     uint64_t *off = brw_alloc_raw(a, (s.n + 1) * 8);
@@ -1235,7 +1246,7 @@ static int put_raw(brw_strs s, const brw_enc_opts *o, brw_buf *out, brw_arena *a
     brw_buf_put(out, &off[s.n], 8);
     uint8_t *to = brw_buf_grow(out, off[s.n]);
     if (!to) return -1;
-    for (size_t i = 0; i < s.n; i++) memcpy(to + off[i], brw_sv_data(&s.v[i]), s.v[i].len);
+    put_bytes(to, s, off);
     brw_buf_pad8(out);
     if (put_offsets(off, s.n, o, out)) return -1;
     brw_node_end(out, at);
@@ -1294,7 +1305,7 @@ static int put_zstd(brw_strs s, const brw_enc_opts *o, brw_buf *out, brw_arena *
     for (size_t i = 0; i < s.n; i++) off[i + 1] = off[i] + s.v[i].len;
     uint8_t *text = brw_alloc_raw(a, off[s.n]);
     if (!text) return -1;
-    for (size_t i = 0; i < s.n; i++) memcpy(text + off[i], brw_sv_data(&s.v[i]), s.v[i].len);
+    put_bytes(text, s, off);
     size_t at = brw_node_begin(out, BRW_ENC_ZSTD, BRW_CLS_STR, 0, s.n);
     bool small = o->text == BRW_TEXT_SMALL;
     size_t least = !o->entries ? FRAME_ROWS : small ? FRAME_ENTRIES_SMALL : FRAME_ENTRIES;

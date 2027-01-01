@@ -81,6 +81,7 @@ enum {
 
 /* ---- writing ---- */
 
+typedef struct brw_file brw_file;          /* an open file, or a table in memory */
 typedef struct brw_writer brw_writer;
 
 typedef struct {
@@ -112,6 +113,11 @@ enum {
  *
  * `w` gets the writer, or NULL after an error. It is not the result, so that a caller who is interrupted in this call still has it. */
 int brw_writer_open(brw_writer **w, const char *path, const struct ArrowSchema *schema, const brw_write_opts *opts);
+
+/* The same without a file: with `path` NULL, brw_writer_open keeps all in memory, and this ends the writing in place of brw_writer_close.
+ * It frees `w`, also after an error. `f` gets the table, or NULL. It can do all that a file can, and brw_close frees its memory.
+ * Example: the groups of one query become a table, and the next query joins with it. */
+int brw_writer_table(brw_writer *w, brw_file **f);
 
 /* Continue the file at `path`: it gets the rows that are written now behind its own. `schema` must have the columns of
  * the file, in the same order and of the same types, and opts->rg_rows must be 0 or that of the file.
@@ -152,8 +158,6 @@ int brw_writer_close(brw_writer *w);
 void brw_writer_abort(brw_writer *w);
 
 /* ---- reading ---- */
-
-typedef struct brw_file brw_file;
 
 /* With flags = 0, a column chunk is compared with its checksum before its first use, so before any of
  * its values goes out. When it matched, it is not compared again until brw_drop_cache. brw_open always
