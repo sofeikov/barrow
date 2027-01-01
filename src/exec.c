@@ -99,7 +99,7 @@ static int check_shape(const brw_query *q)
         if (q->order[i].flags & ~(BRW_ORDER_DESC | BRW_ORDER_NULLS_FIRST)) return brw_fail("unknown flags %d in the order", q->order[i].flags);
     }
     if (q->limit < -1) return brw_fail("the limit is %lld", (long long)q->limit);
-    if (q->flags & ~(uint32_t)(BRW_Q_NO_ZONEMAP | BRW_Q_NO_PUSHDOWN | BRW_Q_NO_LATE | BRW_Q_NO_DICT_GROUP))
+    if (q->flags & ~(uint32_t)(BRW_Q_NO_ZONEMAP | BRW_Q_NO_PUSHDOWN | BRW_Q_NO_LATE | BRW_Q_NO_DICT_GROUP | BRW_Q_NO_DICT_HIST))
         return brw_fail("unknown flags %#x", q->flags);
     for (int i = 0; i < q->njoins; i++) {
         const brw_join *j = &q->joins[i];
@@ -1036,6 +1036,18 @@ static int merge_scalars(x_query *x, result *r)
 
 static void free_worker(x_worker *w)
 {
+    if (w->lifted_room) {
+        for (int c = 0; c < w->x->ncols; c++) {
+            free(w->lifted_room[c].val);
+            free(w->lifted_room[c].str);
+            free(w->lifted_room[c].flag);
+        }
+    }
+    if (w->hist_buf) {
+        for (size_t i = 0; i < w->hist_n; i++) free(w->hist_buf[i]);
+        free(w->hist_buf);
+        free(w->hist_cap);
+    }
     brw_x_group_free(w);
     brw_x_distinct_free(w);
     brw_heap_free(&w->heap);
@@ -1057,7 +1069,7 @@ static x_worker *new_worker(x_query *x, int number)
 }
 
 /* The worker with this number, ready for pieces of the row group that `w` has. NULL on error. */
-static x_worker *helper(const x_worker *w, int number, int (*begin)(x_worker *))
+x_worker *brw_x_helper(const x_worker *w, int number, int (*begin)(x_worker *))
 {
     x_query *x = w->x;
     x_worker *h = x->worker[number];
@@ -1075,7 +1087,7 @@ static x_worker *helper(const x_worker *w, int number, int (*begin)(x_worker *))
     memcpy(h->done, w->done, (size_t)x->nslots * sizeof *h->done);
     memcpy(h->need, w->need, (size_t)x->ninputs * sizeof *h->need);
     brw_x_calc_help(h, w);
-    return begin(h) ? NULL : h;
+    return begin && begin(h) ? NULL : h;
 }
 
 typedef struct {
@@ -1089,7 +1101,7 @@ static void walk_piece(void *ctx, size_t piece, int worker)
     const walk_job *j = ctx;
     x_query *x = j->w->x;
     if (atomic_load_explicit(&x->failed, memory_order_relaxed)) return;
-    x_worker *w = helper(j->w, worker, j->begin);
+    x_worker *w = brw_x_helper(j->w, worker, j->begin);
     if (!w) { brw_x_fail(x); return; }
     w->at = piece * j->step;
     w->end = brw_min(w->at + j->step, j->end);
