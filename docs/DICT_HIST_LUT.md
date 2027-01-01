@@ -370,8 +370,64 @@ int lut4_have_simd(void);
 
 ## Measured results
 
-*To be filled in after implementation and verification.*
+### 4-bit SIMD LUT microbenchmarks (`test_lut4 bench`, `n = 1,024`, `200,000` iterations)
+
+Values show SIMD throughput, portable C11 throughput, and speedup (GB/s). Histogram rows show GB/s and Gelem/s.
+
+| Kernel | Apple M1 Pro NEON | x86-64 AVX2 |
+|---|---:|---:|
+| `lut4_eval_u8` | 123.45 / 6.75 (**18.29x**) | 127.72 / 8.62 (**14.81x**) |
+| `lut4_eval_u16` | 70.46 / 10.11 (**6.97x**) | 149.85 / 15.44 (**9.70x**) |
+| `lut4_eval_u32` | 56.94 / 16.95 (**3.36x**) | 67.37 / 25.75 (**2.62x**) |
+| `lut4_eval_u64` | 50.82 / 30.42 (**1.67x**) | 85.47 / 46.31 (**1.85x**) |
+| `lut4_eval_bitmask` | 48.59 / 2.37 (**20.47x**) | 116.47 / 1.93 (**60.33x**) |
+| `lut4_sum_u8_unmasked` | 56.39 / 4.36 (**12.92x**) | 97.85 / 5.11 (**19.15x**) |
+| `lut4_sum_u8_masked_50pct` | 28.55 / 3.05 (**9.36x**) | 49.91 / 5.66 (**8.81x**) |
+| `lut4_bp256_unpack4_w4` | 101.22 / 7.50 (**13.50x**) | 112.28 / 30.32 (**3.70x**) |
+| `lut4_bp256_sum_u8_w4_unmask` | 14.31 / 1.09 (**13.08x**) | 41.62 / 1.86 (**22.41x**) |
+| `lut4_bp256_sum_u8_w4_50pct` | 12.70 / 1.15 (**11.01x**) | 22.54 / 2.54 (**8.86x**) |
+| `lut4_bp256_eval_u64_w4` | 39.17 / 15.98 (**2.45x**) | 78.85 / 27.86 (**2.83x**) |
+| `dict_hist_u8 (256)` | 2.51 GB/s (2.51 Gelem/s) | 4.62 GB/s (4.62 Gelem/s) |
+| `dict_hist_u16 (597)` | 6.03 GB/s (3.02 Gelem/s) | 8.23 GB/s (4.11 Gelem/s) |
+| `dict_hist_u16m (597, 50%)` | 4.43 GB/s (2.21 Gelem/s) | 4.44 GB/s (2.22 Gelem/s) |
+
+### End-to-end queries (Apple M1 Pro, `dict_hist=True` vs `dict_hist=False` vs DuckDB)
+
+Full results live in `bench/results/dict_hist_lut.json`. Min times in ms; 25-round recheck values are marked with `*`.
+
+| Query | Threads | `dict_hist=True` | `dict_hist=False` | Speedup | DuckDB | vs DuckDB |
+|---|---:|---:|---:|---:|---:|---:|
+| `taxi sum_fare_x108` | 1T | 6.78* | 8.93* | **1.32x** | 28.67 | 4.15x |
+| `taxi sum_fare_x108` | 8T | 1.21* | 1.59* | **1.32x** | 6.03 | 4.43x |
+| `taxi sum_fare_x108_filt` | 1T | 8.67 | 12.00 | **1.38x** | 30.85 | 3.56x |
+| `taxi sum_fare_x108_filt` | 8T | 1.70* | 2.19* | **1.29x** | 8.42 | 3.25x |
+| `taxi sum_total` | 1T | 7.36* | 7.41* | 1.01x | 25.50 | 3.43x |
+| `taxi sum_total` | 8T | 1.27* | 1.27* | 1.01x | 5.07 | 2.81x |
+| `taxi sum_total_filt` | 1T | 9.93 | 11.30 | **1.14x** | 28.61 | 2.88x |
+| `taxi gb_pay_total_fare_tip` | 1T | 55.51 | 55.69 | 1.00x | 161.58 | 2.91x |
+| `taxi gb_pay_total_fare_tip` | 8T | 9.09 | 8.88 | 0.98x | 29.62 | 3.26x |
+| `taxi gb_pay_expr` | 1T | 30.06* | 30.00* | 1.00x | 109.01 | 3.61x |
+| `hits avg_len_url` | 1T | 33.49* | 32.37* | 0.97x | 91.52 | 2.71x |
+| `hits sum_bytelen_url` | 1T | 14.36* | 13.54* | 0.94x | 63.10 | 4.02x |
+| `hits gb_hour_et` | 1T | 6.25 | 6.09 | 0.97x | 17.66 | 2.82x |
+| `hits gb_hour_et` | 8T | 1.24 | 1.30 | 1.05x | 4.48 | 3.61x |
+
+Note: on `taxi sum_total_filt` (8T), `dict_hist=True` measured 4.14 vs 3.88 ms (0.94x), and on `taxi gb_pay_expr` (8T, binary expression, not lifted), 25-round medians were 9.75 vs 9.05 ms (0.93x, noisy). On ClickBench, `EventTime` and `IsRefresh` are not `DICT`, and `AdvEngineID` and `ResolutionWidth` are `rle(dict)`, not root `DICT`.
+
+### 42-query ablation suite (`bench/ablation.py switches`, 1T)
+
+- `taxi5`: **1.22x faster** (`0.166` vs `0.203 ms`).
+- `cb37`: **1.14x faster** (`3.65` vs `4.15 ms`).
+- `cb03`: **1.00x** on 25-round recheck (`0.36` vs `0.36 ms`).
+- `sens2`: **1.01x** on 25-round recheck (`0.26` vs `0.27 ms`).
+- `sens3`: **0.95x median / 0.83x min** on 25-round recheck (`1.94` vs `1.84 ms` median, noisy).
+- All other 35 queries are within ±5% (between `0.96x` and `1.04x`).
 
 ## Verdict
 
-*To be filled in after measurements are complete.*
+The design delivers clear end-to-end wins where unary dictionary expressions or filtered dictionary sums apply, large SIMD kernel speedups on both ARM64 NEON and x86-64 AVX2, and bit-deterministic multi-threaded floating-point sums across 1 to 8 threads:
+
+- **Strong wins:** `taxi sum_fare_x108` runs **1.32x faster** at 1T and 8T, `taxi sum_fare_x108_filt` runs **1.38x faster** at 1T (**1.29x** at 8T), `taxi sum_total_filt` runs **1.14x faster** at 1T, `taxi5` runs **1.22x faster**, and `cb37` runs **1.14x faster**. The 4-bit LUT kernels reach **13x to 60x** over portable C11 on 1-byte lookups, bitmasks, and masked 4-bit sums.
+- **Parity:** Unfiltered `taxi sum_total` (1.01x) and `taxi gb_pay_total_fare_tip` (1.00x 1T / 0.98x 8T) match the baseline after tiered banking removed small-block bank zeroing overhead.
+- **Honest shortfall:** `hits.URL` has `D = 22,577` entries per row group. `lift_calc()` runs per row group instead of the simpler `measure()` path, making `hits avg_len_url` 3% slower (0.97x) and `hits sum_bytelen_url` 6% slower (0.94x) at 1T. A small follow-up can keep `measure()` for standalone `BYTES`/`CHARS` steps when `D > 8,192`.
+- **Verification:** All C tests (8/8), ASan/UBSan tests (8/8), x86-64 AVX2 C + ASan/LSan tests (8/8, zero compiler warnings in modified files), 739 existing Python tests, and 9 new `tests/py/test_dict_hist_lut.py` tests pass.
