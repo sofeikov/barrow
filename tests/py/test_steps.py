@@ -507,6 +507,29 @@ def test_rows_that_duckdb_sorts(tmp_path, monkeypatch):
     assert bw.sql(text, files, engine="barrow").num_rows == 900
 
 
+def test_too_many_rows_of_a_join(tmp_path, monkeypatch, made):
+    """DuckDB gives them faster. With long texts there may be fewer of them, and for a WITH that is read three times as well."""
+    n = 3000
+    bw.write_table(pa.table({"k": np.arange(n), "few": np.arange(n) % 7, "s": [f"text number {i * 7919 % n}" for i in range(n)], "town": [f"town {i % 9}" for i in range(n)]}), tmp_path / "t.brw")
+    files = {"t": bw.open(tmp_path / "t.brw")}
+    monkeypatch.setattr("barrow.translate._MOST_ROWS", 2000)
+    monkeypatch.setattr("barrow.translate._MOST_TEXTS", 500)
+    monkeypatch.setattr("barrow.translate._MANY_TEXTS", 1000)
+    monkeypatch.setattr("barrow.translate._ROWS_FOR_USE", 100)
+    text = "SELECT a.{}, b.k FROM t a JOIN t b ON a.k = b.k WHERE b.k < {}"
+    for column, rows_, why in (("s", 400, ""), ("s", 600, "more than 500 rows of a join with long texts"), ("town", 600, ""), ("town", 2100, "more than 2,000 rows of a join")):
+        said = bw.explain(text.format(column, rows_), files)
+        assert why in said and said.startswith("DuckDB" if why else "barrow"), said
+        assert bw.sql(text.format(column, rows_), files).num_rows == rows_
+    # a step with so many groups, and nothing that leaves out any: known before the step runs
+    made.clear()
+    assert "more than 2,000 rows of a join" in bw.explain("SELECT a.k, a.few FROM t a JOIN (SELECT k, max(few) AS m FROM t GROUP BY k) b ON a.k = b.k AND a.few = b.m", files) and not made
+    often = "WITH w AS (SELECT a.k, a.few FROM t a JOIN t b ON a.k = b.k WHERE b.k < {}) SELECT (SELECT sum(k) FROM w), (SELECT max(few) FROM w), (SELECT min(k) FROM w)"
+    assert bw.explain(often.format(290), files).startswith("barrow") and "more than 300 rows of a join" in bw.explain(often.format(310), files)
+    for most in (290, 310):
+        assert bw.sql(often.format(most), files).equals(bw.sql(often.format(most), files, engine="duckdb"))
+
+
 def test_a_refusal_before_the_first_step(tmp_path, monkeypatch, made):
     """DuckDB has to calculate the key of the last step. That is fine for a few groups of the first one, and not for many."""
     monkeypatch.setattr("barrow.translate._MOST_SORTED", 1000)

@@ -395,37 +395,37 @@ Other kinds of joins, on a made-up table of 2 million rows, with 8 threads:
 
 ### TPC-H
 
-TPC-H has 22 queries over eight tables. They are harder than those above: they compare columns with one another, join on two columns, and nine of them have queries inside of queries. `bench/tpch.py` makes the data itself, as `bench/ssb.py` does, with 6 million order lines. So these are no official results. barrow answers 10 queries alone. In 2 more, 8 and 14, it makes the groups, and DuckDB does the last calculation. Here are these 12, measured like the table above:
+TPC-H has 22 queries over eight tables. They are harder than those above: they compare columns with one another, join on two columns, and nine of them have queries inside of queries. `bench/tpch.py` makes the data itself, as `bench/ssb.py` does, with 6 million order lines. So these are no official results. barrow answers 14 queries alone. In 5 more, 8, 11, 14, 17 and 22, it makes the groups, and DuckDB does the last calculation. Here are these 19, measured like the table above:
 
 | ms, 8 threads | What is in it | barrow | DuckDB's tables | zstd Parquet | x86-64: barrow | DuckDB's tables | zstd Parquet |
 |---|---|---|---|---|---|---|---|
-| 1 | one table, 8 aggregates | 12.4 | 21.3 | 46.6 | 13.1 | 26.0 | 41.3 |
-| 3 | 3 tables, the ten largest groups | 7.1 | 10.6 | 37.7 | 11.2 | 13.1 | 38.2 |
-| 4 | `exists`, and `commit < receipt` in it | 10.7 | 9.2 | 22.2 | 13.8 | 10.5 | 20.6 |
-| 5 | 6 tables, a circle of conditions | 10.5 | 10.9 | 39.6 | 13.7 | 12.0 | 38.7 |
-| 6 | one table, one sum | 2.4 | 4.4 | 24.5 | 3.3 | 5.3 | 22.8 |
-| 7 | 6 tables, `or` over two of them | 8.1 | 11.5 | 40.0 | 12.5 | 13.9 | 42.3 |
-| 8 | 8 tables, `case` | 8.0 | 10.7 | 42.6 | 9.7 | 11.0 | 44.4 |
-| 9 | 6 tables, a join on two columns | 21.1 | 28.2 | 72.8 | 41.3 | 34.1 | 73.5 |
-| 10 | 4 tables, 7 keys | 12.4 | 21.1 | 67.0 | 17.2 | 26.5 | 71.7 |
-| 11 | groups that are larger than a share of the whole | 0 | 0 | 0 | 0 | 0 | 0 |
-| 12 | 2 tables, two comparisons of dates | 7.2 | 11.6 | 26.5 | 8.7 | 11.6 | 24.3 |
-| 14 | 2 tables, `case` with `like` | 5.3 | 9.7 | 33.5 | 6.7 | 10.4 | 34.2 |
-| 15 | a `with` that is used twice, for the largest group | 0 | 0 | 0 | 0 | 0 | 0 |
-| 17 | less than a fifth of the average for the same part | 0 | 0 | 0 | 0 | 0 | 0 |
-| 18 | `in` with the groups of a large table | 0 | 0 | 0 | 0 | 0 | 0 |
-| 19 | 2 tables, `or` over both | 5.8 | 19.1 | 37.4 | 6.6 | 19.6 | 36.6 |
-| 20 | `in` inside of `in`, and more than half of a sum | 0 | 0 | 0 | 0 | 0 | 0 |
-| 21 | `exists` and `not exists` with `<>` | 0 | 0 | 0 | 0 | 0 | 0 |
-| 22 | customers without orders, above the average | 0 | 0 | 0 | 0 | 0 | 0 |
-| sum of 19 | | 111 | 168 | 490 | 158 | 194 | 489 |
-| the other 3, by DuckDB | | 344 | 137 | 333 | 385 | 146 | 335 |
+| 1 | one table, 8 aggregates | 12.8 | 22.1 | 48.9 | 11.4 | 20.5 | 33.6 |
+| 3 | 3 tables, the ten largest groups | 7.2 | 10.6 | 37.5 | 10.0 | 10.6 | 33.4 |
+| 4 | `exists`, and `commit < receipt` in it | 11.0 | 9.4 | 22.8 | 13.1 | 8.7 | 18.1 |
+| 5 | 6 tables, a circle of conditions | 10.3 | 11.5 | 41.3 | 12.4 | 10.0 | 31.6 |
+| 6 | one table, one sum | 2.6 | 4.9 | 27.2 | 3.3 | 4.4 | 20.7 |
+| 7 | 6 tables, `or` over two of them | 8.3 | 11.2 | 40.4 | 12.0 | 11.3 | 35.5 |
+| 8 | 8 tables, `case` | 8.6 | 10.9 | 46.6 | 9.3 | 9.4 | 37.0 |
+| 9 | 6 tables, a join on two columns | 22.4 | 29.8 | 78.9 | 35.2 | 26.0 | 67.3 |
+| 10 | 4 tables, 7 keys | 12.6 | 22.4 | 69.6 | 15.7 | 23.3 | 63.7 |
+| 11 | groups that are larger than a share of the whole | 7.5 | 3.7 | 11.5 | 7.3 | 3.5 | 9.2 |
+| 12 | 2 tables, two comparisons of dates | 7.4 | 11.7 | 27.9 | 8.2 | 9.6 | 20.1 |
+| 14 | 2 tables, `case` with `like` | 5.8 | 10.1 | 35.6 | 6.1 | 8.2 | 30.3 |
+| 15 | a `with` that is used twice, for the largest group | 6.3 | 6.8 | 29.5 | 7.0 | 5.6 | 22.8 |
+| 17 | less than a fifth of the average for the same part | 7.8 | 10.4 | 41.4 | 8.3 | 8.3 | 32.1 |
+| 18 | `in` with the groups of a large table | 27.1 | 23.9 | 45.1 | 51.8 | 21.4 | 38.5 |
+| 19 | 2 tables, `or` over both | 6.2 | 19.7 | 39.6 | 6.1 | 15.7 | 31.3 |
+| 20 | `in` inside of `in`, and more than half of a sum | 10.5 | 9.7 | 31.9 | 11.5 | 9.0 | 28.9 |
+| 21 | `exists` and `not exists` with `<>` | 30.0 | 21.0 | 69.7 | 37.6 | 19.3 | 61.1 |
+| 22 | customers without orders, above the average | 14.1 | 13.3 | 30.3 | 13.5 | 13.3 | 27.5 |
+| sum of 19 | | 219 | 263 | 776 | 280 | 238 | 642 |
+| the other 3, by DuckDB | | 109 | 53 | 92 | 101 | 41 | 69 |
 
-- **barrow is faster in 11 of the 12 on the M1 Pro, and in 9 on the x86-64 desktop.** The mean is 1.5x and 1.3x against DuckDB's own tables, and 4.7x and 3.4x against zstd Parquet.
-- **The other 10 queries are a loss.** DuckDB answers them, and reads the columns from barrow files. This takes about as long as from Parquet, and 2.5 times as long as from its own tables. So for all 22 queries together, DuckDB on its own tables needs 305 ms, and barrow 455.
-- **Six of the 12 went to DuckDB before.** These are 4, 5, 7, 9, 12 and 19. They compare two columns, have a condition over two tables, or join on two columns. In a run of its own they took 279 ms in sum when DuckDB read the barrow files, and 69 now. The gain is 1.9x for query 12, and 7.3x for query 5.
-- **What is missing for the others:** a query that is used twice (2, 15, 17, 20), a join with the groups of another query (11, 18, 22), groups of groups (13), a pattern with text on both sides, such as `like '%a%b%'` (16), and an `exists` that compares with `<>` (21).
-- **Query 4 is slower** than in DuckDB, because it must compare two dates for each of the 6 million order lines. Such a comparison unpacks both columns, and no block can be skipped.
+- **All 22 queries together take about as long as in DuckDB on the M1 Pro**: 328 ms, and 316 with its own tables. Before barrow could run queries of several steps, they took 1.5 times as long. On the x86-64 desktop they still take 1.4 times as long: 381 ms and 279.
+- **barrow is faster in 13 of the 19 on the M1 Pro, and in 8 on the x86-64 desktop.** The mean is 1.24x and 0.95x against DuckDB's own tables, and 3.8x and 2.7x against zstd Parquet.
+- **Seven of the 19 went to DuckDB before**, because they have queries inside of queries. These are 11, 15, 17, 18, 20, 21 and 22. When DuckDB read the barrow files, they took 239 ms in sum, and now they take 103. DuckDB on its own tables needs 89. So this is mostly a loss that became smaller, and a small win for 15 and 17.
+- **Where barrow is slower:** 4 and 21 must compare two dates for each of the 6 million order lines. Such a comparison unpacks both columns, and no block can be skipped. 18 makes a group for each of 1.5 million orders, and its hash table does not fit into the cache. This costs more on the desktop: 52 ms against 21. In 11, each step is small, and DuckDB needs less than 4 ms for everything.
+- **The other three are a loss.** DuckDB answers 2, 13 and 16, and needs twice as long over barrow files as over its own tables. What is missing is only a `like` with text at the end or on both sides of a `%`, such as `like '%BRASS'` and `like '%a%b%'`.
 
 ## On x86-64
 

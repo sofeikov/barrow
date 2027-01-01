@@ -98,7 +98,7 @@ barrow plans with the help of DuckDB. That takes about 2 ms for each query, whic
 | sum of these | [[ data.tpch["all"].barrow.barrow | ms ]] | [[ data.tpch["all"].barrow.duckdb | ms ]] | [[ data.tpch["all"].barrow.parquet | ms ]] |
 | the other [[ data.tpch["all"].duckdb.queries ]] | [[ data.tpch["all"].duckdb.barrow | ms ]] | [[ data.tpch["all"].duckdb.duckdb | ms ]] | [[ data.tpch["all"].duckdb.parquet | ms ]] |
 
-The last line is what barrow cannot do yet: these queries have a `like` with text on both sides of a `%`, such as `'%special%requests%'`. DuckDB answers them, and reads the columns from the barrow files. That is slower than from tables of its own.
+The last line is what barrow cannot do yet: these queries have a `like` with text at the end or on both sides of a `%`, such as `'%BRASS'` and `'%special%requests%'`. DuckDB answers them, and reads the columns from the barrow files. That is slower than from tables of its own.
 
 ## From the disk
 

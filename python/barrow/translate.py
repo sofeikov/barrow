@@ -52,6 +52,8 @@ _MOST_COMPARED = 1_000_000_000
 _ALWAYS_A_ROW = "a subquery that has a row also where there is no group, in something else than an expression"
 # DuckDB gives the rows of a join faster when there are more than this. barrow makes groups of equal rows, and counts them.
 _MOST_ROWS = 1_000_000
+# The same when they have a text with more different values than the second number, beside another column: the hash table has to keep both.
+_MOST_TEXTS, _MANY_TEXTS = 250_000, 500_000
 # A step that leaves out rows of a table before the next one pays when it leaves a tenth of them, or less.
 _FEWER = 10
 _TWO_ZEROS = "the floats 0 and -0 in the rows of a join or of a subquery"
@@ -74,6 +76,10 @@ _MOST_COMPARISONS, _MOST_CASES = 10, 2
 
 class Unknown(Exception):
     """A part of a query that barrow does not do. The message names it."""
+
+
+class TooMany(Unknown):
+    """Rows that DuckDB gives faster."""
 
 
 # ---- the interface ----
@@ -382,10 +388,13 @@ class _Query:
             if g.limit is not None:
                 args["limit"] = g.limit + g.offset
         self.open |= trial and bool(g.repeated or g.unsure)
+        if g.repeated and trial and _limit(g) > _MOST_ROWS and not r.where and not r.checks and max((self.expected.get(name, 0) for name in r.tables.values()), default=0) > _MOST_ROWS:
+            raise TooMany(f"more than {_MOST_ROWS:,} rows of a join")          # mostly, as nothing leaves any out
         if g.repeated and not trial:
-            most, found = g.most or _MOST_ROWS, self._count(args)
+            texts = len(g.keys) > 1 and any(k.type == "VARCHAR" and _different(self.files[r.tables[k.side]], k.name) > _MANY_TEXTS for k in g.keys if isinstance(k, Ref))
+            most, found = g.most or (_MOST_TEXTS if texts else _MOST_ROWS), self._count(args)
             if found > most:
-                raise Unknown(f"more than {most:,} rows of a join")
+                raise TooMany(f"more than {most:,} rows of a join{' with long texts' * (texts and not g.most)}")
             if g.orders and min(found, _limit(g)) > _MOST_SORTED:         # DuckDB does it with several threads
                 g.sorted_later = True
                 args = {name: x for name, x in args.items() if name not in ("order_by", "limit")}
@@ -1588,7 +1597,9 @@ class _Translation:
                 if plan in self.kept:
                     try:
                         r = self._step(_copied(r), plan, _ROWS_FOR_USE * self.kept[plan])
-                    except Unknown:             # too many rows, or a kind that no table can have
+                    except TooMany:             # to make the join for each use takes longer than DuckDB
+                        raise
+                    except Unknown:             # a kind that no table can have
                         del self.kept[plan]
                 if plan not in self.kept:
                     self.plans[i], self.sizes[plan] = plan, len(r.tables)

@@ -65,191 +65,191 @@
    "query": 1,
    "by": "barrow",
    "rows": 4,
-   "barrow": 12.396,
-   "duckdb": 21.346,
-   "parquet": 46.618
+   "barrow": 12.772,
+   "duckdb": 22.117,
+   "parquet": 48.878
   },
   {
    "query": 2,
    "by": "duckdb",
    "rows": 100,
-   "barrow": 28.704,
-   "duckdb": 5.831,
-   "parquet": 16.436
+   "barrow": 28.647,
+   "duckdb": 5.69,
+   "parquet": 16.231
   },
   {
    "query": 3,
    "by": "barrow",
    "rows": 10,
-   "barrow": 7.124,
-   "duckdb": 10.632,
-   "parquet": 37.667
+   "barrow": 7.221,
+   "duckdb": 10.551,
+   "parquet": 37.52
   },
   {
    "query": 4,
    "by": "barrow",
    "rows": 5,
-   "barrow": 10.713,
-   "duckdb": 9.211,
-   "parquet": 22.219
+   "barrow": 11.042,
+   "duckdb": 9.447,
+   "parquet": 22.831
   },
   {
    "query": 5,
    "by": "barrow",
    "rows": 5,
-   "barrow": 10.452,
-   "duckdb": 10.871,
-   "parquet": 39.642
+   "barrow": 10.338,
+   "duckdb": 11.465,
+   "parquet": 41.315
   },
   {
    "query": 6,
    "by": "barrow",
    "rows": 1,
-   "barrow": 2.418,
-   "duckdb": 4.399,
-   "parquet": 24.517
+   "barrow": 2.574,
+   "duckdb": 4.946,
+   "parquet": 27.17
   },
   {
    "query": 7,
    "by": "barrow",
    "rows": 4,
-   "barrow": 8.099,
-   "duckdb": 11.475,
-   "parquet": 39.955
+   "barrow": 8.341,
+   "duckdb": 11.242,
+   "parquet": 40.352
   },
   {
    "query": 8,
    "by": "both",
    "rows": 2,
-   "barrow": 8.032,
-   "duckdb": 10.717,
-   "parquet": 42.587
+   "barrow": 8.581,
+   "duckdb": 10.943,
+   "parquet": 46.628
   },
   {
    "query": 9,
    "by": "barrow",
    "rows": 175,
-   "barrow": 21.063,
-   "duckdb": 28.245,
-   "parquet": 72.782
+   "barrow": 22.447,
+   "duckdb": 29.798,
+   "parquet": 78.91
   },
   {
    "query": 10,
    "by": "barrow",
    "rows": 20,
-   "barrow": 12.447,
-   "duckdb": 21.066,
-   "parquet": 67.013
+   "barrow": 12.639,
+   "duckdb": 22.396,
+   "parquet": 69.576
   },
   {
    "query": 11,
-   "by": "duckdb",
+   "by": "both",
    "rows": 867,
-   "barrow": 10.376,
-   "duckdb": 3.629,
-   "parquet": 11.055
+   "barrow": 7.501,
+   "duckdb": 3.745,
+   "parquet": 11.501
   },
   {
    "query": 12,
    "by": "barrow",
    "rows": 2,
-   "barrow": 7.178,
-   "duckdb": 11.566,
-   "parquet": 26.494
+   "barrow": 7.399,
+   "duckdb": 11.654,
+   "parquet": 27.855
   },
   {
    "query": 13,
    "by": "duckdb",
    "rows": 35,
-   "barrow": 46.989,
-   "duckdb": 32.632,
-   "parquet": 55.047
+   "barrow": 49.903,
+   "duckdb": 34.067,
+   "parquet": 58.478
   },
   {
    "query": 14,
    "by": "both",
    "rows": 1,
-   "barrow": 5.26,
-   "duckdb": 9.701,
-   "parquet": 33.467
+   "barrow": 5.788,
+   "duckdb": 10.063,
+   "parquet": 35.642
   },
   {
    "query": 15,
-   "by": "duckdb",
+   "by": "barrow",
    "rows": 1,
-   "barrow": 9.165,
-   "duckdb": 6.429,
-   "parquet": 27.351
+   "barrow": 6.274,
+   "duckdb": 6.766,
+   "parquet": 29.468
   },
   {
    "query": 16,
    "by": "duckdb",
    "rows": 18270,
-   "barrow": 28.931,
-   "duckdb": 12.201,
-   "parquet": 17.066
+   "barrow": 30.504,
+   "duckdb": 13.22,
+   "parquet": 16.971
   },
   {
    "query": 17,
-   "by": "duckdb",
+   "by": "both",
    "rows": 1,
-   "barrow": 21.723,
-   "duckdb": 9.884,
-   "parquet": 39.334
+   "barrow": 7.8,
+   "duckdb": 10.383,
+   "parquet": 41.425
   },
   {
    "query": 18,
-   "by": "duckdb",
+   "by": "barrow",
    "rows": 64,
-   "barrow": 72.119,
-   "duckdb": 22.645,
-   "parquet": 42.766
+   "barrow": 27.083,
+   "duckdb": 23.88,
+   "parquet": 45.124
   },
   {
    "query": 19,
    "by": "barrow",
    "rows": 1,
-   "barrow": 5.754,
-   "duckdb": 19.132,
-   "parquet": 37.406
+   "barrow": 6.16,
+   "duckdb": 19.713,
+   "parquet": 39.576
   },
   {
    "query": 20,
-   "by": "duckdb",
+   "by": "barrow",
    "rows": 201,
-   "barrow": 15.188,
-   "duckdb": 9.838,
-   "parquet": 31.833
+   "barrow": 10.51,
+   "duckdb": 9.721,
+   "parquet": 31.866
   },
   {
    "query": 21,
-   "by": "duckdb",
+   "by": "barrow",
    "rows": 100,
-   "barrow": 86.951,
-   "duckdb": 20.672,
-   "parquet": 63.258
+   "barrow": 29.962,
+   "duckdb": 20.966,
+   "parquet": 69.735
   },
   {
    "query": 22,
-   "by": "duckdb",
+   "by": "both",
    "rows": 7,
-   "barrow": 23.688,
-   "duckdb": 12.933,
-   "parquet": 28.821
+   "barrow": 14.11,
+   "duckdb": 13.296,
+   "parquet": 30.303
   },
   {
    "all_by": "barrow",
-   "queries": 12,
-   "barrow": 110.9,
-   "duckdb": 168.4,
-   "parquet": 490.4
+   "queries": 19,
+   "barrow": 218.5,
+   "duckdb": 263.1,
+   "parquet": 775.7
   },
   {
    "all_by": "duckdb",
-   "queries": 10,
-   "barrow": 343.8,
-   "duckdb": 136.7,
-   "parquet": 333.0
+   "queries": 3,
+   "barrow": 109.1,
+   "duckdb": 53.0,
+   "parquet": 91.7
   }
  ]
 }
